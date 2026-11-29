@@ -1584,6 +1584,8 @@ export class CoreToolBuilder extends MastraBase {
       // call the user approves must not then fail execute() on its input. The
       // native check still runs after it for constraints the compat schema drops.
       validateInput: async (params: unknown, options?: ToolInputPreflightOptions) => {
+        // While the JSON Schema validator is still loading, wait for it first.
+        if (jsonSchemaValidatorLoading()) await jsonSchemaValidatorReady();
         const backgroundRemoval = options?.backgroundRemoval;
         if (!approvalInputValidationSchema) {
           return validateToolInput(inputValidationSchema ?? this.getParameters(), params, this.options.name);
