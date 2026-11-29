@@ -15,13 +15,17 @@ import type {
   BeforeApprovalRuntime,
   ToolApprovalContext,
   ToolBeforeHookResult,
+  ToolInputPreflightOptions,
 } from '../../../tools/types';
 import { validateToolInput } from '../../../tools/validation';
 
 type ToolInputValidationResult = { data?: unknown; error?: unknown };
 // Fork: built CoreTools may validate asynchronously (approval-input async refinements), so the
 // validator result is awaited; an un-awaited Promise would read as "valid" with no data.
-type ToolInputValidator = (input: unknown) => ToolInputValidationResult | Promise<ToolInputValidationResult>;
+type ToolInputValidator = (
+  input: unknown,
+  options?: ToolInputPreflightOptions,
+) => ToolInputValidationResult | Promise<ToolInputValidationResult>;
 
 type BeforeApprovalWithRuntime = (
   input: unknown,
@@ -113,9 +117,12 @@ export async function runBeforeApprovalChecks({
   input,
   context,
   logger,
+  backgroundRemoval,
 }: {
   tool: unknown;
   input: unknown;
+  /** How the calling loop removes `_background` before execute(); see `ToolInputPreflightOptions`. */
+  backgroundRemoval?: ToolInputPreflightOptions['backgroundRemoval'];
   context: {
     toolCallId: string;
     toolName: string;
@@ -132,7 +139,7 @@ export async function runBeforeApprovalChecks({
   if (jsonSchemaValidatorLoading()) await jsonSchemaValidatorReady();
   const validation: ToolInputValidationResult | undefined =
     typeof validateInput === 'function'
-      ? await (validateInput as ToolInputValidator)(input)
+      ? await (validateInput as ToolInputValidator)(input, { backgroundRemoval })
       : inputSchema
         ? validateToolInput(inputSchema as StandardSchemaWithJSON, input, context.toolName)
         : undefined;
