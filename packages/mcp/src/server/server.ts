@@ -58,6 +58,7 @@ import type {
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import type { StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 
+import { DefaultJsonSchemaValidator } from '../shared/default-json-schema-validator';
 import { DEFAULT_EVENTS_HEARTBEAT_INTERVAL_MS, EVENTS_EXTENSION_ID } from '../shared/events';
 import { JSON_SCHEMA_2020_12, toJsonSchema2020 } from '../shared/json-schema-dialect';
 import { withMastraToolStrictMeta } from '../shared/mastra-tool-meta';
@@ -96,7 +97,10 @@ export interface MCPServerConfig extends CoreMCPServerConfig {
   prompts?: MCPServerPrompts;
   /** MCP Apps (SEP-1865) HTML resources served under `ui://`. */
   appResources?: AppResources;
-  /** Custom JSON Schema validator, for runtimes where the SDK default is unavailable. */
+  /**
+   * Custom JSON Schema validator for elicitation form validation. Defaults to
+   * `CfWorkerJsonSchemaValidator`, which interprets schemas without string code generation.
+   */
   jsonSchemaValidator?: jsonSchemaValidator;
   cacheHints?: MCPServerCacheHints;
   /** Integrity protection for `input_required` continuation state. */
@@ -206,7 +210,9 @@ export class MCPServer extends MCPServerBase {
   private readonly promptOptions?: MCPServerPrompts;
   private readonly appResourceList: Resource[] = [];
   private readonly appResourceHtml = new Map<string, string>();
-  private readonly jsonSchemaValidator?: jsonSchemaValidator;
+  private readonly jsonSchemaValidator: jsonSchemaValidator;
+  /** Resolves once the default validator has loaded; undefined when the config supplies one. */
+  private readonly jsonSchemaValidatorReady?: Promise<void>;
   private readonly cacheHints?: MCPServerCacheHints;
   private readonly mapAuthInfoToUser?: MCPAuthInfoToUserMapper;
   private readonly fga?: MCPServerFGAConfig;
@@ -224,7 +230,17 @@ export class MCPServer extends MCPServerBase {
 
   constructor(config: MCPServerConfig) {
     super(config);
-    this.jsonSchemaValidator = config.jsonSchemaValidator;
+    if (config.jsonSchemaValidator) {
+      this.jsonSchemaValidator = config.jsonSchemaValidator;
+    } else {
+      const defaultValidator = new DefaultJsonSchemaValidator(() =>
+        import('@modelcontextprotocol/server/validators/cf-worker').then(
+          ({ CfWorkerJsonSchemaValidator }) => new CfWorkerJsonSchemaValidator(),
+        ),
+      );
+      this.jsonSchemaValidator = defaultValidator;
+      this.jsonSchemaValidatorReady = defaultValidator.ready;
+    }
     this.cacheHints = config.cacheHints;
     this.mapAuthInfoToUser = config.mapAuthInfoToUser;
     this.fga = config.fga;
@@ -654,6 +670,7 @@ export class MCPServer extends MCPServerBase {
     ) => Promise<HandlerResultTypeMap[M]>,
   ): void {
     server.setRequestHandler(method, async (request, ctx) => {
+      await this.jsonSchemaValidatorReady;
       const params = request.params as Record<string, unknown> | undefined;
       const caller = callerTrace(ctx);
       // A span can only be given its request context when it is created, so auth is
@@ -1222,6 +1239,7 @@ export class MCPServer extends MCPServerBase {
 
   /** Serves the current process's stdio. Legacy openings are rejected. */
   async startStdio(): Promise<void> {
+    await this.jsonSchemaValidatorReady;
     this.stdioHandle = serveStdio(
       () => {
         this.stdioInstance = this.createServerInstance();
@@ -1257,6 +1275,7 @@ export class MCPServer extends MCPServerBase {
       }
     }
     try {
+      await this.jsonSchemaValidatorReady;
       // Body-parsing middleware (express.json(), Fastify) leaves the stream consumed.
       const parsedBody = (req as http.IncomingMessage & { body?: unknown }).body;
       await this.getNodeHandler()(req, res, parsedBody);

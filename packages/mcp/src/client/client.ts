@@ -34,6 +34,7 @@ import type {
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { asyncExitHook, gracefulExit } from 'exit-hook';
 import { z } from 'zod/v4';
+import { DefaultJsonSchemaValidator } from '../shared/default-json-schema-validator';
 import {
   EVENTS_METHODS,
   ListEventsResultSchema,
@@ -127,34 +128,6 @@ function withDefaultDialect(schema: JSONSchema7): JSONSchema7 {
   return toJsonSchema2020(schema) ?? schema;
 }
 
-/**
- * The JSON Schema validator used when the server config names none: the SDK's cf-worker
- * validator, which interprets schemas instead of compiling them with `new Function`, so tool
- * output schemas also validate in hosts run with `--disallow-code-generation-from-strings`.
- * The SDK `Client` takes its validator synchronously, while the module is imported lazily
- * (see loadInputSchemaMetaValidator), so this delegates once the import has resolved, and
- * connect() waits for that. If the import fails, compiling a schema throws, which the SDK
- * reports as an invalid output schema for that tool only.
- */
-class DefaultJsonSchemaValidator implements jsonSchemaValidator {
-  #validator?: jsonSchemaValidator;
-  #loadError?: unknown;
-  readonly ready: Promise<void> = import('@modelcontextprotocol/client/validators/cf-worker').then(
-    ({ CfWorkerJsonSchemaValidator }) => {
-      this.#validator = new CfWorkerJsonSchemaValidator();
-    },
-    error => {
-      this.#loadError = error;
-    },
-  );
-
-  getValidator<T>(schema: JsonSchemaType) {
-    if (!this.#validator) {
-      throw new Error('The JSON Schema validator is not available', { cause: this.#loadError });
-    }
-    return this.#validator.getValidator<T>(schema);
-  }
-}
 const DEFAULT_INSTRUCTIONS_MAX_LENGTH = 512;
 const DEFAULT_SERVER_LOG_LEVEL: LoggingLevel = 'info';
 
@@ -498,7 +471,11 @@ export class InternalMastraMCPClient extends MastraBase {
     if (server.jsonSchemaValidator) {
       this.jsonSchemaValidator = server.jsonSchemaValidator;
     } else {
-      const defaultValidator = new DefaultJsonSchemaValidator();
+      const defaultValidator = new DefaultJsonSchemaValidator(() =>
+        import('@modelcontextprotocol/client/validators/cf-worker').then(
+          ({ CfWorkerJsonSchemaValidator }) => new CfWorkerJsonSchemaValidator(),
+        ),
+      );
       this.jsonSchemaValidator = defaultValidator;
       this.jsonSchemaValidatorReady = defaultValidator.ready;
     }
