@@ -388,7 +388,7 @@ The client speaks the MCP `2026-07-28` revision. On connect it asks the server w
     type: 'JsonSchemaValidator',
     isOptional: true,
     description:
-      'Validator used for MCP tool schemas and structured results. The default supports JSON Schema 2020-12. Provide a compatible validator such as CfWorkerJsonSchemaValidator in runtimes that disallow dynamic code generation.',
+      'Optional custom validator for MCP tool schemas and structured results. Defaults to the SDK Ajv validator where dynamic code generation is allowed, and automatically falls back to CfWorkerJsonSchemaValidator in runtimes that disallow dynamic code generation.',
   },
 ]}
 />

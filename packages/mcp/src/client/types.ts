@@ -359,11 +359,11 @@ export type BaseServerOptions = {
    * client and used for tool output schemas. Use this to opt into a
    * non-default validator implementation.
    *
-   * The default is the SDK's `CfWorkerJsonSchemaValidator`, which needs no
-   * code generation from strings, so output schemas also validate in
-   * Cloudflare Workers and under `--disallow-code-generation-from-strings`.
-   * `AjvJsonSchemaValidator` (from `@modelcontextprotocol/client/validators/ajv`)
-   * compiles validators with `new Function(...)` and fails in those hosts.
+   * On runtimes that allow dynamic code generation, the default remains the
+   * SDK's `AjvJsonSchemaValidator`. When string code generation is disallowed
+   * (e.g. Cloudflare Workers, `--disallow-code-generation-from-strings`, or a
+   * CSP without `unsafe-eval`), Mastra automatically falls back to the SDK's
+   * `CfWorkerJsonSchemaValidator` without requiring manual configuration.
    */
   jsonSchemaValidator?: jsonSchemaValidator;
   /**
