@@ -14,7 +14,9 @@ import { describe, expect, it } from 'vitest';
 const hostScript = fileURLToPath(new URL('../__fixtures__/no-codegen-server-host.ts', import.meta.url));
 const CHILD_TIMEOUT_MS = 45_000;
 
-function runServerHost(): Promise<Array<{ check: string; result?: unknown; error?: string; calls?: number }>> {
+function runServerHost(): Promise<
+  Array<{ check: string; result?: unknown; error?: string; calls?: number; handlePresent?: boolean }>
+> {
   const host = spawn(process.execPath, ['--disallow-code-generation-from-strings', '--import', 'tsx', hostScript], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -62,5 +64,6 @@ describe('MCPServer without string code generation', () => {
       content: { name: 'Ada', count: 'not-a-number' },
     });
     expect(byName['elicit-custom']?.calls).toBeGreaterThan(0);
+    expect(byName['stdio-close-during-startup']?.handlePresent).toBe(false);
   }, 60_000);
 });

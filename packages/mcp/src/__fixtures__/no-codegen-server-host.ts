@@ -158,6 +158,20 @@ try {
     await customServerInstance.close();
     await customMcpServer.close();
   }
+
+  // Verify close() during pending startStdio() validator readiness leaves no stdio handle serving.
+  const closingStdioServer = new MCPServer({
+    name: 'no-codegen-closing-stdio-server',
+    version: '1.0.0',
+    tools: {},
+  });
+  const startPromise = closingStdioServer.startStdio();
+  await closingStdioServer.close();
+  await startPromise;
+  const stdioHandleAfterClose = (closingStdioServer as unknown as { stdioHandle?: unknown }).stdioHandle;
+  console.log(
+    JSON.stringify({ check: 'stdio-close-during-startup', handlePresent: stdioHandleAfterClose !== undefined }),
+  );
 } finally {
   await mcpClient.disconnect();
   await mcpServer.close();

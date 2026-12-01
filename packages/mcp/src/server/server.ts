@@ -229,6 +229,8 @@ export class MCPServer extends MCPServerBase {
   private nodeHandler?: NodeMcpRequestHandler;
   private stdioHandle?: StdioServerHandle;
   private stdioInstance?: Server;
+  /** Incremented synchronously on every `close()` so an in-flight `startStdio()` aborts before serving. */
+  private closeGeneration = 0;
 
   constructor(config: MCPServerConfig) {
     super(config);
@@ -1246,8 +1248,12 @@ export class MCPServer extends MCPServerBase {
 
   /** Serves the current process's stdio. Legacy openings are rejected. */
   async startStdio(): Promise<void> {
+    const startGeneration = this.closeGeneration;
     if (this.defaultValidatorReady) {
       await this.defaultValidatorReady;
+    }
+    if (this.closeGeneration !== startGeneration) {
+      return;
     }
     this.stdioHandle = serveStdio(
       () => {
@@ -1311,6 +1317,7 @@ export class MCPServer extends MCPServerBase {
   }
 
   async close(): Promise<void> {
+    this.closeGeneration += 1;
     this.webhooks?.close();
     // Ends open event streams first, then yields a macrotask so the protocol writes their final
     // results before the transports are torn down.
