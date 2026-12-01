@@ -34,6 +34,7 @@ import type {
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { asyncExitHook, gracefulExit } from 'exit-hook';
 import { z } from 'zod/v4';
+import { DefaultJsonSchemaValidator, isCodeGenerationAllowed } from '../shared/default-json-schema-validator';
 import {
   EVENTS_METHODS,
   ListEventsResultSchema,
@@ -126,6 +127,7 @@ function withDefaultDialect(schema: JSONSchema7): JSONSchema7 {
   if (SUPPORTED_DIALECTS.has(schema.$schema)) return schema;
   return toJsonSchema2020(schema) ?? schema;
 }
+
 const DEFAULT_INSTRUCTIONS_MAX_LENGTH = 512;
 const DEFAULT_SERVER_LOG_LEVEL: LoggingLevel = 'info';
 
@@ -425,6 +427,8 @@ export class InternalMastraMCPClient extends MastraBase {
   private readonly onToolError: 'throw' | 'return';
   private jsonSchemaValidator?: jsonSchemaValidator;
   private jsonSchemaValidatorPromise?: Promise<jsonSchemaValidator>;
+  /** Resolves once the no-codegen fallback validator has loaded; undefined on codegen-capable hosts or with a custom validator. */
+  private readonly defaultValidatorReady?: Promise<void>;
 
   /** Provides access to resource operations (list, read, notifications) */
   public readonly resources: ResourceClientActions;
@@ -465,7 +469,23 @@ export class InternalMastraMCPClient extends MastraBase {
     this.enableProgressTracking = !!server.enableProgressTracking;
     this.requireToolApproval = server.requireToolApproval;
     this.onToolError = server.onToolError ?? 'throw';
-    this.jsonSchemaValidator = server.jsonSchemaValidator;
+    if (server.jsonSchemaValidator) {
+      this.jsonSchemaValidator = server.jsonSchemaValidator;
+    } else if (!isCodeGenerationAllowed()) {
+      const defaultValidator = new DefaultJsonSchemaValidator(
+        () =>
+          import('@modelcontextprotocol/client/validators/cf-worker').then(
+            ({ CfWorkerJsonSchemaValidator }) => new CfWorkerJsonSchemaValidator(),
+          ),
+        error => {
+          this.log('error', 'Failed to load fallback no-codegen JSON Schema validator', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+      this.jsonSchemaValidator = defaultValidator;
+      this.defaultValidatorReady = defaultValidator.ready;
+    }
 
     const configured = server.capabilities ?? {};
     if (configured.elicitation !== undefined && !server.inputRequests) {
@@ -486,7 +506,7 @@ export class InternalMastraMCPClient extends MastraBase {
       { name: clientInfo?.name ?? name, version: clientInfo?.version ?? version },
       {
         capabilities: clientCapabilities,
-        ...(server.jsonSchemaValidator ? { jsonSchemaValidator: server.jsonSchemaValidator } : {}),
+        jsonSchemaValidator: this.jsonSchemaValidator,
         versionNegotiation: { mode: negotiationMode(server.protocolVersion) },
       },
     );
@@ -824,6 +844,8 @@ export class InternalMastraMCPClient extends MastraBase {
 
     this.isConnected = new Promise<boolean>(async (resolve, reject) => {
       try {
+        // The SDK compiles tool output schemas when tools are listed; wait if using the no-codegen fallback.
+        await this.defaultValidatorReady;
         await this.detachStaleClientTransport();
 
         const { command, url } = this.serverConfig;
@@ -1430,6 +1452,9 @@ export class InternalMastraMCPClient extends MastraBase {
   };
 
   private async getJsonSchemaValidator(): Promise<jsonSchemaValidator> {
+    if (this.defaultValidatorReady) {
+      await this.defaultValidatorReady;
+    }
     if (this.jsonSchemaValidator) return this.jsonSchemaValidator;
 
     this.jsonSchemaValidatorPromise ??= import('@modelcontextprotocol/client/validators/ajv').then(

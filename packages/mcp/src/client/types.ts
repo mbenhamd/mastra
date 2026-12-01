@@ -356,13 +356,14 @@ export type BaseServerOptions = {
   onToolError?: 'throw' | 'return';
   /**
    * Optional custom JSON Schema validator forwarded to the underlying MCP
-   * client. Use this to opt into a non-default validator implementation.
+   * client and used for tool output schemas. Use this to opt into a
+   * non-default validator implementation.
    *
-   * Pass `CfWorkerJsonSchemaValidator` (from
-   * `@modelcontextprotocol/client/validators/cf-worker`) when running in
-   * Cloudflare Workers / V8 isolates: the default `AjvJsonSchemaValidator`
-   * compiles validators with `new Function(...)`, which workerd refuses to
-   * evaluate when a tool advertises an `outputSchema`.
+   * On runtimes that allow dynamic code generation, the default remains the
+   * SDK's `AjvJsonSchemaValidator`. When string code generation is disallowed
+   * (e.g. Cloudflare Workers, `--disallow-code-generation-from-strings`, or a
+   * CSP without `unsafe-eval`), Mastra automatically falls back to the SDK's
+   * `CfWorkerJsonSchemaValidator` without requiring manual configuration.
    */
   jsonSchemaValidator?: jsonSchemaValidator;
   /**

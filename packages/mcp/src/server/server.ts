@@ -58,6 +58,7 @@ import type {
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import type { StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 
+import { DefaultJsonSchemaValidator, isCodeGenerationAllowed } from '../shared/default-json-schema-validator';
 import { DEFAULT_EVENTS_HEARTBEAT_INTERVAL_MS, EVENTS_EXTENSION_ID } from '../shared/events';
 import { JSON_SCHEMA_2020_12, toJsonSchema2020 } from '../shared/json-schema-dialect';
 import { withMastraToolStrictMeta } from '../shared/mastra-tool-meta';
@@ -96,7 +97,12 @@ export interface MCPServerConfig extends CoreMCPServerConfig {
   prompts?: MCPServerPrompts;
   /** MCP Apps (SEP-1865) HTML resources served under `ui://`. */
   appResources?: AppResources;
-  /** Custom JSON Schema validator, for runtimes where the SDK default is unavailable. */
+  /**
+   * Custom JSON Schema validator forwarded to the underlying MCP SDK `Server`.
+   * Defaults to the SDK's `AjvJsonSchemaValidator` where dynamic code generation
+   * works, and falls back to `CfWorkerJsonSchemaValidator` when string code
+   * generation is disallowed.
+   */
   jsonSchemaValidator?: jsonSchemaValidator;
   cacheHints?: MCPServerCacheHints;
   /** Integrity protection for `input_required` continuation state. */
@@ -207,6 +213,8 @@ export class MCPServer extends MCPServerBase {
   private readonly appResourceList: Resource[] = [];
   private readonly appResourceHtml = new Map<string, string>();
   private readonly jsonSchemaValidator?: jsonSchemaValidator;
+  /** Resolves once the no-codegen fallback validator has loaded; undefined on codegen-capable hosts or with a custom validator. */
+  private readonly defaultValidatorReady?: Promise<void>;
   private readonly cacheHints?: MCPServerCacheHints;
   private readonly mapAuthInfoToUser?: MCPAuthInfoToUserMapper;
   private readonly fga?: MCPServerFGAConfig;
@@ -221,10 +229,28 @@ export class MCPServer extends MCPServerBase {
   private nodeHandler?: NodeMcpRequestHandler;
   private stdioHandle?: StdioServerHandle;
   private stdioInstance?: Server;
+  /** Incremented synchronously on every `close()` so an in-flight `startStdio()` aborts before serving. */
+  private closeGeneration = 0;
 
   constructor(config: MCPServerConfig) {
     super(config);
-    this.jsonSchemaValidator = config.jsonSchemaValidator;
+    if (config.jsonSchemaValidator) {
+      this.jsonSchemaValidator = config.jsonSchemaValidator;
+    } else if (!isCodeGenerationAllowed()) {
+      const defaultValidator = new DefaultJsonSchemaValidator(
+        () =>
+          import('@modelcontextprotocol/server/validators/cf-worker').then(
+            ({ CfWorkerJsonSchemaValidator }) => new CfWorkerJsonSchemaValidator(),
+          ),
+        error => {
+          this.logger.error('Failed to load fallback no-codegen JSON Schema validator', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+      this.jsonSchemaValidator = defaultValidator;
+      this.defaultValidatorReady = defaultValidator.ready;
+    }
     this.cacheHints = config.cacheHints;
     this.mapAuthInfoToUser = config.mapAuthInfoToUser;
     this.fga = config.fga;
@@ -1222,6 +1248,13 @@ export class MCPServer extends MCPServerBase {
 
   /** Serves the current process's stdio. Legacy openings are rejected. */
   async startStdio(): Promise<void> {
+    const startGeneration = this.closeGeneration;
+    if (this.defaultValidatorReady) {
+      await this.defaultValidatorReady;
+    }
+    if (this.closeGeneration !== startGeneration) {
+      return;
+    }
     this.stdioHandle = serveStdio(
       () => {
         this.stdioInstance = this.createServerInstance();
@@ -1257,6 +1290,9 @@ export class MCPServer extends MCPServerBase {
       }
     }
     try {
+      if (this.defaultValidatorReady) {
+        await this.defaultValidatorReady;
+      }
       // Body-parsing middleware (express.json(), Fastify) leaves the stream consumed.
       const parsedBody = (req as http.IncomingMessage & { body?: unknown }).body;
       await this.getNodeHandler()(req, res, parsedBody);
@@ -1281,6 +1317,7 @@ export class MCPServer extends MCPServerBase {
   }
 
   async close(): Promise<void> {
+    this.closeGeneration += 1;
     this.webhooks?.close();
     // Ends open event streams first, then yields a macrotask so the protocol writes their final
     // results before the transports are torn down.
