@@ -109,7 +109,10 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  httpServer.close();
+  await new Promise<void>(resolve => {
+    httpServer.close(() => resolve());
+    httpServer.closeAllConnections?.();
+  });
 });
 
 type HostRecord = { name: string; result?: unknown; error?: string; customValidatorCalls?: number };
@@ -120,11 +123,7 @@ function runHost(options: {
   customValidator?: boolean;
 }): Promise<Map<string, HostRecord>> {
   const nodeFlags = options.disallowCodeGen ? ['--disallow-code-generation-from-strings'] : [];
-  const scriptArgs = [
-    ...(options.customValidator ? ['--custom-validator'] : []),
-    baseUrl.href,
-    ...options.toolNames,
-  ];
+  const scriptArgs = [...(options.customValidator ? ['--custom-validator'] : []), baseUrl.href, ...options.toolNames];
   const host = spawn(process.execPath, [...nodeFlags, '--import', 'tsx', hostScript, ...scriptArgs], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });

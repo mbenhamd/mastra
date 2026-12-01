@@ -184,7 +184,7 @@ The constructor accepts an `MCPServerConfig` object with the following propertie
     type: 'jsonSchemaValidator',
     isOptional: true,
     description:
-      'Custom JSON Schema validator used for tool input, output and continuation answers, for runtimes where the SDK default is unavailable.',
+      'Optional custom JSON Schema validator forwarded to the underlying MCP SDK Server. Defaults to the SDK Ajv validator where dynamic code generation is allowed, and automatically falls back to CfWorkerJsonSchemaValidator in runtimes that disallow dynamic code generation.',
   },
   {
     name: 'repository',

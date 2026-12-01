@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createTool } from '@mastra/core/tools';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import type { JsonSchemaType, JsonSchemaValidator, jsonSchemaValidator } from '@modelcontextprotocol/client';
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/client/validators/cf-worker';
 import type { Server } from '@modelcontextprotocol/server';
 import { z } from 'zod';
@@ -104,6 +105,58 @@ try {
   } finally {
     await rawClient.close();
     await serverInstance.close();
+  }
+
+  // Verify a custom jsonSchemaValidator on MCPServer is passed through even without codegen.
+  let customServerValidatorCalls = 0;
+  const customValidator: jsonSchemaValidator = {
+    getValidator<T>(_schema: JsonSchemaType): JsonSchemaValidator<T> {
+      return (input: unknown) => {
+        customServerValidatorCalls += 1;
+        return { valid: true, data: input as T, errorMessage: undefined };
+      };
+    },
+  };
+  const customMcpServer = new MCPServer({
+    name: 'no-codegen-custom-server',
+    version: '1.0.0',
+    jsonSchemaValidator: customValidator,
+    tools: {},
+  });
+  const customServerInstance = (
+    customMcpServer as unknown as { createServerInstance(): Server }
+  ).createServerInstance();
+  const [customClientTransport, customServerTransport] = InMemoryTransport.createLinkedPair();
+  const customRawClient = new Client(
+    { name: 'elicit-custom-client', version: '1.0.0' },
+    {
+      capabilities: { elicitation: { form: {} } },
+      jsonSchemaValidator: new CfWorkerJsonSchemaValidator(),
+    },
+  );
+  customRawClient.setRequestHandler('elicitation/create', async () => ({
+    action: 'accept' as const,
+    content: { name: 'Ada', count: 'not-a-number' },
+  }));
+  await Promise.all([
+    customServerInstance.connect(customServerTransport),
+    customRawClient.connect(customClientTransport),
+  ]);
+  try {
+    const customElicit = await customServerInstance.elicitInput({
+      mode: 'form',
+      message: 'Confirm details',
+      requestedSchema: {
+        type: 'object',
+        properties: { name: { type: 'string' }, count: { type: 'number' } },
+        required: ['name', 'count'],
+      },
+    });
+    console.log(JSON.stringify({ check: 'elicit-custom', result: customElicit, calls: customServerValidatorCalls }));
+  } finally {
+    await customRawClient.close();
+    await customServerInstance.close();
+    await customMcpServer.close();
   }
 } finally {
   await mcpClient.disconnect();
