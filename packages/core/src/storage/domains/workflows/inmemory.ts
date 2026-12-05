@@ -78,6 +78,7 @@ import type {
   RollbackWorkflowResumeResult,
   StorageWorkflowRun,
   WorkflowRun,
+  WorkflowRunMetadata,
   WorkflowRuns,
   StorageListWorkflowRunsInput,
   UpdateWorkflowStateOptions,
@@ -3500,14 +3501,8 @@ export class WorkflowsInMemory extends WorkflowsStorage {
     return { runs: parsedRuns as WorkflowRun[], total };
   }
 
-  async getWorkflowRunById({
-    runId,
-    workflowName,
-  }: {
-    runId: string;
-    workflowName?: string;
-  }): Promise<WorkflowRun | null> {
-    let run: any;
+  private findWorkflowRunById({ runId, workflowName }: { runId: string; workflowName?: string }): WorkflowRun | null {
+    let run: StorageWorkflowRun | undefined;
     let newestCreatedAt = Number.NEGATIVE_INFINITY;
     for (const candidate of this.db.workflows.values()) {
       if (candidate.run_id !== runId || (workflowName && candidate.workflow_name !== workflowName)) continue;
@@ -3522,18 +3517,28 @@ export class WorkflowsInMemory extends WorkflowsStorage {
 
     if (!run) return null;
 
-    // Return a deep copy to prevent mutation
-    const parsedRun = {
+    return {
       ...run,
-      snapshot: typeof run.snapshot === 'string' ? JSON.parse(run.snapshot) : cloneRunData(run.snapshot),
       createdAt: new Date(run.createdAt),
       updatedAt: new Date(run.updatedAt),
       runId: run.run_id,
       workflowName: run.workflow_name,
       resourceId: run.resourceId,
     };
+  }
 
-    return parsedRun as WorkflowRun;
+  async getWorkflowRunById(args: { runId: string; workflowName?: string }): Promise<WorkflowRun | null> {
+    const run = this.findWorkflowRunById(args);
+    if (!run) return null;
+    return {
+      ...run,
+      snapshot: typeof run.snapshot === 'string' ? JSON.parse(run.snapshot) : cloneRunData(run.snapshot),
+    };
+  }
+
+  async getWorkflowRunMetadata(args: { runId: string; workflowName?: string }): Promise<WorkflowRunMetadata | null> {
+    const run = this.findWorkflowRunById(args);
+    return run && this.projectWorkflowRunMetadata(run);
   }
 
   async deleteWorkflowRunById({

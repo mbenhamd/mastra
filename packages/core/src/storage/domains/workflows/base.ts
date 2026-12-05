@@ -61,6 +61,7 @@ import type {
   UpdateWorkflowResultsResult,
   UpdateWorkflowStateOptions,
   WorkflowRun,
+  WorkflowRunMetadata,
   WorkflowRuns,
   StorageListWorkflowRunsInput,
   WorkflowTerminalizationCapabilities,
@@ -497,6 +498,26 @@ export abstract class WorkflowsStorage extends StorageDomain {
   abstract listWorkflowRuns(args?: StorageListWorkflowRunsInput): Promise<WorkflowRuns>;
 
   abstract getWorkflowRunById(args: { runId: string; workflowName?: string }): Promise<WorkflowRun | null>;
+
+  /** Read the identity and status of the matching run without returning its checkpoint. */
+  async getWorkflowRunMetadata(args: { runId: string; workflowName?: string }): Promise<WorkflowRunMetadata | null> {
+    const run = await this.getWorkflowRunById(args);
+    if (!run || run.runId !== args.runId || (args.workflowName && run.workflowName !== args.workflowName)) return null;
+    return this.projectWorkflowRunMetadata(run);
+  }
+
+  protected projectWorkflowRunMetadata(run: WorkflowRun): WorkflowRunMetadata {
+    const { workflowName, runId, resourceId, createdAt, updatedAt, snapshot } = run;
+    const state: WorkflowRunState | null = typeof snapshot === 'string' ? JSON.parse(snapshot) : snapshot;
+    return {
+      workflowName,
+      runId,
+      createdAt,
+      updatedAt,
+      ...(resourceId != null && { resourceId }),
+      ...(state?.status != null && { status: state.status }),
+    };
+  }
 
   abstract deleteWorkflowRunById(args: { runId: string; workflowName: string; fence?: RunFence }): Promise<void>;
 }
