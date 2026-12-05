@@ -509,13 +509,14 @@ export abstract class WorkflowsStorage extends StorageDomain {
   protected projectWorkflowRunMetadata(run: WorkflowRun): WorkflowRunMetadata {
     const { workflowName, runId, resourceId, createdAt, updatedAt, snapshot } = run;
     const state: WorkflowRunState | null = typeof snapshot === 'string' ? JSON.parse(snapshot) : snapshot;
+    const status = state?.status;
     return {
       workflowName,
       runId,
       createdAt,
       updatedAt,
       ...(resourceId != null && { resourceId }),
-      ...(state?.status != null && { status: state.status }),
+      ...(status != null && { status }),
     };
   }
 

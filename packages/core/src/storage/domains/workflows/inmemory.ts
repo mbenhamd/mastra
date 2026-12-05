@@ -3538,7 +3538,13 @@ export class WorkflowsInMemory extends WorkflowsStorage {
 
   async getWorkflowRunMetadata(args: { runId: string; workflowName?: string }): Promise<WorkflowRunMetadata | null> {
     const run = this.findWorkflowRunById(args);
-    return run && this.projectWorkflowRunMetadata(run);
+    if (!run) return null;
+    if (run.snapshot && typeof run.snapshot === 'object') {
+      const field = Object.getOwnPropertyDescriptor(run.snapshot, 'status');
+      // An inherited or accessor-backed status may write through its receiver.
+      if (!field || !('value' in field)) run.snapshot = cloneRunData(run.snapshot);
+    }
+    return this.projectWorkflowRunMetadata(run);
   }
 
   async deleteWorkflowRunById({

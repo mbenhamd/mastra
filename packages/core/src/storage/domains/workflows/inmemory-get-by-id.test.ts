@@ -59,6 +59,29 @@ describe('WorkflowsInMemory getWorkflowRunById', () => {
     }
   });
 
+  it('reads an inherited status once without modifying the saved checkpoint', async () => {
+    const workflows = (await new InMemoryStore().getStore('workflows'))!;
+    const run = { workflowName: 'review', runId: 'accessor-status' };
+    let statusReads = 0;
+    class SnapshotWithStatus {
+      context = { reads: 0 };
+      get status(): WorkflowRunState['status'] {
+        this.context.reads++;
+        statusReads++;
+        return 'running';
+      }
+    }
+    const { status: _status, context: _context, ...fields } = makeSnapshot(run.runId, 'running');
+    const snapshot = Object.assign(new SnapshotWithStatus(), fields) as WorkflowRunState;
+    await workflows.persistWorkflowSnapshot({ ...run, snapshot });
+
+    const before = await workflows.loadWorkflowSnapshot(run);
+    const readsBefore = statusReads;
+    await expect(workflows.getWorkflowRunMetadata(run)).resolves.toMatchObject({ status: 'running' });
+    expect(statusReads).toBe(readsBefore + 1);
+    expect((await workflows.loadWorkflowSnapshot(run))?.context).toEqual(before?.context);
+  });
+
   it('finds the newest matching run when workflowName is omitted', async () => {
     const store = new InMemoryStore();
     const workflows = (await store.getStore('workflows'))!;

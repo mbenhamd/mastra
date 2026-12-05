@@ -7287,7 +7287,7 @@ export class WorkflowsPG extends WorkflowsStorage {
   private async workflowRunMetadataProjection(): Promise<string> {
     if (this.#workflowRunMetadataProjection) return this.#workflowRunMetadataProjection;
     // Older tables can lack the resource ID or timezone-aware timestamp mirrors.
-    // Resolve the schema on the same reader as the point lookup, once per store.
+    // Resolve the schema on the same reader as the point lookup.
     const optionalColumns = ['resourceId', 'createdAtZ', 'updatedAtZ'];
     // A real column without SELECT permission must fail the read. The
     // information schema hides such columns and could silently omit an owner.
@@ -7305,7 +7305,7 @@ export class WorkflowsPG extends WorkflowsStorage {
     const json = this.workflowSnapshotJsonbExpression(type, 'snapshot');
     const status = this.workflowSnapshotStatusExpression(type, 'snapshot');
     const encodedStatus = this.workflowSnapshotStatusExpression('text', `(${json} #>> '{}')`);
-    this.#workflowRunMetadataProjection = [
+    const projection = [
       'workflow_name',
       'run_id',
       '"createdAt"',
@@ -7313,7 +7313,9 @@ export class WorkflowsPG extends WorkflowsStorage {
       ...optionalColumns.filter(column => columnTypes.has(column)).map(column => `"${column}"`),
       `CASE WHEN jsonb_typeof(${json}) = 'string' THEN ${encodedStatus} ELSE ${status} END AS status`,
     ].join(', ');
-    return this.#workflowRunMetadataProjection;
+    // A long-lived reader must see an owner or timestamp column added by a migration.
+    if (optionalColumns.every(column => columnTypes.has(column))) this.#workflowRunMetadataProjection = projection;
+    return projection;
   }
 
   async getWorkflowRunMetadata({

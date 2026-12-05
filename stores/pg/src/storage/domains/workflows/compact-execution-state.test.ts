@@ -126,8 +126,9 @@ describe('WorkflowsPG compact execution state', () => {
     },
   );
 
-  it('propagates a denied owner-column read', async () => {
+  it('recognizes an added owner column and propagates a denied read', async () => {
     const schema = await createSchema('jsonb');
+    const table = `"${schema}"."mastra_workflow_snapshot"`;
     const role = `${schema}_reader`;
     const writer = new WorkflowsPG({ pool, schemaName: schema, skipDefaultIndexes: true });
     await writer.init();
@@ -141,10 +142,16 @@ describe('WorkflowsPG compact execution state', () => {
       await pool.query(`GRANT USAGE ON SCHEMA "${schema}" TO "${role}"`);
       await pool.query(
         `GRANT SELECT (run_id, workflow_name, snapshot, "createdAt", "updatedAt", "createdAtZ", "updatedAtZ")
-         ON "${schema}"."mastra_workflow_snapshot" TO "${role}"`,
+         ON ${table} TO "${role}"`,
       );
       const reader = new WorkflowsPG({ pool, readPool: restrictedPool, schemaName: schema, skipDefaultIndexes: true });
-      await expect(reader.getWorkflowRunMetadata({ workflowName, runId })).rejects.toThrow(/permission denied/i);
+      const read = () => reader.getWorkflowRunMetadata({ workflowName, runId });
+      await pool.query(`ALTER TABLE ${table} RENAME COLUMN "resourceId" TO previous_resource`);
+      await expect(read()).resolves.toMatchObject({ workflowName, runId, status: 'suspended' });
+      await pool.query(`ALTER TABLE ${table} RENAME COLUMN previous_resource TO "resourceId"`);
+      await expect(read()).rejects.toThrow(/permission denied/i);
+      await pool.query(`GRANT SELECT ("resourceId") ON ${table} TO "${role}"`);
+      await expect(read()).resolves.toMatchObject({ resourceId: 'owner' });
     } finally {
       await restrictedPool.end();
       await pool.query(`DROP OWNED BY "${role}"`);
