@@ -167,7 +167,6 @@ import type {
   UpdateWorkflowStateOptions,
   StorageListWorkflowRunsInput,
   WorkflowRun,
-  WorkflowRunMetadata,
   WorkflowRuns,
   WorkflowExecutionState,
   CreateIndexOptions,
@@ -7324,7 +7323,7 @@ export class WorkflowsPG extends WorkflowsStorage {
   }: {
     runId: string;
     workflowName?: string;
-  }): Promise<WorkflowRunMetadata | null> {
+  }): Promise<(Omit<WorkflowRun, 'snapshot'> & { status?: WorkflowRunState['status'] }) | null> {
     try {
       const projection = await this.workflowRunMetadataProjection();
       const row = await this.#db.readClient.oneOrNone(
