@@ -73,6 +73,8 @@ export interface WorkflowRun {
   resourceId?: string;
 }
 
+export type WorkflowRunMetadata = Omit<WorkflowRun, 'snapshot'> & { status?: WorkflowRunStatus };
+
 export interface WorkflowResumeCapabilities {
   atomicResumeVersion?: 1;
   fencedStepUpdateVersion?: 1;

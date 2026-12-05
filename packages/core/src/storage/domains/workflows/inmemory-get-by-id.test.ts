@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkflowRunState } from '../../../workflows';
 import { InMemoryStore } from '../../mock';
+import { WorkflowsStorage } from './base';
 
 const makeSnapshot = (runId: string, status: WorkflowRunState['status']): WorkflowRunState =>
   ({
@@ -18,6 +19,69 @@ const makeSnapshot = (runId: string, status: WorkflowRunState['status']): Workfl
   }) as WorkflowRunState;
 
 describe('WorkflowsInMemory getWorkflowRunById', () => {
+  it('reads the owner and status for the selected run without returning its checkpoint', async () => {
+    const workflows = (await new InMemoryStore().getStore('workflows'))!;
+    const runId = 'shared-checkpoint';
+    const first = new Date('2026-01-01T00:00:00Z');
+    const last = new Date('2026-01-02T00:00:00Z');
+    for (const [workflowName, resourceId, date] of [
+      ['first', 'owner-a', first],
+      ['last', 'owner-b', last],
+    ] as const) {
+      await workflows.persistWorkflowSnapshot({
+        workflowName,
+        runId,
+        resourceId,
+        createdAt: date,
+        updatedAt: date,
+        snapshot: { ...makeSnapshot(runId, 'suspended'), value: { payload: 'x'.repeat(65_536) } },
+      });
+    }
+
+    for (const read of [workflows.getWorkflowRunMetadata, WorkflowsStorage.prototype.getWorkflowRunMetadata]) {
+      await expect(read.call(workflows, { runId })).resolves.toStrictEqual({
+        workflowName: 'last',
+        runId,
+        resourceId: 'owner-b',
+        status: 'suspended',
+        createdAt: last,
+        updatedAt: last,
+      });
+      await expect(read.call(workflows, { runId, workflowName: 'first' })).resolves.toStrictEqual({
+        workflowName: 'first',
+        runId,
+        resourceId: 'owner-a',
+        status: 'suspended',
+        createdAt: first,
+        updatedAt: first,
+      });
+      await expect(read.call(workflows, { runId, workflowName: 'missing' })).resolves.toBeNull();
+    }
+  });
+
+  it('reads an inherited status once without modifying the saved checkpoint', async () => {
+    const workflows = (await new InMemoryStore().getStore('workflows'))!;
+    const run = { workflowName: 'review', runId: 'accessor-status' };
+    let statusReads = 0;
+    class SnapshotWithStatus {
+      context = { reads: 0 };
+      get status(): WorkflowRunState['status'] {
+        this.context.reads++;
+        statusReads++;
+        return 'running';
+      }
+    }
+    const { status: _status, context: _context, ...fields } = makeSnapshot(run.runId, 'running');
+    const snapshot = Object.assign(new SnapshotWithStatus(), fields) as WorkflowRunState;
+    await workflows.persistWorkflowSnapshot({ ...run, snapshot });
+
+    const before = await workflows.loadWorkflowSnapshot(run);
+    const readsBefore = statusReads;
+    await expect(workflows.getWorkflowRunMetadata(run)).resolves.toMatchObject({ status: 'running' });
+    expect(statusReads).toBe(readsBefore + 1);
+    expect((await workflows.loadWorkflowSnapshot(run))?.context).toEqual(before?.context);
+  });
+
   it('finds the newest matching run when workflowName is omitted', async () => {
     const store = new InMemoryStore();
     const workflows = (await store.getStore('workflows'))!;
