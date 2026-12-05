@@ -128,6 +128,18 @@ const snapshot = await workflowStore?.loadWorkflowSnapshot({
 console.log(snapshot)
 ```
 
+### Read a run's status and owner
+
+Use the workflow store's `getWorkflowRunMetadata()` to check a run's status, resource ID, and timestamps. Pass the workflow name when different workflows share a run ID. Without a workflow name, the PostgreSQL and in-memory stores return the most recently created matching run. A missing run returns `null`.
+
+```typescript
+const workflowStore = await mastra.getStorage()?.getStore('workflows')
+const run = await workflowStore?.getWorkflowRunMetadata({ workflowName: 'order-review', runId })
+if (run) console.log(run.status, run.resourceId)
+```
+
+PostgreSQL returns these fields directly from the database. Use `loadWorkflowSnapshot()` when you need step results or resume payloads.
+
 ## Storage options for snapshots
 
 Snapshots are persisted using a `storage` instance configured on the `Mastra` class. This storage layer is shared across all workflows registered to that instance. Mastra supports multiple storage options for flexibility in different environments.

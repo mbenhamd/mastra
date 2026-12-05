@@ -475,6 +475,7 @@ export class WorkflowsPG extends WorkflowsStorage {
   #skipDefaultIndexes?: boolean;
   #indexes?: CreateIndexOptions[];
   #initializedWorkflowSnapshotColumnType?: WorkflowSnapshotColumnType;
+  #workflowRunMetadataProjection?: string;
   #workflowSnapshotHandoffReleaseColumnsVerified = false;
   #workflowParentRevisionHandoffHwmColumnVerified = false;
 
@@ -3487,6 +3488,16 @@ export class WorkflowsPG extends WorkflowsStorage {
     }
   }
 
+  private workflowRunIdentity(row: Record<string, any>): Omit<WorkflowRun, 'snapshot'> {
+    return {
+      workflowName: row.workflow_name,
+      runId: row.run_id,
+      resourceId: row.resourceId,
+      createdAt: new Date(row.createdAtZ || row.createdAt),
+      updatedAt: new Date(row.updatedAtZ || row.updatedAt),
+    };
+  }
+
   private parseWorkflowRun(row: Record<string, any>): WorkflowRun {
     let parsedSnapshot: WorkflowRunState | string = row.snapshot as string;
     if (typeof parsedSnapshot === 'string') {
@@ -3496,14 +3507,7 @@ export class WorkflowsPG extends WorkflowsStorage {
         this.logger.warn(`Failed to parse snapshot for workflow ${row.workflow_name}: ${e}`);
       }
     }
-    return {
-      workflowName: row.workflow_name as string,
-      runId: row.run_id as string,
-      snapshot: parsedSnapshot,
-      resourceId: row.resourceId as string,
-      createdAt: new Date(row.createdAtZ || (row.createdAt as string)),
-      updatedAt: new Date(row.updatedAtZ || (row.updatedAt as string)),
-    };
+    return { ...this.workflowRunIdentity(row), snapshot: parsedSnapshot };
   }
 
   /**
@@ -7273,6 +7277,79 @@ export class WorkflowsPG extends WorkflowsStorage {
           domain: ErrorDomain.STORAGE,
           category: ErrorCategory.THIRD_PARTY,
           details: { workflowName, runId, persistenceFailure: classifyPgPersistenceFailure(error, { write: false }) },
+        },
+        error,
+      );
+    }
+  }
+
+  private async workflowRunMetadataProjection(): Promise<string> {
+    if (this.#workflowRunMetadataProjection) return this.#workflowRunMetadataProjection;
+    // Older tables can lack the resource ID or timezone-aware timestamp mirrors.
+    // Resolve the schema on the same reader as the point lookup.
+    const optionalColumns = ['resourceId', 'createdAtZ', 'updatedAtZ'];
+    // A real column without SELECT permission must fail the read. The
+    // information schema hides such columns and could silently omit an owner.
+    const columns = await this.#db.readClient.manyOrNone<{ column_name: string; data_type: string }>(
+      `SELECT a.attname AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type
+       FROM pg_catalog.pg_attribute a
+       JOIN pg_catalog.pg_class t ON t.oid = a.attrelid
+       JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+       WHERE n.nspname = $1 AND t.relname = $2 AND a.attname = ANY($3::name[])
+         AND a.attnum > 0 AND NOT a.attisdropped`,
+      [this.#schema, TABLE_WORKFLOW_SNAPSHOT, ['snapshot', ...optionalColumns]],
+    );
+    const columnTypes = new Map(columns.map(column => [column.column_name, column.data_type]));
+    const type = this.requireSupportedWorkflowSnapshotColumnType(columnTypes.get('snapshot') ?? null);
+    const json = this.workflowSnapshotJsonbExpression(type, 'snapshot');
+    const status = this.workflowSnapshotStatusExpression(type, 'snapshot');
+    const encodedStatus = this.workflowSnapshotStatusExpression('text', `(${json} #>> '{}')`);
+    const projection = [
+      'workflow_name',
+      'run_id',
+      '"createdAt"',
+      '"updatedAt"',
+      ...optionalColumns.filter(column => columnTypes.has(column)).map(column => `"${column}"`),
+      `CASE WHEN jsonb_typeof(${json}) = 'string' THEN ${encodedStatus} ELSE ${status} END AS status`,
+    ].join(', ');
+    // A long-lived reader must see an owner or timestamp column added by a migration.
+    if (optionalColumns.every(column => columnTypes.has(column))) this.#workflowRunMetadataProjection = projection;
+    return projection;
+  }
+
+  async getWorkflowRunMetadata({
+    runId,
+    workflowName,
+  }: {
+    runId: string;
+    workflowName?: string;
+  }): Promise<(Omit<WorkflowRun, 'snapshot'> & { status?: WorkflowRunState['status'] }) | null> {
+    try {
+      const projection = await this.workflowRunMetadataProjection();
+      const row = await this.#db.readClient.oneOrNone(
+        `SELECT ${projection} FROM ${this.workflowSnapshotTableName()}
+         WHERE run_id = $1 ${workflowName ? 'AND workflow_name = $2' : ''}
+         ORDER BY "createdAt" DESC LIMIT 1`,
+        workflowName ? [runId, workflowName] : [runId],
+      );
+      if (!row) return null;
+      const { resourceId, ...identity } = this.workflowRunIdentity(row);
+      return {
+        ...identity,
+        ...(resourceId != null && { resourceId }),
+        ...(row.status != null && { status: row.status }),
+      };
+    } catch (error) {
+      throw new MastraError(
+        {
+          id: createStorageErrorId('PG', 'GET_WORKFLOW_RUN_METADATA', 'FAILED'),
+          domain: ErrorDomain.STORAGE,
+          category: ErrorCategory.THIRD_PARTY,
+          details: {
+            runId,
+            workflowName: workflowName || '',
+            persistenceFailure: classifyPgPersistenceFailure(error, { write: false }),
+          },
         },
         error,
       );
