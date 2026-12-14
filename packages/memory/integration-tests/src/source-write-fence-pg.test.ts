@@ -204,5 +204,14 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
         observationalMemorySourceWriteGuard: resetGuard,
       }),
     ).rejects.toThrow();
+
+    // MessageList preserves requireUnobserved when carrying the guard.
+    const { MessageList } = await import('@mastra/core/agent');
+    const list = new MessageList({
+      threadId,
+      resourceId,
+      observationalMemorySourceWriteGuard: resetGuard,
+    });
+    expect(list.serialize().memoryInfo?.observationalMemorySourceWriteGuard).toEqual(resetGuard);
   });
 });

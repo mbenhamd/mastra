@@ -205,6 +205,7 @@ export class MessageHistory implements Processor {
       recordId: guard.recordId,
       threadId: guard.threadId ?? null,
       resourceId: guard.resourceId,
+      ...(guard.requireUnobserved === true ? { requireUnobserved: true } : {}),
     };
   }
 

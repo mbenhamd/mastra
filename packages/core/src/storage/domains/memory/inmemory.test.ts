@@ -748,4 +748,118 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
     await expect(memory.getObservationalMemory(threadId, resourceId)).resolves.toBeNull();
     await expect(memory.getResourceById({ resourceId })).resolves.toMatchObject({ workingMemory: '# Global WM' });
   });
+
+  it('rejects empty threadId, async/invalid decide actions, enforces ambient fence on working-memory thread mutations, and rolls back in-memory cursor reset', async () => {
+    const memory = new InMemoryMemory({ db: new InMemoryDB() });
+    const resourceId = 'res-hardening';
+    const threadId = 'thr-hardening';
+    const resourceOm = await memory.initializeObservationalMemory({
+      threadId: null,
+      resourceId,
+      scope: 'resource',
+      config: {},
+    });
+
+    // Empty threadId must never touch resource-scoped OM.
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: '',
+        resourceId,
+        decide: () => ({ action: 'erase-thread', deleteMessageIds: [] }),
+      }),
+    ).rejects.toThrow(/non-empty threadId/);
+    await expect(memory.getObservationalMemory(null, resourceId)).resolves.toMatchObject({ id: resourceOm.id });
+
+    // Async decide returning a Promise and invalid action names must fail closed without erasing an empty thread.
+    await memory.saveThread({
+      thread: { id: threadId, resourceId, title: 'Keep', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+    });
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        decide: (async () => ({ action: 'noop' })) as unknown as () => { action: 'noop' },
+      }),
+    ).rejects.toThrow(/synchronously return a decision object/);
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        decide: () => ({ action: 'bogus' as 'noop' }),
+      }),
+    ).rejects.toThrow(/invalid action/);
+    await expect(memory.getThreadById({ threadId })).resolves.not.toBeNull();
+
+    // Unrelated runId on fenceCeiling must not compare against a different fence's generation.
+    const fenceRunA: RunFence = { runId: 'run-a', generation: 5, ownerId: 'owner-a' };
+    await memory.raiseRunFence(fenceRunA);
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        fence: fenceRunA,
+        fenceCeiling: { runId: 'run-b', maxGeneration: 1 },
+        decide: () => ({ action: 'noop' }),
+      }),
+    ).resolves.toMatchObject({ deletedThread: false });
+
+    // Managed working-memory thread mutation honors ambient run fencing.
+    const staleFence: RunFence = { runId: 'run-wm', generation: 1, ownerId: 'owner-1' };
+    const liveFence: RunFence = { runId: 'run-wm', generation: 2, ownerId: 'owner-2' };
+    await memory.raiseRunFence(staleFence);
+    await memory.raiseRunFence(liveFence);
+    await expect(
+      inFence(staleFence, () =>
+        memory.mutateThreadWithWorkingMemory({
+          mutation: {
+            type: 'save',
+            thread: {
+              id: 'thr-wm',
+              resourceId,
+              title: 'stale',
+              metadata: {},
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+          },
+          workingMemory: { type: 'require-ungoverned' },
+        }),
+      ),
+    ).rejects.toThrow(/Rejected mutateThreadWithWorkingMemory/);
+    await expect(memory.getThreadById({ threadId: 'thr-wm' })).resolves.toBeNull();
+
+    // Cursor reset rolls back completely if cloning config throws.
+    const threadOm = await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+    });
+    await memory.updateActiveObservations({
+      id: threadOm.id,
+      observations: 'keep me on rollback',
+      tokenCount: 4,
+      lastObservedAt: new Date('2026-10-01T12:00:00Z'),
+    });
+    const throwingConfig = {};
+    Object.defineProperty(throwingConfig, 'boom', {
+      enumerable: true,
+      get() {
+        throw new Error('config_clone_boom');
+      },
+    });
+    await expect(
+      memory.initializeObservationalMemory({
+        threadId,
+        resourceId,
+        scope: 'thread',
+        config: throwingConfig,
+        resetObservedThreadCursor: true,
+      }),
+    ).rejects.toThrow('config_clone_boom');
+    await expect(memory.getObservationalMemory(threadId, resourceId)).resolves.toMatchObject({
+      id: threadOm.id,
+      activeObservations: 'keep me on rollback',
+    });
+  });
 });

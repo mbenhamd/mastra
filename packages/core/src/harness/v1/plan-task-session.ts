@@ -1403,7 +1403,12 @@ export interface PendingDelegationSettlementNotice {
 
 /** PF-8034: the guard as stored in the attempt's JSON metadata. */
 function encodeSourceWriteGuard(guard: ObservationalMemorySourceWriteGuard): Record<string, JsonValue> {
-  return { recordId: guard.recordId, threadId: guard.threadId, resourceId: guard.resourceId };
+  return {
+    recordId: guard.recordId,
+    threadId: guard.threadId,
+    resourceId: guard.resourceId,
+    ...(guard.requireUnobserved === true ? { requireUnobserved: true } : {}),
+  };
 }
 
 /** PF-8034: a well-formed stored guard; a malformed one is dropped (its notice then has no guard). */
@@ -1419,7 +1424,12 @@ function parseSourceWriteGuard(raw: unknown): ObservationalMemorySourceWriteGuar
   ) {
     return undefined;
   }
-  return { recordId: guard.recordId, threadId: guard.threadId, resourceId: guard.resourceId };
+  return {
+    recordId: guard.recordId,
+    threadId: guard.threadId,
+    resourceId: guard.resourceId,
+    ...(guard.requireUnobserved === true ? { requireUnobserved: true } : {}),
+  };
 }
 
 function sha256Text(value: string): string {

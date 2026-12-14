@@ -104,13 +104,15 @@ function readResumeSourceWriteGuard(
       recordId: guard.recordId,
       threadId: guard.threadId ?? null,
       resourceId: guard.resourceId,
+      ...(guard.requireUnobserved === true ? { requireUnobserved: true } : {}),
     } satisfies ObservationalMemorySourceWriteGuard;
     if (
       !guards.some(
         existing =>
           existing.recordId === normalized.recordId &&
           existing.threadId === normalized.threadId &&
-          existing.resourceId === normalized.resourceId,
+          existing.resourceId === normalized.resourceId &&
+          (existing.requireUnobserved === true) === (normalized.requireUnobserved === true),
       )
     ) {
       guards.push(normalized);

@@ -363,6 +363,7 @@ export class InMemoryMemory extends MemoryStorage {
   readonly supportsObservationalMemorySourceWriteGuards = true;
   readonly supportsAtomicObservationalMemoryRetraction = true;
   readonly supportsConditionalThreadErasure = true;
+  readonly supportsFencedThreadLifecycle = true;
   readonly supportsSessionLeaseFencedMessageDeletion = true;
   readonly supportsRevisionedWorkingMemory = true;
   readonly supportsThreadUpdatedBeforeFilter = true;
@@ -439,7 +440,7 @@ export class InMemoryMemory extends MemoryStorage {
         operation,
       );
     }
-    if (resolvedFence && resolvedFence.generation > ceiling.maxGeneration) {
+    if (resolvedFence && resolvedFence.runId === ceiling.runId && resolvedFence.generation > ceiling.maxGeneration) {
       throw new RunFenceConflictError(resolvedFence, operation);
     }
     const current = this.db.runFences.get(ceiling.runId);
@@ -613,6 +614,12 @@ export class InMemoryMemory extends MemoryStorage {
   override async eraseThreadConditionally(
     input: ConditionalThreadErasureInput,
   ): Promise<ConditionalThreadErasureResult> {
+    if (!input.threadId || input.threadId.trim().length === 0) {
+      throw new Error('Conditional thread erasure requires a non-empty threadId.');
+    }
+    if (!input.resourceId || input.resourceId.trim().length === 0) {
+      throw new Error('Conditional thread erasure requires a non-empty resourceId.');
+    }
     const resolvedFence = resolveRunFence(this, input.fence);
     this.assertFence(input.fence, 'eraseThreadConditionally');
     this.assertFenceCeiling(input.fenceCeiling, resolvedFence, 'eraseThreadConditionally');
@@ -666,6 +673,25 @@ export class InMemoryMemory extends MemoryStorage {
           hasObservedCursor: omRecords.some(record => record.lastObservedAt !== undefined),
         },
       });
+      if (
+        decision === null ||
+        typeof decision !== 'object' ||
+        Array.isArray(decision) ||
+        typeof (decision as { then?: unknown }).then === 'function'
+      ) {
+        throw new Error('Conditional thread erasure decide callback must synchronously return a decision object.');
+      }
+      if (decision.action !== 'noop' && decision.action !== 'delete-messages' && decision.action !== 'erase-thread') {
+        throw new Error(
+          `Conditional thread erasure received invalid action "${String((decision as { action?: unknown }).action)}".`,
+        );
+      }
+      if (
+        decision.deleteMessageIds !== undefined &&
+        (!Array.isArray(decision.deleteMessageIds) || decision.deleteMessageIds.some(id => typeof id !== 'string'))
+      ) {
+        throw new Error('Conditional thread erasure deleteMessageIds must be an array of strings.');
+      }
 
       const deleteMessageIds = [...new Set(decision.deleteMessageIds ?? [])];
       for (const messageId of deleteMessageIds) {
@@ -713,6 +739,10 @@ export class InMemoryMemory extends MemoryStorage {
           clearedResourceWorkingMemory,
           clearedThreadMetadata,
         };
+      }
+
+      if (decision.action !== 'erase-thread') {
+        throw new Error('Conditional thread erasure decision action was not handled.');
       }
 
       if (lockedMessages.length > 0 && deleteMessageIds.length !== lockedMessages.length) {
@@ -1731,6 +1761,7 @@ export class InMemoryMemory extends MemoryStorage {
   async mutateThreadWithWorkingMemory(
     input: StorageMutateThreadWithWorkingMemoryInput,
   ): Promise<StorageMutateThreadWithWorkingMemoryOutput> {
+    this.assertFence(undefined, 'mutateThreadWithWorkingMemory');
     return this.withMemoryStateRollback(true, () => {
       const threadId = input.mutation.type === 'save' ? input.mutation.thread.id : input.mutation.id;
       const currentThread = this.db.threads.get(threadId);
@@ -1826,6 +1857,7 @@ export class InMemoryMemory extends MemoryStorage {
   async transitionThreadToResourceWorkingMemory(
     input: StorageTransitionThreadToResourceWorkingMemoryInput,
   ): Promise<StorageTransitionThreadToResourceWorkingMemoryOutput> {
+    this.assertFence(undefined, 'transitionThreadToResourceWorkingMemory');
     return this.withMemoryStateRollback(true, () => {
       const threadId = input.mutation.type === 'save' ? input.mutation.thread.id : input.mutation.id;
       const resourceId = input.mutation.type === 'save' ? input.mutation.thread.resourceId : input.mutation.resourceId;
@@ -2270,104 +2302,116 @@ export class InMemoryMemory extends MemoryStorage {
   async initializeObservationalMemory(input: CreateObservationalMemoryInput): Promise<ObservationalMemoryRecord> {
     this.assertFence(input.fence, 'initializeObservationalMemory');
     const { threadId, resourceId, scope, config, observedTimezone, resetObservedThreadCursor } = input;
-    if (resetObservedThreadCursor === true && (scope !== 'thread' || !threadId)) {
+    if (
+      resetObservedThreadCursor === true &&
+      (scope !== 'thread' || !threadId || threadId.trim().length === 0 || !resourceId || resourceId.trim().length === 0)
+    ) {
       throw new ObservationalMemorySourceWriteConflictError(
         'resetObservedThreadCursor requires a thread-scoped observational memory record.',
       );
     }
-    if (scope === 'thread' && threadId) {
-      const thread = this.db.threads.get(threadId);
-      if (thread?.resourceId && thread.resourceId !== resourceId) {
-        throw new ObservationalMemorySourceWriteConflictError(
-          'Observational memory source-write initialization resource does not own the thread.',
-        );
-      }
-    }
-    const key = this.getObservationalMemoryKey(threadId, resourceId);
-    const existingRecords = this.db.observationalMemory.get(key) ?? [];
-    const existingHead = this.getObservationalMemoryHead(key);
-    if (existingHead) {
-      if (existingHead.resourceId !== resourceId) {
-        throw new ObservationalMemorySourceWriteConflictError(
-          'Observational memory record does not belong to the requested resource.',
-        );
-      }
-      const needsCursorReset =
-        resetObservedThreadCursor === true &&
-        (existingHead.lastObservedAt !== undefined || existingHead.generationCount > 0);
-      if (!needsCursorReset) {
-        return existingHead;
-      }
-      // Thread-only OM cursor reset: delete only this thread's OM rows and
-      // `metadata.mastra.om`, leaving resource OM and all working memory intact.
-      this.forgetObservationalMemoryGenerations(existingRecords);
-      this.db.observationalMemory.delete(key);
-      if (threadId) {
+    return this.withMemoryStateRollback(resetObservedThreadCursor === true, () => {
+      if (scope === 'thread' && threadId) {
         const thread = this.db.threads.get(threadId);
-        if (thread) {
-          const cleaned = removeObservationalMemoryMetadata(thread.metadata, false);
-          if (cleaned.removed) {
-            this.db.threads.set(threadId, {
-              ...thread,
-              title: cleaned.derivedTitle === thread.title ? '' : thread.title,
-              metadata: cleaned.metadata,
-              updatedAt: new Date(),
-            });
-            this.rotateThreadGeneration(threadId);
+        if (thread?.resourceId && thread.resourceId !== resourceId) {
+          throw new ObservationalMemorySourceWriteConflictError(
+            'Observational memory source-write initialization resource does not own the thread.',
+          );
+        }
+      }
+      const key = this.getObservationalMemoryKey(threadId, resourceId);
+      const existingRecords = this.db.observationalMemory.get(key) ?? [];
+      const existingHead = this.getObservationalMemoryHead(key);
+      if (existingHead) {
+        if (existingHead.resourceId !== resourceId) {
+          throw new ObservationalMemorySourceWriteConflictError(
+            'Observational memory record does not belong to the requested resource.',
+          );
+        }
+        const needsCursorReset =
+          resetObservedThreadCursor === true &&
+          (existingHead.lastObservedAt !== undefined || existingHead.generationCount > 0);
+        if (!needsCursorReset) {
+          return existingHead;
+        }
+        for (const existingRecord of existingRecords) {
+          if (existingRecord.resourceId !== resourceId) {
+            throw new ObservationalMemorySourceWriteConflictError(
+              'Observational memory record does not belong to the requested resource.',
+            );
+          }
+        }
+        // Thread-only OM cursor reset: delete only this thread's OM rows and
+        // `metadata.mastra.om`, leaving resource OM and all working memory intact.
+        this.forgetObservationalMemoryGenerations(existingRecords);
+        this.db.observationalMemory.delete(key);
+        if (threadId) {
+          const thread = this.db.threads.get(threadId);
+          if (thread) {
+            const cleaned = removeObservationalMemoryMetadata(thread.metadata, false);
+            if (cleaned.removed) {
+              this.db.threads.set(threadId, {
+                ...thread,
+                title: cleaned.derivedTitle === thread.title ? '' : thread.title,
+                metadata: cleaned.metadata,
+                updatedAt: new Date(),
+              });
+              this.rotateThreadGeneration(threadId);
+            }
           }
         }
       }
-    }
-    const now = new Date();
+      const now = new Date();
 
-    const record: ObservationalMemoryRecord = {
-      // Never reused: a write addressed to a cleared record must not land on its successor.
-      id: crypto.randomUUID(),
-      scope,
-      threadId,
-      resourceId,
-      // Timestamps at top level
-      createdAt: now,
-      updatedAt: now,
-      // lastObservedAt starts undefined - all messages are "unobserved" initially
-      // This ensures historical data (like LongMemEval fixtures) works correctly
-      lastObservedAt: undefined,
-      originType: 'initial',
-      generationCount: 0,
-      supersededBy: null,
-      activeObservations: '',
-      // Buffering (for async observation/reflection)
-      bufferedObservations: undefined,
-      bufferedReflection: undefined,
-      // Message tracking
-      // Note: Message ID tracking removed in favor of cursor-based lastObservedAt
-      // Token tracking
-      totalTokensObserved: 0,
-      observationTokenCount: 0,
-      pendingMessageTokens: 0,
-      // State flags
-      isReflecting: false,
-      isObserving: false,
-      isBufferingObservation: false,
-      isBufferingReflection: false,
-      lastBufferedAtTokens: 0,
-      lastBufferedAtTime: null,
-      // Configuration
-      config,
-      // Timezone used for observation date formatting
-      observedTimezone,
-      // Extensible metadata (optional)
-      metadata: {},
-    };
+      const record: ObservationalMemoryRecord = {
+        // Never reused: a write addressed to a cleared record must not land on its successor.
+        id: crypto.randomUUID(),
+        scope,
+        threadId,
+        resourceId,
+        // Timestamps at top level
+        createdAt: now,
+        updatedAt: now,
+        // lastObservedAt starts undefined - all messages are "unobserved" initially
+        // This ensures historical data (like LongMemEval fixtures) works correctly
+        lastObservedAt: undefined,
+        originType: 'initial',
+        generationCount: 0,
+        supersededBy: null,
+        activeObservations: '',
+        // Buffering (for async observation/reflection)
+        bufferedObservations: undefined,
+        bufferedReflection: undefined,
+        // Message tracking
+        // Note: Message ID tracking removed in favor of cursor-based lastObservedAt
+        // Token tracking
+        totalTokensObserved: 0,
+        observationTokenCount: 0,
+        pendingMessageTokens: 0,
+        // State flags
+        isReflecting: false,
+        isObserving: false,
+        isBufferingObservation: false,
+        isBufferingReflection: false,
+        lastBufferedAtTokens: 0,
+        lastBufferedAtTime: null,
+        // Configuration
+        config,
+        // Timezone used for observation date formatting
+        observedTimezone,
+        // Extensible metadata (optional)
+        metadata: {},
+      };
 
-    const stored = cloneObservationalMemoryBoundary(record, false);
+      const stored = cloneObservationalMemoryBoundary(record, false);
 
-    // Add as first record (most recent)
-    const existing = this.db.observationalMemory.get(key) ?? [];
-    this.db.observationalMemory.set(key, [stored, ...existing]);
-    this.rotateObservationalMemoryGeneration(stored.id);
+      // Add as first record (most recent)
+      const existing = this.db.observationalMemory.get(key) ?? [];
+      this.db.observationalMemory.set(key, [stored, ...existing]);
+      this.rotateObservationalMemoryGeneration(stored.id);
 
-    return cloneObservationalMemoryBoundary(stored);
+      return cloneObservationalMemoryBoundary(stored);
+    });
   }
 
   async insertObservationalMemoryRecord(

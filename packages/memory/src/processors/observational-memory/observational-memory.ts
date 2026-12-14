@@ -1028,6 +1028,7 @@ export class ObservationalMemory {
       recordId: guard.recordId,
       threadId: guard.threadId ?? null,
       resourceId: guard.resourceId,
+      ...(guard.requireUnobserved === true ? { requireUnobserved: true } : {}),
     };
   }
 

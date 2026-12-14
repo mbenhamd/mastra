@@ -370,4 +370,131 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
       workingMemory: '# Keep Resource WM',
     });
   });
+
+  it('rejects empty threadId, async/invalid decide results, fences working-memory thread mutations, and serializes missing-row fenceCeiling with raiseRunFence', async () => {
+    expect(memoryA.supportsFencedThreadLifecycle).toBe(true);
+    const resourceId = `res-hard-${randomUUID()}`;
+    const threadId = `thr-hard-${randomUUID()}`;
+    const resourceOm = await memoryA.initializeObservationalMemory({
+      threadId: null,
+      resourceId,
+      scope: 'resource',
+      config: {},
+    });
+
+    await expect(
+      memoryA.eraseThreadConditionally({
+        threadId: '',
+        resourceId,
+        decide: () => ({ action: 'erase-thread', deleteMessageIds: [] }),
+      }),
+    ).rejects.toThrow(/non-empty threadId/);
+    await expect(memoryA.getObservationalMemory(null, resourceId)).resolves.toMatchObject({ id: resourceOm.id });
+
+    await memoryA.saveThread({
+      thread: { id: threadId, resourceId, title: 'Keep', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+    });
+    await expect(
+      memoryA.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        decide: (async () => ({ action: 'noop' })) as unknown as () => { action: 'noop' },
+      }),
+    ).rejects.toThrow(/synchronously return a decision object/);
+    await expect(
+      memoryA.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        decide: () => ({ action: 'invalid' as 'noop' }),
+      }),
+    ).rejects.toThrow(/invalid action/);
+    await expect(memoryA.getThreadById({ threadId })).resolves.not.toBeNull();
+
+    // Unrelated runId on fenceCeiling does not compare against a different fence's generation.
+    const runA = `run-a-${randomUUID()}`;
+    const runB = `run-b-${randomUUID()}`;
+    const fenceRunA: RunFence = { runId: runA, generation: 5, ownerId: 'owner-a' };
+    await memoryA.raiseRunFence(fenceRunA);
+    await expect(
+      memoryA.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        fence: fenceRunA,
+        fenceCeiling: { runId: runB, maxGeneration: 1 },
+        decide: () => ({ action: 'noop' }),
+      }),
+    ).resolves.toMatchObject({ deletedThread: false });
+
+    // Ambient run fence blocks stale mutateThreadWithWorkingMemory.
+    const runWm = `run-wm-${randomUUID()}`;
+    const fenceWm1: RunFence = { runId: runWm, generation: 1, ownerId: 'owner-1' };
+    const fenceWm2: RunFence = { runId: runWm, generation: 2, ownerId: 'owner-2' };
+    await memoryA.raiseRunFence(fenceWm1);
+    await memoryB.raiseRunFence(fenceWm2);
+    const wmErr = await inFence(memoryA, fenceWm1, () =>
+      memoryA.mutateThreadWithWorkingMemory({
+        mutation: {
+          type: 'save',
+          thread: {
+            id: `thr-wm-${randomUUID()}`,
+            resourceId,
+            title: 'stale',
+            metadata: {},
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        },
+        workingMemory: { type: 'require-ungoverned' },
+      }),
+    ).catch((e: unknown) => e);
+    expect(isRunFenceConflictError(wmErr)).toBe(true);
+
+    // Missing-row fenceCeiling serializes with concurrent raiseRunFence via advisory lock.
+    const missingRunId = `run-missing-${randomUUID()}`;
+    const blocker = await pool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query(`SELECT 1 FROM "${schemaName}"."mastra_threads" WHERE id = $1 FOR UPDATE`, [threadId]);
+
+      let raiseSettled = false;
+      const erasurePromise = memoryA.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        fenceCeiling: { runId: missingRunId, maxGeneration: 1 },
+        decide: () => ({ action: 'noop' }),
+      });
+
+      // Wait until erasure holds the missing-row fence advisory lock and blocks on the thread row lock.
+      const deadline = Date.now() + 5000;
+      let blockedOnThread = false;
+      while (Date.now() < deadline) {
+        const { rows } = await pool.query<{ count: string }>(
+          `SELECT count(*)::text AS count FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%mastra_threads%'`,
+        );
+        if (Number(rows[0]?.count ?? 0) > 0) {
+          blockedOnThread = true;
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(blockedOnThread).toBe(true);
+
+      const raisePromise = memoryB
+        .raiseRunFence({ runId: missingRunId, generation: 2, ownerId: 'owner-2' })
+        .finally(() => {
+          raiseSettled = true;
+        });
+
+      await new Promise(resolve => setTimeout(resolve, 100));
+      // raiseRunFence must stay blocked until eraseThreadConditionally commits.
+      expect(raiseSettled).toBe(false);
+
+      await blocker.query('ROLLBACK');
+      await expect(erasurePromise).resolves.toMatchObject({ deletedThread: false });
+      await expect(raisePromise).resolves.toBe(true);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => {});
+      blocker.release();
+    }
+  });
 });

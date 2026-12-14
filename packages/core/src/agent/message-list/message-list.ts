@@ -639,6 +639,7 @@ export class MessageList {
       recordId: guard.recordId,
       threadId: guard.threadId,
       resourceId: guard.resourceId,
+      ...(guard.requireUnobserved === true ? { requireUnobserved: true } : {}),
     };
     if (!this.memoryInfo) {
       if (!capturedGuard.threadId) {

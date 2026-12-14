@@ -139,6 +139,14 @@ export abstract class MemoryStorage extends StorageDomain {
   readonly supportsConditionalThreadErasure?: boolean = false;
 
   /**
+   * Whether this adapter also enforces run fencing on `deleteThread`,
+   * `initializeObservationalMemory`, `retractObservationalMemory`,
+   * `mutateThreadWithWorkingMemory`, `transitionThreadToResourceWorkingMemory`,
+   * and `eraseThreadConditionally`.
+   */
+  readonly supportsFencedThreadLifecycle?: boolean = false;
+
+  /**
    * Whether `deleteMessages` honors `sessionLeaseFence` (PF-5373). An adapter
    * without it ignores the option, so a caller that needs the fence must
    * check this first.
@@ -200,17 +208,19 @@ export abstract class MemoryStorage extends StorageDomain {
    * argument, otherwise the one `resolveRunFence()` returns.
    *
    * Fenced: `saveThread`, `updateThread`, `patchThread`,
-   * `updateThreadMetadata`, `deleteThread`, `eraseThreadConditionally`,
-   * `saveMessages`, `updateMessages`, `deleteMessages`, `updateResource`,
-   * `initializeObservationalMemory`, and `retractObservationalMemory`.
-   * Observational memory writes that change observations or reflections, and
-   * `mergeResourceWorkingMemory` on adapters that set
-   * `supportsAtomicWorkingMemoryMerge`, are fenced through
-   * `resolveRunFence()` only.
+   * `updateThreadMetadata`, `saveMessages`, `updateMessages`,
+   * `deleteMessages` and `updateResource`. Observational memory writes that
+   * change observations or reflections, and `mergeResourceWorkingMemory` on
+   * adapters that set `supportsAtomicWorkingMemoryMerge`, are fenced through
+   * `resolveRunFence()` only. Adapters that also set
+   * `supportsFencedThreadLifecycle` additionally fence `deleteThread`,
+   * `initializeObservationalMemory`, `retractObservationalMemory`,
+   * `mutateThreadWithWorkingMemory`, `transitionThreadToResourceWorkingMemory`,
+   * and `eraseThreadConditionally`.
    *
-   * Not fenced: `copyThread`, `cloneThread`,
-   * `updateThreadResourceId`, `saveResource`, and observational memory flags
-   * and pending token counts.
+   * Not fenced by `supportsRunFencing()` alone: `deleteThread`, `copyThread`,
+   * `cloneThread`, `updateThreadResourceId`, `saveResource`, and observational
+   * memory flags, pending token counts and record initialization.
    *
    * Memory fences are raised only for runs claimed in a workflows store that
    * supports run fencing, so supporting it here has no effect on its own.
