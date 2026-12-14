@@ -3336,6 +3336,8 @@ export type ProviderModelsMap = {
   ];
   readonly 'zhipuai-coding-plan': readonly ['glm-4.6v', 'glm-5.3', 'glm-5.3-flash', 'glm-5.3-highspeed'];
   readonly meta: readonly [
+    'muse-ember-1.0',
+    'muse-ember-1.1',
     'muse-spark-1.1',
     'muse-spark-1.2',
     'muse-spark-1.2-contributor',

@@ -26,6 +26,7 @@ import type {
   TemperatureCapabilities,
 } from './base.js';
 import { EXCLUDED_PROVIDERS, MASTRA_USER_AGENT, PROVIDERS_WITH_INSTALLED_PACKAGES } from './constants.js';
+import { metaFetch, withMetaReasoning } from './meta-responses.js';
 
 interface ModelsDevModelInfo {
   id: string;
@@ -403,11 +404,16 @@ export class ModelsDevGateway extends MastraModelGateway {
     // than its provider default (e.g. the OpenAI Responses API while the provider
     // default is chat-completions). Honor `shape` for any provider.
     const override = this.providerConfigs[providerId]?.modelOverrides?.[modelId];
-    if (override?.shape === 'responses') {
+    if (override?.shape === 'responses' && providerId !== 'meta') {
       return createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId);
     }
 
     switch (providerId) {
+      case 'meta':
+        if (!baseURL) throw new Error(`No API URL found for ${providerId}/${modelId}`);
+        return withMetaReasoning(
+          createOpenAI({ apiKey, baseURL, headers: mastraHeaders, fetch: metaFetch }).responses(modelId),
+        );
       case 'openai':
         return createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId);
       case 'gemini':
