@@ -83,7 +83,6 @@ describe('Meta Responses API', () => {
       expect(requests[0]?.body).not.toHaveProperty('temperature');
       expect(requests[0]?.body).not.toHaveProperty('top_p');
       expect(requests[0]?.headers).toMatchObject({ authorization: 'Bearer test-key', 'x-trace': 'keep' });
-      expect(requests[0]?.headers).not.toHaveProperty('x-mastra-meta-reasoning-effort');
       expect(result.warnings).not.toContainEqual(expect.objectContaining({ feature: 'reasoningEffort' }));
     },
   );
@@ -101,11 +100,15 @@ describe('Meta Responses API', () => {
     expect(requests[0]?.body.input).toContainEqual({ role: 'system', content: 'Respond briefly' });
   });
 
-  it('ignores caller-supplied forwarding headers', async () => {
+  it('preserves caller-supplied reasoning options when forceReasoning is explicitly false', async () => {
     const model = await resolveModel();
-    await model.doGenerate({ prompt, headers: { 'X-Mastra-Meta-Reasoning-Effort': 'high' } });
+    await model.doGenerate({
+      prompt,
+      temperature: 0.4,
+      providerOptions: { openai: { forceReasoning: false, reasoningEffort: 'high' } },
+    });
     expect(requests[0]?.body).not.toHaveProperty('reasoning');
-    expect(requests[0]?.headers).not.toHaveProperty('x-mastra-meta-reasoning-effort');
+    expect(requests[0]?.body).toMatchObject({ temperature: 0.4 });
   });
 
   it('requests encrypted content once for stateless calls even without an explicit effort', async () => {
@@ -133,6 +136,5 @@ describe('Meta Responses API', () => {
     expect(streamed?.body).toMatchObject({ reasoning: { effort: 'high' }, include: ['reasoning.encrypted_content'] });
     expect(generated?.body).toMatchObject({ reasoning: { effort: 'low' } });
     expect(generated?.body).not.toHaveProperty('include');
-    expect(streamed?.headers).not.toHaveProperty('x-mastra-meta-reasoning-effort');
   });
 });

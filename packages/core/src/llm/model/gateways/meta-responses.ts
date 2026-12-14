@@ -1,30 +1,43 @@
-import type { OpenAIProviderSettings } from '@ai-sdk/openai-v6';
-import type { LanguageModelV3, LanguageModelV3CallOptions } from '@ai-sdk/provider-v6';
+import type { JSONObject, LanguageModelV3, LanguageModelV3CallOptions } from '@ai-sdk/provider-v6';
 
-const EFFORT_HEADER = 'x-mastra-meta-reasoning-effort';
 const ENCRYPTED_REASONING = 'reasoning.encrypted_content';
 
-// The OpenAI SDK doesn't recognize Muse IDs as reasoning models. Move the effort
-// out of its options before validation so it doesn't report a spurious warning.
-// The router caches models, so the value must travel with each individual call.
-function forwardEffort(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
-  const { reasoningEffort, ...openai } = options.providerOptions?.openai ?? {};
-  // Reserve the header across both provider and per-call headers, including
-  // differently cased versions. Only the provider option can request effort.
-  const headers = { ...options.headers };
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === EFFORT_HEADER) delete headers[key];
-  }
-  headers[EFFORT_HEADER] = typeof reasoningEffort === 'string' ? reasoningEffort : '';
-  if (typeof reasoningEffort !== 'string') return { ...options, headers };
+// The OpenAI SDK allowlist does not recognize Meta Muse model IDs as reasoning
+// models, so it drops reasoningEffort and skips encrypted reasoning unless
+// forceReasoning is enabled per call. Keep systemMessageMode at 'system' so
+// Meta's Responses endpoint receives system messages rather than developer ones.
+function applyMetaReasoningOptions(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
+  const openai = options.providerOptions?.openai;
+  if (!openai) return options;
 
-  // Let the SDK serialize other reasoning options (e.g. summary) without
-  // changing Meta's system messages into OpenAI developer messages.
-  if (openai.forceReasoning == null) {
-    openai.forceReasoning = true;
-    openai.systemMessageMode ??= 'system';
+  const hasReasoningOption =
+    openai.reasoningEffort != null ||
+    openai.reasoningSummary != null ||
+    openai.reasoningMode != null ||
+    openai.reasoningContext != null;
+  const wantsEncryptedReasoning = openai.store === false;
+
+  if (!hasReasoningOption && !wantsEncryptedReasoning) return options;
+
+  const nextOpenai: JSONObject = { ...openai };
+  if (hasReasoningOption) {
+    if (nextOpenai.forceReasoning == null) {
+      nextOpenai.forceReasoning = true;
+      nextOpenai.systemMessageMode ??= 'system';
+    }
+  } else if (wantsEncryptedReasoning) {
+    const existingInclude = Array.isArray(nextOpenai.include)
+      ? nextOpenai.include.filter((value): value is string => typeof value === 'string')
+      : [];
+    if (!existingInclude.includes(ENCRYPTED_REASONING)) {
+      nextOpenai.include = [...existingInclude, ENCRYPTED_REASONING];
+    }
   }
-  return { ...options, headers, providerOptions: { ...options.providerOptions, openai } };
+
+  return {
+    ...options,
+    providerOptions: { ...options.providerOptions, openai: nextOpenai },
+  };
 }
 
 export function withMetaReasoning(model: LanguageModelV3): LanguageModelV3 {
@@ -33,37 +46,7 @@ export function withMetaReasoning(model: LanguageModelV3): LanguageModelV3 {
     provider: model.provider,
     modelId: model.modelId,
     supportedUrls: model.supportedUrls,
-    doGenerate: options => model.doGenerate(forwardEffort(options)),
-    doStream: options => model.doStream(forwardEffort(options)),
+    doGenerate: options => model.doGenerate(applyMetaReasoningOptions(options)),
+    doStream: options => model.doStream(applyMetaReasoningOptions(options)),
   };
 }
-
-// Only installed on Meta's Responses client. The SDK posts a JSON string here.
-export const metaFetch: NonNullable<OpenAIProviderSettings['fetch']> = (input, init) => {
-  const headers = new Headers(init?.headers);
-  const effort = headers.get(EFFORT_HEADER);
-  headers.delete(EFFORT_HEADER);
-
-  if (typeof init?.body !== 'string') return fetch(input, { ...init, headers });
-
-  const body: {
-    reasoning?: { effort?: string };
-    temperature?: number;
-    top_p?: number;
-    store?: boolean;
-    include?: string[];
-  } = JSON.parse(init.body);
-  if (effort) {
-    body.reasoning ??= {};
-    body.reasoning.effort ??= effort;
-  }
-  if (body.reasoning) {
-    delete body.temperature;
-    delete body.top_p;
-  }
-  if (body.store === false && !body.include?.includes(ENCRYPTED_REASONING)) {
-    body.include = [...(body.include ?? []), ENCRYPTED_REASONING];
-  }
-
-  return fetch(input, { ...init, headers, body: JSON.stringify(body) });
-};
