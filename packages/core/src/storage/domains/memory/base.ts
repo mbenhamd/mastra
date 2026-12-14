@@ -37,6 +37,8 @@ import type {
   ObservationalMemoryRetractionReceipt,
   RetractObservationalMemoryInput,
   RetractObservationalMemoryResult,
+  ConditionalThreadErasureInput,
+  ConditionalThreadErasureResult,
   UpdateObservationalMemoryConfigInput,
   ApplyWorkingMemoryUpdateInput,
   WorkingMemorySnapshot,
@@ -133,6 +135,9 @@ export abstract class MemoryStorage extends StorageDomain {
   /** Whether edit/delete retraction and guarded derived writes are atomic. */
   readonly supportsAtomicObservationalMemoryRetraction?: boolean = false;
 
+  /** Whether `eraseThreadConditionally` executes atomically under storage locks and run fences. */
+  readonly supportsConditionalThreadErasure?: boolean = false;
+
   /**
    * Whether `deleteMessages` honors `sessionLeaseFence` (PF-5373). An adapter
    * without it ignores the option, so a caller that needs the fence must
@@ -195,15 +200,17 @@ export abstract class MemoryStorage extends StorageDomain {
    * argument, otherwise the one `resolveRunFence()` returns.
    *
    * Fenced: `saveThread`, `updateThread`, `patchThread`,
-   * `updateThreadMetadata`, `saveMessages`, `updateMessages`,
-   * `deleteMessages` and `updateResource`. Observational memory writes that
-   * change observations or reflections, and `mergeResourceWorkingMemory` on
-   * adapters that set `supportsAtomicWorkingMemoryMerge`, are fenced through
+   * `updateThreadMetadata`, `deleteThread`, `eraseThreadConditionally`,
+   * `saveMessages`, `updateMessages`, `deleteMessages`, `updateResource`,
+   * `initializeObservationalMemory`, and `retractObservationalMemory`.
+   * Observational memory writes that change observations or reflections, and
+   * `mergeResourceWorkingMemory` on adapters that set
+   * `supportsAtomicWorkingMemoryMerge`, are fenced through
    * `resolveRunFence()` only.
    *
-   * Not fenced: `deleteThread`, `copyThread`, `cloneThread`,
-   * `updateThreadResourceId`, `saveResource`, and observational memory flags,
-   * pending token counts and record initialization.
+   * Not fenced: `copyThread`, `cloneThread`,
+   * `updateThreadResourceId`, `saveResource`, and observational memory flags
+   * and pending token counts.
    *
    * Memory fences are raised only for runs claimed in a workflows store that
    * supports run fencing, so supporting it here has no effect on its own.
@@ -359,13 +366,26 @@ export abstract class MemoryStorage extends StorageDomain {
   abstract deleteThread({
     threadId,
     observationalMemoryRetractions,
+    fence,
   }: {
     threadId: string;
     /** @internal See RetractObservationalMemoryInput.managedWorkingMemoryScope. */
     managedWorkingMemoryScope?: 'thread' | 'resource';
     /** @internal Receives retractions only after the deletion commits. */
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
+    fence?: RunFence;
   }): Promise<void>;
+
+  /**
+   * Atomically inspect a thread, its messages, and its thread-scoped OM cursor
+   * under storage locks and run fences, then erase either the whole thread or
+   * a validated subset of its messages according to `input.decide`.
+   */
+  async eraseThreadConditionally(_input: ConditionalThreadErasureInput): Promise<ConditionalThreadErasureResult> {
+    throw new Error(
+      `Conditional thread erasure is not implemented by this storage adapter (${this.constructor.name}).`,
+    );
+  }
 
   abstract listMessages(args: StorageListMessagesInput): Promise<StorageListMessagesOutput>;
 

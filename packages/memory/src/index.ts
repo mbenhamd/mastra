@@ -64,6 +64,7 @@ import type {
   ObservationalMemoryRetractionReceipt,
   ObservationalMemoryWriteGuard,
   ObservationalMemorySourceWriteGuard,
+  PrepareObservationalMemorySourceWriteGuardOptions,
   BufferedObservationChunk,
   WorkingMemorySnapshotInput,
   KnowledgeStorage,
@@ -3377,6 +3378,7 @@ ${workingMemory}`;
   override async prepareObservationalMemorySourceWriteGuard(
     threadId: string,
     resourceId?: string,
+    options?: PrepareObservationalMemorySourceWriteGuardOptions,
   ): Promise<ObservationalMemorySourceWriteGuard | undefined> {
     const omConfig = normalizeObservationalMemoryConfig(this.threadConfig.observationalMemory);
     if (omConfig?.sourceWriteFencing !== 'required') return undefined;
@@ -3386,8 +3388,12 @@ ${workingMemory}`;
         'Observational memory source write fencing is required but the native OM engine is unavailable.',
       );
     }
-    const record = await om.getOrCreateRecord(threadId, resourceId);
-    return om.getObservationalMemorySourceWriteGuard(record);
+    const resetObservedThreadCursor = options?.resetObservedThreadCursor === true;
+    const record = resetObservedThreadCursor
+      ? await om.getOrCreateRecord(threadId, resourceId, undefined, { resetObservedThreadCursor: true })
+      : await om.getOrCreateRecord(threadId, resourceId);
+    const guard = om.getObservationalMemorySourceWriteGuard(record);
+    return guard && resetObservedThreadCursor ? { ...guard, requireUnobserved: true } : guard;
   }
 
   /**

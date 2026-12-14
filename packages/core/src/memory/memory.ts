@@ -30,6 +30,7 @@ import type {
   WorkingMemorySnapshotInput,
   StorageCopyThreadOutput,
   ObservationalMemorySourceWriteGuard,
+  PrepareObservationalMemorySourceWriteGuardOptions,
 } from '../storage';
 import { augmentWithInit } from '../storage/storageWithInit';
 import type { ToolAction } from '../tools';
@@ -301,6 +302,7 @@ https://mastra.ai/en/docs/memory/overview`,
   public async prepareObservationalMemorySourceWriteGuard(
     _threadId: string,
     _resourceId?: string,
+    _options?: PrepareObservationalMemorySourceWriteGuardOptions,
   ): Promise<ObservationalMemorySourceWriteGuard | undefined> {
     return undefined;
   }

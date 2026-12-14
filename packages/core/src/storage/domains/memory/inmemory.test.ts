@@ -490,3 +490,262 @@ describe('InMemoryMemory swapBufferedReflectionToActive under a takeover', () =>
     expect(history.find(r => r.id === record.id)?.bufferedReflection).toBe('b reflection');
   });
 });
+
+describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThread, and conditional erasure', () => {
+  const scopes = new AsyncLocalStorage<RunFenceScope | undefined>();
+  const context = setRunFenceContext({ current: () => scopes.getStore(), run: (s, f) => scopes.run(s, f) });
+  const inFence = <T>(fence: RunFence, fn: () => T): T => context.run({ fenceFor: () => fence }, fn);
+
+  it('fences initializeObservationalMemory, retractObservationalMemory, and deleteThread under stale fences', async () => {
+    const memory = new InMemoryMemory({ db: new InMemoryDB() });
+    const fenceA: RunFence = { runId: 'run-fenced-ops', generation: 1, ownerId: 'owner-a' };
+    const fenceB: RunFence = { runId: 'run-fenced-ops', generation: 2, ownerId: 'owner-b' };
+    await memory.raiseRunFence(fenceA);
+
+    const threadId = 'thread-fenced-ops';
+    const resourceId = 'resource-fenced-ops';
+    await memory.saveThread({
+      thread: { id: threadId, resourceId, title: 'seed', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+      fence: fenceA,
+    });
+    const record = await inFence(fenceA, () =>
+      memory.initializeObservationalMemory({ threadId, resourceId, scope: 'thread', config: {} }),
+    );
+    expect(record.threadId).toBe(threadId);
+
+    await memory.raiseRunFence(fenceB);
+
+    await expect(
+      inFence(fenceA, () =>
+        memory.initializeObservationalMemory({
+          threadId: 'thread-stale-init',
+          resourceId,
+          scope: 'thread',
+          config: {},
+        }),
+      ),
+    ).rejects.toThrow(/Rejected initializeObservationalMemory/);
+    await expect(memory.getObservationalMemory('thread-stale-init', resourceId)).resolves.toBeNull();
+
+    await expect(inFence(fenceA, () => memory.retractObservationalMemory({ threadId, resourceId }))).rejects.toThrow(
+      /Rejected retractObservationalMemory/,
+    );
+    await expect(memory.getObservationalMemory(threadId, resourceId)).resolves.toMatchObject({ id: record.id });
+
+    await expect(inFence(fenceA, () => memory.deleteThread({ threadId }))).rejects.toThrow(/Rejected deleteThread/);
+    await expect(memory.getThreadById({ threadId })).resolves.toMatchObject({ id: threadId });
+  });
+
+  it('resets observed thread OM cursor atomically without touching resource WM or resource OM and enforces requireUnobserved', async () => {
+    const memory = new InMemoryMemory({ db: new InMemoryDB() });
+    const resourceId = 'resource-cursor-reset';
+    const threadId = 'thread-cursor-reset';
+    await memory.saveResource({
+      resource: {
+        id: resourceId,
+        workingMemory: '# User\n- Prefers concise answers',
+        metadata: {},
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    const resourceOm = await memory.initializeObservationalMemory({
+      threadId: null,
+      resourceId,
+      scope: 'resource',
+      config: { _managedWorkingMemoryScope: 'resource' },
+    });
+    await memory.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: 'Derived Title',
+        metadata: { workingMemory: '# Thread Notes', mastra: { om: { threadTitle: 'Derived Title' } } },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    const initialThreadOm = await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: { _managedWorkingMemoryScope: 'resource' },
+    });
+    await memory.updateActiveObservations({
+      id: initialThreadOm.id,
+      observations: 'Observed native turn',
+      tokenCount: 10,
+      lastObservedAt: new Date('2026-10-01T12:00:00Z'),
+    });
+
+    const resetOm = await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: { _managedWorkingMemoryScope: 'resource' },
+      resetObservedThreadCursor: true,
+    });
+    expect(resetOm.id).not.toBe(initialThreadOm.id);
+    expect(resetOm.lastObservedAt).toBeUndefined();
+
+    // Resource WM, resource OM, and thread WM stay intact; only thread mastra.om is cleared.
+    await expect(memory.getResourceById({ resourceId })).resolves.toMatchObject({
+      workingMemory: '# User\n- Prefers concise answers',
+    });
+    await expect(memory.getObservationalMemory(null, resourceId)).resolves.toMatchObject({ id: resourceOm.id });
+    const updatedThread = await memory.getThreadById({ threadId });
+    expect(updatedThread?.metadata?.workingMemory).toBe('# Thread Notes');
+    expect((updatedThread?.metadata?.mastra as Record<string, unknown> | undefined)?.om).toBeUndefined();
+
+    // A guard with requireUnobserved rejects writes once a concurrent observer advances lastObservedAt.
+    const guard = { recordId: resetOm.id, threadId, resourceId, requireUnobserved: true };
+    await memory.updateActiveObservations({
+      id: resetOm.id,
+      observations: 'Concurrent observer advanced cursor',
+      tokenCount: 5,
+      lastObservedAt: new Date('2026-10-01T13:00:00Z'),
+    });
+    await expect(
+      memory.saveMessages({
+        messages: [
+          {
+            id: 'msg-late',
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date('2026-09-01T00:00:00Z'),
+            content: { format: 2, parts: [{ type: 'text', text: 'older imported message' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: guard,
+      }),
+    ).rejects.toThrow(/already observed/);
+  });
+
+  it('supports atomic fenced eraseThreadConditionally with delete-messages, erase-thread, ceiling, and rollback', async () => {
+    const memory = new InMemoryMemory({ db: new InMemoryDB() });
+    const resourceId = 'resource-cond-erase';
+    const threadId = 'thread-cond-erase';
+    const runId = 'seed:cond-erase';
+    const fence1: RunFence = { runId, generation: 1, ownerId: 'owner-1' };
+    const fence2: RunFence = { runId, generation: 2, ownerId: 'owner-2' };
+    await memory.raiseRunFence(fence1);
+    await memory.saveResource({
+      resource: {
+        id: resourceId,
+        workingMemory: '# Global WM',
+        metadata: {},
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await memory.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: 'Imported',
+        metadata: { papersflowImportedContinuation: { version: 1 } },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      fence: fence1,
+    });
+    await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: { _managedWorkingMemoryScope: 'resource' },
+      fence: fence1,
+    });
+    await memory.saveMessages({
+      messages: [
+        {
+          id: 'seed-1',
+          threadId,
+          resourceId,
+          role: 'user',
+          type: 'v2',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          content: { format: 2, parts: [{ type: 'text', text: 'seeded' }], metadata: { seeded: true } },
+        },
+        {
+          id: 'native-1',
+          threadId,
+          resourceId,
+          role: 'user',
+          type: 'v2',
+          createdAt: new Date('2026-01-02T00:00:00Z'),
+          content: { format: 2, parts: [{ type: 'text', text: 'native' }] },
+        },
+      ],
+      fence: fence1,
+    });
+
+    // Rejects erase-thread if non-deleted messages remain.
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        fence: fence1,
+        decide: () => ({ action: 'erase-thread', deleteMessageIds: ['seed-1'] }),
+      }),
+    ).rejects.toThrow(/non-deleted messages remain/);
+
+    // Selective delete-messages keeps native-1, thread, OM, and resource WM.
+    const selective = await memory.eraseThreadConditionally({
+      threadId,
+      resourceId,
+      fence: fence1,
+      decide: ({ messages }) => ({
+        action: 'delete-messages',
+        deleteMessageIds: messages.filter(m => m.id === 'seed-1').map(m => m.id),
+      }),
+    });
+    expect(selective).toMatchObject({ deletedThread: false, deletedMessageIds: ['seed-1'], clearedScopes: [] });
+    expect((await memory.listMessages({ threadId })).messages.map(m => m.id)).toEqual(['native-1']);
+    await expect(memory.getThreadById({ threadId })).resolves.not.toBeNull();
+    await expect(memory.getResourceById({ resourceId })).resolves.toMatchObject({ workingMemory: '# Global WM' });
+
+    // Ceiling blocks once generation moves past maxGeneration.
+    await memory.raiseRunFence(fence2);
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        fenceCeiling: { runId, maxGeneration: 1 },
+        decide: () => ({ action: 'erase-thread', deleteMessageIds: ['native-1'] }),
+      }),
+    ).rejects.toThrow(/Rejected eraseThreadConditionally/);
+
+    // Decide error rolls back without deleting anything.
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId,
+        resourceId,
+        fence: fence2,
+        decide: () => {
+          throw new Error('custom_provenance_abort');
+        },
+      }),
+    ).rejects.toThrow('custom_provenance_abort');
+    await expect(memory.getThreadById({ threadId })).resolves.not.toBeNull();
+
+    // Full erase-thread deletes remaining message, thread OM, and thread row while preserving resource WM.
+    const erased = await memory.eraseThreadConditionally({
+      threadId,
+      resourceId,
+      fence: fence2,
+      decide: ({ messages }) => ({ action: 'erase-thread', deleteMessageIds: messages.map(m => m.id) }),
+    });
+    expect(erased).toMatchObject({
+      deletedThread: true,
+      deletedMessageIds: ['native-1'],
+      clearedScopes: ['thread'],
+      clearedResourceWorkingMemory: false,
+    });
+    await expect(memory.getThreadById({ threadId })).resolves.toBeNull();
+    await expect(memory.getObservationalMemory(threadId, resourceId)).resolves.toBeNull();
+    await expect(memory.getResourceById({ resourceId })).resolves.toMatchObject({ workingMemory: '# Global WM' });
+  });
+});

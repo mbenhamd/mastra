@@ -30,6 +30,8 @@ import type {
   WorkflowTerminalRecoveryEnvelopeInputV1,
 } from '../workflows/terminal-recovery';
 
+import type { RunFence } from './run-fencing';
+
 export type StoragePagination = {
   page: number;
   perPage: number | false;
@@ -2713,6 +2715,17 @@ export interface CreateObservationalMemoryInput {
   config: Record<string, unknown>;
   /** The timezone used when formatting dates for the Observer agent (e.g., "America/Los_Angeles") */
   observedTimezone?: string;
+  /**
+   * @internal When `true` on a thread-scoped record whose existing head already
+   * has an observation cursor (`lastObservedAt != null`) or reflection
+   * generations (`generationCount > 0`), atomically delete ONLY that thread's
+   * OM rows and thread `metadata.mastra.om` (preserving resource OM and all
+   * working memory) and insert a fresh unobserved initial record in the same
+   * storage transaction.
+   */
+  resetObservedThreadCursor?: boolean;
+  /** @internal Explicit run fence checked atomically inside initialization. */
+  fence?: RunFence;
 }
 
 /**
@@ -2942,6 +2955,21 @@ export interface ObservationalMemorySourceWriteGuard {
   recordId: string;
   threadId: string | null;
   resourceId: string;
+  /**
+   * @internal When `true`, guarded writes also verify that the captured OM
+   * record has not observed any messages yet (`lastObservedAt == null`) and
+   * has not been superseded, rejecting concurrent observation races atomically.
+   */
+  requireUnobserved?: boolean;
+}
+
+export interface PrepareObservationalMemorySourceWriteGuardOptions {
+  /**
+   * @internal Atomically reset an already-observed thread-scoped OM cursor
+   * without touching resource OM or working memory, and mark the returned
+   * guard with `requireUnobserved: true`.
+   */
+  resetObservedThreadCursor?: boolean;
 }
 
 /**
@@ -2983,6 +3011,77 @@ export interface RetractObservationalMemoryInput {
    * Omitted, an unmarked record leaves working memory untouched.
    */
   managedWorkingMemoryScope?: 'thread' | 'resource';
+  /** @internal Explicit run fence checked atomically inside retraction. */
+  fence?: RunFence;
+}
+
+export interface ConditionalThreadErasureMessageSnapshot {
+  id: string;
+  /** Raw stored message content payload before permissive JSON normalization. */
+  rawContent: unknown;
+  /** Parsed message content when valid JSON or an object, otherwise undefined. */
+  content: unknown;
+  resourceId: string | null;
+}
+
+export interface ConditionalThreadErasureObservationalMemorySnapshot {
+  exists: boolean;
+  hasObservedCursor: boolean;
+}
+
+export interface ConditionalThreadErasureSnapshot {
+  thread: StorageThreadType | null;
+  /** Raw stored thread metadata payload before permissive JSON normalization. */
+  rawThreadMetadata: unknown;
+  messages: ReadonlyArray<ConditionalThreadErasureMessageSnapshot>;
+  observationalMemory: ConditionalThreadErasureObservationalMemorySnapshot;
+}
+
+export interface ConditionalThreadErasureDecision {
+  /**
+   * - `'erase-thread'`: delete `deleteMessageIds` (must cover all locked
+   *   messages on the thread), delete ONLY the thread's OM rows (or retract OM
+   *   when `retractObservationalMemory` is `true`), clean same-schema vector
+   *   rows for the thread, and delete the thread row.
+   * - `'delete-messages'`: delete ONLY `deleteMessageIds` while keeping the
+   *   thread row, any remaining messages, OM, and working memory intact
+   *   (unless `retractObservationalMemory` is `true`).
+   * - `'noop'`: leave all storage rows untouched.
+   */
+  action: 'erase-thread' | 'delete-messages' | 'noop';
+  deleteMessageIds?: readonly string[];
+  retractObservationalMemory?: boolean;
+  managedWorkingMemoryScope?: 'thread' | 'resource';
+}
+
+export interface ConditionalThreadErasureInput {
+  threadId: string;
+  resourceId: string;
+  /** Explicit run fence asserted atomically inside the erasure transaction. */
+  fence?: RunFence;
+  /**
+   * Upper bound on an existing run fence's generation when no exact fence is
+   * provided (or in addition to an exact fence): if a fence row for `runId`
+   * has `generation > maxGeneration`, throws `RunFenceConflictError`.
+   */
+  fenceCeiling?: {
+    runId: string;
+    maxGeneration: number;
+  };
+  /**
+   * Synchronous decision callback executed inside the storage transaction while
+   * holding thread-lifecycle, OM-resource, OM-row, thread-row, and message-row
+   * locks. Throwing aborts and rolls back without mutating storage.
+   */
+  decide: (snapshot: ConditionalThreadErasureSnapshot) => ConditionalThreadErasureDecision;
+}
+
+export interface ConditionalThreadErasureResult {
+  deletedThread: boolean;
+  deletedMessageIds: string[];
+  clearedScopes: Array<'resource' | 'thread'>;
+  clearedResourceWorkingMemory: boolean;
+  clearedThreadMetadata: boolean;
 }
 
 export interface RetractObservationalMemoryResult {

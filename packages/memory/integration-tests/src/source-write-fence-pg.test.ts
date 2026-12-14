@@ -139,4 +139,70 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
     ).rejects.toThrow();
     await expect(memory.getThreadById({ threadId })).resolves.toMatchObject({ title: '' });
   });
+
+  it('atomically resets an observed thread OM cursor without clearing resource working memory and rejects concurrent observation', async () => {
+    const memory = createMemory('resource');
+    const memoryStore = (await store.getStore('memory'))!;
+    const threadId = `thread-${randomUUID()}`;
+    const resourceId = `resource-${randomUUID()}`;
+
+    await memoryStore.saveResource({
+      resource: {
+        id: resourceId,
+        workingMemory: '# Global Notes\n- Preserve across thread cursor reset',
+        metadata: {},
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    const firstGuard = (await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId))!;
+    await memory.saveThread({
+      thread: { id: threadId, resourceId, title: '', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+      observationalMemorySourceWriteGuard: firstGuard,
+    });
+    await memoryStore.updateActiveObservations({
+      id: firstGuard.recordId,
+      observations: 'Observed native turn',
+      tokenCount: 10,
+      lastObservedAt: new Date('2026-10-01T12:00:00Z'),
+    });
+
+    const resetGuard = (await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
+      resetObservedThreadCursor: true,
+    }))!;
+    expect(resetGuard.recordId).not.toBe(firstGuard.recordId);
+    expect(resetGuard.requireUnobserved).toBe(true);
+    await expect(memoryStore.getObservationalMemory(threadId, resourceId)).resolves.toMatchObject({
+      id: resetGuard.recordId,
+      lastObservedAt: undefined,
+    });
+    await expect(memoryStore.getResourceById({ resourceId })).resolves.toMatchObject({
+      workingMemory: '# Global Notes\n- Preserve across thread cursor reset',
+    });
+
+    // If an observer advances the fresh record before saveMessages, requireUnobserved rejects the write.
+    await memoryStore.updateActiveObservations({
+      id: resetGuard.recordId,
+      observations: 'Concurrent observation',
+      tokenCount: 5,
+      lastObservedAt: new Date('2026-10-01T13:00:00Z'),
+    });
+    await expect(
+      memory.saveMessages({
+        messages: [
+          {
+            id: `msg-${randomUUID()}`,
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date('2026-09-01T00:00:00Z'),
+            content: { format: 2, parts: [{ type: 'text', text: 'backfilled message' }] },
+          },
+        ],
+        memoryConfig: { semanticRecall: false },
+        observationalMemorySourceWriteGuard: resetGuard,
+      }),
+    ).rejects.toThrow();
+  });
 });

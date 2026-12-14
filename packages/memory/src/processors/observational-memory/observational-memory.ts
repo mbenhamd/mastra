@@ -1634,13 +1634,45 @@ export class ObservationalMemory {
     threadId: string,
     resourceId?: string,
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard,
+    options?: { resetObservedThreadCursor?: boolean },
   ): Promise<ObservationalMemoryRecord> {
     if (sourceWriteGuard) {
+      if (options?.resetObservedThreadCursor === true) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'resetObservedThreadCursor cannot be combined with an existing sourceWriteGuard.',
+        );
+      }
       this.assertSourceWriteReady(sourceWriteGuard);
       return this.storage.getObservationalMemoryForSourceWrite({
         threadId,
         resourceId: sourceWriteGuard.resourceId,
         sourceWriteGuard,
+      });
+    }
+
+    if (options?.resetObservedThreadCursor === true) {
+      if (this.scope !== 'thread') {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'resetObservedThreadCursor requires thread-scoped observational memory.',
+        );
+      }
+      const ids =
+        resourceId !== undefined
+          ? this.getStorageIds(threadId, resourceId)
+          : (await this.resolveMutationStorageState(threadId, resourceId)).ids;
+      const observedTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      return this.storage.initializeObservationalMemory({
+        threadId: ids.threadId,
+        resourceId: ids.resourceId,
+        scope: this.scope,
+        config: {
+          observation: this.observationConfig,
+          reflection: this.reflectionConfig,
+          scope: this.scope,
+          _managedWorkingMemoryScope: this.managedWorkingMemoryScope ?? null,
+        },
+        observedTimezone,
+        resetObservedThreadCursor: true,
       });
     }
 
