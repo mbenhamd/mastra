@@ -585,6 +585,7 @@ export class ObservationalMemoryProcessor implements Processor<'observational-me
     // threshold. Activate buffered observations and observe what's left regardless of it; the
     // retry's input step then drops the observed messages from the prompt.
     const { threadId, resourceId } = context;
+    const sourceWriteGuard = this.engine.getObservationalMemorySourceWriteGuardFromMessageList(messageList);
     await this.engine.waitForBuffering(threadId, resourceId);
     const messages = getObservableMessages(messageList);
     const { activated } = await this.engine.activate({
@@ -592,8 +593,11 @@ export class ObservationalMemoryProcessor implements Processor<'observational-me
       resourceId,
       messages,
       messageList,
+      requestContext,
       writer: args.writer,
+      ...(sourceWriteGuard ? { sourceWriteGuard } : {}),
     });
+    const postActivateGuard = this.engine.getObservationalMemorySourceWriteGuardFromMessageList(messageList);
     const { observed } = await this.engine
       .getTokenCounter()
       .runWithModelContext(state.__omActorModelContext as TokenCounterModelContext | undefined, () =>
@@ -610,6 +614,7 @@ export class ObservationalMemoryProcessor implements Processor<'observational-me
           currentModel: state.__omActorModelContext as ObservationModelContext | undefined,
           writer: args.writer,
           observabilityContext: getOmObservabilityContext(args),
+          ...(postActivateGuard ? { sourceWriteGuard: postActivateGuard } : {}),
         }),
       );
 

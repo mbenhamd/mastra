@@ -8,10 +8,12 @@
 import { randomUUID } from 'node:crypto';
 
 import type { MastraDBMessage } from '@mastra/core/agent';
-import { InMemoryDB, InMemoryMemory } from '@mastra/core/storage';
+import { MessageList } from '@mastra/core/agent';
+import { InMemoryDB, InMemoryMemory, ObservationalMemorySourceWriteConflictError } from '@mastra/core/storage';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { BufferingCoordinator } from '../buffering-coordinator';
+import { ObservationTurn } from '../observation-turn/index';
 import { ObservationalMemory } from '../observational-memory';
 
 const DELETED_FACT = 'DELETED_PRIVATE_FACT_41c2';
@@ -236,5 +238,115 @@ describe('a cycle that spans a clear', () => {
     await om.buffer({ threadId, resourceId, record: reset, skipMinimumTokenCheck: true });
     expect(observedPrompts.length).toBeGreaterThanOrEqual(1);
     expect(observedPrompts[0]).toContain('BACKFILL_FACT');
+  });
+
+  it('ObservationTurn never adopts a replacement guard attached to MessageList after retraction', async () => {
+    const storage = new InMemoryMemory({ db: new InMemoryDB() });
+    const threadId = randomUUID();
+    const resourceId = randomUUID();
+    const now = new Date();
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'retract-turn', createdAt: now, updatedAt: now },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      sourceWriteFencing: 'required',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 1000, bufferTokens: false },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+
+    const original = await om.getOrCreateRecord(threadId, resourceId);
+    const originalGuard = {
+      recordId: original.id,
+      threadId,
+      resourceId,
+      requireUnobserved: true,
+    };
+    const messageList = new MessageList({
+      threadId,
+      resourceId,
+      observationalMemorySourceWriteGuard: originalGuard,
+    });
+    const turn = new ObservationTurn({
+      om,
+      threadId,
+      resourceId,
+      messageList,
+    });
+    await turn.start();
+
+    // Retract original record and attach a replacement guard for a new record to the same MessageList.
+    await storage.retractObservationalMemory({ threadId, resourceId });
+    const replacement = await om.getOrCreateRecord(threadId, resourceId);
+    expect(replacement.id).not.toBe(original.id);
+    messageList.setObservationalMemorySourceWriteGuard({
+      recordId: replacement.id,
+      threadId,
+      resourceId,
+    });
+
+    // The active turn MUST stick to its original recordId and reject on refresh / persistence.
+    expect(turn.sourceWriteGuard?.recordId).toBe(original.id);
+    await expect(turn.refreshRecord()).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+  });
+
+  it('queued unguarded async buffering aborts across resetObservedThreadCursor without writing to the new record', async () => {
+    const storage = new InMemoryMemory({ db: new InMemoryDB() });
+    const threadId = randomUUID();
+    const resourceId = randomUUID();
+    const t0 = new Date('2026-10-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'queued-buffer', createdAt: t0, updatedAt: t0 },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 1000, bufferTokens: 20 },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+
+    const initial = await om.getOrCreateRecord(threadId, resourceId);
+    await storage.updateActiveObservations({
+      id: initial.id,
+      observations: 'PRE_RESET',
+      tokenCount: 5,
+      lastObservedAt: t0,
+    });
+
+    const lockKey = om.buffering.getLockKey(threadId, resourceId);
+    const obsBufKey = om.buffering.getObservationBufferKey(lockKey);
+    const gate = deferred();
+    BufferingCoordinator.asyncBufferingOps.set(obsBufKey, gate.promise);
+
+    const observerSpy = vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'STALE_QUEUED' } as any);
+    const queuedMessages: MastraDBMessage[] = [
+      {
+        id: `queued-${randomUUID()}`,
+        role: 'user',
+        type: 'text',
+        threadId,
+        resourceId,
+        createdAt: new Date(t0.getTime() + 5_000),
+        content: { format: 2, parts: [{ type: 'text', text: `STALE_QUEUED ${'word '.repeat(60)}` }] },
+      },
+    ];
+    // Queue an unguarded async buffer operation behind the gate.
+    const queuedOp = (om as any).runAsyncBufferedObservation(initial, threadId, queuedMessages, obsBufKey);
+
+    // Reset cursor while queuedOp is waiting on existingOp.
+    const reset = await om.getOrCreateRecord(threadId, resourceId, undefined, { resetObservedThreadCursor: true });
+    expect(reset.id).not.toBe(initial.id);
+
+    // Release gate and wait for queuedOp to finish.
+    BufferingCoordinator.asyncBufferingOps.delete(obsBufKey);
+    gate.resolve();
+    await queuedOp;
+
+    expect(observerSpy).not.toHaveBeenCalled();
+    const head = (await storage.getObservationalMemory(threadId, resourceId))!;
+    expect(head.id).toBe(reset.id);
+    expect(head.bufferedObservationChunks ?? []).toHaveLength(0);
+    expect(BufferingCoordinator.lastBufferedAtTime.has(obsBufKey)).toBe(false);
   });
 });

@@ -353,6 +353,7 @@ import type { ObservationTurnHooks } from './observation-turn/types';
 import { optimizeObservationsForContext, formatMessagesForObserver } from './observer-agent';
 import { ObserverRunner } from './observer-runner';
 import { registerOp, unregisterOp, isOpActiveInProcess } from './operation-registry';
+import { getLineageHead } from './record-lineage';
 import type { CompressionLevel } from './reflector-agent';
 import { isReflectionApplied, ReflectorRunner } from './reflector-runner';
 import { isOmReproCaptureEnabled, writeObserverExchangeReproCapture } from './repro-capture';
@@ -2838,6 +2839,7 @@ ${formattedMessages}
     // would let recovery silently authorize a different execution.
     const capturedSourceWriteGuard = sourceWriteGuard;
     this.assertSourceWriteReady(capturedSourceWriteGuard);
+    const startResetGen = BufferingCoordinator.getResetGeneration(bufferKey);
     // Wait for any existing buffering operation to complete first (mutex behavior)
     const existingOp = BufferingCoordinator.asyncBufferingOps.get(bufferKey);
     if (existingOp) {
@@ -2846,6 +2848,9 @@ ${formattedMessages}
       } catch {
         // Previous op failed, continue with new one
       }
+    }
+    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+      return;
     }
 
     const releaseChunkWrite = BufferingCoordinator.trackChunkWrite(bufferKey);
@@ -2856,6 +2861,7 @@ ${formattedMessages}
         unobservedMessages,
         bufferKey,
         releaseChunkWrite,
+        startResetGen,
         writer,
         requestContext,
         observabilityContext,
@@ -2872,25 +2878,29 @@ ${formattedMessages}
     unobservedMessages: MastraDBMessage[],
     bufferKey: string,
     releaseChunkWrite: () => void,
+    startResetGen: number,
     writer?: ProcessorStreamWriter,
     requestContext?: RequestContext,
     observabilityContext?: ObservabilityContext,
     capturedSourceWriteGuard?: ObservationalMemorySourceWriteGuard,
   ): Promise<void> {
-    const startResetGen = BufferingCoordinator.getResetGeneration(bufferKey);
+    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+      return;
+    }
     // Async buffering runs after turn admission (which already checked
     // `requireUnobserved`). Relax `requireUnobserved` here so background
     // buffering does not self-conflict if the same turn's sync observation
     // commits first, while still failing closed on retraction/deletion.
     const bufferSourceWriteGuard = relaxRequireUnobservedSourceWriteGuard(capturedSourceWriteGuard);
-    // Re-fetch record to get latest state after waiting
+    // Re-fetch record to get latest state after waiting; when unguarded, stay
+    // within `record`'s lineage so a queued buffer op never crosses a reset/clear.
     const freshRecord = bufferSourceWriteGuard
       ? await this.storage.getObservationalMemoryForSourceWrite({
           threadId,
           resourceId: bufferSourceWriteGuard.resourceId,
           sourceWriteGuard: bufferSourceWriteGuard,
         })
-      : await this.storage.getObservationalMemory(record.threadId, record.resourceId);
+      : await getLineageHead(this.storage, record);
     if (!freshRecord) {
       return;
     }
@@ -2951,7 +2961,7 @@ ${formattedMessages}
         messages: messagesToBuffer,
         threadId,
         resourceId: freshRecord.resourceId ?? undefined,
-        observationalMemorySourceWriteGuard: capturedSourceWriteGuard,
+        observationalMemorySourceWriteGuard: bufferSourceWriteGuard,
       });
     } catch (err) {
       omError('[OM] Failed to persist sealed messages before buffering — skipping observation cycle', err);

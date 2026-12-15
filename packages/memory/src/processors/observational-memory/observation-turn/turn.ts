@@ -136,7 +136,23 @@ export class ObservationTurn {
   /** Captured source-write fence for this execution. */
   get sourceWriteGuard(): ObservationalMemorySourceWriteGuard | undefined {
     if (!this._sourceWriteGuard) return undefined;
-    return this.om.getObservationalMemorySourceWriteGuardFromMessageList(this.messageList) ?? this._sourceWriteGuard;
+    if (this._sourceWriteGuard.requireUnobserved === true) {
+      const listGuard = this.om.getObservationalMemorySourceWriteGuardFromMessageList(this.messageList);
+      if (
+        listGuard &&
+        listGuard.recordId === this._sourceWriteGuard.recordId &&
+        listGuard.threadId === this._sourceWriteGuard.threadId &&
+        listGuard.resourceId === this._sourceWriteGuard.resourceId &&
+        listGuard.requireUnobserved !== true
+      ) {
+        this._sourceWriteGuard = {
+          recordId: this._sourceWriteGuard.recordId,
+          threadId: this._sourceWriteGuard.threadId,
+          resourceId: this._sourceWriteGuard.resourceId,
+        };
+      }
+    }
+    return this._sourceWriteGuard;
   }
 
   /** The context loaded during start(). */
