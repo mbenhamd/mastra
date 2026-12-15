@@ -861,5 +861,104 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
       id: threadOm.id,
       activeObservations: 'keep me on rollback',
     });
+
+    // Mutating input.threadId inside decide must never redirect deletion to another thread.
+    const threadX = 'thr-x-immutable';
+    const threadY = 'thr-y-immutable';
+    await memory.saveThread({
+      thread: { id: threadX, resourceId, title: 'X', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+    });
+    await memory.saveThread({
+      thread: { id: threadY, resourceId, title: 'Y', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+    });
+    const mutableInput = {
+      threadId: threadX,
+      resourceId,
+      decide: () => {
+        mutableInput.threadId = threadY;
+        return { action: 'erase-thread' as const, deleteMessageIds: [] };
+      },
+    };
+    await memory.eraseThreadConditionally(mutableInput);
+    await expect(memory.getThreadById({ threadId: threadX })).resolves.toBeNull();
+    await expect(memory.getThreadById({ threadId: threadY })).resolves.toMatchObject({ id: threadY });
+
+    // Reentrant raiseRunFence inside decide must invalidate an already-checked fence before mutation.
+    const runReent = 'run-reent';
+    const reentFence1: RunFence = { runId: runReent, generation: 1, ownerId: 'owner-1' };
+    const reentFence2: RunFence = { runId: runReent, generation: 2, ownerId: 'owner-2' };
+    await memory.raiseRunFence(reentFence1);
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: threadY,
+        resourceId,
+        fence: reentFence1,
+        decide: () => {
+          void memory.raiseRunFence(reentFence2);
+          return { action: 'erase-thread', deleteMessageIds: [] };
+        },
+      }),
+    ).rejects.toThrow(/Rejected eraseThreadConditionally/);
+    await expect(memory.getThreadById({ threadId: threadY })).resolves.toMatchObject({ id: threadY });
+
+    // Rejecting async decide must not emit unhandledRejection.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await expect(
+        memory.eraseThreadConditionally({
+          threadId: threadY,
+          resourceId,
+          decide: (async () => {
+            throw new Error('async_boom');
+          }) as unknown as () => { action: 'noop' },
+        }),
+      ).rejects.toThrow(/synchronously return a decision object/);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+
+    // Cursor reset checks ownership across ALL generations even when the head is unobserved gen-0.
+    const mixedThreadId = 'thr-mixed-om';
+    await memory.initializeObservationalMemory({
+      threadId: mixedThreadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+    });
+    await memory.insertObservationalMemoryRecord({
+      id: 'foreign-gen',
+      scope: 'thread',
+      threadId: mixedThreadId,
+      resourceId: 'other-resource',
+      createdAt: new Date(Date.now() + 1000),
+      updatedAt: new Date(Date.now() + 1000),
+      originType: 'initial',
+      generationCount: 0,
+      activeObservations: '',
+      totalTokensObserved: 0,
+      observationTokenCount: 0,
+      pendingMessageTokens: 0,
+      isReflecting: false,
+      isObserving: false,
+      isBufferingObservation: false,
+      isBufferingReflection: false,
+      lastBufferedAtTokens: 0,
+      lastBufferedAtTime: null,
+      config: {},
+      supersededBy: null,
+    });
+    await expect(
+      memory.initializeObservationalMemory({
+        threadId: mixedThreadId,
+        resourceId,
+        scope: 'thread',
+        config: {},
+        resetObservedThreadCursor: true,
+      }),
+    ).rejects.toThrow(/does not belong to the requested resource/);
   });
 });

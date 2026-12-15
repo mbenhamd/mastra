@@ -1542,14 +1542,21 @@ export class MemoryPG extends MemoryStorage {
   override async eraseThreadConditionally(
     input: ConditionalThreadErasureInput,
   ): Promise<ConditionalThreadErasureResult> {
-    if (!input.threadId || input.threadId.trim().length === 0) {
+    // Capture immutable coordinates before calling `decide` so a callback
+    // mutating the input object cannot redirect deletion to another thread.
+    const threadId = input.threadId;
+    const resourceId = input.resourceId;
+    const explicitFence = input.fence ? { ...input.fence } : undefined;
+    const fenceCeiling = input.fenceCeiling ? { ...input.fenceCeiling } : undefined;
+    const decide = input.decide;
+
+    if (!threadId || threadId.trim().length === 0) {
       throw new Error('Conditional thread erasure requires a non-empty threadId.');
     }
-    if (!input.resourceId || input.resourceId.trim().length === 0) {
+    if (!resourceId || resourceId.trim().length === 0) {
       throw new Error('Conditional thread erasure requires a non-empty resourceId.');
     }
-    const resolvedFence = resolveRunFence(this, input.fence);
-    const fenceCeiling = input.fenceCeiling;
+    const resolvedFence = resolveRunFence(this, explicitFence);
     if (fenceCeiling !== undefined) {
       if (!Number.isSafeInteger(fenceCeiling.maxGeneration) || fenceCeiling.maxGeneration < 1) {
         throw new RunFenceConflictError(
@@ -1570,8 +1577,8 @@ export class MemoryPG extends MemoryStorage {
     const messageTableName = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
     const threadTableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
     const omTableName = getTableName({ indexName: OM_TABLE, schemaName: getSchemaName(this.#schema) });
-    const resourceLookupKey = this.getOMKey(null, input.resourceId);
-    const threadLookupKey = this.getOMKey(input.threadId, input.resourceId);
+    const resourceLookupKey = this.getOMKey(null, resourceId);
+    const threadLookupKey = this.getOMKey(threadId, resourceId);
 
     const decideAbortMarker = Symbol('conditionalThreadErasureDecideAbort');
     type DecideAbortError = { readonly [decideAbortMarker]: true; readonly error: unknown };
@@ -1599,13 +1606,16 @@ export class MemoryPG extends MemoryStorage {
           await assertRunFence(t, this.#runFencesTable(), resolvedFence, 'eraseThreadConditionally');
         }
 
-        await this.lockThreadLifecycles(t, [input.threadId]);
-        await this.lockObservationalMemoryResource(t, input.resourceId);
+        await this.lockThreadLifecycles(t, [threadId]);
+        await this.lockObservationalMemoryResource(t, resourceId);
 
         const omTableExists = await t.oneOrNone<{ tablename: string }>(
           `SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename = $2`,
           [schemaName, OM_TABLE],
         );
+        // Lock OM generations oldest-first (`generationCount ASC`) to match
+        // delayed OM writers (`#resolveLiveOMRow`) that follow `supersededBy`
+        // from an older generation to the head.
         const allOmRows =
           omTableExists !== null
             ? await t.manyOrNone<{
@@ -1618,7 +1628,7 @@ export class MemoryPG extends MemoryStorage {
                 `SELECT id, "lookupKey", "resourceId", "lastObservedAt", "lastObservedAtZ"
                  FROM ${omTableName}
                  WHERE "lookupKey" IN ($1, $2)
-                 ORDER BY "lookupKey", ${OM_GENERATION_ORDER}
+                 ORDER BY "lookupKey" ASC, "generationCount" ASC, "createdAt" ASC, id ASC
                  FOR UPDATE`,
                 [resourceLookupKey, threadLookupKey],
               )
@@ -1626,25 +1636,18 @@ export class MemoryPG extends MemoryStorage {
         const hasResourceOm = allOmRows.some(row => row.lookupKey === resourceLookupKey);
         const omRows = allOmRows.filter(row => row.lookupKey === threadLookupKey);
         for (const omRow of omRows) {
-          if (omRow.resourceId !== input.resourceId) {
+          if (omRow.resourceId !== resourceId) {
             throw new ObservationalMemorySourceWriteConflictError(
               'Observational memory thread owner does not match resourceId.',
             );
           }
         }
 
-        // Lock all potentially affected thread rows BEFORE message rows. When
-        // resource-scoped OM exists, an optional retraction can update sibling
-        // threads in the same resource; locking them here preserves the global
-        // threads-before-messages order against unguarded `saveMessages`.
-        if (hasResourceOm) {
-          await t.manyOrNone<{ id: string }>(
-            `SELECT id FROM ${threadTableName} WHERE "resourceId" = $1 ORDER BY id FOR UPDATE`,
-            [input.resourceId],
-          );
-        }
-
-        const threadRow = await t.oneOrNone<{
+        // Lock target and any sibling resource threads together in one
+        // deterministic `ORDER BY id FOR UPDATE` BEFORE locking message rows,
+        // avoiding both sibling-vs-target cross-resource cycles and
+        // retraction-vs-saveMessages thread/message cycles.
+        type LockedThreadRow = {
           id: string;
           resourceId: string;
           title: string;
@@ -1653,14 +1656,25 @@ export class MemoryPG extends MemoryStorage {
           createdAtZ: Date | string | null;
           updatedAt: Date | string;
           updatedAtZ: Date | string | null;
-        }>(
-          `SELECT id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
-           FROM ${threadTableName}
-           WHERE id = $1
-           FOR UPDATE`,
-          [input.threadId],
-        );
-        if (threadRow !== null && threadRow.resourceId !== input.resourceId) {
+        };
+        const lockedThreads = hasResourceOm
+          ? await t.manyOrNone<LockedThreadRow>(
+              `SELECT id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+               FROM ${threadTableName}
+               WHERE id = $1 OR "resourceId" = $2
+               ORDER BY id
+               FOR UPDATE`,
+              [threadId, resourceId],
+            )
+          : await t.manyOrNone<LockedThreadRow>(
+              `SELECT id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+               FROM ${threadTableName}
+               WHERE id = $1
+               FOR UPDATE`,
+              [threadId],
+            );
+        const threadRow = lockedThreads.find(row => row.id === threadId) ?? null;
+        if (threadRow !== null && threadRow.resourceId !== resourceId) {
           throw new ObservationalMemorySourceWriteConflictError('Thread owner does not match resourceId.');
         }
 
@@ -1670,7 +1684,7 @@ export class MemoryPG extends MemoryStorage {
            WHERE thread_id = $1
            ORDER BY id
            FOR UPDATE`,
-          [input.threadId],
+          [threadId],
         );
         const lockedMessageIds = new Set(msgRows.map(row => row.id));
 
@@ -1706,7 +1720,7 @@ export class MemoryPG extends MemoryStorage {
 
         let decision;
         try {
-          decision = input.decide({
+          decision = decide({
             thread,
             rawThreadMetadata: threadRow?.metadata,
             messages: snapshotMessages,
@@ -1725,6 +1739,13 @@ export class MemoryPG extends MemoryStorage {
           Array.isArray(decision) ||
           typeof (decision as { then?: unknown }).then === 'function'
         ) {
+          if (
+            decision !== null &&
+            typeof decision === 'object' &&
+            typeof (decision as { then?: unknown }).then === 'function'
+          ) {
+            void Promise.resolve(decision).catch(() => {});
+          }
           throw new Error('Conditional thread erasure decide callback must synchronously return a decision object.');
         }
         if (decision.action !== 'noop' && decision.action !== 'delete-messages' && decision.action !== 'erase-thread') {
@@ -1762,8 +1783,8 @@ export class MemoryPG extends MemoryStorage {
           let clearedThreadMetadata = false;
           if (decision.retractObservationalMemory === true && omTableExists !== null) {
             const retraction = await this.retractObservationalMemoryInTransaction(t, {
-              resourceId: input.resourceId,
-              threadId: input.threadId,
+              resourceId,
+              threadId,
               ...(decision.managedWorkingMemoryScope
                 ? { managedWorkingMemoryScope: decision.managedWorkingMemoryScope }
                 : {}),
@@ -1774,7 +1795,7 @@ export class MemoryPG extends MemoryStorage {
           }
           if (deleteMessageIds.length > 0) {
             await t.none(`DELETE FROM ${messageTableName} WHERE thread_id = $1 AND id = ANY($2::text[])`, [
-              input.threadId,
+              threadId,
               deleteMessageIds,
             ]);
           }
@@ -1800,8 +1821,8 @@ export class MemoryPG extends MemoryStorage {
         let clearedThreadMetadata = false;
         if (decision.retractObservationalMemory === true && omTableExists !== null) {
           const retraction = await this.retractObservationalMemoryInTransaction(t, {
-            resourceId: input.resourceId,
-            threadId: input.threadId,
+            resourceId,
+            threadId,
             ...(decision.managedWorkingMemoryScope
               ? { managedWorkingMemoryScope: decision.managedWorkingMemoryScope }
               : {}),
@@ -1812,14 +1833,14 @@ export class MemoryPG extends MemoryStorage {
         } else if (omRows.length > 0) {
           await t.none(`DELETE FROM ${omTableName} WHERE "lookupKey" = $1 AND "resourceId" = $2`, [
             threadLookupKey,
-            input.resourceId,
+            resourceId,
           ]);
           clearedScopes = ['thread'];
         }
 
         if (deleteMessageIds.length > 0) {
           await t.none(`DELETE FROM ${messageTableName} WHERE thread_id = $1 AND id = ANY($2::text[])`, [
-            input.threadId,
+            threadId,
             deleteMessageIds,
           ]);
         }
@@ -1842,19 +1863,16 @@ export class MemoryPG extends MemoryStorage {
           const vectorTableName = getTableName({ indexName: tablename, schemaName: getSchemaName(this.#schema) });
           const isObservationTable =
             tablename === 'memory_observations' || tablename.startsWith('memory_observations_');
-          const clearedResourceId = clearedScopes.includes('resource') ? input.resourceId : undefined;
+          const clearedResourceId = clearedScopes.includes('resource') ? resourceId : undefined;
           if (isObservationTable && clearedResourceId) {
             await t.none(`DELETE FROM ${vectorTableName} WHERE metadata->>'resource_id' = $1`, [clearedResourceId]);
           } else {
-            await t.none(`DELETE FROM ${vectorTableName} WHERE metadata->>'thread_id' = $1`, [input.threadId]);
+            await t.none(`DELETE FROM ${vectorTableName} WHERE metadata->>'thread_id' = $1`, [threadId]);
           }
         }
 
         if (threadRow !== null) {
-          await t.none(`DELETE FROM ${threadTableName} WHERE id = $1 AND "resourceId" = $2`, [
-            input.threadId,
-            input.resourceId,
-          ]);
+          await t.none(`DELETE FROM ${threadTableName} WHERE id = $1 AND "resourceId" = $2`, [threadId, resourceId]);
         }
         return {
           deletedThread: threadRow !== null,
@@ -1874,7 +1892,7 @@ export class MemoryPG extends MemoryStorage {
           id: createStorageErrorId('PG', 'ERASE_THREAD_CONDITIONALLY', 'FAILED'),
           domain: ErrorDomain.STORAGE,
           category: ErrorCategory.THIRD_PARTY,
-          details: { threadId: input.threadId, resourceId: input.resourceId },
+          details: { threadId, resourceId },
         },
         error,
       );
@@ -2823,8 +2841,21 @@ export class MemoryPG extends MemoryStorage {
             'Observational memory source write guard does not match the stored thread owner.',
           );
         }
-        for (let offset = 0; offset < messagesToSave.length; offset += MAX_MESSAGES_PER_INSERT) {
-          const batch = messagesToSave.slice(offset, offset + MAX_MESSAGES_PER_INSERT);
+        // Lock any pre-existing message rows in PostgreSQL's deterministic
+        // `ORDER BY id` order before upserting so concurrent upserts/erasures
+        // referencing overlapping message IDs cannot deadlock on caller order.
+        const sortedMessageIds = messagesToSave.map(message => message.id);
+        if (sortedMessageIds.length > 0) {
+          await t.manyOrNone<{ id: string }>(
+            `SELECT id FROM ${tableName} WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE`,
+            [sortedMessageIds],
+          );
+        }
+        const orderedMessagesToSave = [...messagesToSave].sort((left, right) =>
+          left.id < right.id ? -1 : left.id > right.id ? 1 : 0,
+        );
+        for (let offset = 0; offset < orderedMessagesToSave.length; offset += MAX_MESSAGES_PER_INSERT) {
+          const batch = orderedMessagesToSave.slice(offset, offset + MAX_MESSAGES_PER_INSERT);
           const values: unknown[] = [];
           const valuePlaceholders = batch
             .map((message, messageIndex) => {
@@ -5279,17 +5310,28 @@ export class MemoryPG extends MemoryStorage {
           await this.lockThreadLifecycles(t, [input.threadId]);
         }
         await this.lockObservationalMemoryResource(t, input.resourceId);
-        // Lock existing OM rows BEFORE the thread row (matching retractObservationalMemoryInTransaction).
+        // Lock existing OM rows oldest-first (`generationCount ASC`) BEFORE the
+        // thread row to match delayed OM writers (`#resolveLiveOMRow`) and
+        // `retractObservationalMemoryInTransaction`.
         const existingRows =
           input.resetObservedThreadCursor === true
             ? await t.manyOrNone<any>(
                 `SELECT * FROM ${tableName}
                  WHERE "lookupKey" = $1
-                 ORDER BY ${OM_GENERATION_ORDER}
+                 ORDER BY "generationCount" ASC, "createdAt" ASC, id ASC
                  FOR UPDATE`,
                 [lookupKey],
               )
             : [];
+        if (input.resetObservedThreadCursor === true) {
+          for (const row of existingRows) {
+            if (row.resourceId !== input.resourceId) {
+              throw new ObservationalMemorySourceWriteConflictError(
+                'Observational memory record does not belong to the requested resource.',
+              );
+            }
+          }
+        }
         let threadRow: { id: string; resourceId: string; title: string; metadata: unknown } | null = null;
         if (input.scope === 'thread' && input.threadId) {
           threadRow = await t.oneOrNone<{ id: string; resourceId: string; title: string; metadata: unknown }>(
@@ -5306,10 +5348,25 @@ export class MemoryPG extends MemoryStorage {
         // while this one was waiting for the lock. Return theirs instead of adding
         // a duplicate, using the shared stable generation ordering — unless
         // `resetObservedThreadCursor` is requested on an observed/reflected thread OM.
-        const existing =
-          input.resetObservedThreadCursor === true
-            ? (existingRows[0] ?? null)
-            : await this.#getLatestOMRow(t, tableName, lookupKey);
+        let existing: any = null;
+        if (input.resetObservedThreadCursor === true) {
+          for (const row of existingRows) {
+            if (
+              existing === null ||
+              Number(row.generationCount) > Number(existing.generationCount) ||
+              (Number(row.generationCount) === Number(existing.generationCount) &&
+                (new Date(row.createdAtZ || row.createdAt).getTime() <
+                  new Date(existing.createdAtZ || existing.createdAt).getTime() ||
+                  (new Date(row.createdAtZ || row.createdAt).getTime() ===
+                    new Date(existing.createdAtZ || existing.createdAt).getTime() &&
+                    String(row.id) < String(existing.id))))
+            ) {
+              existing = row;
+            }
+          }
+        } else {
+          existing = await this.#getLatestOMRow(t, tableName, lookupKey);
+        }
         if (existing !== null) {
           const parsedExisting = this.parseOMRow(existing);
           if (parsedExisting.resourceId !== input.resourceId) {
@@ -5322,13 +5379,6 @@ export class MemoryPG extends MemoryStorage {
             (parsedExisting.lastObservedAt !== undefined || parsedExisting.generationCount > 0);
           if (!needsCursorReset) {
             return parsedExisting;
-          }
-          for (const row of existingRows) {
-            if (row.resourceId !== input.resourceId) {
-              throw new ObservationalMemorySourceWriteConflictError(
-                'Observational memory record does not belong to the requested resource.',
-              );
-            }
           }
           // Thread-only OM cursor reset: delete only this thread's OM rows and
           // clear `metadata.mastra.om` on the thread row, leaving resource OM
