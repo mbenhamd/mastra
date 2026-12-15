@@ -111,6 +111,28 @@ describe('Meta Responses API', () => {
     expect(requests[0]?.body).toMatchObject({ temperature: 0.4 });
   });
 
+  it('requests encrypted content once for stateless calls even when forceReasoning is explicitly false', async () => {
+    const model = await resolveModel();
+    await model.doGenerate({
+      prompt,
+      temperature: 0.4,
+      providerOptions: {
+        openai: {
+          store: false,
+          reasoningEffort: 'high',
+          forceReasoning: false,
+          include: ['file_search_call.results'],
+        },
+      },
+    });
+    expect(requests[0]?.body).not.toHaveProperty('reasoning');
+    expect(requests[0]?.body).toMatchObject({
+      store: false,
+      temperature: 0.4,
+      include: ['file_search_call.results', 'reasoning.encrypted_content'],
+    });
+  });
+
   it('requests encrypted content once for stateless calls even without an explicit effort', async () => {
     const model = await resolveModel();
     await model.doGenerate({ prompt, providerOptions: { openai: { store: false } } });

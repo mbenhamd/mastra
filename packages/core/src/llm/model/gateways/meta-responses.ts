@@ -29,7 +29,7 @@ function applyMetaReasoningOptions(options: LanguageModelV3CallOptions): Languag
   if (nextOpenai.forceReasoning === true) {
     nextOpenai.systemMessageMode ??= 'system';
   }
-  if (!hasReasoningOption && wantsEncryptedReasoning) {
+  if (wantsEncryptedReasoning) {
     const existingInclude = Array.isArray(nextOpenai.include)
       ? nextOpenai.include.filter((value): value is string => typeof value === 'string')
       : [];
