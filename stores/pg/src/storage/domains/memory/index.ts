@@ -3250,6 +3250,7 @@ export class MemoryPG extends MemoryStorage {
       ORDER BY id`;
 
     let existingMessages: MastraDBMessage[] = [];
+    let updatedMessages: MessageRowFromDB[] = [];
     const committedRetractions: ObservationalMemoryRetractionReceipt[] = [];
 
     await this.#db.client.tx(async t => {
@@ -3454,6 +3455,7 @@ export class MemoryPG extends MemoryStorage {
         }
       }
 
+      let updatedRowsInTx: MessageRowFromDB[] = [];
       if (threadIdsToUpdate.size > 0) {
         const threadIds = [...threadIdsToUpdate].sort();
         await t.none(
@@ -3463,20 +3465,23 @@ export class MemoryPG extends MemoryStorage {
           threadIds,
         );
       }
+
+      // Re-read ONLY the IDs that existed and were locked inside the same
+      // transaction so neither concurrent insertions nor post-commit edits
+      // leak into the returned rows or `onUpdatedIds`.
+      if (existingMessages.length > 0) {
+        const lockedIds = existingMessages.map(message => message.id);
+        const updatedSelectQuery = `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
+          FROM ${messageTableName}
+          WHERE id IN (${inPlaceholders(lockedIds.length)})
+          ORDER BY id`;
+        updatedRowsInTx = await t.manyOrNone<MessageRowFromDB>(updatedSelectQuery, lockedIds);
+      }
+      updatedMessages = updatedRowsInTx;
     });
     observationalMemoryRetractions?.push(...committedRetractions);
 
     if (existingMessages.length === 0) return [];
-
-    // Re-read ONLY the IDs that existed and were locked inside the transaction
-    // so a concurrent insertion for a missing ID in a mixed batch is never
-    // reported as updated.
-    const lockedIds = existingMessages.map(message => message.id);
-    const updatedSelectQuery = `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
-      FROM ${messageTableName}
-      WHERE id IN (${inPlaceholders(lockedIds.length)})
-      ORDER BY id`;
-    const updatedMessages = await this.#db.client.manyOrNone<MessageRowFromDB>(updatedSelectQuery, lockedIds);
 
     return (updatedMessages || []).map((row: MessageRowFromDB) => {
       const message = this.normalizeMessageRow(row);
@@ -5939,6 +5944,21 @@ export class MemoryPG extends MemoryStorage {
           // (PF-6182). A cleared record still fails the generation check below.
           if (guarded?.supersededBy) return { applied: false, reason: 'retired' as const };
           await this.assertCurrentObservationalMemoryGeneration(t, writeGuard);
+        } else {
+          // Acquire the canonical thread-lifecycle -> OM-resource advisory
+          // locks before locking the OM row and thread row FOR SHARE so we
+          // never deadlock against rollbackThreadClone (which locks thread
+          // row -> OM row under the same advisory locks).
+          const discovered = await t.oneOrNone<{ threadId: string | null; resourceId: string | null }>(
+            `SELECT "threadId", "resourceId" FROM ${tableName} WHERE id = $1`,
+            [input.id],
+          );
+          if (discovered?.threadId) {
+            await this.lockThreadLifecycles(t, [discovered.threadId]);
+          }
+          if (discovered?.resourceId) {
+            await this.lockObservationalMemoryResource(t, discovered.resourceId);
+          }
         }
         const row = await this.#lockOMRow(t, tableName, input.id);
         if (!row) {
@@ -6911,6 +6931,19 @@ export class MemoryPG extends MemoryStorage {
       const fence = snapshotRunFence(resolveRunFence(this, undefined));
       return await this.#db.client.tx(async t => {
         if (fence) await assertRunFence(t, this.#runFencesTable(), fence, 'appendBufferedObservations');
+        // Acquire canonical thread-lifecycle -> OM-resource advisory locks
+        // before locking the OM row and thread row FOR SHARE (deadlock breaker
+        // against rollbackThreadClone).
+        const discovered = await t.oneOrNone<{ threadId: string | null; resourceId: string | null }>(
+          `SELECT "threadId", "resourceId" FROM ${tableName} WHERE id = $1`,
+          [input.id],
+        );
+        if (discovered?.threadId) {
+          await this.lockThreadLifecycles(t, [discovered.threadId]);
+        }
+        if (discovered?.resourceId) {
+          await this.lockObservationalMemoryResource(t, discovered.resourceId);
+        }
         const row = await this.#lockOMRow(t, tableName, input.id);
         if (!row) {
           throw new MastraError({

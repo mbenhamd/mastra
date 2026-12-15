@@ -209,7 +209,11 @@ export class ObservationStep {
       const deferred = candidates.length > 0 && safeCandidates.length === 0;
       if (safeCandidates.length > 0) {
         const memoryCandidateIds = messageList.makeMessageSourceChecker().memory;
-        const rollbackSeal = om.snapshotMessageSealState(safeCandidates);
+        const existingCandidates = safeCandidates.filter(msg => memoryCandidateIds.has(msg.id));
+        const newCandidates = safeCandidates.filter(msg => !memoryCandidateIds.has(msg.id));
+        const rollbackExisting =
+          existingCandidates.length > 0 ? om.snapshotMessageSealState(existingCandidates) : undefined;
+        const rollbackNew = newCandidates.length > 0 ? om.snapshotMessageSealState(newCandidates) : undefined;
         om.sealMessagesForBuffering(safeCandidates);
 
         try {
@@ -221,8 +225,7 @@ export class ObservationStep {
         }
 
         if (this.turn.memory) {
-          const existingCandidates = safeCandidates.filter(msg => memoryCandidateIds.has(msg.id));
-          const newCandidates = safeCandidates.filter(msg => !memoryCandidateIds.has(msg.id));
+          let persistedExisting = false;
           try {
             if (om.toolCallFilter === undefined) {
               // Preserve the pre-filter OM buffering path when no policy is configured,
@@ -232,6 +235,7 @@ export class ObservationStep {
                 await this.turn.memory.persistMessages(existingCandidates, this.turn.sourceWriteGuard, {
                   updateExistingOnly: true,
                 });
+                persistedExisting = true;
               }
               if (newCandidates.length > 0) {
                 await this.turn.memory.persistMessages(newCandidates, this.turn.sourceWriteGuard);
@@ -247,13 +251,15 @@ export class ObservationStep {
                     updateExistingOnly: true,
                   },
                 );
+                persistedExisting = true;
               }
               if (newCandidates.length > 0) {
                 await om.persistMessagesForBuffering(newCandidates, threadId, resourceId, this.turn.sourceWriteGuard);
               }
             }
           } catch (error) {
-            rollbackSeal();
+            if (!persistedExisting) rollbackExisting?.();
+            rollbackNew?.();
             throw error;
           }
         }

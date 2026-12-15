@@ -1138,4 +1138,59 @@ describe('a cycle that spans a clear', () => {
     const afterRecord = await storage.getObservationalMemory(threadId, oldRes);
     expect(afterRecord?.activeObservations ?? '').not.toContain('SHOULD_NOT_COMMIT');
   });
+
+  it('persists unsaved messages in triggerAsyncBuffering while keeping memoryMessageIds update-only', async () => {
+    const db = new InMemoryDB();
+    const storage = new InMemoryMemory({ db });
+    const threadId = `trig-unsaved-${randomUUID()}`;
+    const resourceId = `res-${randomUUID()}`;
+    const now = new Date('2026-10-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'TrigUnsaved', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 1000, bufferTokens: 20 },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const record = await om.getOrCreateRecord(threadId, resourceId);
+    vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'BUFFERED_UNSAVED' } as any);
+
+    const unsavedMsg: MastraDBMessage = {
+      id: `unsaved-${randomUUID()}`,
+      threadId,
+      resourceId,
+      role: 'user',
+      type: 'v2',
+      createdAt: now,
+      content: { format: 2, parts: [{ type: 'text', text: 'Unsaved message content '.repeat(25) }] },
+    };
+    const deletedMemoryMsg: MastraDBMessage = {
+      id: `deleted-mem-${randomUUID()}`,
+      threadId,
+      resourceId,
+      role: 'assistant',
+      type: 'v2',
+      createdAt: new Date(now.getTime() + 1000),
+      content: { format: 2, parts: [{ type: 'text', text: 'Deleted memory message '.repeat(25) }] },
+    };
+
+    const triggered = await om.triggerAsyncBuffering({
+      threadId,
+      resourceId,
+      record,
+      pendingTokens: 500,
+      unbufferedPendingTokens: 500,
+      unobservedMessages: [unsavedMsg, deletedMemoryMsg],
+      threshold: 1000,
+      memoryMessageIds: new Set([deletedMemoryMsg.id]),
+    });
+    expect(triggered).toBe(true);
+    await om.waitForBuffering(threadId, resourceId, 5000);
+
+    const stored = (await storage.listMessages({ threadId })).messages;
+    expect(stored.map(m => m.id)).toEqual([unsavedMsg.id]);
+    expect((stored[0]?.content.metadata as any)?.mastra?.sealed).toBe(true);
+  });
 });

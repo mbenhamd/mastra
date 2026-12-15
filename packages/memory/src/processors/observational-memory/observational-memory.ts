@@ -1981,6 +1981,7 @@ export class ObservationalMemory {
       hadMeta: boolean;
       rawMeta: unknown;
       hadMastra: boolean;
+      rawMastra: unknown;
       hadSealedAt: boolean;
       sealedAt: unknown;
     };
@@ -1989,6 +1990,7 @@ export class ObservationalMemory {
       hadMeta: boolean;
       rawMeta: unknown;
       hadMastra: boolean;
+      rawMastra: unknown;
       hadSealed: boolean;
       sealed: unknown;
       lastPart: PartMetaSnapshot;
@@ -2000,11 +2002,10 @@ export class ObservationalMemory {
       const hadMeta = Object.prototype.hasOwnProperty.call(msg.content, 'metadata');
       const rawMeta: unknown = msg.content.metadata;
       const meta = rawMeta !== null && typeof rawMeta === 'object' ? (rawMeta as Record<string, unknown>) : undefined;
+      const hadMastra = Boolean(meta && Object.prototype.hasOwnProperty.call(meta, 'mastra'));
+      const rawMastra: unknown = meta?.mastra;
       const mastra =
-        meta && meta.mastra !== null && typeof meta.mastra === 'object'
-          ? (meta.mastra as Record<string, unknown>)
-          : undefined;
-      const hadMastra = Boolean(meta && Object.prototype.hasOwnProperty.call(meta, 'mastra') && mastra !== undefined);
+        rawMastra !== null && typeof rawMastra === 'object' ? (rawMastra as Record<string, unknown>) : undefined;
       const hadSealed = Boolean(mastra && Object.prototype.hasOwnProperty.call(mastra, 'sealed'));
       const sealed = mastra?.sealed;
 
@@ -2013,13 +2014,12 @@ export class ObservationalMemory {
       const partRawMeta: unknown = lastPart.metadata;
       const partMeta =
         partRawMeta !== null && typeof partRawMeta === 'object' ? (partRawMeta as Record<string, unknown>) : undefined;
+      const partHadMastra = Boolean(partMeta && Object.prototype.hasOwnProperty.call(partMeta, 'mastra'));
+      const partRawMastra: unknown = partMeta?.mastra;
       const partMastra =
-        partMeta && partMeta.mastra !== null && typeof partMeta.mastra === 'object'
-          ? (partMeta.mastra as Record<string, unknown>)
+        partRawMastra !== null && typeof partRawMastra === 'object'
+          ? (partRawMastra as Record<string, unknown>)
           : undefined;
-      const partHadMastra = Boolean(
-        partMeta && Object.prototype.hasOwnProperty.call(partMeta, 'mastra') && partMastra !== undefined,
-      );
       const partHadSealedAt = Boolean(partMastra && Object.prototype.hasOwnProperty.call(partMastra, 'sealedAt'));
       const sealedAt = partMastra?.sealedAt;
 
@@ -2028,6 +2028,7 @@ export class ObservationalMemory {
         hadMeta,
         rawMeta,
         hadMastra,
+        rawMastra,
         hadSealed,
         sealed,
         lastPart: {
@@ -2035,6 +2036,7 @@ export class ObservationalMemory {
           hadMeta: partHadMeta,
           rawMeta: partRawMeta,
           hadMastra: partHadMastra,
+          rawMastra: partRawMastra,
           hadSealedAt: partHadSealedAt,
           sealedAt,
         },
@@ -2052,6 +2054,8 @@ export class ObservationalMemory {
           if (meta) {
             if (!snap.hadMastra) {
               delete meta.mastra;
+            } else if (snap.rawMastra === null || snap.rawMastra === undefined) {
+              meta.mastra = snap.rawMastra;
             } else {
               const mastra = meta.mastra as Record<string, unknown> | undefined;
               if (mastra) {
@@ -2072,6 +2076,8 @@ export class ObservationalMemory {
         } else if (lp.part.metadata) {
           if (!lp.hadMastra) {
             delete lp.part.metadata.mastra;
+          } else if (lp.rawMastra === null || lp.rawMastra === undefined) {
+            lp.part.metadata.mastra = lp.rawMastra;
           } else {
             const partMastra = lp.part.metadata.mastra as Record<string, unknown> | undefined;
             if (partMastra) {
@@ -2973,6 +2979,8 @@ ${formattedMessages}
     requestContext?: RequestContext,
     observabilityContext?: ObservabilityContext,
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard,
+    requestedResourceId?: string,
+    memoryMessageIds?: ReadonlySet<string>,
   ): Promise<{ op: Promise<unknown> }> {
     const bufferKey = this.buffering.getObservationBufferKey(lockKey);
     const startResetGen = BufferingCoordinator.getResetGeneration(bufferKey);
@@ -3008,6 +3016,8 @@ ${formattedMessages}
         requestContext,
         observabilityContext,
         sourceWriteGuard,
+        requestedResourceId,
+        memoryMessageIds,
       )
         .catch(err => {
           omError('[OM] async buffering observation failed', err);
@@ -3048,6 +3058,8 @@ ${formattedMessages}
     requestContext?: RequestContext,
     observabilityContext?: ObservabilityContext,
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard,
+    requestedResourceId?: string,
+    memoryMessageIds?: ReadonlySet<string>,
   ): Promise<void> {
     // A required execution must carry the guard captured before admission. Do
     // not derive a replacement token from a refreshed/old record here: that
@@ -3081,6 +3093,8 @@ ${formattedMessages}
         requestContext,
         observabilityContext,
         capturedSourceWriteGuard,
+        requestedResourceId,
+        memoryMessageIds,
       );
     } finally {
       releaseChunkWrite();
@@ -3098,6 +3112,8 @@ ${formattedMessages}
     requestContext?: RequestContext,
     observabilityContext?: ObservabilityContext,
     capturedSourceWriteGuard?: ObservationalMemorySourceWriteGuard,
+    requestedResourceId?: string,
+    memoryMessageIds?: ReadonlySet<string>,
   ): Promise<void> {
     if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
       return;
@@ -3169,7 +3185,7 @@ ${formattedMessages}
       threadId,
       freshRecord,
       capturedSourceWriteGuard,
-      freshRecord.resourceId ?? undefined,
+      requestedResourceId,
     );
     if (!guardCheck.ok) {
       return;
@@ -3180,27 +3196,44 @@ ${formattedMessages}
     }
 
     // Seal the messages being buffered to prevent new parts from being added.
-    // This ensures that any streaming content after this point goes to new messages,
-    // preserving the boundary of what we're buffering.
-    const rollbackSeal = this.snapshotMessageSealState(messagesToBuffer);
+    // Split stored (`memoryMessageIds`) vs unsaved candidates so stored history
+    // updates in place (never resurrecting selectively deleted rows) while
+    // unsaved messages supplied to `triggerAsyncBuffering` are still persisted.
+    const existingToBuffer = memoryMessageIds ? messagesToBuffer.filter(msg => memoryMessageIds.has(msg.id)) : [];
+    const newToBuffer = memoryMessageIds
+      ? messagesToBuffer.filter(msg => !memoryMessageIds.has(msg.id))
+      : messagesToBuffer;
+    const rollbackExisting = existingToBuffer.length > 0 ? this.snapshotMessageSealState(existingToBuffer) : undefined;
+    const rollbackNew = newToBuffer.length > 0 ? this.snapshotMessageSealState(newToBuffer) : undefined;
     this.sealMessagesForBuffering(messagesToBuffer);
 
-    // CRITICAL: Persist the sealed messages in place (updateExistingOnly: true)
-    // so selectively deleted history rows are never resurrected by async buffering.
-    const sealedMessagesToPersist =
+    const normalizeForGuard = (msgs: MastraDBMessage[]) =>
       effectiveSourceWriteGuard && freshRecord.resourceId
-        ? messagesToBuffer.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: freshRecord.resourceId! }))
-        : messagesToBuffer;
+        ? msgs.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: freshRecord.resourceId! }))
+        : msgs;
+    let persistedExisting = false;
     try {
-      await this.messageHistory.persistMessages({
-        messages: sealedMessagesToPersist,
-        threadId,
-        resourceId: freshRecord.resourceId ?? undefined,
-        observationalMemorySourceWriteGuard: effectiveSourceWriteGuard,
-        updateExistingOnly: true,
-      });
+      if (existingToBuffer.length > 0) {
+        await this.messageHistory.persistMessages({
+          messages: normalizeForGuard(existingToBuffer),
+          threadId,
+          resourceId: freshRecord.resourceId ?? undefined,
+          observationalMemorySourceWriteGuard: effectiveSourceWriteGuard,
+          updateExistingOnly: true,
+        });
+        persistedExisting = true;
+      }
+      if (newToBuffer.length > 0) {
+        await this.messageHistory.persistMessages({
+          messages: normalizeForGuard(newToBuffer),
+          threadId,
+          resourceId: freshRecord.resourceId ?? undefined,
+          observationalMemorySourceWriteGuard: effectiveSourceWriteGuard,
+        });
+      }
     } catch (err) {
-      rollbackSeal();
+      if (!persistedExisting) rollbackExisting?.();
+      rollbackNew?.();
       omError('[OM] Failed to persist sealed messages before buffering — skipping observation cycle', err);
       return;
     }
@@ -3308,6 +3341,8 @@ ${formattedMessages}
     requestContext?: RequestContext;
     observabilityContext?: ObservabilityContext;
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /** Optional IDs of messages already persisted in storage (updated in place only). */
+    memoryMessageIds?: ReadonlySet<string>;
   }): Promise<boolean> {
     const sourceWriteGuard = opts.sourceWriteGuard;
     this.assertSourceWriteReady(sourceWriteGuard);
@@ -3334,6 +3369,8 @@ ${formattedMessages}
           opts.requestContext,
           opts.observabilityContext,
           sourceWriteGuard,
+          opts.resourceId,
+          opts.memoryMessageIds,
         ).then(({ op }) => op),
         lockKey,
       );
@@ -4297,6 +4334,7 @@ ${formattedMessages}
 
     let rollbackBufferSeal: (() => void) | undefined;
     let didBuffer = false;
+    let chunkRecorded = false;
     try {
       if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
         return { buffered: false, record };
@@ -4426,7 +4464,6 @@ ${formattedMessages}
       // token count would stall the next buffer trigger. The check and the in-memory write run
       // before any await, so an activation reset can't slip between them, and its queued
       // storage reset lands after this op's queued write.
-      let chunkRecorded = false;
       const recordBufferedChunk = async () => {
         if (chunkRecorded) return;
         chunkRecorded = true;
@@ -4516,7 +4553,7 @@ ${formattedMessages}
       omError('[OM] buffer() failed', error);
       return { buffered: false, record };
     } finally {
-      if (!didBuffer) {
+      if (!didBuffer && !chunkRecorded) {
         rollbackBufferSeal?.();
       }
       releaseChunkWrite();
