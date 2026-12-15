@@ -26,6 +26,7 @@ import type {
   TemperatureCapabilities,
 } from './base.js';
 import { EXCLUDED_PROVIDERS, MASTRA_USER_AGENT, PROVIDERS_WITH_INSTALLED_PACKAGES } from './constants.js';
+import { withMetaReasoning } from './meta-responses.js';
 
 interface ModelsDevModelInfo {
   id: string;
@@ -404,10 +405,17 @@ export class ModelsDevGateway extends MastraModelGateway {
     // default is chat-completions). Honor `shape` for any provider.
     const override = this.providerConfigs[providerId]?.modelOverrides?.[modelId];
     if (override?.shape === 'responses') {
-      return createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId);
+      const model = createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId);
+      return providerId === 'meta' ? withMetaReasoning(model) : model;
     }
 
     switch (providerId) {
+      case 'meta':
+        if (!baseURL) throw new Error(`No API URL found for ${providerId}/${modelId}`);
+        if (modelId.startsWith('muse-ember')) {
+          return withMetaReasoning(createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId));
+        }
+        return createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).chat(modelId);
       case 'openai':
         return createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId);
       case 'gemini':
