@@ -103,8 +103,20 @@ export class BufferingCoordinator {
    */
   static resetGenerations = new Map<string, number>();
 
+  /** Keys whose reset generation should be pruned once their active async op finishes. */
+  static pendingResetGenerationCleanup = new Set<string>();
+
   static getResetGeneration(bufferKey: string): number {
     return BufferingCoordinator.resetGenerations.get(bufferKey) ?? 0;
+  }
+
+  static pruneResetGenerationIfDeferred(bufferKey: string): void {
+    if (
+      !BufferingCoordinator.asyncBufferingOps.has(bufferKey) &&
+      BufferingCoordinator.pendingResetGenerationCleanup.delete(bufferKey)
+    ) {
+      BufferingCoordinator.resetGenerations.delete(bufferKey);
+    }
   }
 
   /**
@@ -115,6 +127,7 @@ export class BufferingCoordinator {
   static invalidateThreadBufferState(lockKey: string): void {
     const obsBufKey = `obs:${lockKey}`;
     const reflBufKey = `refl:${lockKey}`;
+    BufferingCoordinator.pendingResetGenerationCleanup.delete(obsBufKey);
     BufferingCoordinator.resetGenerations.set(obsBufKey, BufferingCoordinator.getResetGeneration(obsBufKey) + 1);
     BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
     BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
@@ -209,7 +222,10 @@ export class BufferingCoordinator {
       BufferingCoordinator.asyncBufferingOps.delete(obsBufKey);
       BufferingCoordinator.asyncBufferingOps.delete(reflBufKey);
       BufferingCoordinator.reflectionBufferCycleIds.delete(reflBufKey);
-      if (!hadActiveOp) {
+      if (hadActiveOp) {
+        BufferingCoordinator.pendingResetGenerationCleanup.add(obsBufKey);
+      } else {
+        BufferingCoordinator.pendingResetGenerationCleanup.delete(obsBufKey);
         BufferingCoordinator.resetGenerations.delete(obsBufKey);
       }
     }

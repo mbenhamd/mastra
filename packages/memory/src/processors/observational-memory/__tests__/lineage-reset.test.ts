@@ -680,4 +680,69 @@ describe('a cycle that spans a clear', () => {
     expect(afterHead?.id).toBe(reset.id);
     expect(afterHead?.lastObservedAt).toBeUndefined();
   });
+
+  it('prevents unguarded sync observe() from landing an obsolete end marker after a post-commit cursor reset', async () => {
+    const db = new InMemoryDB();
+    const threadId = `sync-end-marker-${randomUUID()}`;
+    const resourceId = `res-${randomUUID()}`;
+    const now = new Date('2026-10-01T00:00:00Z');
+    const commitDone = deferred();
+    const allowEndMarker = deferred();
+
+    class PostCommitPauseStore extends InMemoryMemory {
+      override async commitActiveObservations(input: any) {
+        const res = await super.commitActiveObservations(input);
+        commitDone.resolve();
+        await allowEndMarker.promise;
+        return res;
+      }
+    }
+
+    const storage = new PostCommitPauseStore({ db });
+    const owner = new InMemoryMemory({ db });
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'SyncMarker', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 20, bufferTokens: false },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const msgId = `assist-sync-${randomUUID()}`;
+    await storage.saveMessages({
+      messages: [
+        {
+          id: msgId,
+          threadId,
+          resourceId,
+          role: 'assistant',
+          type: 'v2',
+          createdAt: now,
+          content: { format: 2, parts: [{ type: 'text', text: 'Assistant content '.repeat(25) }] },
+        },
+      ],
+    });
+    vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'OBS_BEFORE_RESET' } as any);
+
+    const observePromise = om.observe({ threadId, resourceId, force: true });
+    await commitDone.promise;
+
+    // Reset cursor right after commitActiveObservations and before emitEndMarkers runs.
+    const reset = await owner.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    expect(reset.lastObservedAt).toBeUndefined();
+
+    allowEndMarker.resolve();
+    await observePromise;
+
+    // Surviving assistant message MUST NOT contain an obsolete observation end marker.
+    const stored = (await owner.listMessagesById({ messageIds: [msgId] })).messages[0];
+    expect(stored?.content.parts.some((p: any) => p?.type === 'data-om-observation-end')).toBe(false);
+  });
 });

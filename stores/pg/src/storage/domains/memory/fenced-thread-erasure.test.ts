@@ -708,5 +708,68 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
     ).resolves.toMatchObject({ deletedThread: true });
     const wildRows = await pool.query<{ id: string }>(`SELECT id FROM "${schemaName}"."memoryxmessages2"`);
     expect(wildRows.rows).toEqual([{ id: 'keep-1' }]);
+
+    // Concurrent setObservingFlag owners in PG do not clear each other's activity flag.
+    await memoryA.setObservingFlag(rotatedOm.id, true, 'pg-owner-a');
+    await memoryB.setObservingFlag(rotatedOm.id, true, 'pg-owner-b');
+    await memoryB.setObservingFlag(rotatedOm.id, false, 'pg-owner-b');
+    expect((await memoryA.getObservationalMemory(actThreadId, resourceId))?.isObserving).toBe(true);
+    await memoryA.setObservingFlag(rotatedOm.id, false, 'pg-owner-a');
+    expect((await memoryA.getObservationalMemory(actThreadId, resourceId))?.isObserving).toBe(false);
+
+    // Guarded updateMessages in PG rejects moving a message from another thread into the guarded thread.
+    const foreignThreadId = `thr-foreign-${randomUUID()}`;
+    const foreignMsgId = `msg-foreign-${randomUUID()}`;
+    await memoryA.saveThread({
+      thread: { id: foreignThreadId, resourceId, title: 'Foreign', metadata: {}, createdAt: actNow, updatedAt: actNow },
+    });
+    await memoryA.saveMessages({
+      messages: [
+        {
+          id: foreignMsgId,
+          threadId: foreignThreadId,
+          resourceId,
+          role: 'user',
+          type: 'v2',
+          createdAt: actNow,
+          content: { format: 2, parts: [{ type: 'text', text: 'foreign msg' }] },
+        },
+      ],
+    });
+    await expect(
+      memoryA.updateMessages({
+        messages: [{ id: foreignMsgId, threadId: actThreadId, resourceId }],
+        observationalMemorySourceWriteGuard: { recordId: rotatedOm.id, threadId: actThreadId, resourceId },
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    // resetObservedThreadCursor clears thread metadata.mastra.om in PG even when no OM row exists.
+    const noOmThreadId = `thr-no-om-meta-${randomUUID()}`;
+    await memoryA.saveThread({
+      thread: {
+        id: noOmThreadId,
+        resourceId,
+        title: 'Stale OM Title',
+        metadata: {
+          mastra: {
+            om: {
+              threadTitle: 'Stale OM Title',
+              lastObservedMessageCursor: { id: 'old-msg', createdAt: actNow.toISOString() },
+            },
+          },
+        },
+        createdAt: actNow,
+        updatedAt: actNow,
+      },
+    });
+    await memoryA.initializeObservationalMemory({
+      threadId: noOmThreadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    const cleanedNoOmThread = await memoryA.getThreadById({ threadId: noOmThreadId });
+    expect((cleanedNoOmThread?.metadata as any)?.mastra?.om).toBeUndefined();
   });
 });

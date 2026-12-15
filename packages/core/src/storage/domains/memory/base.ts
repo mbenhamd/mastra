@@ -463,6 +463,7 @@ export abstract class MemoryStorage extends StorageDomain {
       content?: {
         metadata?: MastraMessageContentV2['metadata'];
         content?: MastraMessageContentV2['content'];
+        /** @internal Honored by adapters with `supportsObservationalMemorySourceWriteGuards === true`. */
         parts?: MastraMessageContentV2['parts'];
       };
     })[];
@@ -1078,7 +1079,7 @@ export abstract class MemoryStorage extends StorageDomain {
   /**
    * Set the isObserving flag.
    */
-  async setObservingFlag(_id: string, _isObserving: boolean): Promise<void> {
+  async setObservingFlag(_id: string, _isObserving: boolean, _ownerId?: string): Promise<void> {
     throw new Error(`Observational memory is not implemented by this storage adapter (${this.constructor.name}).`);
   }
 

@@ -1411,5 +1411,64 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
     ).rejects.toThrow('abort_after_map_mutation');
     const restoredMapThread = await memory.getThreadById({ threadId: mapThread });
     expect((restoredMapThread?.metadata?.tags as Map<string, string>).get('k')).toBe('original');
+
+    // Concurrent setObservingFlag owners do not clear each other's activity flag.
+    await memory.setObservingFlag(om4.id, true, 'obs-owner-a');
+    await memory.setObservingFlag(om4.id, true, 'obs-owner-b');
+    await memory.setObservingFlag(om4.id, false, 'obs-owner-b');
+    expect((await memory.getObservationalMemory(threadId, resourceId))?.isObserving).toBe(true);
+    await memory.setObservingFlag(om4.id, false, 'obs-owner-a');
+    expect((await memory.getObservationalMemory(threadId, resourceId))?.isObserving).toBe(false);
+
+    // Guarded updateMessages rejects moving a message out of another thread.
+    const otherThread = 'thr-other-owner';
+    await memory.saveThread({
+      thread: { id: otherThread, resourceId, title: 'Other', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    await memory.saveMessages({
+      messages: [
+        {
+          id: 'msg-from-other-thread',
+          threadId: otherThread,
+          resourceId,
+          role: 'user',
+          type: 'v2',
+          createdAt: now,
+          content: { format: 2, parts: [{ type: 'text', text: 'belongs to other thread' }] },
+        },
+      ],
+    });
+    await expect(
+      memory.updateMessages({
+        messages: [{ id: 'msg-from-other-thread', threadId, resourceId }],
+        observationalMemorySourceWriteGuard: { recordId: om4.id, threadId, resourceId },
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    // resetObservedThreadCursor clears thread metadata.mastra.om even when no OM row exists.
+    const clearedOmThread = 'thr-cleared-om-meta';
+    await memory.saveThread({
+      thread: {
+        id: clearedOmThread,
+        resourceId,
+        title: 'Derived title',
+        metadata: {
+          mastra: {
+            om: { threadTitle: 'Derived title', lastObservedMessageCursor: { id: 'm1', createdAt: now.toISOString() } },
+          },
+        },
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    await memory.initializeObservationalMemory({
+      threadId: clearedOmThread,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    const clearedMetaThread = await memory.getThreadById({ threadId: clearedOmThread });
+    expect((clearedMetaThread?.metadata as any)?.mastra?.om).toBeUndefined();
   });
 });

@@ -656,9 +656,17 @@ export abstract class ObservationStrategy {
     const observedIds = new Set(observed.map(m => m.id));
     const list = threadId === this.opts.threadId ? this.opts.messageList : undefined;
     const listMessages = list ? getObservableMessages(list) : [];
+    const memoryMessageIds = list ? list.makeMessageSourceChecker().memory : undefined;
     const live = [...listMessages].reverse().find(m => m.role === 'assistant');
     if (live && (observedIds.has(live.id) || !hasUnobservedContent(live))) {
-      await this.attachMarker(marker, live, live.content.parts.length, threadId, resourceId);
+      await this.attachMarker(
+        marker,
+        live,
+        live.content.parts.length,
+        threadId,
+        resourceId,
+        Boolean(memoryMessageIds?.has(live.id)),
+      );
       return;
     }
 
@@ -666,7 +674,14 @@ export abstract class ObservationStrategy {
     if (target) {
       const fromList = listMessages.find(m => m.id === target.id);
       if (fromList) {
-        await this.attachMarker(marker, fromList, fromList.content.parts.length, threadId, resourceId);
+        await this.attachMarker(
+          marker,
+          fromList,
+          fromList.content.parts.length,
+          threadId,
+          resourceId,
+          Boolean(memoryMessageIds?.has(fromList.id)),
+        );
         return;
       }
       try {
@@ -746,20 +761,16 @@ export abstract class ObservationStrategy {
           ...msg,
           content: { ...msg.content, parts: [...parts.slice(0, index), marker as any, ...parts.slice(index)] },
         };
+    const messageToPersist =
+      !updateOnly && guard && !message.resourceId ? { ...message, resourceId: guard.resourceId } : message;
     try {
-      if (updateOnly && typeof this.storage.updateMessages === 'function') {
-        await this.storage.updateMessages({
-          messages: [{ id: message.id, content: { format: 2, parts: message.content.parts } }],
-          ...(guard ? { observationalMemorySourceWriteGuard: guard } : {}),
-        });
-      } else {
-        await this.messageHistory.persistMessages({
-          messages: [message],
-          threadId,
-          resourceId,
-          observationalMemorySourceWriteGuard: guard,
-        });
-      }
+      await this.messageHistory.persistMessages({
+        messages: [messageToPersist],
+        threadId,
+        resourceId,
+        observationalMemorySourceWriteGuard: guard,
+        ...(updateOnly ? { updateExistingOnly: true } : {}),
+      });
       if (!alreadyPresent) parts.splice(index, 0, marker as any);
     } catch (e) {
       if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
@@ -823,22 +834,13 @@ export abstract class ObservationStrategy {
         parts.splice(afterStart !== -1 ? afterStart : parts.length, 0, marker as any);
       }
       const message = { ...msg, content: { ...msg.content, parts } };
-      if (typeof this.storage.updateMessages === 'function') {
-        // Update only an already-existing message row in place so a delayed
-        // marker write can never recreate an erased thread or resurrect a
-        // selectively deleted message.
-        await this.storage.updateMessages({
-          messages: [{ id: message.id, content: { format: 2, parts: message.content.parts } }],
-          ...(guard ? { observationalMemorySourceWriteGuard: guard } : {}),
-        });
-      } else {
-        await this.messageHistory.persistMessages({
-          messages: [message],
-          threadId,
-          resourceId,
-          observationalMemorySourceWriteGuard: guard,
-        });
-      }
+      await this.messageHistory.persistMessages({
+        messages: [message],
+        threadId,
+        resourceId,
+        observationalMemorySourceWriteGuard: guard,
+        updateExistingOnly: true,
+      });
     } catch (e) {
       if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
       omDebug(`[OM:persistMarkerToStorage] failed to save marker to DB: ${e}`);
@@ -864,6 +866,7 @@ export abstract class ObservationStrategy {
     const guard = sourceWriteGuard ?? this.getSourceWriteGuard();
     this.assertSourceWriteReady(guard);
     const allMsgs = getObservableMessages(messageList);
+    const memoryMessageIds = messageList.makeMessageSourceChecker().memory;
     for (let i = allMsgs.length - 1; i >= 0; i--) {
       const msg = allMsgs[i];
       if (msg?.role === 'assistant' && msg.content?.parts && Array.isArray(msg.content.parts)) {
@@ -882,12 +885,16 @@ export abstract class ObservationStrategy {
                 parts: [...msg.content.parts, marker as any],
               },
             };
+        const isMemoryMessage = memoryMessageIds.has(msg.id);
+        const messageToPersist =
+          !isMemoryMessage && guard && !message.resourceId ? { ...message, resourceId: guard.resourceId } : message;
         try {
           await this.messageHistory.persistMessages({
-            messages: [message],
+            messages: [messageToPersist],
             threadId,
             resourceId,
             observationalMemorySourceWriteGuard: guard,
+            ...(isMemoryMessage ? { updateExistingOnly: true } : {}),
           });
           if (!alreadyPresent) msg.content.parts.push(marker as any);
         } catch (e) {

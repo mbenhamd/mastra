@@ -767,8 +767,15 @@ export class MessageHistory implements Processor {
     threadId: string;
     resourceId?: string;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /**
+     * When `true` on adapters supporting source-write guards, update only
+     * already-stored message rows in place via `storage.updateMessages` (after
+     * applying persistence filters) so delayed marker writes cannot recreate an
+     * erased thread or resurrect a selectively deleted message.
+     */
+    updateExistingOnly?: boolean;
   }): Promise<void> {
-    const { messages, threadId, resourceId, observationalMemorySourceWriteGuard } = args;
+    const { messages, threadId, resourceId, observationalMemorySourceWriteGuard, updateExistingOnly } = args;
 
     if (messages.length === 0) {
       return;
@@ -781,6 +788,21 @@ export class MessageHistory implements Processor {
     }
 
     this.assertSourceWriteReady(observationalMemorySourceWriteGuard);
+
+    if (
+      updateExistingOnly === true &&
+      this.storage.supportsObservationalMemorySourceWriteGuards &&
+      typeof this.storage.updateMessages === 'function'
+    ) {
+      await this.storage.updateMessages({
+        messages: filtered.map(message => ({
+          id: message.id,
+          content: message.content,
+        })),
+        ...(observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
+      });
+      return;
+    }
 
     // Ensure the thread exists before saving messages. Guarded adapters bind
     // this upsert to the captured OM record under their lifecycle/resource

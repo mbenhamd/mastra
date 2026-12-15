@@ -543,25 +543,6 @@ function utcFromTimestampWithoutTimeZone(value: Date | string): Date {
   return new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(value) ? value : `${value.replace(' ', 'T')}Z`);
 }
 
-function dedupeMessagesForSave(messages: MastraDBMessage[]): MastraDBMessage[] {
-  const deduped = new Map<string, MastraDBMessage>();
-  for (const message of messages) {
-    const existing = deduped.get(message.id);
-    if (existing) {
-      deduped.set(message.id, {
-        ...message,
-        createdAt: existing.createdAt,
-      });
-    } else {
-      deduped.set(message.id, {
-        ...message,
-        createdAt: message.createdAt || new Date(),
-      });
-    }
-  }
-  return Array.from(deduped.values());
-}
-
 function hasSameUniqueStrings(left: readonly string[], right: readonly string[]): boolean {
   if (left.length !== right.length || new Set(left).size !== left.length || new Set(right).size !== right.length) {
     return false;
@@ -1023,7 +1004,7 @@ export class MemoryPG extends MemoryStorage {
         SELECT tablename
         FROM pg_tables
         WHERE schemaname = $1
-        AND (tablename = 'memory_messages' OR tablename LIKE 'memory_messages_%')
+        AND (tablename = 'memory_messages' OR tablename LIKE 'memory\\_messages\\_%' ESCAPE '\\')
       `,
         [schemaName],
       );
@@ -3012,9 +2993,20 @@ export class MemoryPG extends MemoryStorage {
         }
       }
 
+      // Preserve the first occurrence's timestamp on duplicate message IDs,
+      // matching `dedupeMessagesForSave`.
       const dedupedById = new Map<string, PreparedSaveMessage>();
       for (const message of preparedMessages) {
-        dedupedById.set(message.id, message);
+        const existing = dedupedById.get(message.id);
+        if (existing) {
+          dedupedById.set(message.id, {
+            ...message,
+            createdAt: existing.createdAt,
+            createdAtIso: existing.createdAtIso,
+          });
+        } else {
+          dedupedById.set(message.id, message);
+        }
       }
       const messagesToSave = [...dedupedById.values()];
       const threadTableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
@@ -3288,6 +3280,18 @@ export class MemoryPG extends MemoryStorage {
         const guard = observationalMemorySourceWriteGuard;
         const lockedThreadsById = new Map(lockedThreadRows.map(thread => [thread.id, thread]));
         for (const row of lockedMessageRows) {
+          // Validate BOTH original row ownership and destination scope against the guard.
+          const origThread = lockedThreadsById.get(row.threadId);
+          if (
+            !origThread ||
+            origThread.resourceId !== guard.resourceId ||
+            (guard.threadId !== null && row.threadId !== guard.threadId) ||
+            (row.resourceId !== undefined && row.resourceId !== null && row.resourceId !== guard.resourceId)
+          ) {
+            throw new ObservationalMemorySourceWriteConflictError(
+              'Observational memory source write guard does not match the existing message scope.',
+            );
+          }
           const update = updatesById.get(row.id);
           const targetThreadId = update?.threadId ?? row.threadId;
           const targetResourceId = update?.resourceId ?? row.resourceId;
@@ -3342,18 +3346,23 @@ export class MemoryPG extends MemoryStorage {
         const updatableFields = { ...fieldsToUpdate };
 
         if (updatableFields.content) {
-          const newContent = {
-            ...existingMessage.content,
-            ...updatableFields.content,
-            ...(existingMessage.content?.metadata && updatableFields.content.metadata
-              ? {
-                  metadata: {
-                    ...existingMessage.content.metadata,
-                    ...updatableFields.content.metadata,
-                  },
-                }
-              : {}),
-          };
+          const isFullV2Content =
+            (updatableFields.content as { format?: unknown }).format === 2 &&
+            Array.isArray((updatableFields.content as { parts?: unknown }).parts);
+          const newContent = isFullV2Content
+            ? updatableFields.content
+            : {
+                ...existingMessage.content,
+                ...updatableFields.content,
+                ...(existingMessage.content?.metadata && updatableFields.content.metadata
+                  ? {
+                      metadata: {
+                        ...existingMessage.content.metadata,
+                        ...updatableFields.content.metadata,
+                      },
+                    }
+                  : {}),
+              };
           setClauses.push(`content = $${paramIndex++}`);
           values.push(newContent);
           delete updatableFields.content;
@@ -5606,12 +5615,16 @@ export class MemoryPG extends MemoryStorage {
           // Thread-only OM cursor reset: always rotate away from any existing
           // lineage so in-flight sync observers/bufferers targeting the prior
           // record ID cannot commit a stale cursor after backfill. Delete only
-          // this thread's OM rows and clear `metadata.mastra.om` on the thread
-          // row, leaving resource OM and all working memory untouched.
+          // this thread's OM rows, leaving resource OM and all working memory untouched.
           await t.none(`DELETE FROM ${tableName} WHERE "lookupKey" = $1 AND "resourceId" = $2`, [
             lookupKey,
             resourceId,
           ]);
+        }
+        if (resetObservedThreadCursor && threadId) {
+          // Clear `metadata.mastra.om` (including any stale
+          // `lastObservedMessageCursor` left after `om.clear()`) even when no
+          // OM row currently exists, while leaving thread working memory untouched.
           if (threadRow !== null) {
             const metadata = parseMetadata(threadRow.metadata);
             const mastra = { ...asRecord(metadata.mastra) };
@@ -5634,8 +5647,6 @@ export class MemoryPG extends MemoryStorage {
               );
             }
           }
-        }
-        if (resetObservedThreadCursor && threadId) {
           // Strip observation/buffering/activation markers from stored messages
           // on this thread in canonical message-lock order (`ORDER BY id COLLATE "C"`)
           // so step-zero boundary pruning cannot discard older backfilled messages
@@ -6013,15 +6024,65 @@ export class MemoryPG extends MemoryStorage {
     }
   }
 
-  async setObservingFlag(id: string, isObserving: boolean): Promise<void> {
+  async setObservingFlag(id: string, isObserving: boolean, ownerId?: string): Promise<void> {
     try {
       const tableName = getTableName({
         indexName: OM_TABLE,
         schemaName: getSchemaName(this.#schema),
       });
       const nowStr = new Date().toISOString();
+      if (ownerId) {
+        await this.#db.client.tx(async t => {
+          const row = await t.oneOrNone<{ id: string; metadata: unknown }>(
+            `SELECT id, metadata FROM ${tableName} WHERE id = $1 FOR UPDATE`,
+            [id],
+          );
+          if (!row) {
+            throw new MastraError({
+              id: createStorageErrorId('PG', 'SET_OBSERVING_FLAG', 'NOT_FOUND'),
+              text: `Observational memory record not found: ${id}`,
+              domain: ErrorDomain.STORAGE,
+              category: ErrorCategory.THIRD_PARTY,
+              details: { id, isObserving },
+            });
+          }
+          const metadata = parseMetadata(row.metadata);
+          const existingOwners = Array.isArray(metadata._observingOwners)
+            ? metadata._observingOwners.filter((entry): entry is string => typeof entry === 'string')
+            : [];
+          const nextOwners = isObserving
+            ? existingOwners.includes(ownerId)
+              ? existingOwners
+              : [...existingOwners, ownerId]
+            : existingOwners.filter(entry => entry !== ownerId);
+          const nextMetadata = { ...metadata };
+          if (nextOwners.length > 0) {
+            nextMetadata._observingOwners = nextOwners;
+          } else {
+            delete nextMetadata._observingOwners;
+          }
+          const nextIsObserving = isObserving || nextOwners.length > 0;
+          await t.none(
+            `UPDATE ${tableName} SET "isObserving" = $1, metadata = $2, "updatedAt" = $3, "updatedAtZ" = $4 WHERE id = $5`,
+            [nextIsObserving, Object.keys(nextMetadata).length > 0 ? toPgJson(nextMetadata) : null, nowStr, nowStr, id],
+          );
+        });
+        return;
+      }
+
       const result = await this.#db.client.query(
-        `UPDATE ${tableName} SET "isObserving" = $1, "updatedAt" = $2, "updatedAtZ" = $3 WHERE id = $4`,
+        isObserving
+          ? `UPDATE ${tableName} SET "isObserving" = $1, "updatedAt" = $2, "updatedAtZ" = $3 WHERE id = $4`
+          : `UPDATE ${tableName}
+             SET "isObserving" = $1,
+                 metadata = CASE
+                   WHEN metadata IS NOT NULL AND jsonb_typeof(metadata::jsonb) = 'object'
+                     THEN (metadata::jsonb - '_observingOwners')
+                   ELSE metadata
+                 END,
+                 "updatedAt" = $2,
+                 "updatedAtZ" = $3
+             WHERE id = $4`,
         [isObserving, nowStr, nowStr, id],
       );
 
@@ -6575,25 +6636,31 @@ export class MemoryPG extends MemoryStorage {
         );
       }
       const rawPredecessor = rawSuccessor.predecessor;
+      if (rawPredecessor === null || rawPredecessor === undefined || typeof rawPredecessor !== 'object') {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      const successorRecordId = rawSuccessor.successorRecordId;
+      const predRecordId = rawPredecessor.recordId;
+      const predThreadId = rawPredecessor.threadId;
+      const predResourceId = rawPredecessor.resourceId;
       if (
-        rawPredecessor === null ||
-        rawPredecessor === undefined ||
-        typeof rawPredecessor !== 'object' ||
-        typeof rawSuccessor.successorRecordId !== 'string' ||
-        typeof rawPredecessor.recordId !== 'string' ||
-        typeof rawPredecessor.resourceId !== 'string' ||
-        (rawPredecessor.threadId !== null && typeof rawPredecessor.threadId !== 'string')
+        typeof successorRecordId !== 'string' ||
+        typeof predRecordId !== 'string' ||
+        typeof predResourceId !== 'string' ||
+        (predThreadId !== null && typeof predThreadId !== 'string')
       ) {
         throw new ObservationalMemorySourceWriteConflictError(
           'Observational memory source-write successor coordinates are invalid.',
         );
       }
       sourceWriteSuccessor = {
-        successorRecordId: rawSuccessor.successorRecordId,
+        successorRecordId,
         predecessor: {
-          recordId: rawPredecessor.recordId,
-          threadId: rawPredecessor.threadId,
-          resourceId: rawPredecessor.resourceId,
+          recordId: predRecordId,
+          threadId: predThreadId,
+          resourceId: predResourceId,
         },
       };
     }

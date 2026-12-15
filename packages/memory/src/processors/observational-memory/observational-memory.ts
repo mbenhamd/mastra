@@ -1801,12 +1801,16 @@ export class ObservationalMemory {
                 parts: [...msg.content.parts, marker as any],
               },
             };
+        const messageToPersist =
+          sourceWriteGuard && !message.resourceId ? { ...message, resourceId: sourceWriteGuard.resourceId } : message;
+        const isMemoryMessage = messageList.makeMessageSourceChecker().memory.has(msg.id);
         try {
           await this.messageHistory.persistMessages({
-            messages: [message],
+            messages: [messageToPersist],
             threadId,
             resourceId,
             observationalMemorySourceWriteGuard: sourceWriteGuard,
+            ...(isMemoryMessage ? { updateExistingOnly: true } : {}),
           });
           if (!alreadyPresent) msg.content.parts.push(marker as any);
         } catch (e) {
@@ -1876,22 +1880,13 @@ export class ObservationalMemory {
                   parts: [...msg.content.parts, marker as any],
                 },
               };
-          if (typeof this.storage.updateMessages === 'function') {
-            // Update only an already-existing message row in place so a delayed
-            // marker write can never recreate an erased thread or resurrect a
-            // selectively deleted message.
-            await this.storage.updateMessages({
-              messages: [{ id: message.id, content: { format: 2, parts: message.content.parts } }],
-              ...(sourceWriteGuard ? { observationalMemorySourceWriteGuard: sourceWriteGuard } : {}),
-            });
-          } else {
-            await this.messageHistory.persistMessages({
-              messages: [message],
-              threadId,
-              resourceId,
-              observationalMemorySourceWriteGuard: sourceWriteGuard,
-            });
-          }
+          await this.messageHistory.persistMessages({
+            messages: [message],
+            threadId,
+            resourceId,
+            observationalMemorySourceWriteGuard: sourceWriteGuard,
+            updateExistingOnly: true,
+          });
           return;
         }
       }
@@ -2816,6 +2811,7 @@ ${formattedMessages}
         if (BufferingCoordinator.asyncBufferingOps.get(bufferKey) === asyncOp) {
           BufferingCoordinator.asyncBufferingOps.delete(bufferKey);
         }
+        BufferingCoordinator.pruneResetGenerationIfDeferred(bufferKey);
         // Clear persistent flag
         unregisterOp(record.id, 'bufferingObservation');
         return runOMCommit(lockKey, () => this.storage.setBufferingObservationFlag(record.id, false)).catch(err => {
@@ -2948,6 +2944,40 @@ ${formattedMessages}
 
     const messagesToBuffer = candidateMessages;
 
+    // Abort BEFORE sealing if the thread's OM cursor was reset during token
+    // counting so we never leave unsaved live messages marked sealed.
+    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+      return;
+    }
+
+    // Fence sealed-message, marker, and strategy writes to the live OM record
+    // whenever the thread exists with the record's resourceId and the storage
+    // adapter supports source-write guards. Abort immediately if the thread was
+    // recreated under a different resource or its lineage vanished.
+    let effectiveSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = capturedSourceWriteGuard;
+    if (
+      !effectiveSourceWriteGuard &&
+      this.storage.supportsObservationalMemorySourceWriteGuards &&
+      freshRecord.resourceId
+    ) {
+      const existingThread = await this.storage.getThreadById({ threadId });
+      if (existingThread) {
+        if (existingThread.resourceId !== freshRecord.resourceId) {
+          return;
+        }
+        effectiveSourceWriteGuard = {
+          recordId: freshRecord.id,
+          threadId: freshRecord.threadId,
+          resourceId: freshRecord.resourceId,
+        };
+      } else if (!(await getLineageHead(this.storage, freshRecord))) {
+        return;
+      }
+    }
+    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+      return;
+    }
+
     // Seal the messages being buffered to prevent new parts from being added.
     // This ensures that any streaming content after this point goes to new messages,
     // preserving the boundary of what we're buffering.
@@ -2959,33 +2989,6 @@ ${formattedMessages}
     // 2. When MessageList creates new messages for streaming content after the seal,
     //    those new messages have their own IDs and don't overwrite the sealed messages
     // 3. The sealed messages remain intact with their content at the time of buffering
-    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
-      return;
-    }
-    // Fence sealed-message, marker, and strategy writes to the live OM record
-    // whenever the thread exists with the record's resourceId and the storage
-    // adapter supports source-write guards, so concurrent thread erasure or
-    // cursor reset cannot resurrect erased messages/threads even when
-    // candidate messages omit optional `resourceId`.
-    let effectiveSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = capturedSourceWriteGuard;
-    if (
-      !effectiveSourceWriteGuard &&
-      this.storage.supportsObservationalMemorySourceWriteGuards &&
-      freshRecord.resourceId
-    ) {
-      const existingThread = await this.storage.getThreadById({ threadId });
-      if (existingThread) {
-        if (existingThread.resourceId === freshRecord.resourceId) {
-          effectiveSourceWriteGuard = {
-            recordId: freshRecord.id,
-            threadId: freshRecord.threadId,
-            resourceId: freshRecord.resourceId,
-          };
-        }
-      } else if (!(await getLineageHead(this.storage, freshRecord))) {
-        return;
-      }
-    }
     const sealedMessagesToPersist =
       effectiveSourceWriteGuard && freshRecord.resourceId
         ? messagesToBuffer.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: freshRecord.resourceId! }))
@@ -4132,11 +4135,14 @@ ${formattedMessages}
         return { buffered: false, record };
       }
 
+      if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+        return { buffered: false, record };
+      }
+
       // Fence marker and strategy writes to the live OM record whenever the
       // thread exists with the record's resourceId and the storage adapter
-      // supports source-write guards, so concurrent thread erasure or reset
-      // cannot resurrect erased data even when candidate messages omit
-      // optional `resourceId`.
+      // supports source-write guards. Abort immediately if the thread was
+      // recreated under a different resource or its lineage vanished.
       let effectiveSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = sourceWriteGuard;
       if (
         !effectiveSourceWriteGuard &&
@@ -4145,16 +4151,20 @@ ${formattedMessages}
       ) {
         const existingThread = await this.storage.getThreadById({ threadId });
         if (existingThread) {
-          if (existingThread.resourceId === record.resourceId) {
-            effectiveSourceWriteGuard = {
-              recordId: record.id,
-              threadId: record.threadId,
-              resourceId: record.resourceId,
-            };
+          if (existingThread.resourceId !== record.resourceId) {
+            return { buffered: false, record };
           }
+          effectiveSourceWriteGuard = {
+            recordId: record.id,
+            threadId: record.threadId,
+            resourceId: record.resourceId,
+          };
         } else if (!(await getLineageHead(this.storage, record))) {
           return { buffered: false, record };
         }
+      }
+      if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+        return { buffered: false, record };
       }
 
       // Seal candidates before the observer runs.
@@ -4302,6 +4312,7 @@ ${formattedMessages}
       if (BufferingCoordinator.asyncBufferingOps.get(bufferKey) === opPromise) {
         BufferingCoordinator.asyncBufferingOps.delete(bufferKey);
       }
+      BufferingCoordinator.pruneResetGenerationIfDeferred(bufferKey);
       resolveOp!();
       // Only clear the flag if the success path didn't already clear it (with token count)
       if (!flagCleared) {
@@ -4805,16 +4816,46 @@ ${formattedMessages}
         recordInsideLock = freshRecord;
         generationBefore = freshRecord.generationCount;
 
-        // Mark observation in progress BEFORE snapshotting messages so a
-        // concurrent `saveMessages({ requireUnobservedObservationalMemory: true })`
-        // backfill cannot interleave while this observer reads and awaits the model.
+        // Fence sync observation marker/strategy writes to the live OM record
+        // when the thread exists with the record's resourceId so a concurrent
+        // cursor reset cannot receive an obsolete completion boundary marker.
+        let effectiveSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = opts.sourceWriteGuard;
+        if (
+          !effectiveSourceWriteGuard &&
+          this.storage.supportsObservationalMemorySourceWriteGuards &&
+          freshRecord.resourceId
+        ) {
+          const existingThread = await this.storage.getThreadById({ threadId });
+          if (existingThread) {
+            if (existingThread.resourceId !== freshRecord.resourceId) {
+              return;
+            }
+            effectiveSourceWriteGuard = {
+              recordId: freshRecord.id,
+              threadId: freshRecord.threadId,
+              resourceId: freshRecord.resourceId,
+            };
+          } else if (!(await getLineageHead(this.storage, freshRecord))) {
+            return;
+          }
+        }
+
+        // Mark observation in progress under a unique per-invocation owner ID
+        // BEFORE snapshotting messages so concurrent observers cannot clear
+        // each other's flag and concurrent `requireUnobservedObservationalMemory`
+        // backfills reject atomically while this observer reads and awaits the model.
+        const observerOwnerId = crypto.randomUUID();
         let didSetObserving = false;
         if (typeof this.storage.setObservingFlag === 'function') {
-          await runOMCommit(lockKey, () => this.storage.setObservingFlag(freshRecord.id, true))
-            .then(() => {
-              didSetObserving = true;
-            })
-            .catch(() => {});
+          try {
+            await runOMCommit(lockKey, () => this.storage.setObservingFlag(freshRecord.id, true, observerOwnerId));
+            didSetObserving = true;
+          } catch (flagError) {
+            if (!opts.sourceWriteGuard && !(await getLineageHead(this.storage, freshRecord))) {
+              return;
+            }
+            throw flagError;
+          }
         }
         try {
           const unobservedMessages = messages
@@ -4838,24 +4879,32 @@ ${formattedMessages}
 
           observationStarted = true;
           await hooks?.onObservationStart?.();
-          const result = await ObservationStrategy.create(this, {
-            record: freshRecord,
-            threadId,
-            resourceId,
-            messages: unobservedMessages,
-            messageList: opts.messageList,
-            reflectionHooks,
-            trigger,
-            agent: opts.agent,
-            sendSignal: opts.sendSignal,
-            sendStateSignal: opts.sendStateSignal,
-            requestContext,
-            currentModel: opts.currentModel,
-            writer: opts.writer,
-            observabilityContext: opts.observabilityContext,
-            sourceWriteGuard: opts.sourceWriteGuard,
-            abortSignal: opts.abortSignal,
-          }).run();
+          let result: ObservationRunResult;
+          try {
+            result = await ObservationStrategy.create(this, {
+              record: freshRecord,
+              threadId,
+              resourceId,
+              messages: unobservedMessages,
+              messageList: opts.messageList,
+              reflectionHooks,
+              trigger,
+              agent: opts.agent,
+              sendSignal: opts.sendSignal,
+              sendStateSignal: opts.sendStateSignal,
+              requestContext,
+              currentModel: opts.currentModel,
+              writer: opts.writer,
+              observabilityContext: opts.observabilityContext,
+              sourceWriteGuard: effectiveSourceWriteGuard,
+              abortSignal: opts.abortSignal,
+            }).run();
+          } catch (strategyError) {
+            if (!opts.sourceWriteGuard && strategyError instanceof ObservationalMemorySourceWriteConflictError) {
+              return;
+            }
+            throw strategyError;
+          }
           observed = result.observed;
           observationUsage = result.usage;
           observationProviderMetadata = result.providerMetadata;
@@ -4864,7 +4913,9 @@ ${formattedMessages}
           observationError = result.error;
         } finally {
           if (didSetObserving) {
-            await runOMCommit(lockKey, () => this.storage.setObservingFlag(freshRecord.id, false)).catch(() => {});
+            await runOMCommit(lockKey, () =>
+              this.storage.setObservingFlag(freshRecord.id, false, observerOwnerId),
+            ).catch(() => {});
           }
         }
       });

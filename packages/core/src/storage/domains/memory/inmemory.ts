@@ -151,7 +151,12 @@ function cloneMemoryBoundaryValue<T>(value: T, seen = new WeakMap<object, unknow
   const cached = seen.get(value);
   if (cached !== undefined) return cached as T;
   if (value instanceof Date) return new Date(value.getTime()) as T;
-  if (value instanceof RegExp) return new RegExp(value.source, value.flags) as T;
+  if (value instanceof RegExp) {
+    const clone = new RegExp(value.source, value.flags);
+    clone.lastIndex = value.lastIndex;
+    seen.set(value, clone);
+    return clone as T;
+  }
   if (value instanceof Map) {
     const clone = new Map();
     seen.set(value, clone);
@@ -169,14 +174,22 @@ function cloneMemoryBoundaryValue<T>(value: T, seen = new WeakMap<object, unknow
     return clone as T;
   }
   if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
-    return Buffer.from(value) as T;
+    const clone = Buffer.from(value);
+    seen.set(value, clone);
+    return clone as T;
   }
   if (ArrayBuffer.isView(value)) {
     const copy = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
     const Ctor = value.constructor as new (buf: ArrayBufferLike) => unknown;
-    return new Ctor(copy) as T;
+    const clone = new Ctor(copy);
+    seen.set(value, clone);
+    return clone as T;
   }
-  if (value instanceof ArrayBuffer) return value.slice(0) as T;
+  if (value instanceof ArrayBuffer) {
+    const clone = value.slice(0);
+    seen.set(value, clone);
+    return clone as T;
+  }
   if (Array.isArray(value)) {
     const clone: unknown[] = [];
     seen.set(value, clone);
@@ -1530,6 +1543,9 @@ export class InMemoryMemory extends MemoryStorage {
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]> {
+    // Snapshot options, fence, guard, and update payloads (including JSON
+    // serialization of `content`) up front so getters or `toJSON()` hooks
+    // cannot mutate or delete stored rows between validation and write.
     const explicitFence = snapshotRunFence(args.fence);
     const rawGuard = args.observationalMemorySourceWriteGuard;
     const sourceWriteGuard = rawGuard
@@ -1542,6 +1558,54 @@ export class InMemoryMemory extends MemoryStorage {
         'updateMessages cannot combine observationalMemorySourceWriteGuard with retractObservationalMemory.',
       );
     }
+
+    type PreparedUpdate = {
+      id: string;
+      threadId?: string;
+      resourceId?: string | null;
+      role?: MastraDBMessage['role'];
+      type?: string;
+      createdAt?: Date;
+      hasContent: boolean;
+      content?: unknown;
+      replaceContent: boolean;
+    };
+    const updatesById = new Map<string, PreparedUpdate>();
+    for (const message of Array.from(args.messages)) {
+      const id = message.id;
+      const threadId = message.threadId;
+      const resourceId = message.resourceId;
+      const role = message.role;
+      const type = message.type;
+      const createdAt = message.createdAt !== undefined ? new Date(message.createdAt) : undefined;
+      const rawContent = message.content;
+      const hasContent = rawContent !== undefined;
+      let content: unknown;
+      let replaceContent = false;
+      if (hasContent) {
+        const serialized = JSON.stringify(rawContent);
+        content = serialized === undefined ? undefined : JSON.parse(serialized);
+        replaceContent =
+          typeof content === 'object' &&
+          content !== null &&
+          !Array.isArray(content) &&
+          (content as { format?: unknown }).format === 2 &&
+          Array.isArray((content as { parts?: unknown }).parts);
+      }
+      updatesById.set(id, {
+        id,
+        ...(threadId !== undefined ? { threadId } : {}),
+        ...(resourceId !== undefined ? { resourceId } : {}),
+        ...(role !== undefined ? { role } : {}),
+        ...(type !== undefined ? { type } : {}),
+        ...(createdAt !== undefined ? { createdAt } : {}),
+        hasContent,
+        content,
+        replaceContent,
+      });
+    }
+    const canonicalUpdates = [...updatesById.values()];
+
     this.assertFence(explicitFence, 'updateMessages');
     if (sourceWriteGuard) {
       const record = this.findObservationalMemoryRecordById(sourceWriteGuard.recordId);
@@ -1552,18 +1616,27 @@ export class InMemoryMemory extends MemoryStorage {
       ) {
         throw new ObservationalMemorySourceWriteConflictError();
       }
-    }
-    const canonicalUpdates = [...new Map(args.messages.map(message => [message.id, message])).values()];
-    if (sourceWriteGuard) {
       for (const update of canonicalUpdates) {
         const storageMsg = this.db.messages.get(update.id);
         if (!storageMsg) continue;
+        // Validate BOTH original row ownership and destination scope against the guard.
+        const origThread = storageMsg.thread_id ? this.db.threads.get(storageMsg.thread_id) : undefined;
+        if (
+          !origThread ||
+          origThread.resourceId !== sourceWriteGuard.resourceId ||
+          (sourceWriteGuard.threadId !== null && storageMsg.thread_id !== sourceWriteGuard.threadId) ||
+          (storageMsg.resourceId !== undefined &&
+            storageMsg.resourceId !== null &&
+            storageMsg.resourceId !== sourceWriteGuard.resourceId)
+        ) {
+          throw new ObservationalMemorySourceWriteConflictError();
+        }
         const targetThreadId = update.threadId ?? storageMsg.thread_id;
         const targetResourceId = update.resourceId ?? storageMsg.resourceId;
-        const thread = targetThreadId ? this.db.threads.get(targetThreadId) : undefined;
+        const targetThread = targetThreadId ? this.db.threads.get(targetThreadId) : undefined;
         if (
-          !thread ||
-          thread.resourceId !== sourceWriteGuard.resourceId ||
+          !targetThread ||
+          targetThread.resourceId !== sourceWriteGuard.resourceId ||
           (sourceWriteGuard.threadId !== null && targetThreadId !== sourceWriteGuard.threadId) ||
           (targetResourceId !== undefined &&
             targetResourceId !== null &&
@@ -1628,18 +1701,35 @@ export class InMemoryMemory extends MemoryStorage {
         if (update.type !== undefined) storageMsg.type = update.type;
         if (update.createdAt !== undefined) storageMsg.createdAt = new Date(update.createdAt);
         if (update.resourceId !== undefined) storageMsg.resourceId = update.resourceId;
-        // Deep merge content if present
-        if (update.content !== undefined) {
-          let oldContent = safelyParseJSON(storageMsg.content);
-          let newContent = update.content;
-          if (typeof newContent === 'object' && typeof oldContent === 'object') {
-            // Deep merge for metadata/content fields
-            newContent = { ...oldContent, ...newContent };
-            if (oldContent.metadata && newContent.metadata) {
-              newContent.metadata = { ...oldContent.metadata, ...newContent.metadata };
+        // Replace full v2 content payloads wholesale (preserving persistence
+        // filtering such as stripped providerMetadata/tool payloads); otherwise
+        // deep-merge partial metadata/content patches.
+        if (update.hasContent) {
+          if (update.replaceContent) {
+            storageMsg.content = JSON.stringify(update.content);
+          } else {
+            const oldContent = safelyParseJSON(storageMsg.content);
+            let newContent = update.content;
+            if (
+              typeof newContent === 'object' &&
+              newContent !== null &&
+              typeof oldContent === 'object' &&
+              oldContent !== null
+            ) {
+              const merged: Record<string, unknown> = {
+                ...(oldContent as Record<string, unknown>),
+                ...(newContent as Record<string, unknown>),
+              };
+              if ((oldContent as { metadata?: unknown }).metadata && (newContent as { metadata?: unknown }).metadata) {
+                merged.metadata = {
+                  ...((oldContent as { metadata: Record<string, unknown> }).metadata ?? {}),
+                  ...((newContent as { metadata: Record<string, unknown> }).metadata ?? {}),
+                };
+              }
+              newContent = merged;
             }
+            storageMsg.content = JSON.stringify(newContent);
           }
-          storageMsg.content = JSON.stringify(newContent);
         }
         // Handle threadId change
         if (threadIdChanged) {
@@ -2735,27 +2825,27 @@ export class InMemoryMemory extends MemoryStorage {
         // Thread-only OM cursor reset: always rotate away from any existing
         // lineage so in-flight sync observers/bufferers targeting the prior
         // record ID cannot commit a stale cursor after backfill. Delete only
-        // this thread's OM rows and `metadata.mastra.om`, leaving resource OM
-        // and all working memory intact.
+        // this thread's OM rows, leaving resource OM and all working memory intact.
         this.forgetObservationalMemoryGenerations(existingRecords);
         this.db.observationalMemory.delete(key);
-        if (threadId) {
-          const thread = this.db.threads.get(threadId);
-          if (thread) {
-            const cleaned = removeObservationalMemoryMetadata(thread.metadata, false);
-            if (cleaned.removed) {
-              this.db.threads.set(threadId, {
-                ...thread,
-                title: cleaned.derivedTitle === thread.title ? '' : thread.title,
-                metadata: cleaned.metadata,
-                updatedAt: new Date(),
-              });
-              this.rotateThreadGeneration(threadId);
-            }
-          }
-        }
       }
       if (resetObservedThreadCursor && threadId) {
+        // Clear `metadata.mastra.om` (including any stale
+        // `lastObservedMessageCursor` left after `om.clear()`) even when no OM
+        // row currently exists, while leaving thread working memory untouched.
+        const thread = this.db.threads.get(threadId);
+        if (thread) {
+          const cleaned = removeObservationalMemoryMetadata(thread.metadata, false);
+          if (cleaned.removed) {
+            this.db.threads.set(threadId, {
+              ...thread,
+              title: cleaned.derivedTitle === thread.title ? '' : thread.title,
+              metadata: cleaned.metadata,
+              updatedAt: new Date(),
+            });
+            this.rotateThreadGeneration(threadId);
+          }
+        }
         // Strip observation/buffering/activation markers from stored messages
         // on this thread so step-zero boundary pruning cannot discard older
         // backfilled messages after the prior OM lineage was deleted.
@@ -3288,13 +3378,39 @@ export class InMemoryMemory extends MemoryStorage {
     this.rotateObservationalMemoryGeneration(record.id);
   }
 
-  async setObservingFlag(id: string, isObserving: boolean): Promise<void> {
+  async setObservingFlag(id: string, isObserving: boolean, ownerId?: string): Promise<void> {
     const record = this.findObservationalMemoryRecordById(id);
     if (!record) {
       throw new Error(`Observational memory record not found: ${id}`);
     }
 
-    record.isObserving = isObserving;
+    if (ownerId) {
+      const meta = isRecord(record.metadata) ? { ...record.metadata } : {};
+      const existingOwners = Array.isArray(meta._observingOwners)
+        ? meta._observingOwners.filter((entry): entry is string => typeof entry === 'string')
+        : [];
+      const nextOwners = isObserving
+        ? existingOwners.includes(ownerId)
+          ? existingOwners
+          : [...existingOwners, ownerId]
+        : existingOwners.filter(entry => entry !== ownerId);
+      if (nextOwners.length > 0) {
+        meta._observingOwners = nextOwners;
+        record.metadata = meta;
+        record.isObserving = true;
+      } else {
+        delete meta._observingOwners;
+        record.metadata = Object.keys(meta).length > 0 ? meta : undefined;
+        record.isObserving = false;
+      }
+    } else {
+      if (!isObserving && isRecord(record.metadata) && '_observingOwners' in record.metadata) {
+        const meta = { ...record.metadata };
+        delete meta._observingOwners;
+        record.metadata = Object.keys(meta).length > 0 ? meta : undefined;
+      }
+      record.isObserving = isObserving;
+    }
     record.updatedAt = new Date();
     this.rotateObservationalMemoryGeneration(record.id);
   }
@@ -3533,25 +3649,31 @@ export class InMemoryMemory extends MemoryStorage {
         );
       }
       const rawPredecessor = rawSuccessor.predecessor;
+      if (rawPredecessor === null || rawPredecessor === undefined || typeof rawPredecessor !== 'object') {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      const successorRecordId = rawSuccessor.successorRecordId;
+      const predRecordId = rawPredecessor.recordId;
+      const predThreadId = rawPredecessor.threadId;
+      const predResourceId = rawPredecessor.resourceId;
       if (
-        rawPredecessor === null ||
-        rawPredecessor === undefined ||
-        typeof rawPredecessor !== 'object' ||
-        typeof rawSuccessor.successorRecordId !== 'string' ||
-        typeof rawPredecessor.recordId !== 'string' ||
-        typeof rawPredecessor.resourceId !== 'string' ||
-        (rawPredecessor.threadId !== null && typeof rawPredecessor.threadId !== 'string')
+        typeof successorRecordId !== 'string' ||
+        typeof predRecordId !== 'string' ||
+        typeof predResourceId !== 'string' ||
+        (predThreadId !== null && typeof predThreadId !== 'string')
       ) {
         throw new ObservationalMemorySourceWriteConflictError(
           'Observational memory source-write successor coordinates are invalid.',
         );
       }
       sourceWriteSuccessor = {
-        successorRecordId: rawSuccessor.successorRecordId,
+        successorRecordId,
         predecessor: {
-          recordId: rawPredecessor.recordId,
-          threadId: rawPredecessor.threadId,
-          resourceId: rawPredecessor.resourceId,
+          recordId: predRecordId,
+          threadId: predThreadId,
+          resourceId: predResourceId,
         },
       };
     }
