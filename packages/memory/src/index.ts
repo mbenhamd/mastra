@@ -2638,7 +2638,7 @@ ${workingMemory}`;
     messages,
     memoryConfig,
     observabilityContext,
-    observationalMemorySourceWriteGuard,
+    observationalMemorySourceWriteGuard: rawSourceWriteGuard,
     requireUnobservedObservationalMemory,
   }: {
     messages: MastraDBMessage[];
@@ -2648,6 +2648,15 @@ ${workingMemory}`;
     requireUnobservedObservationalMemory?: boolean;
   }): Promise<{ messages: MastraDBMessage[]; usage?: { tokens: number } }> {
     const requireUnobserved = requireUnobservedObservationalMemory === true;
+    // Snapshot the guard fields once up front before any await so caller-owned
+    // guard mutation cannot redirect an in-flight save to a newer generation.
+    const observationalMemorySourceWriteGuard = rawSourceWriteGuard
+      ? {
+          recordId: rawSourceWriteGuard.recordId,
+          threadId: rawSourceWriteGuard.threadId,
+          resourceId: rawSourceWriteGuard.resourceId,
+        }
+      : undefined;
     const span = this.createMemorySpan('save', observabilityContext, undefined, {
       messageCount: messages.length,
     });

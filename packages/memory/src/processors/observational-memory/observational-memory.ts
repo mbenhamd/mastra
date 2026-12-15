@@ -1876,12 +1876,22 @@ export class ObservationalMemory {
                   parts: [...msg.content.parts, marker as any],
                 },
               };
-          await this.messageHistory.persistMessages({
-            messages: [message],
-            threadId,
-            resourceId,
-            observationalMemorySourceWriteGuard: sourceWriteGuard,
-          });
+          if (typeof this.storage.updateMessages === 'function') {
+            // Update only an already-existing message row in place so a delayed
+            // marker write can never recreate an erased thread or resurrect a
+            // selectively deleted message.
+            await this.storage.updateMessages({
+              messages: [{ id: message.id, content: { format: 2, parts: message.content.parts } }],
+              ...(sourceWriteGuard ? { observationalMemorySourceWriteGuard: sourceWriteGuard } : {}),
+            });
+          } else {
+            await this.messageHistory.persistMessages({
+              messages: [message],
+              threadId,
+              resourceId,
+              observationalMemorySourceWriteGuard: sourceWriteGuard,
+            });
+          }
           return;
         }
       }
@@ -2768,6 +2778,7 @@ ${formattedMessages}
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard,
   ): Promise<{ op: Promise<unknown> }> {
     const bufferKey = this.buffering.getObservationBufferKey(lockKey);
+    const startResetGen = BufferingCoordinator.getResetGeneration(bufferKey);
 
     // Update the last buffered boundary (in-memory for current instance).
     // Use contextWindowTokens (all messages in context) to match the scale of
@@ -2775,7 +2786,10 @@ ${formattedMessages}
     const currentTokens =
       contextWindowTokens ??
       (await this.tokenCounter.countMessagesAsync(unobservedMessages)) + (record.pendingMessageTokens ?? 0);
-    BufferingCoordinator.setObservationBoundary(bufferKey, currentTokens);
+    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+      return { op: Promise.resolve() };
+    }
+    BufferingCoordinator.setObservationBoundary(bufferKey, currentTokens, undefined, record.id);
 
     // Set persistent flag so new instances (created per request) know buffering is in progress
     registerOp(record.id, 'bufferingObservation');
@@ -2949,16 +2963,15 @@ ${formattedMessages}
       return;
     }
     // Fence sealed-message, marker, and strategy writes to the live OM record
-    // when the thread and candidate messages share the record's resourceId and
-    // the storage adapter supports source-write guards, so concurrent thread
-    // erasure or cursor reset cannot resurrect erased messages/threads while
-    // preserving synthetic unguarded unit-test fixtures.
+    // whenever the thread exists with the record's resourceId and the storage
+    // adapter supports source-write guards, so concurrent thread erasure or
+    // cursor reset cannot resurrect erased messages/threads even when
+    // candidate messages omit optional `resourceId`.
     let effectiveSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = capturedSourceWriteGuard;
     if (
       !effectiveSourceWriteGuard &&
       this.storage.supportsObservationalMemorySourceWriteGuards &&
-      freshRecord.resourceId &&
-      messagesToBuffer.every(msg => msg.resourceId === freshRecord.resourceId)
+      freshRecord.resourceId
     ) {
       const existingThread = await this.storage.getThreadById({ threadId });
       if (existingThread) {
@@ -2973,9 +2986,13 @@ ${formattedMessages}
         return;
       }
     }
+    const sealedMessagesToPersist =
+      effectiveSourceWriteGuard && freshRecord.resourceId
+        ? messagesToBuffer.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: freshRecord.resourceId! }))
+        : messagesToBuffer;
     try {
       await this.messageHistory.persistMessages({
-        messages: messagesToBuffer,
+        messages: sealedMessagesToPersist,
         threadId,
         resourceId: freshRecord.resourceId ?? undefined,
         observationalMemorySourceWriteGuard: effectiveSourceWriteGuard,
@@ -4001,7 +4018,7 @@ ${formattedMessages}
     // This MUST happen before the first await when buffer() is called fire-and-forget.
     // The op owns the boundary until anything else writes it (see recordBufferedChunk).
     const boundaryOwner = Symbol('observation-boundary');
-    BufferingCoordinator.setObservationBoundary(bufferKey, currentTokens, boundaryOwner);
+    BufferingCoordinator.setObservationBoundary(bufferKey, currentTokens, boundaryOwner, record.id);
 
     // Queue behind any existing buffering operation (mutex behavior). Reading the previous op and
     // registering this one happen before any await, so concurrent calls form a chain instead of
@@ -4115,17 +4132,16 @@ ${formattedMessages}
         return { buffered: false, record };
       }
 
-      // Fence marker and strategy writes to the live OM record when the thread
-      // and candidate messages share the record's resourceId and the storage
-      // adapter supports source-write guards, so concurrent thread erasure or
-      // reset cannot resurrect erased data while preserving synthetic unguarded
-      // unit-test fixtures.
+      // Fence marker and strategy writes to the live OM record whenever the
+      // thread exists with the record's resourceId and the storage adapter
+      // supports source-write guards, so concurrent thread erasure or reset
+      // cannot resurrect erased data even when candidate messages omit
+      // optional `resourceId`.
       let effectiveSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = sourceWriteGuard;
       if (
         !effectiveSourceWriteGuard &&
         this.storage.supportsObservationalMemorySourceWriteGuards &&
-        record.resourceId &&
-        candidateMessages.every(msg => msg.resourceId === record.resourceId)
+        record.resourceId
       ) {
         const existingThread = await this.storage.getThreadById({ threadId });
         if (existingThread) {
@@ -4196,7 +4212,7 @@ ${formattedMessages}
         if (chunkRecorded) return;
         chunkRecorded = true;
         const ownsBoundary = BufferingCoordinator.ownsObservationBoundary(bufferKey, boundaryOwner);
-        if (ownsBoundary) BufferingCoordinator.setObservationBoundary(bufferKey, newTokens, boundaryOwner);
+        if (ownsBoundary) BufferingCoordinator.setObservationBoundary(bufferKey, newTokens, boundaryOwner, record.id);
         await runOMCommit(lockKey, () =>
           this.storage.setBufferingObservationFlag(record.id, false, ownsBoundary ? newTokens : undefined),
         ).catch(() => {});
@@ -4789,51 +4805,68 @@ ${formattedMessages}
         recordInsideLock = freshRecord;
         generationBefore = freshRecord.generationCount;
 
-        const unobservedMessages = messages
-          ? this.getUnobservedMessages(messages, freshRecord)
-          : await this.loadMessagesFromStorage(
-              threadId,
-              resourceId,
-              freshRecord.lastObservedAt ? new Date(freshRecord.lastObservedAt) : undefined,
-            );
-
-        if (opts.force) {
-          if (unobservedMessages.length === 0) return;
-        } else if (
-          !this.meetsObservationThreshold({
-            record: freshRecord,
-            unobservedTokens: await this.tokenCounter.countMessagesAsync(unobservedMessages),
-          })
-        ) {
-          return;
+        // Mark observation in progress BEFORE snapshotting messages so a
+        // concurrent `saveMessages({ requireUnobservedObservationalMemory: true })`
+        // backfill cannot interleave while this observer reads and awaits the model.
+        let didSetObserving = false;
+        if (typeof this.storage.setObservingFlag === 'function') {
+          await runOMCommit(lockKey, () => this.storage.setObservingFlag(freshRecord.id, true))
+            .then(() => {
+              didSetObserving = true;
+            })
+            .catch(() => {});
         }
+        try {
+          const unobservedMessages = messages
+            ? this.getUnobservedMessages(messages, freshRecord)
+            : await this.loadMessagesFromStorage(
+                threadId,
+                resourceId,
+                freshRecord.lastObservedAt ? new Date(freshRecord.lastObservedAt) : undefined,
+              );
 
-        observationStarted = true;
-        await hooks?.onObservationStart?.();
-        const result = await ObservationStrategy.create(this, {
-          record: freshRecord,
-          threadId,
-          resourceId,
-          messages: unobservedMessages,
-          messageList: opts.messageList,
-          reflectionHooks,
-          trigger,
-          agent: opts.agent,
-          sendSignal: opts.sendSignal,
-          sendStateSignal: opts.sendStateSignal,
-          requestContext,
-          currentModel: opts.currentModel,
-          writer: opts.writer,
-          observabilityContext: opts.observabilityContext,
-          sourceWriteGuard: opts.sourceWriteGuard,
-          abortSignal: opts.abortSignal,
-        }).run();
-        observed = result.observed;
-        observationUsage = result.usage;
-        observationProviderMetadata = result.providerMetadata;
-        // Strategies that swallow a failure under `failurePolicy: 'continue'`
-        // return the error instead of throwing; hooks still need to see it.
-        observationError = result.error;
+          if (opts.force) {
+            if (unobservedMessages.length === 0) return;
+          } else if (
+            !this.meetsObservationThreshold({
+              record: freshRecord,
+              unobservedTokens: await this.tokenCounter.countMessagesAsync(unobservedMessages),
+            })
+          ) {
+            return;
+          }
+
+          observationStarted = true;
+          await hooks?.onObservationStart?.();
+          const result = await ObservationStrategy.create(this, {
+            record: freshRecord,
+            threadId,
+            resourceId,
+            messages: unobservedMessages,
+            messageList: opts.messageList,
+            reflectionHooks,
+            trigger,
+            agent: opts.agent,
+            sendSignal: opts.sendSignal,
+            sendStateSignal: opts.sendStateSignal,
+            requestContext,
+            currentModel: opts.currentModel,
+            writer: opts.writer,
+            observabilityContext: opts.observabilityContext,
+            sourceWriteGuard: opts.sourceWriteGuard,
+            abortSignal: opts.abortSignal,
+          }).run();
+          observed = result.observed;
+          observationUsage = result.usage;
+          observationProviderMetadata = result.providerMetadata;
+          // Strategies that swallow a failure under `failurePolicy: 'continue'`
+          // return the error instead of throwing; hooks still need to see it.
+          observationError = result.error;
+        } finally {
+          if (didSetObserving) {
+            await runOMCommit(lockKey, () => this.storage.setObservingFlag(freshRecord.id, false)).catch(() => {});
+          }
+        }
       });
     } catch (error) {
       lifecycleError = error;

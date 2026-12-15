@@ -646,5 +646,67 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
     expect(scopeReads).toBe(1);
     expect(successorReads).toBe(1);
     expect(retractResult.sourceWriteGuard?.recordId).toBe(successorId);
+
+    // Malformed sourceWriteSuccessor (null predecessor) fails closed without deleting OM.
+    await expect(
+      memoryA.retractObservationalMemory({
+        resourceId,
+        threadId: actThreadId,
+        sourceWriteSuccessor: { successorRecordId: 'bad-pg-succ', predecessor: null as any },
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+    expect((await memoryA.getObservationalMemory(actThreadId, resourceId))?.id).toBe(successorId);
+
+    // resetObservedThreadCursor rotates even a pristine record and strips OM markers from stored messages in PG.
+    const markerMsgId = `msg-pg-marker-${randomUUID()}`;
+    await memoryA.saveMessages({
+      messages: [
+        {
+          id: markerMsgId,
+          threadId: actThreadId,
+          resourceId,
+          role: 'assistant',
+          type: 'v2',
+          createdAt: actNow,
+          content: {
+            format: 2,
+            parts: [
+              { type: 'text', text: 'PG assistant text' },
+              {
+                type: 'data-om-observation-end',
+                data: { cycleId: 'c-pg', operationType: 'observation', recordId: successorId },
+              } as any,
+            ],
+          },
+        },
+      ],
+    });
+    const rotatedOm = await memoryA.initializeObservationalMemory({
+      threadId: actThreadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    expect(rotatedOm.id).not.toBe(successorId);
+    const cleanedPgMsgs = await memoryA.listMessagesById({ messageIds: [markerMsgId] });
+    expect(cleanedPgMsgs.messages[0]?.content.parts).toEqual([{ type: 'text', text: 'PG assistant text' }]);
+
+    // Unrelated table whose name matches unescaped LIKE wildcard (`memoryxmessages2`) is untouched by erasure.
+    await pool.query(`CREATE TABLE "${schemaName}"."memoryxmessages2" (id text primary key, note text)`);
+    await pool.query(`INSERT INTO "${schemaName}"."memoryxmessages2" (id, note) VALUES ('keep-1', 'unrelated')`);
+    const wildThreadId = `thr-wild-${randomUUID()}`;
+    await memoryA.saveThread({
+      thread: { id: wildThreadId, resourceId, title: 'Wild', metadata: {}, createdAt: actNow, updatedAt: actNow },
+    });
+    await expect(
+      memoryA.eraseThreadConditionally({
+        threadId: wildThreadId,
+        resourceId,
+        decide: () => ({ action: 'erase-thread', deleteMessageIds: [] }),
+      }),
+    ).resolves.toMatchObject({ deletedThread: true });
+    const wildRows = await pool.query<{ id: string }>(`SELECT id FROM "${schemaName}"."memoryxmessages2"`);
+    expect(wildRows.rows).toEqual([{ id: 'keep-1' }]);
   });
 });

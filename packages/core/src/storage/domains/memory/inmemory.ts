@@ -151,6 +151,32 @@ function cloneMemoryBoundaryValue<T>(value: T, seen = new WeakMap<object, unknow
   const cached = seen.get(value);
   if (cached !== undefined) return cached as T;
   if (value instanceof Date) return new Date(value.getTime()) as T;
+  if (value instanceof RegExp) return new RegExp(value.source, value.flags) as T;
+  if (value instanceof Map) {
+    const clone = new Map();
+    seen.set(value, clone);
+    for (const [k, v] of value.entries()) {
+      clone.set(cloneMemoryBoundaryValue(k, seen), cloneMemoryBoundaryValue(v, seen));
+    }
+    return clone as T;
+  }
+  if (value instanceof Set) {
+    const clone = new Set();
+    seen.set(value, clone);
+    for (const item of value.values()) {
+      clone.add(cloneMemoryBoundaryValue(item, seen));
+    }
+    return clone as T;
+  }
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+    return Buffer.from(value) as T;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const copy = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    const Ctor = value.constructor as new (buf: ArrayBufferLike) => unknown;
+    return new Ctor(copy) as T;
+  }
+  if (value instanceof ArrayBuffer) return value.slice(0) as T;
   if (Array.isArray(value)) {
     const clone: unknown[] = [];
     seen.set(value, clone);
@@ -244,6 +270,39 @@ function mergeObservationalThreadMetadata(
   const updateMastra = isRecord(update.mastra) ? update.mastra : {};
   if (!Object.prototype.hasOwnProperty.call(updateMastra, 'om')) return existing;
   return { ...existing, mastra: { ...existingMastra, om: updateMastra.om } };
+}
+
+function isObservationalMemoryMarkerPart(part: unknown): boolean {
+  if (typeof part !== 'object' || part === null) return false;
+  const type = (part as { type?: unknown }).type;
+  if (typeof type !== 'string') return false;
+  return (
+    type === 'data-om-activation' || type.startsWith('data-om-observation-') || type.startsWith('data-om-buffering-')
+  );
+}
+
+function stripObservationalMemoryMarkersFromContent(rawContent: string): { changed: boolean; content: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return { changed: false, content: rawContent };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { changed: false, content: rawContent };
+  }
+  const parts = (parsed as { parts?: unknown }).parts;
+  if (!Array.isArray(parts)) {
+    return { changed: false, content: rawContent };
+  }
+  const filtered = parts.filter(part => !isObservationalMemoryMarkerPart(part));
+  if (filtered.length === parts.length) {
+    return { changed: false, content: rawContent };
+  }
+  return {
+    changed: true,
+    content: JSON.stringify({ ...(parsed as Record<string, unknown>), parts: filtered }),
+  };
 }
 
 function hasObservationalMemoryActivity(record: ObservationalMemoryRecord): boolean {
@@ -1351,9 +1410,12 @@ export class InMemoryMemory extends MemoryStorage {
     requireUnobservedObservationalMemory?: boolean;
     fence?: RunFence;
   }): Promise<{ messages: MastraDBMessage[] }> {
-    const { messages } = args;
+    // Snapshot options, fence, guard, and serialized message payloads up front
+    // so getters or content `toJSON()` hooks cannot mutate state, advance the
+    // run fence, or trigger observation between validation and persistence, and
+    // so serialization failures never leave partial writes behind.
+    const rawMessages = Array.from(args.messages);
     const explicitFence = snapshotRunFence(args.fence);
-    this.assertFence(explicitFence, 'saveMessages');
     const rawGuard = args.observationalMemorySourceWriteGuard;
     const sourceWriteGuard = rawGuard
       ? { recordId: rawGuard.recordId, threadId: rawGuard.threadId, resourceId: rawGuard.resourceId }
@@ -1365,6 +1427,54 @@ export class InMemoryMemory extends MemoryStorage {
       );
     }
 
+    const prepared: Array<{
+      storageMessage: StorageMessageType;
+      returnMessage: MastraDBMessage;
+      threadId: string | undefined;
+      resourceId: string | null | undefined;
+    }> = [];
+    for (const message of rawMessages) {
+      const id = message.id;
+      const threadId = message.threadId;
+      const resourceId = message.resourceId;
+      const role = message.role;
+      const type = message.type;
+      const createdAt = new Date(message.createdAt);
+      // Simulate error handling for testing - check before saving
+      if (id === 'error-message' || resourceId === null) {
+        throw new Error('Simulated error for testing');
+      }
+      const serializedContent = JSON.stringify(message.content);
+      const parsedContent = serializedContent === undefined ? undefined : JSON.parse(serializedContent);
+      prepared.push({
+        storageMessage: {
+          id,
+          thread_id: threadId || '',
+          content: serializedContent,
+          role: role || 'user',
+          type: type || 'text',
+          createdAt,
+          resourceId: resourceId || null,
+        },
+        returnMessage: {
+          ...message,
+          id,
+          threadId,
+          ...(resourceId !== undefined ? { resourceId } : {}),
+          role,
+          type,
+          createdAt: new Date(createdAt.getTime()),
+          content: parsedContent,
+        },
+        threadId,
+        resourceId,
+      });
+    }
+
+    // Validate fence and guard synchronously right before mutating state so
+    // nothing in message serialization or option getters can invalidate them.
+    this.assertFence(explicitFence, 'saveMessages');
+
     // Keep this validation synchronous with the mutation below. The source
     // fence authorizes an existing record, including archived generations;
     // it intentionally does not require the record to remain current.
@@ -1374,12 +1484,11 @@ export class InMemoryMemory extends MemoryStorage {
         !record ||
         record.threadId !== sourceWriteGuard.threadId ||
         record.resourceId !== sourceWriteGuard.resourceId ||
-        messages.some(message => message.resourceId !== sourceWriteGuard.resourceId) ||
-        (sourceWriteGuard.threadId !== null &&
-          messages.some(message => message.threadId !== sourceWriteGuard.threadId)) ||
-        messages.some(message => {
-          if (!message.threadId) return true;
-          const thread = this.db.threads.get(message.threadId);
+        prepared.some(item => item.resourceId !== sourceWriteGuard.resourceId) ||
+        (sourceWriteGuard.threadId !== null && prepared.some(item => item.threadId !== sourceWriteGuard.threadId)) ||
+        prepared.some(item => {
+          if (!item.threadId) return true;
+          const thread = this.db.threads.get(item.threadId);
           return !thread || thread.resourceId !== sourceWriteGuard.resourceId;
         })
       ) {
@@ -1392,13 +1501,8 @@ export class InMemoryMemory extends MemoryStorage {
       }
     }
 
-    // Simulate error handling for testing - check before saving
-    if (messages.some(msg => msg.id === 'error-message' || msg.resourceId === null)) {
-      throw new Error('Simulated error for testing');
-    }
-
     // Update thread timestamps for each unique threadId
-    const threadIds = new Set(messages.map(msg => msg.threadId).filter((id): id is string => Boolean(id)));
+    const threadIds = new Set(prepared.map(item => item.threadId).filter((id): id is string => Boolean(id)));
     for (const threadId of threadIds) {
       const thread = this.db.threads.get(threadId);
       if (thread) {
@@ -1407,22 +1511,14 @@ export class InMemoryMemory extends MemoryStorage {
       }
     }
 
-    for (const message of messages) {
-      const key = message.id;
-      // Convert MastraDBMessage to StorageMessageType
-      const storageMessage: StorageMessageType = {
-        id: message.id,
-        thread_id: message.threadId || '',
-        content: JSON.stringify(message.content),
-        role: message.role || 'user',
-        type: message.type || 'text',
-        createdAt: new Date(message.createdAt),
-        resourceId: message.resourceId || null,
-      };
-      this.db.messages.set(key, storageMessage);
+    for (const item of prepared) {
+      this.db.messages.set(item.storageMessage.id, item.storageMessage);
     }
 
-    const list = new MessageList().add(messages, 'memory');
+    const list = new MessageList().add(
+      prepared.map(item => item.returnMessage),
+      'memory',
+    );
     return { messages: list.get.all.db() };
   }
 
@@ -1431,21 +1527,63 @@ export class InMemoryMemory extends MemoryStorage {
     retractObservationalMemory?: boolean;
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
+    observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]> {
-    this.assertFence(args.fence, 'updateMessages');
+    const explicitFence = snapshotRunFence(args.fence);
+    const rawGuard = args.observationalMemorySourceWriteGuard;
+    const sourceWriteGuard = rawGuard
+      ? { recordId: rawGuard.recordId, threadId: rawGuard.threadId, resourceId: rawGuard.resourceId }
+      : undefined;
+    const retractOm = args.retractObservationalMemory === true;
+    const managedWorkingMemoryScope = args.managedWorkingMemoryScope;
+    if (sourceWriteGuard && retractOm) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'updateMessages cannot combine observationalMemorySourceWriteGuard with retractObservationalMemory.',
+      );
+    }
+    this.assertFence(explicitFence, 'updateMessages');
+    if (sourceWriteGuard) {
+      const record = this.findObservationalMemoryRecordById(sourceWriteGuard.recordId);
+      if (
+        !record ||
+        record.threadId !== sourceWriteGuard.threadId ||
+        record.resourceId !== sourceWriteGuard.resourceId
+      ) {
+        throw new ObservationalMemorySourceWriteConflictError();
+      }
+    }
     const canonicalUpdates = [...new Map(args.messages.map(message => [message.id, message])).values()];
+    if (sourceWriteGuard) {
+      for (const update of canonicalUpdates) {
+        const storageMsg = this.db.messages.get(update.id);
+        if (!storageMsg) continue;
+        const targetThreadId = update.threadId ?? storageMsg.thread_id;
+        const targetResourceId = update.resourceId ?? storageMsg.resourceId;
+        const thread = targetThreadId ? this.db.threads.get(targetThreadId) : undefined;
+        if (
+          !thread ||
+          thread.resourceId !== sourceWriteGuard.resourceId ||
+          (sourceWriteGuard.threadId !== null && targetThreadId !== sourceWriteGuard.threadId) ||
+          (targetResourceId !== undefined &&
+            targetResourceId !== null &&
+            targetResourceId !== sourceWriteGuard.resourceId)
+        ) {
+          throw new ObservationalMemorySourceWriteConflictError();
+        }
+      }
+    }
     const committedRetractions: ObservationalMemoryRetractionReceipt[] = [];
-    const updatedMessages = this.withMemoryStateRollback(args.retractObservationalMemory === true, () => {
+    const updatedMessages = this.withMemoryStateRollback(retractOm, () => {
       const retractionCoordinates: RetractObservationalMemoryInput[] = [];
-      if (args.retractObservationalMemory) {
+      if (retractOm) {
         const coordinates = new Map<string, RetractObservationalMemoryInput>();
         const addCoordinate = (resourceId: string | undefined, threadId: string | undefined) => {
           if (!resourceId || !threadId) return;
           coordinates.set(`${resourceId}\u0000${threadId}`, {
             resourceId,
             threadId,
-            ...(args.managedWorkingMemoryScope ? { managedWorkingMemoryScope: args.managedWorkingMemoryScope } : {}),
+            ...(managedWorkingMemoryScope ? { managedWorkingMemoryScope } : {}),
           });
         };
         for (const update of canonicalUpdates) {
@@ -2591,14 +2729,14 @@ export class InMemoryMemory extends MemoryStorage {
             'Observational memory record does not belong to the requested resource.',
           );
         }
-        const needsCursorReset =
-          resetObservedThreadCursor === true &&
-          (existingRecords.length > 1 || hasObservationalMemoryActivity(existingHead));
-        if (!needsCursorReset) {
+        if (!resetObservedThreadCursor) {
           return existingHead;
         }
-        // Thread-only OM cursor reset: delete only this thread's OM rows and
-        // `metadata.mastra.om`, leaving resource OM and all working memory intact.
+        // Thread-only OM cursor reset: always rotate away from any existing
+        // lineage so in-flight sync observers/bufferers targeting the prior
+        // record ID cannot commit a stale cursor after backfill. Delete only
+        // this thread's OM rows and `metadata.mastra.om`, leaving resource OM
+        // and all working memory intact.
         this.forgetObservationalMemoryGenerations(existingRecords);
         this.db.observationalMemory.delete(key);
         if (threadId) {
@@ -2614,6 +2752,18 @@ export class InMemoryMemory extends MemoryStorage {
               });
               this.rotateThreadGeneration(threadId);
             }
+          }
+        }
+      }
+      if (resetObservedThreadCursor && threadId) {
+        // Strip observation/buffering/activation markers from stored messages
+        // on this thread so step-zero boundary pruning cannot discard older
+        // backfilled messages after the prior OM lineage was deleted.
+        for (const msg of this.db.messages.values()) {
+          if (msg.thread_id !== threadId) continue;
+          const stripped = stripObservationalMemoryMarkersFromContent(msg.content);
+          if (stripped.changed) {
+            msg.content = stripped.content;
           }
         }
       }
@@ -3375,18 +3525,36 @@ export class InMemoryMemory extends MemoryStorage {
     const threadId = input.threadId;
     const managedWorkingMemoryScope = input.managedWorkingMemoryScope;
     const rawSuccessor = input.sourceWriteSuccessor;
-    const rawPredecessor = rawSuccessor?.predecessor;
-    const sourceWriteSuccessor =
-      rawSuccessor && rawPredecessor
-        ? {
-            successorRecordId: rawSuccessor.successorRecordId,
-            predecessor: {
-              recordId: rawPredecessor.recordId,
-              threadId: rawPredecessor.threadId,
-              resourceId: rawPredecessor.resourceId,
-            },
-          }
-        : undefined;
+    let sourceWriteSuccessor: ObservationalMemorySourceWriteSuccessor | undefined;
+    if (rawSuccessor !== undefined) {
+      if (rawSuccessor === null || typeof rawSuccessor !== 'object') {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      const rawPredecessor = rawSuccessor.predecessor;
+      if (
+        rawPredecessor === null ||
+        rawPredecessor === undefined ||
+        typeof rawPredecessor !== 'object' ||
+        typeof rawSuccessor.successorRecordId !== 'string' ||
+        typeof rawPredecessor.recordId !== 'string' ||
+        typeof rawPredecessor.resourceId !== 'string' ||
+        (rawPredecessor.threadId !== null && typeof rawPredecessor.threadId !== 'string')
+      ) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      sourceWriteSuccessor = {
+        successorRecordId: rawSuccessor.successorRecordId,
+        predecessor: {
+          recordId: rawPredecessor.recordId,
+          threadId: rawPredecessor.threadId,
+          resourceId: rawPredecessor.resourceId,
+        },
+      };
+    }
     const explicitFence = snapshotRunFence(input.fence);
     const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
     const assertCurrentFence = () => {

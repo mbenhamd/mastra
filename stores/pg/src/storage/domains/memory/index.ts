@@ -325,6 +325,41 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+function isObservationalMemoryMarkerPart(part: unknown): boolean {
+  if (typeof part !== 'object' || part === null) return false;
+  const type = (part as { type?: unknown }).type;
+  if (typeof type !== 'string') return false;
+  return (
+    type === 'data-om-activation' || type.startsWith('data-om-observation-') || type.startsWith('data-om-buffering-')
+  );
+}
+
+function stripObservationalMemoryMarkersFromPgContent(rawContent: unknown): { changed: boolean; content: string } {
+  let parsed: unknown = rawContent;
+  if (typeof rawContent === 'string') {
+    try {
+      parsed = JSON.parse(rawContent);
+    } catch {
+      return { changed: false, content: rawContent };
+    }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { changed: false, content: typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent) };
+  }
+  const parts = (parsed as { parts?: unknown }).parts;
+  if (!Array.isArray(parts)) {
+    return { changed: false, content: typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent) };
+  }
+  const filtered = parts.filter(part => !isObservationalMemoryMarkerPart(part));
+  if (filtered.length === parts.length) {
+    return { changed: false, content: typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent) };
+  }
+  return {
+    changed: true,
+    content: JSON.stringify({ ...(parsed as Record<string, unknown>), parts: filtered }),
+  };
+}
+
 function hasNonEmptyBufferedChunks(value: unknown): boolean {
   if (Array.isArray(value)) return value.length > 0;
   if (typeof value === 'string') {
@@ -1579,9 +1614,9 @@ export class MemoryPG extends MemoryStorage {
           WHERE schemaname = $1
           AND (
             tablename = 'memory_messages'
-            OR tablename LIKE 'memory_messages_%'
+            OR tablename LIKE 'memory\\_messages\\_%' ESCAPE '\\'
             OR tablename = 'memory_observations'
-            OR tablename LIKE 'memory_observations_%'
+            OR tablename LIKE 'memory\\_observations\\_%' ESCAPE '\\'
           )
         `,
           [schemaName],
@@ -1951,9 +1986,9 @@ export class MemoryPG extends MemoryStorage {
           WHERE schemaname = $1
           AND (
             tablename = 'memory_messages'
-            OR tablename LIKE 'memory_messages_%'
+            OR tablename LIKE 'memory\\_messages\\_%' ESCAPE '\\'
             OR tablename = 'memory_observations'
-            OR tablename LIKE 'memory_observations_%'
+            OR tablename LIKE 'memory\\_observations\\_%' ESCAPE '\\'
           )
         `,
           [schemaName],
@@ -2857,8 +2892,23 @@ export class MemoryPG extends MemoryStorage {
     if (messages.length === 0) return { messages: [] };
     const fence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(explicitFence)));
 
-    const threadId = messages[0]?.threadId;
-    if (!threadId) {
+    // Snapshot and serialize every caller-owned message once before any await
+    // so mutating message coordinates or content during the pre-tx thread check
+    // cannot redirect the upsert outside the validated/locked thread set.
+    type PreparedSaveMessage = {
+      id: string;
+      threadId: string;
+      resourceId: string;
+      role: MastraDBMessage['role'];
+      type: string;
+      createdAt: Date;
+      createdAtIso: string;
+      contentJson: string;
+      returnMessage: MastraDBMessage;
+    };
+    const rawMessages = Array.from(messages);
+    const firstThreadId = rawMessages[0]?.threadId;
+    if (!firstThreadId) {
       throw new MastraError({
         id: createStorageErrorId('PG', 'SAVE_MESSAGES', 'FAILED'),
         domain: ErrorDomain.STORAGE,
@@ -2870,24 +2920,65 @@ export class MemoryPG extends MemoryStorage {
     try {
       const tableName = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
       const threadIds = new Set<string>();
-      for (const message of messages) {
-        if (!message.threadId) {
+      const preparedMessages: PreparedSaveMessage[] = [];
+      for (const message of rawMessages) {
+        const msgId = message.id;
+        const msgThreadId = message.threadId;
+        const msgResourceId = message.resourceId;
+        if (!msgThreadId) {
           throw new Error(
             `Expected to find a threadId for message, but couldn't find one. An unexpected error has occurred.`,
           );
         }
-        if (!message.resourceId) {
+        if (!msgResourceId) {
           throw new Error(
             `Expected to find a resourceId for message, but couldn't find one. An unexpected error has occurred.`,
           );
         }
-        threadIds.add(message.threadId);
+        const msgRole = message.role;
+        const msgType = message.type || 'v2';
+        const rawCreatedAt = message.createdAt || new Date();
+        const createdAt = rawCreatedAt instanceof Date ? new Date(rawCreatedAt.getTime()) : new Date(rawCreatedAt);
+        const createdAtIso = toUtcISOString(createdAt);
+        const rawContent = message.content;
+        const contentJson = typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent);
+        let parsedContent: unknown = rawContent;
+        if (typeof rawContent === 'string') {
+          try {
+            parsedContent = JSON.parse(rawContent);
+          } catch {
+            parsedContent = rawContent;
+          }
+        } else {
+          parsedContent = JSON.parse(contentJson);
+        }
+        threadIds.add(msgThreadId);
+        preparedMessages.push({
+          id: msgId,
+          threadId: msgThreadId,
+          resourceId: msgResourceId,
+          role: msgRole,
+          type: msgType,
+          createdAt,
+          createdAtIso,
+          contentJson,
+          returnMessage: {
+            ...message,
+            id: msgId,
+            threadId: msgThreadId,
+            resourceId: msgResourceId,
+            role: msgRole,
+            type: msgType,
+            createdAt: new Date(createdAt.getTime()),
+            content: parsedContent as MastraDBMessage['content'],
+          },
+        });
       }
 
       if (observationalMemorySourceWriteGuard) {
         const guard = observationalMemorySourceWriteGuard;
         if (
-          messages.some(
+          preparedMessages.some(
             message =>
               message.resourceId !== guard.resourceId ||
               (guard.threadId !== null && message.threadId !== guard.threadId),
@@ -2921,7 +3012,11 @@ export class MemoryPG extends MemoryStorage {
         }
       }
 
-      const messagesToSave = dedupeMessagesForSave(messages);
+      const dedupedById = new Map<string, PreparedSaveMessage>();
+      for (const message of preparedMessages) {
+        dedupedById.set(message.id, message);
+      }
+      const messagesToSave = [...dedupedById.values()];
       const threadTableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
       await this.#db.client.tx(async t => {
         if (fence) await assertRunFence(t, this.#runFencesTable(), fence, 'saveMessages');
@@ -2970,15 +3065,14 @@ export class MemoryPG extends MemoryStorage {
           const values: unknown[] = [];
           const valuePlaceholders = batch
             .map((message, messageIndex) => {
-              const createdAt = toUtcISOString(message.createdAt || new Date());
               values.push(
                 message.id,
                 message.threadId,
-                typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
-                createdAt,
-                createdAt,
+                message.contentJson,
+                message.createdAtIso,
+                message.createdAtIso,
                 message.role,
-                message.type || 'v2',
+                message.type,
                 message.resourceId,
               );
 
@@ -3016,18 +3110,10 @@ export class MemoryPG extends MemoryStorage {
         }
       });
 
-      const messagesWithParsedContent = messages.map(message => {
-        if (typeof message.content === 'string') {
-          try {
-            return { ...message, content: JSON.parse(message.content) };
-          } catch {
-            return message;
-          }
-        }
-        return message;
-      });
-
-      const list = new MessageList().add(messagesWithParsedContent as (MastraMessageV1 | MastraDBMessage)[], 'memory');
+      const list = new MessageList().add(
+        preparedMessages.map(message => message.returnMessage) as (MastraMessageV1 | MastraDBMessage)[],
+        'memory',
+      );
       return { messages: list.get.all.db() };
     } catch (error) {
       if (
@@ -3043,7 +3129,7 @@ export class MemoryPG extends MemoryStorage {
           domain: ErrorDomain.STORAGE,
           category: ErrorCategory.THIRD_PARTY,
           details: {
-            threadId,
+            threadId: firstThreadId,
           },
         },
         error,
@@ -3056,6 +3142,7 @@ export class MemoryPG extends MemoryStorage {
     retractObservationalMemory,
     managedWorkingMemoryScope,
     observationalMemoryRetractions,
+    observationalMemorySourceWriteGuard: rawSourceWriteGuard,
     fence: explicitFence,
   }: {
     messages: (Partial<Omit<MastraDBMessage, 'createdAt'>> & {
@@ -3063,13 +3150,27 @@ export class MemoryPG extends MemoryStorage {
       content?: {
         metadata?: MastraMessageContentV2['metadata'];
         content?: MastraMessageContentV2['content'];
+        parts?: MastraMessageContentV2['parts'];
       };
     })[];
     retractObservationalMemory?: boolean;
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
+    observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]> {
+    const observationalMemorySourceWriteGuard = rawSourceWriteGuard
+      ? {
+          recordId: rawSourceWriteGuard.recordId,
+          threadId: rawSourceWriteGuard.threadId,
+          resourceId: rawSourceWriteGuard.resourceId,
+        }
+      : undefined;
+    if (observationalMemorySourceWriteGuard && retractObservationalMemory) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'updateMessages cannot combine observationalMemorySourceWriteGuard with retractObservationalMemory.',
+      );
+    }
     if (messages.length === 0) {
       return [];
     }
@@ -3100,16 +3201,31 @@ export class MemoryPG extends MemoryStorage {
       // authoritative checks below turn coordinate drift into a rolled-back
       // conflict instead of retracting A and then mutating a message now at B.
       const discoveredRows = await t.manyOrNone<MessageRowFromDB>(selectQuery, messageIds);
-      if (discoveredRows.length === 0) return;
+      if (discoveredRows.length === 0) {
+        if (observationalMemorySourceWriteGuard) {
+          if (observationalMemorySourceWriteGuard.threadId) {
+            await this.lockThreadLifecycles(t, [observationalMemorySourceWriteGuard.threadId]);
+          }
+          await this.lockObservationalMemoryResource(t, observationalMemorySourceWriteGuard.resourceId);
+          await this.assertObservationalMemorySourceRecordExists(t, observationalMemorySourceWriteGuard);
+        }
+        return;
+      }
 
-      const mutationThreadIds = sortedUniqueStrings(
-        discoveredRows.flatMap(message => [message.threadId, updatesById.get(message.id)?.threadId]),
-      );
+      const mutationThreadIds = sortedUniqueStrings([
+        ...discoveredRows.flatMap(message => [message.threadId, updatesById.get(message.id)?.threadId]),
+        ...(observationalMemorySourceWriteGuard?.threadId ? [observationalMemorySourceWriteGuard.threadId] : []),
+      ]);
       await this.lockThreadLifecycles(t, mutationThreadIds);
 
       const coordinateRows = await t.manyOrNone<MessageRowFromDB>(selectQuery, messageIds);
       if (!hasSameMessageCoordinates(discoveredRows, coordinateRows)) {
         throw new MessageMutationConflictError(messageIds[0]!);
+      }
+
+      if (observationalMemorySourceWriteGuard) {
+        await this.lockObservationalMemoryResource(t, observationalMemorySourceWriteGuard.resourceId);
+        await this.assertObservationalMemorySourceRecordExists(t, observationalMemorySourceWriteGuard);
       }
 
       const discoveredThreadRows =
@@ -3167,6 +3283,26 @@ export class MemoryPG extends MemoryStorage {
       const lockedMessageRows = await this.lockMessageRows(t, messageTableName, messageIds);
       if (!hasSameMessageCoordinates(coordinateRows, lockedMessageRows)) {
         throw new MessageMutationConflictError(messageIds[0]!);
+      }
+      if (observationalMemorySourceWriteGuard) {
+        const guard = observationalMemorySourceWriteGuard;
+        const lockedThreadsById = new Map(lockedThreadRows.map(thread => [thread.id, thread]));
+        for (const row of lockedMessageRows) {
+          const update = updatesById.get(row.id);
+          const targetThreadId = update?.threadId ?? row.threadId;
+          const targetResourceId = update?.resourceId ?? row.resourceId;
+          const targetThread = lockedThreadsById.get(targetThreadId);
+          if (
+            !targetThread ||
+            targetThread.resourceId !== guard.resourceId ||
+            (guard.threadId !== null && targetThreadId !== guard.threadId) ||
+            (targetResourceId !== undefined && targetResourceId !== null && targetResourceId !== guard.resourceId)
+          ) {
+            throw new ObservationalMemorySourceWriteConflictError(
+              'Observational memory source write guard does not match the updated message scope.',
+            );
+          }
+        }
       }
 
       existingMessages = lockedMessageRows.map(row => {
@@ -5464,14 +5600,14 @@ export class MemoryPG extends MemoryStorage {
               'Observational memory record does not belong to the requested resource.',
             );
           }
-          const needsCursorReset =
-            resetObservedThreadCursor && (existingRows.length > 1 || hasObservationalMemoryRowActivity(parsedExisting));
-          if (!needsCursorReset) {
+          if (!resetObservedThreadCursor) {
             return parsedExisting;
           }
-          // Thread-only OM cursor reset: delete only this thread's OM rows and
-          // clear `metadata.mastra.om` on the thread row, leaving resource OM
-          // and all working memory (resource and thread) untouched.
+          // Thread-only OM cursor reset: always rotate away from any existing
+          // lineage so in-flight sync observers/bufferers targeting the prior
+          // record ID cannot commit a stale cursor after backfill. Delete only
+          // this thread's OM rows and clear `metadata.mastra.om` on the thread
+          // row, leaving resource OM and all working memory untouched.
           await t.none(`DELETE FROM ${tableName} WHERE "lookupKey" = $1 AND "resourceId" = $2`, [
             lookupKey,
             resourceId,
@@ -5496,6 +5632,33 @@ export class MemoryPG extends MemoryStorage {
                   threadRow.id,
                 ],
               );
+            }
+          }
+        }
+        if (resetObservedThreadCursor && threadId) {
+          // Strip observation/buffering/activation markers from stored messages
+          // on this thread in canonical message-lock order (`ORDER BY id COLLATE "C"`)
+          // so step-zero boundary pruning cannot discard older backfilled messages
+          // after the prior OM lineage was deleted.
+          const messageTableName = getTableName({
+            indexName: TABLE_MESSAGES,
+            schemaName: getSchemaName(this.#schema),
+          });
+          const msgRows = await t.manyOrNone<{ id: string; content: unknown }>(
+            `SELECT id, content FROM ${messageTableName}
+             WHERE thread_id = $1
+             ORDER BY id COLLATE "C"
+             FOR UPDATE`,
+            [threadId],
+          );
+          for (const msgRow of msgRows) {
+            const stripped = stripObservationalMemoryMarkersFromPgContent(msgRow.content);
+            if (stripped.changed) {
+              await t.none(`UPDATE ${messageTableName} SET content = $1 WHERE id = $2 AND thread_id = $3`, [
+                stripped.content,
+                msgRow.id,
+                threadId,
+              ]);
             }
           }
         }
@@ -6404,18 +6567,36 @@ export class MemoryPG extends MemoryStorage {
     const threadId = input.threadId;
     const managedWorkingMemoryScope = input.managedWorkingMemoryScope;
     const rawSuccessor = input.sourceWriteSuccessor;
-    const rawPredecessor = rawSuccessor?.predecessor;
-    const sourceWriteSuccessor =
-      rawSuccessor && rawPredecessor
-        ? {
-            successorRecordId: rawSuccessor.successorRecordId,
-            predecessor: {
-              recordId: rawPredecessor.recordId,
-              threadId: rawPredecessor.threadId,
-              resourceId: rawPredecessor.resourceId,
-            },
-          }
-        : undefined;
+    let sourceWriteSuccessor: RetractObservationalMemoryInput['sourceWriteSuccessor'];
+    if (rawSuccessor !== undefined) {
+      if (rawSuccessor === null || typeof rawSuccessor !== 'object') {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      const rawPredecessor = rawSuccessor.predecessor;
+      if (
+        rawPredecessor === null ||
+        rawPredecessor === undefined ||
+        typeof rawPredecessor !== 'object' ||
+        typeof rawSuccessor.successorRecordId !== 'string' ||
+        typeof rawPredecessor.recordId !== 'string' ||
+        typeof rawPredecessor.resourceId !== 'string' ||
+        (rawPredecessor.threadId !== null && typeof rawPredecessor.threadId !== 'string')
+      ) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      sourceWriteSuccessor = {
+        successorRecordId: rawSuccessor.successorRecordId,
+        predecessor: {
+          recordId: rawPredecessor.recordId,
+          threadId: rawPredecessor.threadId,
+          resourceId: rawPredecessor.resourceId,
+        },
+      };
+    }
     const explicitFence = snapshotRunFence(input.fence);
     const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
     const retractionInput: RetractObservationalMemoryInput = {

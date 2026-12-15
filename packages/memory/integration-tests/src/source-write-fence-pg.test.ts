@@ -421,5 +421,48 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
         resetObservedThreadCursor: true,
       }),
     ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
+
+    // Memory.saveMessages snapshots observationalMemorySourceWriteGuard before awaiting getMemoryStore().
+    const mutableGuard = { ...resetGuard };
+    const swappedGuard = await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
+      resetObservedThreadCursor: true,
+    });
+    expect(swappedGuard?.recordId).not.toBe(mutableGuard.recordId);
+    const originalGetStore = store.getStore.bind(store);
+    const delayedStore = Object.assign(Object.create(store), {
+      getStore: async (domain: string) => {
+        if (domain === 'memory') {
+          mutableGuard.recordId = swappedGuard!.recordId;
+        }
+        return originalGetStore(domain as any);
+      },
+    });
+    const delayedMemory = new Memory({
+      storage: delayedStore,
+      options: {
+        lastMessages: false,
+        observationalMemory: {
+          scope: 'thread',
+          sourceWriteFencing: 'required',
+          model: observerModel as never,
+        },
+      },
+    });
+    await expect(
+      delayedMemory.saveMessages({
+        messages: [
+          {
+            id: `mutated-guard-${randomUUID()}`,
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date(),
+            content: { format: 2, parts: [{ type: 'text', text: 'must use original snapshotted recordId' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: mutableGuard,
+      }),
+    ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
   });
 });

@@ -674,7 +674,7 @@ export abstract class ObservationStrategy {
         if (stored?.content?.parts && Array.isArray(stored.content.parts)) {
           const afterStart = afterOwnStartMarker(stored, marker);
           const index = afterStart !== -1 ? afterStart : this.insertionAfterObserved(stored, target);
-          await this.attachMarker(marker, stored, index, threadId, resourceId);
+          await this.attachMarker(marker, stored, index, threadId, resourceId, true);
         }
       } catch (e) {
         if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
@@ -729,6 +729,7 @@ export abstract class ObservationStrategy {
     index: number,
     threadId: string,
     resourceId?: string,
+    updateOnly = false,
   ): Promise<void> {
     const parts = msg.content?.parts;
     if (!parts || !Array.isArray(parts)) return;
@@ -746,12 +747,19 @@ export abstract class ObservationStrategy {
           content: { ...msg.content, parts: [...parts.slice(0, index), marker as any, ...parts.slice(index)] },
         };
     try {
-      await this.messageHistory.persistMessages({
-        messages: [message],
-        threadId,
-        resourceId,
-        observationalMemorySourceWriteGuard: guard,
-      });
+      if (updateOnly && typeof this.storage.updateMessages === 'function') {
+        await this.storage.updateMessages({
+          messages: [{ id: message.id, content: { format: 2, parts: message.content.parts } }],
+          ...(guard ? { observationalMemorySourceWriteGuard: guard } : {}),
+        });
+      } else {
+        await this.messageHistory.persistMessages({
+          messages: [message],
+          threadId,
+          resourceId,
+          observationalMemorySourceWriteGuard: guard,
+        });
+      }
       if (!alreadyPresent) parts.splice(index, 0, marker as any);
     } catch (e) {
       if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
@@ -815,12 +823,22 @@ export abstract class ObservationStrategy {
         parts.splice(afterStart !== -1 ? afterStart : parts.length, 0, marker as any);
       }
       const message = { ...msg, content: { ...msg.content, parts } };
-      await this.messageHistory.persistMessages({
-        messages: [message],
-        threadId,
-        resourceId,
-        observationalMemorySourceWriteGuard: guard,
-      });
+      if (typeof this.storage.updateMessages === 'function') {
+        // Update only an already-existing message row in place so a delayed
+        // marker write can never recreate an erased thread or resurrect a
+        // selectively deleted message.
+        await this.storage.updateMessages({
+          messages: [{ id: message.id, content: { format: 2, parts: message.content.parts } }],
+          ...(guard ? { observationalMemorySourceWriteGuard: guard } : {}),
+        });
+      } else {
+        await this.messageHistory.persistMessages({
+          messages: [message],
+          threadId,
+          resourceId,
+          observationalMemorySourceWriteGuard: guard,
+        });
+      }
     } catch (e) {
       if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
       omDebug(`[OM:persistMarkerToStorage] failed to save marker to DB: ${e}`);

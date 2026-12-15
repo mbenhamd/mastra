@@ -529,4 +529,155 @@ describe('a cycle that spans a clear', () => {
     expect(observedPrompts.length).toBeGreaterThanOrEqual(1);
     expect(observedPrompts[0]).toContain('XPROC_FACT');
   });
+
+  it('prevents delayed marker writes from resurrecting erased threads (even without candidate resourceId) or selectively deleted messages', async () => {
+    const db = new InMemoryDB();
+    const threadId = `selective-${randomUUID()}`;
+    const resourceId = `res-${randomUUID()}`;
+    const readPaused = deferred();
+    const resumeRead = deferred();
+
+    class PausedStore extends InMemoryMemory {
+      override async listMessagesById(args: { messageIds: string[] }) {
+        const result = await super.listMessagesById(args);
+        readPaused.resolve();
+        await resumeRead.promise;
+        return result;
+      }
+    }
+
+    const storage = new PausedStore({ db });
+    const owner = new InMemoryMemory({ db });
+    const now = new Date('2026-04-15T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'Selective', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 1000, bufferTokens: 20 },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const record = await om.getOrCreateRecord(threadId, resourceId);
+    const msgId = `msg-sel-${randomUUID()}`;
+    await storage.saveMessages({
+      messages: [
+        {
+          id: msgId,
+          threadId,
+          resourceId,
+          role: 'assistant',
+          type: 'v2',
+          createdAt: now,
+          content: { format: 2, parts: [{ type: 'text', text: 'Selective content '.repeat(25) }] },
+        },
+      ],
+    });
+    vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'obs' } as any);
+
+    // Candidate lacks optional resourceId; erase selectively (preserving OM record!).
+    const candidateWithoutResource: MastraDBMessage = {
+      id: msgId,
+      threadId,
+      role: 'assistant',
+      type: 'v2',
+      createdAt: now,
+      content: { format: 2, parts: [{ type: 'text', text: 'Selective content '.repeat(25) }] },
+    };
+    const work = om.buffer({
+      threadId,
+      resourceId,
+      messages: [candidateWithoutResource],
+      record,
+      skipMinimumTokenCheck: true,
+    });
+    await readPaused.promise;
+
+    const selectiveErase = await owner.eraseThreadConditionally({
+      threadId,
+      resourceId,
+      decide: () => ({
+        action: 'delete-messages',
+        deleteMessageIds: [msgId],
+        retractObservationalMemory: false,
+      }),
+    });
+    expect(selectiveErase.deletedMessageIds).toEqual([msgId]);
+    expect(selectiveErase.deletedThread).toBe(false);
+
+    resumeRead.resolve();
+    await work;
+    expect((await owner.listMessages({ threadId })).messages).toHaveLength(0);
+  });
+
+  it('marks sync observe() in progress so concurrent requireUnobserved backfill rejects and reset fences it out', async () => {
+    const storage = new InMemoryMemory({ db: new InMemoryDB() });
+    const threadId = `sync-obs-${randomUUID()}`;
+    const resourceId = `res-${randomUUID()}`;
+    const now = new Date('2026-10-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'SyncObs', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 20, bufferTokens: false },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const initial = await om.getOrCreateRecord(threadId, resourceId);
+    await storage.saveMessages({
+      messages: [
+        {
+          id: `native-${randomUUID()}`,
+          threadId,
+          resourceId,
+          role: 'user',
+          type: 'v2',
+          createdAt: now,
+          content: { format: 2, parts: [{ type: 'text', text: 'Trigger sync observe '.repeat(25) }] },
+        },
+      ],
+    });
+
+    const observerStarted = deferred();
+    const finishObserver = deferred();
+    vi.spyOn(om.observer, 'call').mockImplementation(async () => {
+      observerStarted.resolve();
+      await finishObserver.promise;
+      return { observations: 'STALE_SYNC_OBS' } as any;
+    });
+
+    const observePromise = om.observe({ threadId, resourceId, force: true });
+    await observerStarted.promise;
+
+    // While sync observe is in flight, requireUnobserved backfill against initial.id MUST reject.
+    await expect(
+      storage.saveMessages({
+        messages: [
+          {
+            id: `backfill-${randomUUID()}`,
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date(now.getTime() - 60_000),
+            content: { format: 2, parts: [{ type: 'text', text: 'older legacy turn' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: { recordId: initial.id, threadId, resourceId },
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    // Resetting the thread cursor rotates away from initial.id so the in-flight observer cannot commit.
+    const reset = await om.getOrCreateRecord(threadId, resourceId, undefined, { resetObservedThreadCursor: true });
+    expect(reset.id).not.toBe(initial.id);
+
+    finishObserver.resolve();
+    const observeResult = await observePromise;
+    expect(observeResult.observed).toBe(false);
+    const afterHead = await storage.getObservationalMemory(threadId, resourceId);
+    expect(afterHead?.id).toBe(reset.id);
+    expect(afterHead?.lastObservedAt).toBeUndefined();
+  });
 });

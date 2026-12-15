@@ -448,8 +448,9 @@ export abstract class MemoryStorage extends StorageDomain {
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     /**
      * @internal When `true` alongside `observationalMemorySourceWriteGuard`,
-     * atomically verifies the guarded OM record is still unobserved
-     * (`lastObservedAt == null` and not superseded) before persisting messages.
+     * atomically verifies the guarded OM record has no observation or buffering
+     * activity (`lastObservedAt == null`, not superseded, no buffered chunks or
+     * in-progress observation/buffering flags) before persisting messages.
      * Requires `supportsObservationalMemoryThreadCursorReset === true`.
      */
     requireUnobservedObservationalMemory?: boolean;
@@ -459,7 +460,11 @@ export abstract class MemoryStorage extends StorageDomain {
   abstract updateMessages(args: {
     messages: (Partial<Omit<MastraDBMessage, 'createdAt'>> & {
       id: string;
-      content?: { metadata?: MastraMessageContentV2['metadata']; content?: MastraMessageContentV2['content'] };
+      content?: {
+        metadata?: MastraMessageContentV2['metadata'];
+        content?: MastraMessageContentV2['content'];
+        parts?: MastraMessageContentV2['parts'];
+      };
     })[];
     /**
      * Retract observer-derived state in the same storage mutation as the
@@ -471,6 +476,8 @@ export abstract class MemoryStorage extends StorageDomain {
     managedWorkingMemoryScope?: 'thread' | 'resource';
     /** @internal Receives retractions only after the edit commits. */
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
+    /** @internal Captured OM record fence for in-place message updates (such as OM markers). */
+    observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]>;
 

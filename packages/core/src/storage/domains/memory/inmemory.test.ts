@@ -1300,5 +1300,116 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
     expect(om3.id).not.toBe(om2.id);
     expect(om3.bufferedObservationChunks ?? []).toHaveLength(0);
     expect(om3.lastBufferedAtTime).toBeNull();
+
+    // resetObservedThreadCursor rotates even a pristine record and strips OM markers from stored messages.
+    await memory.saveMessages({
+      messages: [
+        {
+          id: 'msg-with-om-marker',
+          threadId,
+          resourceId,
+          role: 'assistant',
+          type: 'v2',
+          createdAt: now,
+          content: {
+            format: 2,
+            parts: [
+              { type: 'text', text: 'Keep this reply' },
+              {
+                type: 'data-om-observation-end',
+                data: { cycleId: 'c1', operationType: 'observation', recordId: om3.id },
+              } as any,
+              { type: 'data-om-activation', data: { cycleId: 'c1' } } as any,
+            ],
+          },
+        },
+      ],
+    });
+    const om4 = await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    expect(om4.id).not.toBe(om3.id);
+    const cleanedMsgs = await memory.listMessagesById({ messageIds: ['msg-with-om-marker'] });
+    expect(cleanedMsgs.messages[0]?.content.parts).toEqual([{ type: 'text', text: 'Keep this reply' }]);
+
+    // Malformed sourceWriteSuccessor (missing/null predecessor) fails closed without retracting OM.
+    await expect(
+      memory.retractObservationalMemory({
+        resourceId,
+        threadId,
+        sourceWriteSuccessor: { successorRecordId: 'bad-succ', predecessor: null as any },
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+    expect((await memory.getObservationalMemory(threadId, resourceId))?.id).toBe(om4.id);
+
+    // saveMessages is atomic against toJSON reentrancy and serialization failures.
+    const toJsonThrowMsg = {
+      id: 'msg-atomic-2',
+      threadId,
+      resourceId,
+      role: 'user' as const,
+      type: 'v2' as const,
+      createdAt: now,
+      content: {
+        format: 2 as const,
+        parts: [{ type: 'text' as const, text: 'boom' }],
+        toJSON() {
+          throw new Error('serialize_boom');
+        },
+      },
+    };
+    const threadBeforeAtomic = await memory.getThreadById({ threadId });
+    await expect(
+      memory.saveMessages({
+        messages: [
+          {
+            id: 'msg-atomic-1',
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: now,
+            content: { format: 2, parts: [{ type: 'text', text: 'should roll back' }] },
+          },
+          toJsonThrowMsg as any,
+        ],
+        observationalMemorySourceWriteGuard: { recordId: om4.id, threadId, resourceId },
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toThrow('serialize_boom');
+    expect((await memory.listMessagesById({ messageIds: ['msg-atomic-1'] })).messages).toHaveLength(0);
+    expect((await memory.getThreadById({ threadId }))?.updatedAt.getTime()).toBe(
+      threadBeforeAtomic?.updatedAt.getTime(),
+    );
+
+    // eraseThreadConditionally rollback clones Map metadata so callback mutations do not persist on throw.
+    const mapThread = 'thr-map-rollback';
+    const metaMap = new Map<string, string>([['k', 'original']]);
+    await memory.saveThread({
+      thread: {
+        id: mapThread,
+        resourceId,
+        title: 'MapMeta',
+        metadata: { tags: metaMap },
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: mapThread,
+        resourceId,
+        decide: snapshot => {
+          (snapshot.thread?.metadata?.tags as Map<string, string>).set('k', 'mutated');
+          throw new Error('abort_after_map_mutation');
+        },
+      }),
+    ).rejects.toThrow('abort_after_map_mutation');
+    const restoredMapThread = await memory.getThreadById({ threadId: mapThread });
+    expect((restoredMapThread?.metadata?.tags as Map<string, string>).get('k')).toBe('original');
   });
 });

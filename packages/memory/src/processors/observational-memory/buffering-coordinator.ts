@@ -49,11 +49,20 @@ export class BufferingCoordinator {
    */
   static observationBoundaryOwners = new Map<string, symbol>();
 
+  /**
+   * Record ID that populated `lastBufferedBoundary` for a given `obs:{lockKey}`.
+   * Prevents an empty or failed buffer call from leaving an untagged token
+   * boundary that suppresses buffering after another process resets the record.
+   */
+  static lastBufferedBoundaryRecordIds = new Map<string, string>();
+
   /** Set the observation boundary; `owner` is the buffer op setting it, if any. */
-  static setObservationBoundary(bufferKey: string, tokens: number, owner?: symbol): void {
+  static setObservationBoundary(bufferKey: string, tokens: number, owner?: symbol, recordId?: string): void {
     BufferingCoordinator.lastBufferedBoundary.set(bufferKey, tokens);
     if (owner) BufferingCoordinator.observationBoundaryOwners.set(bufferKey, owner);
     else BufferingCoordinator.observationBoundaryOwners.delete(bufferKey);
+    if (recordId) BufferingCoordinator.lastBufferedBoundaryRecordIds.set(bufferKey, recordId);
+    else BufferingCoordinator.lastBufferedBoundaryRecordIds.delete(bufferKey);
   }
 
   static ownsObservationBoundary(bufferKey: string, owner: symbol): boolean {
@@ -110,6 +119,7 @@ export class BufferingCoordinator {
     BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
     BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
     BufferingCoordinator.lastBufferedBoundary.delete(obsBufKey);
+    BufferingCoordinator.lastBufferedBoundaryRecordIds.delete(obsBufKey);
     BufferingCoordinator.observationBoundaryOwners.delete(obsBufKey);
     BufferingCoordinator.lastBufferedBoundary.delete(reflBufKey);
     BufferingCoordinator.reflectionBufferCycleIds.delete(reflBufKey);
@@ -183,19 +193,25 @@ export class BufferingCoordinator {
       // Partial cleanup after activation: clear stale boundary/time state for
       // the observation buffer key so the next buffer cycle isn't suppressed.
       BufferingCoordinator.lastBufferedBoundary.delete(obsBufKey);
+      BufferingCoordinator.lastBufferedBoundaryRecordIds.delete(obsBufKey);
       BufferingCoordinator.observationBoundaryOwners.delete(obsBufKey);
       BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
       BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
     } else {
       // Full cleanup: remove all static state for this thread
+      const hadActiveOp = BufferingCoordinator.asyncBufferingOps.has(obsBufKey);
       BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
       BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
       BufferingCoordinator.lastBufferedBoundary.delete(obsBufKey);
+      BufferingCoordinator.lastBufferedBoundaryRecordIds.delete(obsBufKey);
       BufferingCoordinator.observationBoundaryOwners.delete(obsBufKey);
       BufferingCoordinator.lastBufferedBoundary.delete(reflBufKey);
       BufferingCoordinator.asyncBufferingOps.delete(obsBufKey);
       BufferingCoordinator.asyncBufferingOps.delete(reflBufKey);
       BufferingCoordinator.reflectionBufferCycleIds.delete(reflBufKey);
+      if (!hadActiveOp) {
+        BufferingCoordinator.resetGenerations.delete(obsBufKey);
+      }
     }
   }
 
@@ -225,8 +241,10 @@ export class BufferingCoordinator {
     const bufferTokens = this.observationConfig.bufferTokens!;
     const dbBoundary = record.lastBufferedAtTokens ?? 0;
     const cachedRecordId = BufferingCoordinator.lastBufferedRecordIds.get(bufferKey);
+    const cachedBoundaryRecordId = BufferingCoordinator.lastBufferedBoundaryRecordIds.get(bufferKey);
     const memBoundary =
-      cachedRecordId !== undefined && cachedRecordId !== record.id
+      (cachedRecordId !== undefined && cachedRecordId !== record.id) ||
+      (cachedBoundaryRecordId !== undefined && cachedBoundaryRecordId !== record.id)
         ? 0
         : (BufferingCoordinator.lastBufferedBoundary.get(bufferKey) ?? 0);
     const lastBoundary = Math.max(dbBoundary, memBoundary);
