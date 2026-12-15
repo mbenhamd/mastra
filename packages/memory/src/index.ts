@@ -3388,18 +3388,28 @@ ${workingMemory}`;
         );
       }
     }
-    if (
-      opts?.updateExistingOnly === true &&
-      memoryStore.supportsObservationalMemorySourceWriteGuards === true &&
-      typeof memoryStore.updateMessages === 'function'
-    ) {
-      await memoryStore.updateMessages({
-        messages: persistableMessages.map(message => ({
-          id: message.id,
-          content: message.content,
-        })),
-        replaceContent: true,
-        ...(observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
+    if (opts?.updateExistingOnly === true) {
+      if (typeof memoryStore.updateMessages === 'function') {
+        const supportsGuards = memoryStore.supportsObservationalMemorySourceWriteGuards === true;
+        await memoryStore.updateMessages({
+          messages: persistableMessages.map(message => ({
+            id: message.id,
+            content: message.content,
+          })),
+          ...(supportsGuards ? { replaceContent: true } : {}),
+          ...(supportsGuards && observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
+        });
+        return;
+      }
+      const existing = await memoryStore.listMessagesById({
+        messageIds: persistableMessages.map(message => message.id),
+      });
+      const existingIds = new Set(existing.messages.map(message => message.id));
+      const existingOnly = persistableMessages.filter(message => existingIds.has(message.id));
+      if (existingOnly.length === 0) return;
+      await memoryStore.saveMessages({
+        messages: existingOnly,
+        observationalMemorySourceWriteGuard,
       });
       return;
     }

@@ -1967,12 +1967,8 @@ export class ObservationalMemory {
   /**
    * Snapshot the exact fields mutated by `sealMessagesForBuffering` so a failed
    * persistence call (for example a cross-process OM reset) can restore the
-   * live messages cleanly without leaving unsaved messages marked sealed.
-   */
-  /**
-   * Snapshot the exact fields mutated by `sealMessagesForBuffering` so a failed
-   * persistence call (for example a cross-process OM reset) can restore the
-   * live messages cleanly without leaving unsaved messages marked sealed.
+   * live messages cleanly without leaving unsaved messages marked sealed or
+   * clobbering unrelated metadata added concurrently while awaiting.
    * @internal Used by ObservationStep and internal buffering lanes.
    */
   snapshotMessageSealState(messages: MastraDBMessage[]): () => void {
@@ -2045,47 +2041,54 @@ export class ObservationalMemory {
 
     return () => {
       for (const snap of snapshots) {
-        if (!snap.hadMeta) {
-          delete snap.msg.content.metadata;
-        } else if (snap.rawMeta === null || snap.rawMeta === undefined) {
-          (snap.msg.content as Record<string, unknown>).metadata = snap.rawMeta;
-        } else {
-          const meta = snap.msg.content.metadata as Record<string, unknown> | undefined;
-          if (meta) {
-            if (!snap.hadMastra) {
-              delete meta.mastra;
-            } else if (snap.rawMastra === null || snap.rawMastra === undefined) {
-              meta.mastra = snap.rawMastra;
+        const meta = snap.msg.content.metadata as Record<string, unknown> | null | undefined;
+        if (meta !== null && typeof meta === 'object') {
+          const mastra = meta.mastra as Record<string, unknown> | null | undefined;
+          if (mastra !== null && typeof mastra === 'object') {
+            if (snap.hadSealed) {
+              mastra.sealed = snap.sealed;
             } else {
-              const mastra = meta.mastra as Record<string, unknown> | undefined;
-              if (mastra) {
-                if (snap.hadSealed) {
-                  mastra.sealed = snap.sealed;
-                } else {
-                  delete mastra.sealed;
-                }
+              delete mastra.sealed;
+            }
+            if (Object.keys(mastra).length === 0) {
+              if (!snap.hadMastra) {
+                delete meta.mastra;
+              } else if (snap.rawMastra === null || snap.rawMastra === undefined) {
+                meta.mastra = snap.rawMastra;
               }
+            }
+          }
+          if (Object.keys(meta).length === 0) {
+            if (!snap.hadMeta) {
+              delete snap.msg.content.metadata;
+            } else if (snap.rawMeta === null || snap.rawMeta === undefined) {
+              (snap.msg.content as Record<string, unknown>).metadata = snap.rawMeta;
             }
           }
         }
         const lp = snap.lastPart;
-        if (!lp.hadMeta) {
-          delete lp.part.metadata;
-        } else if (lp.rawMeta === null || lp.rawMeta === undefined) {
-          (lp.part as Record<string, unknown>).metadata = lp.rawMeta;
-        } else if (lp.part.metadata) {
-          if (!lp.hadMastra) {
-            delete lp.part.metadata.mastra;
-          } else if (lp.rawMastra === null || lp.rawMastra === undefined) {
-            lp.part.metadata.mastra = lp.rawMastra;
-          } else {
-            const partMastra = lp.part.metadata.mastra as Record<string, unknown> | undefined;
-            if (partMastra) {
-              if (lp.hadSealedAt) {
-                partMastra.sealedAt = lp.sealedAt;
-              } else {
-                delete partMastra.sealedAt;
+        const partMeta = lp.part.metadata as Record<string, unknown> | null | undefined;
+        if (partMeta !== null && typeof partMeta === 'object') {
+          const partMastra = partMeta.mastra as Record<string, unknown> | null | undefined;
+          if (partMastra !== null && typeof partMastra === 'object') {
+            if (lp.hadSealedAt) {
+              partMastra.sealedAt = lp.sealedAt;
+            } else {
+              delete partMastra.sealedAt;
+            }
+            if (Object.keys(partMastra).length === 0) {
+              if (!lp.hadMastra) {
+                delete partMeta.mastra;
+              } else if (lp.rawMastra === null || lp.rawMastra === undefined) {
+                partMeta.mastra = lp.rawMastra;
               }
+            }
+          }
+          if (Object.keys(partMeta).length === 0) {
+            if (!lp.hadMeta) {
+              delete lp.part.metadata;
+            } else if (lp.rawMeta === null || lp.rawMeta === undefined) {
+              (lp.part as Record<string, unknown>).metadata = lp.rawMeta;
             }
           }
         }
@@ -2100,8 +2103,9 @@ export class ObservationalMemory {
    * thread's current owner; when no explicit guard was provided on a guard-capable
    * adapter, derive one bound to `record` (including when the thread does not
    * yet exist) so concurrent erasure cannot be undone by start/failed markers.
+   * @internal Used by ObservationStep and internal observation/buffering lanes.
    */
-  private async resolveLiveObservationGuard(
+  async resolveLiveObservationGuard(
     threadId: string,
     record: ObservationalMemoryRecord,
     explicitGuard?: ObservationalMemorySourceWriteGuard,
