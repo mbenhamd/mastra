@@ -325,6 +325,59 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+function hasNonEmptyBufferedChunks(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || trimmed === '[]' || trimmed === 'null') return false;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return Array.isArray(parsed) ? parsed.length > 0 : parsed !== null && parsed !== undefined;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasObservationalMemoryRowActivity(row: {
+  lastObservedAt?: Date | string | null;
+  lastObservedAtZ?: Date | string | null;
+  supersededBy?: string | null;
+  generationCount?: number | string | null;
+  isObserving?: boolean | string | null;
+  isReflecting?: boolean | string | null;
+  isBufferingObservation?: boolean | string | null;
+  isBufferingReflection?: boolean | string | null;
+  lastBufferedAtTime?: Date | string | null;
+  lastBufferedAtTokens?: number | string | null;
+  lastReflectionAt?: Date | string | null;
+  lastReflectionAtZ?: Date | string | null;
+  bufferedObservationChunks?: unknown;
+  activeObservations?: string | null;
+}): boolean {
+  return (
+    (row.lastObservedAtZ !== undefined && row.lastObservedAtZ !== null) ||
+    (row.lastObservedAt !== undefined && row.lastObservedAt !== null) ||
+    (row.supersededBy !== undefined && row.supersededBy !== null) ||
+    Number(row.generationCount ?? 0) > 0 ||
+    row.isObserving === true ||
+    row.isObserving === 'true' ||
+    row.isReflecting === true ||
+    row.isReflecting === 'true' ||
+    row.isBufferingObservation === true ||
+    row.isBufferingObservation === 'true' ||
+    row.isBufferingReflection === true ||
+    row.isBufferingReflection === 'true' ||
+    (row.lastBufferedAtTime !== undefined && row.lastBufferedAtTime !== null) ||
+    Number(row.lastBufferedAtTokens ?? 0) > 0 ||
+    (row.lastReflectionAtZ !== undefined && row.lastReflectionAtZ !== null) ||
+    (row.lastReflectionAt !== undefined && row.lastReflectionAt !== null) ||
+    hasNonEmptyBufferedChunks(row.bufferedObservationChunks) ||
+    (typeof row.activeObservations === 'string' && row.activeObservations.length > 0)
+  );
+}
+
 const OBSERVATIONAL_MEMORY_SOURCE_WRITE_SUCCESSOR_METADATA_KEY = 'sourceWriteSuccessor';
 
 function getSourceWriteSuccessorPredecessor(value: unknown): ObservationalMemorySourceWriteGuard | undefined {
@@ -4916,11 +4969,26 @@ export class MemoryPG extends MemoryStorage {
     });
     const current = await t.oneOrNone<{
       id: string;
-      lastObservedAt: Date | string | null;
-      lastObservedAtZ: Date | string | null;
-      supersededBy: string | null;
+      lastObservedAt?: Date | string | null;
+      lastObservedAtZ?: Date | string | null;
+      supersededBy?: string | null;
+      generationCount?: number | string | null;
+      isObserving?: boolean | string | null;
+      isReflecting?: boolean | string | null;
+      isBufferingObservation?: boolean | string | null;
+      isBufferingReflection?: boolean | string | null;
+      lastBufferedAtTime?: Date | string | null;
+      lastBufferedAtTokens?: number | string | null;
+      lastReflectionAt?: Date | string | null;
+      lastReflectionAtZ?: Date | string | null;
+      bufferedObservationChunks?: unknown;
+      activeObservations?: string | null;
     }>(
-      `SELECT id, "lastObservedAt", "lastObservedAtZ", "supersededBy" FROM ${tableName}
+      `SELECT ${
+        requireUnobserved
+          ? 'id, "lastObservedAt", "lastObservedAtZ", "supersededBy", "generationCount", "isObserving", "isReflecting", "isBufferingObservation", "isBufferingReflection", "lastBufferedAtTime", "lastBufferedAtTokens", "lastReflectionAt", "lastReflectionAtZ", "bufferedObservationChunks", "activeObservations"'
+          : 'id'
+      } FROM ${tableName}
        WHERE id = $1
          AND "lookupKey" = $2
          AND "resourceId" = $3
@@ -4932,12 +5000,9 @@ export class MemoryPG extends MemoryStorage {
     if (current?.id !== guard.recordId) {
       throw new ObservationalMemorySourceWriteConflictError();
     }
-    if (
-      requireUnobserved &&
-      (current.lastObservedAtZ !== null || current.lastObservedAt !== null || current.supersededBy !== null)
-    ) {
+    if (requireUnobserved && hasObservationalMemoryRowActivity(current)) {
       throw new ObservationalMemorySourceWriteConflictError(
-        'Observational memory record has already observed messages.',
+        'Observational memory record has already observed or buffered messages.',
       );
     }
   }
@@ -5400,8 +5465,7 @@ export class MemoryPG extends MemoryStorage {
             );
           }
           const needsCursorReset =
-            resetObservedThreadCursor &&
-            (parsedExisting.lastObservedAt !== undefined || parsedExisting.generationCount > 0);
+            resetObservedThreadCursor && (existingRows.length > 1 || hasObservationalMemoryRowActivity(parsedExisting));
           if (!needsCursorReset) {
             return parsedExisting;
           }
@@ -6336,13 +6400,29 @@ export class MemoryPG extends MemoryStorage {
   }
 
   async retractObservationalMemory(input: RetractObservationalMemoryInput): Promise<RetractObservationalMemoryResult> {
+    const resourceId = input.resourceId;
+    const threadId = input.threadId;
+    const managedWorkingMemoryScope = input.managedWorkingMemoryScope;
+    const rawSuccessor = input.sourceWriteSuccessor;
+    const rawPredecessor = rawSuccessor?.predecessor;
+    const sourceWriteSuccessor =
+      rawSuccessor && rawPredecessor
+        ? {
+            successorRecordId: rawSuccessor.successorRecordId,
+            predecessor: {
+              recordId: rawPredecessor.recordId,
+              threadId: rawPredecessor.threadId,
+              resourceId: rawPredecessor.resourceId,
+            },
+          }
+        : undefined;
     const explicitFence = snapshotRunFence(input.fence);
     const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
     const retractionInput: RetractObservationalMemoryInput = {
-      resourceId: input.resourceId,
-      threadId: input.threadId,
-      ...(input.managedWorkingMemoryScope ? { managedWorkingMemoryScope: input.managedWorkingMemoryScope } : {}),
-      ...(input.sourceWriteSuccessor ? { sourceWriteSuccessor: input.sourceWriteSuccessor } : {}),
+      resourceId,
+      threadId,
+      ...(managedWorkingMemoryScope ? { managedWorkingMemoryScope } : {}),
+      ...(sourceWriteSuccessor ? { sourceWriteSuccessor } : {}),
     };
     try {
       return await this.#db.client.tx(async t => {

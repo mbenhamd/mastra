@@ -409,4 +409,124 @@ describe('a cycle that spans a clear', () => {
     expect(head.id).toBe(reset.id);
     expect(head.bufferedObservationChunks ?? []).toHaveLength(0);
   });
+
+  it('unguarded om.buffer() does not resurrect a concurrently erased thread or message via marker persistence', async () => {
+    const db = new InMemoryDB();
+    const threadId = `erase-race-${randomUUID()}`;
+    const resourceId = `res-${randomUUID()}`;
+    const readPaused = deferred();
+    const resumeRead = deferred();
+
+    class PausedStore extends InMemoryMemory {
+      override async listMessagesById(args: { messageIds: string[] }) {
+        const result = await super.listMessagesById(args);
+        readPaused.resolve();
+        await resumeRead.promise;
+        return result;
+      }
+    }
+
+    const storage = new PausedStore({ db });
+    const owner = new InMemoryMemory({ db });
+    const now = new Date('2026-04-15T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'Original', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 1000, bufferTokens: 20 },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const record = await om.getOrCreateRecord(threadId, resourceId);
+    const msg: MastraDBMessage = {
+      id: `msg-${randomUUID()}`,
+      threadId,
+      resourceId,
+      role: 'assistant',
+      type: 'v2',
+      createdAt: now,
+      content: { format: 2, parts: [{ type: 'text', text: 'Chat content with some text. '.repeat(20) }] },
+    };
+    await storage.saveMessages({ messages: [msg] });
+    vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'observed' } as any);
+
+    const work = om.buffer({ threadId, resourceId, messages: [msg], record, skipMinimumTokenCheck: true });
+    await readPaused.promise;
+
+    const erased = await owner.eraseThreadConditionally({
+      threadId,
+      resourceId,
+      decide: snapshot => ({
+        action: 'erase-thread',
+        deleteMessageIds: snapshot.messages.map(m => m.id),
+      }),
+    });
+    expect(erased.deletedThread).toBe(true);
+    expect(await owner.getThreadById({ threadId })).toBeNull();
+
+    resumeRead.resolve();
+    const result = await work;
+    expect(result.buffered).toBe(false);
+    expect(await owner.getThreadById({ threadId })).toBeNull();
+    expect((await owner.listMessages({ threadId })).messages).toHaveLength(0);
+  });
+
+  it('ignores stale BufferingCoordinator.lastBufferedAtTime when another process resets the OM record', async () => {
+    const storage = new InMemoryMemory({ db: new InMemoryDB() });
+    const threadId = `xproc-${randomUUID()}`;
+    const resourceId = `res-${randomUUID()}`;
+    const t0 = new Date('2026-10-01T00:00:00Z');
+    const tLegacy = new Date('2026-09-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'Cross-process reset', metadata: {}, createdAt: t0, updatedAt: t0 },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 1000, bufferTokens: 20 },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const oldRecord = await om.getOrCreateRecord(threadId, resourceId);
+    const lockKey = om.buffering.getLockKey(threadId, resourceId);
+    const obsBufKey = om.buffering.getObservationBufferKey(lockKey);
+    // Simulate this process caching lastBufferedAtTime for oldRecord.id
+    BufferingCoordinator.setLastBufferedAtTime(obsBufKey, new Date(t0.getTime() + 10_000), oldRecord.id);
+    await storage.updateActiveObservations({
+      id: oldRecord.id,
+      observations: 'Old process obs',
+      tokenCount: 5,
+      lastObservedAt: t0,
+    });
+    // Simulate ANOTHER process resetting directly in storage (without touching local BufferingCoordinator).
+    const resetRecord = await storage.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    expect(resetRecord.id).not.toBe(oldRecord.id);
+
+    const legacyMsg: MastraDBMessage = {
+      id: `legacy-xproc-${randomUUID()}`,
+      threadId,
+      resourceId,
+      role: 'user',
+      type: 'v2',
+      createdAt: tLegacy,
+      content: { format: 2, parts: [{ type: 'text', text: `XPROC_FACT ${'padding '.repeat(40)}` }] },
+    };
+    await storage.saveMessages({ messages: [legacyMsg] });
+
+    const observedPrompts: string[] = [];
+    vi.spyOn(om.observer, 'call').mockImplementation(async (...args: unknown[]) => {
+      observedPrompts.push(JSON.stringify(args));
+      return { observations: 'OBSERVED_XPROC_FACT' } as any;
+    });
+
+    await om.buffer({ threadId, resourceId, record: resetRecord, skipMinimumTokenCheck: true });
+    expect(observedPrompts.length).toBeGreaterThanOrEqual(1);
+    expect(observedPrompts[0]).toContain('XPROC_FACT');
+  });
 });

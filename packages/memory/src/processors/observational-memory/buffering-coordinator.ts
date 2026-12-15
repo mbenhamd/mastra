@@ -67,6 +67,26 @@ export class BufferingCoordinator {
   static lastBufferedAtTime = new Map<string, Date>();
 
   /**
+   * Record ID that populated `lastBufferedAtTime` / `lastBufferedBoundary` for
+   * a given `obs:{lockKey}`. When another process resets the thread's OM record
+   * to a new ID, a stale in-process cursor/boundary is ignored automatically.
+   */
+  static lastBufferedRecordIds = new Map<string, string>();
+
+  static getLastBufferedAtTime(bufferKey: string, recordId: string): Date | undefined {
+    const cachedRecordId = BufferingCoordinator.lastBufferedRecordIds.get(bufferKey);
+    if (cachedRecordId !== undefined && cachedRecordId !== recordId) {
+      return undefined;
+    }
+    return BufferingCoordinator.lastBufferedAtTime.get(bufferKey);
+  }
+
+  static setLastBufferedAtTime(bufferKey: string, timestamp: Date, recordId: string): void {
+    BufferingCoordinator.lastBufferedAtTime.set(bufferKey, timestamp);
+    BufferingCoordinator.lastBufferedRecordIds.set(bufferKey, recordId);
+  }
+
+  /**
    * Monotonic counter incremented when a thread's OM cursor is reset so an
    * already-in-flight async buffering op cannot write its pre-reset timestamp
    * back into `lastBufferedAtTime`.
@@ -88,6 +108,7 @@ export class BufferingCoordinator {
     const reflBufKey = `refl:${lockKey}`;
     BufferingCoordinator.resetGenerations.set(obsBufKey, BufferingCoordinator.getResetGeneration(obsBufKey) + 1);
     BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
+    BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
     BufferingCoordinator.lastBufferedBoundary.delete(obsBufKey);
     BufferingCoordinator.observationBoundaryOwners.delete(obsBufKey);
     BufferingCoordinator.lastBufferedBoundary.delete(reflBufKey);
@@ -164,9 +185,11 @@ export class BufferingCoordinator {
       BufferingCoordinator.lastBufferedBoundary.delete(obsBufKey);
       BufferingCoordinator.observationBoundaryOwners.delete(obsBufKey);
       BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
+      BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
     } else {
       // Full cleanup: remove all static state for this thread
       BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
+      BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
       BufferingCoordinator.lastBufferedBoundary.delete(obsBufKey);
       BufferingCoordinator.observationBoundaryOwners.delete(obsBufKey);
       BufferingCoordinator.lastBufferedBoundary.delete(reflBufKey);
@@ -201,7 +224,11 @@ export class BufferingCoordinator {
 
     const bufferTokens = this.observationConfig.bufferTokens!;
     const dbBoundary = record.lastBufferedAtTokens ?? 0;
-    const memBoundary = BufferingCoordinator.lastBufferedBoundary.get(bufferKey) ?? 0;
+    const cachedRecordId = BufferingCoordinator.lastBufferedRecordIds.get(bufferKey);
+    const memBoundary =
+      cachedRecordId !== undefined && cachedRecordId !== record.id
+        ? 0
+        : (BufferingCoordinator.lastBufferedBoundary.get(bufferKey) ?? 0);
     const lastBoundary = Math.max(dbBoundary, memBoundary);
 
     const rampPoint = messageTokensThreshold ? messageTokensThreshold - bufferTokens * 1.1 : Infinity;

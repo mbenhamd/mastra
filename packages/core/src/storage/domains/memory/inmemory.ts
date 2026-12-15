@@ -246,6 +246,22 @@ function mergeObservationalThreadMetadata(
   return { ...existing, mastra: { ...existingMastra, om: updateMastra.om } };
 }
 
+function hasObservationalMemoryActivity(record: ObservationalMemoryRecord): boolean {
+  return (
+    record.lastObservedAt !== undefined ||
+    record.supersededBy != null ||
+    record.generationCount > 0 ||
+    record.isObserving === true ||
+    record.isReflecting === true ||
+    record.isBufferingObservation === true ||
+    record.isBufferingReflection === true ||
+    record.lastBufferedAtTime != null ||
+    (record.lastBufferedAtTokens ?? 0) > 0 ||
+    (Array.isArray(record.bufferedObservationChunks) && record.bufferedObservationChunks.length > 0) ||
+    record.activeObservations.length > 0
+  );
+}
+
 /**
  * The working-memory scopes the retracted records manage. A record with no
  * marker at all (written before the marker existed) counts as `fallback` when
@@ -1369,9 +1385,9 @@ export class InMemoryMemory extends MemoryStorage {
       ) {
         throw new ObservationalMemorySourceWriteConflictError();
       }
-      if (requireUnobserved && (record.lastObservedAt !== undefined || record.supersededBy != null)) {
+      if (requireUnobserved && hasObservationalMemoryActivity(record)) {
         throw new ObservationalMemorySourceWriteConflictError(
-          'Observational memory record has already observed messages.',
+          'Observational memory record has already observed or buffered messages.',
         );
       }
     }
@@ -2577,7 +2593,7 @@ export class InMemoryMemory extends MemoryStorage {
         }
         const needsCursorReset =
           resetObservedThreadCursor === true &&
-          (existingHead.lastObservedAt !== undefined || existingHead.generationCount > 0);
+          (existingRecords.length > 1 || hasObservationalMemoryActivity(existingHead));
         if (!needsCursorReset) {
           return existingHead;
         }
@@ -3359,16 +3375,18 @@ export class InMemoryMemory extends MemoryStorage {
     const threadId = input.threadId;
     const managedWorkingMemoryScope = input.managedWorkingMemoryScope;
     const rawSuccessor = input.sourceWriteSuccessor;
-    const sourceWriteSuccessor = rawSuccessor
-      ? {
-          successorRecordId: rawSuccessor.successorRecordId,
-          predecessor: {
-            recordId: rawSuccessor.predecessor.recordId,
-            threadId: rawSuccessor.predecessor.threadId,
-            resourceId: rawSuccessor.predecessor.resourceId,
-          },
-        }
-      : undefined;
+    const rawPredecessor = rawSuccessor?.predecessor;
+    const sourceWriteSuccessor =
+      rawSuccessor && rawPredecessor
+        ? {
+            successorRecordId: rawSuccessor.successorRecordId,
+            predecessor: {
+              recordId: rawPredecessor.recordId,
+              threadId: rawPredecessor.threadId,
+              resourceId: rawPredecessor.resourceId,
+            },
+          }
+        : undefined;
     const explicitFence = snapshotRunFence(input.fence);
     const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
     const assertCurrentFence = () => {

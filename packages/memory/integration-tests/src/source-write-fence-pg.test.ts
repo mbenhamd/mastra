@@ -404,5 +404,22 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
         requireUnobservedObservationalMemory: true,
       }),
     ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
+
+    // Requesting resetObservedThreadCursor when sourceWriteFencing is not 'required' fails closed instead of silently returning undefined.
+    const defaultFencingMemory = new Memory({
+      storage: store,
+      options: {
+        lastMessages: false,
+        observationalMemory: {
+          scope: 'thread',
+          model: observerModel as never,
+        },
+      },
+    });
+    await expect(
+      defaultFencingMemory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
+        resetObservedThreadCursor: true,
+      }),
+    ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
   });
 });

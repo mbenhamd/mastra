@@ -4,6 +4,7 @@ import type { MastraDBMessage } from '../../../memory/types';
 import { setRunFenceContext } from '../../run-fencing';
 import type { RunFence, RunFenceScope } from '../../run-fencing';
 import { InMemoryDB } from '../inmemory-db';
+import { ObservationalMemorySourceWriteConflictError } from './base';
 import { InMemoryMemory } from './inmemory';
 
 // This mirrors createMessagesListIncludeResourceScopeTest in @internal/storage-test-utils.
@@ -1211,5 +1212,93 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
       }),
     ).rejects.toThrow(/Rejected retractObservationalMemory/);
     await expect(memory.getObservationalMemory(nonPlainThread, resourceId)).resolves.not.toBeNull();
+  });
+
+  it('treats buffered chunks and in-progress observation flags as activity for requireUnobservedObservationalMemory and resetObservedThreadCursor', async () => {
+    const memory = new InMemoryMemory({ db: new InMemoryDB() });
+    const resourceId = 'res-activity';
+    const threadId = 'thr-activity';
+    const now = new Date('2026-10-01T00:00:00Z');
+    await memory.saveThread({
+      thread: { id: threadId, resourceId, title: 'Activity', metadata: {}, createdAt: now, updatedAt: now },
+    });
+
+    const om1 = await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+    });
+    await memory.setObservingFlag(om1.id, true);
+    await expect(
+      memory.saveMessages({
+        messages: [
+          {
+            id: 'msg-while-observing',
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date(now.getTime() - 10_000),
+            content: { format: 2, parts: [{ type: 'text', text: 'backfill while observing' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: { recordId: om1.id, threadId, resourceId },
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    // resetObservedThreadCursor replaces the in-progress record even though lastObservedAt is still undefined.
+    const om2 = await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    expect(om2.id).not.toBe(om1.id);
+    expect(om2.isObserving).toBe(false);
+
+    // Appending a buffered chunk (still lastObservedAt=undefined) also triggers both checks.
+    await memory.appendBufferedObservations({
+      id: om2.id,
+      chunk: {
+        cycleId: 'cyc-buffered-1',
+        observations: 'Buffered summary',
+        tokenCount: 5,
+        messageIds: ['m1'],
+        messageTokens: 10,
+        lastObservedAt: now,
+      },
+      lastBufferedAtTime: now,
+    });
+    await expect(
+      memory.saveMessages({
+        messages: [
+          {
+            id: 'msg-while-buffered',
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date(now.getTime() - 10_000),
+            content: { format: 2, parts: [{ type: 'text', text: 'backfill while buffered' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: { recordId: om2.id, threadId, resourceId },
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    const om3 = await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    expect(om3.id).not.toBe(om2.id);
+    expect(om3.bufferedObservationChunks ?? []).toHaveLength(0);
+    expect(om3.lastBufferedAtTime).toBeNull();
   });
 });

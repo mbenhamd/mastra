@@ -2716,12 +2716,12 @@ export interface CreateObservationalMemoryInput {
   /** The timezone used when formatting dates for the Observer agent (e.g., "America/Los_Angeles") */
   observedTimezone?: string;
   /**
-   * @internal When `true` on a thread-scoped record whose existing head already
-   * has an observation cursor (`lastObservedAt != null`) or reflection
-   * generations (`generationCount > 0`), atomically delete ONLY that thread's
-   * OM rows and thread `metadata.mastra.om` (preserving resource OM and all
-   * working memory) and insert a fresh unobserved initial record in the same
-   * storage transaction.
+   * @internal When `true` on a thread-scoped record whose existing lineage has
+   * any observation or buffering activity (`lastObservedAt`, `generationCount`,
+   * `activeObservations`, buffered chunks/cursors, or in-progress observation/
+   * buffering flags), atomically delete ONLY that thread's OM rows and thread
+   * `metadata.mastra.om` (preserving resource OM and all working memory) and
+   * insert a fresh unobserved initial record in the same storage transaction.
    */
   resetObservedThreadCursor?: boolean;
   /** @internal Explicit run fence checked atomically inside initialization. */
@@ -2959,10 +2959,11 @@ export interface ObservationalMemorySourceWriteGuard {
 
 export interface PrepareObservationalMemorySourceWriteGuardOptions {
   /**
-   * @internal Atomically reset an already-observed thread-scoped OM cursor
-   * without touching resource OM or working memory. Pair the returned guard
-   * with `requireUnobservedObservationalMemory: true` on backfill `saveMessages`
-   * calls to reject concurrent observation atomically.
+   * @internal Atomically reset a thread-scoped OM record with prior
+   * observation or buffering activity without touching resource OM or working
+   * memory. Pair the returned guard with
+   * `requireUnobservedObservationalMemory: true` on backfill `saveMessages`
+   * calls to reject concurrent observation or buffering atomically.
    */
   resetObservedThreadCursor?: boolean;
 }

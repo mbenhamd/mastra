@@ -2894,8 +2894,9 @@ ${formattedMessages}
     }
 
     // Determine the buffer cursor — the timestamp boundary beyond which we look for new messages.
-    // Start from the static map (in-process), fall back to DB record (survives restarts).
-    let bufferCursor = BufferingCoordinator.lastBufferedAtTime.get(bufferKey) ?? freshRecord.lastBufferedAtTime ?? null;
+    // Start from the static map (in-process, scoped to the current recordId), fall back to DB record (survives restarts).
+    let bufferCursor =
+      BufferingCoordinator.getLastBufferedAtTime(bufferKey, freshRecord.id) ?? freshRecord.lastBufferedAtTime ?? null;
 
     // Advance the cursor if lastObservedAt is newer (e.g. sync observation ran after the last buffer)
     if (freshRecord.lastObservedAt) {
@@ -2947,24 +2948,37 @@ ${formattedMessages}
     if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
       return;
     }
-    // Fence sealed-message persistence to the live OM record when the storage
-    // adapter supports source-write guards, so a concurrent thread erasure or
-    // reset during token counting cannot be undone by resurrecting stale messages.
-    const sealPersistGuard: ObservationalMemorySourceWriteGuard | undefined =
-      capturedSourceWriteGuard ??
-      (this.storage.supportsObservationalMemorySourceWriteGuards && freshRecord.resourceId
-        ? {
+    // Fence sealed-message, marker, and strategy writes to the live OM record
+    // when the thread and candidate messages share the record's resourceId and
+    // the storage adapter supports source-write guards, so concurrent thread
+    // erasure or cursor reset cannot resurrect erased messages/threads while
+    // preserving synthetic unguarded unit-test fixtures.
+    let effectiveSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = capturedSourceWriteGuard;
+    if (
+      !effectiveSourceWriteGuard &&
+      this.storage.supportsObservationalMemorySourceWriteGuards &&
+      freshRecord.resourceId &&
+      messagesToBuffer.every(msg => msg.resourceId === freshRecord.resourceId)
+    ) {
+      const existingThread = await this.storage.getThreadById({ threadId });
+      if (existingThread) {
+        if (existingThread.resourceId === freshRecord.resourceId) {
+          effectiveSourceWriteGuard = {
             recordId: freshRecord.id,
             threadId: freshRecord.threadId,
             resourceId: freshRecord.resourceId,
-          }
-        : undefined);
+          };
+        }
+      } else if (!(await getLineageHead(this.storage, freshRecord))) {
+        return;
+      }
+    }
     try {
       await this.messageHistory.persistMessages({
         messages: messagesToBuffer,
         threadId,
         resourceId: freshRecord.resourceId ?? undefined,
-        observationalMemorySourceWriteGuard: sealPersistGuard,
+        observationalMemorySourceWriteGuard: effectiveSourceWriteGuard,
       });
     } catch (err) {
       omError('[OM] Failed to persist sealed messages before buffering — skipping observation cycle', err);
@@ -2975,6 +2989,9 @@ ${formattedMessages}
     const cycleId = `buffer-obs-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
     const startedAt = new Date().toISOString();
     const tokensToBuffer = await this.tokenCounter.countMessagesAsync(messagesToBuffer);
+    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+      return;
+    }
 
     const startMarker = createBufferingStartMarker({
       cycleId,
@@ -2987,16 +3004,23 @@ ${formattedMessages}
     });
     // Same cutoff as the end marker's lookup, so a message saved after the cycle started never
     // takes the start marker the end marker then could not find.
-    await this.persistMarkerToStorage(
-      startMarker,
-      threadId,
-      freshRecord.resourceId ?? undefined,
-      capturedSourceWriteGuard,
-      {
-        notAfter: new Date(startedAt),
-        preferMessages: messagesToBuffer,
-      },
-    );
+    try {
+      await this.persistMarkerToStorage(
+        startMarker,
+        threadId,
+        freshRecord.resourceId ?? undefined,
+        effectiveSourceWriteGuard,
+        {
+          notAfter: new Date(startedAt),
+          preferMessages: messagesToBuffer,
+        },
+      );
+    } catch (err) {
+      if (!capturedSourceWriteGuard && err instanceof ObservationalMemorySourceWriteConflictError) {
+        return;
+      }
+      throw err;
+    }
 
     // Emit buffering start marker without letting the stream writer create a separate data-only DB message.
     if (writer) {
@@ -3008,31 +3032,38 @@ ${formattedMessages}
       `[OM:bufferInput] cycleId=${cycleId}, msgCount=${messagesToBuffer.length}, msgTokens=${tokensToBuffer}, ids=${messagesToBuffer.map(m => `${m.id?.slice(0, 8)}@${m.createdAt ? new Date(m.createdAt).toISOString() : 'none'}`).join(',')}`,
     );
 
-    await this.runBufferedObservationCycle(
-      { threadId, resourceId: freshRecord.resourceId ?? undefined, trigger: 'async-buffer' },
-      () =>
-        ObservationStrategy.create(this, {
-          record: freshRecord,
-          threadId,
-          resourceId: freshRecord.resourceId ?? undefined,
-          messages: messagesToBuffer,
-          cycleId,
-          startedAt,
-          writer,
-          requestContext,
-          observabilityContext,
-          trigger: 'async-buffer',
-          sourceWriteGuard: capturedSourceWriteGuard,
-          onBufferedChunkPersisted: async () => {
-            // Update the buffer cursor only if the thread OM cursor was not reset while buffering.
-            if (BufferingCoordinator.getResetGeneration(bufferKey) === startResetGen) {
-              const maxTs = this.getMaxMessageTimestamp(messagesToBuffer);
-              BufferingCoordinator.lastBufferedAtTime.set(bufferKey, new Date(maxTs.getTime() + 1));
-            }
-            releaseChunkWrite();
-          },
-        }).run(),
-    );
+    try {
+      await this.runBufferedObservationCycle(
+        { threadId, resourceId: freshRecord.resourceId ?? undefined, trigger: 'async-buffer' },
+        () =>
+          ObservationStrategy.create(this, {
+            record: freshRecord,
+            threadId,
+            resourceId: freshRecord.resourceId ?? undefined,
+            messages: messagesToBuffer,
+            cycleId,
+            startedAt,
+            writer,
+            requestContext,
+            observabilityContext,
+            trigger: 'async-buffer',
+            sourceWriteGuard: effectiveSourceWriteGuard,
+            onBufferedChunkPersisted: async () => {
+              // Update the buffer cursor only if the thread OM cursor was not reset while buffering.
+              if (BufferingCoordinator.getResetGeneration(bufferKey) === startResetGen) {
+                const maxTs = this.getMaxMessageTimestamp(messagesToBuffer);
+                BufferingCoordinator.setLastBufferedAtTime(bufferKey, new Date(maxTs.getTime() + 1), freshRecord.id);
+              }
+              releaseChunkWrite();
+            },
+          }).run(),
+      );
+    } catch (err) {
+      if (!capturedSourceWriteGuard && err instanceof ObservationalMemorySourceWriteConflictError) {
+        return;
+      }
+      throw err;
+    }
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -3945,6 +3976,9 @@ ${formattedMessages}
     let record = sourceWriteGuard
       ? await this.getOrCreateRecord(threadId, resourceId, sourceWriteGuard)
       : (opts.record ?? (await this.getOrCreateRecord(threadId, resourceId)));
+    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+      return { buffered: false, record };
+    }
     if (Object.isFrozen(record)) record = { ...record };
     const inMemoryRecord = record;
 
@@ -4054,7 +4088,8 @@ ${formattedMessages}
       // Apply cursor filtering only for storage-loaded messages.
       // When messages are provided directly, they're fresh and shouldn't be filtered by cursor.
       if (!opts.messages) {
-        let bufferCursor = BufferingCoordinator.lastBufferedAtTime.get(bufferKey) ?? record.lastBufferedAtTime ?? null;
+        let bufferCursor =
+          BufferingCoordinator.getLastBufferedAtTime(bufferKey, record.id) ?? record.lastBufferedAtTime ?? null;
         if (record.lastObservedAt) {
           const lastObserved = new Date(record.lastObservedAt);
           if (!bufferCursor || lastObserved > bufferCursor) {
@@ -4080,6 +4115,32 @@ ${formattedMessages}
         return { buffered: false, record };
       }
 
+      // Fence marker and strategy writes to the live OM record when the thread
+      // and candidate messages share the record's resourceId and the storage
+      // adapter supports source-write guards, so concurrent thread erasure or
+      // reset cannot resurrect erased data while preserving synthetic unguarded
+      // unit-test fixtures.
+      let effectiveSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = sourceWriteGuard;
+      if (
+        !effectiveSourceWriteGuard &&
+        this.storage.supportsObservationalMemorySourceWriteGuards &&
+        record.resourceId &&
+        candidateMessages.every(msg => msg.resourceId === record.resourceId)
+      ) {
+        const existingThread = await this.storage.getThreadById({ threadId });
+        if (existingThread) {
+          if (existingThread.resourceId === record.resourceId) {
+            effectiveSourceWriteGuard = {
+              recordId: record.id,
+              threadId: record.threadId,
+              resourceId: record.resourceId,
+            };
+          }
+        } else if (!(await getLineageHead(this.storage, record))) {
+          return { buffered: false, record };
+        }
+      }
+
       // Seal candidates before the observer runs.
       // If a beforeBuffer callback is provided (processor path), it handles sealing + persistence.
       // Otherwise, seal automatically so external consumers don't need to deal with it.
@@ -4093,6 +4154,9 @@ ${formattedMessages}
       const cycleId = `buffer-obs-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
       const startedAt = new Date().toISOString();
 
+      if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+        return { buffered: false, record };
+      }
       const startMarker = createBufferingStartMarker({
         cycleId,
         operationType: 'observation',
@@ -4102,10 +4166,16 @@ ${formattedMessages}
         threadIds: [threadId],
         config: this.getObservationMarkerConfig(),
       });
-      await this.persistMarkerToStorage(startMarker, threadId, record.resourceId ?? undefined, sourceWriteGuard, {
-        notAfter: new Date(startedAt),
-        preferMessages: candidateMessages,
-      });
+      await this.persistMarkerToStorage(
+        startMarker,
+        threadId,
+        record.resourceId ?? undefined,
+        effectiveSourceWriteGuard,
+        {
+          notAfter: new Date(startedAt),
+          preferMessages: candidateMessages,
+        },
+      );
 
       // Emit buffering start marker without letting the stream writer create a separate data-only DB message.
       const writer = opts.writer;
@@ -4138,7 +4208,7 @@ ${formattedMessages}
         // Update lastBufferedAtTime in-memory cache unless the thread OM cursor was reset mid-buffer.
         if (BufferingCoordinator.getResetGeneration(bufferKey) === startResetGen) {
           const maxTimestamp = this.getMaxMessageTimestamp(candidateMessages);
-          BufferingCoordinator.lastBufferedAtTime.set(bufferKey, new Date(maxTimestamp.getTime() + 1));
+          BufferingCoordinator.setLastBufferedAtTime(bufferKey, new Date(maxTimestamp.getTime() + 1), record.id);
         }
         releaseChunkWrite();
       };
@@ -4163,7 +4233,7 @@ ${formattedMessages}
             currentModel: opts.currentModel,
             observabilityContext,
             trigger: 'async-buffer',
-            sourceWriteGuard,
+            sourceWriteGuard: effectiveSourceWriteGuard,
             onBufferedChunkPersisted: recordBufferedChunk,
           }).run(),
       );

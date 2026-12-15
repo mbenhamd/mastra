@@ -3394,15 +3394,22 @@ ${workingMemory}`;
     resourceId?: string,
     options?: PrepareObservationalMemorySourceWriteGuardOptions,
   ): Promise<ObservationalMemorySourceWriteGuard | undefined> {
+    const resetObservedThreadCursor = options?.resetObservedThreadCursor === true;
     const omConfig = normalizeObservationalMemoryConfig(this.threadConfig.observationalMemory);
-    if (omConfig?.sourceWriteFencing !== 'required') return undefined;
+    if (omConfig?.sourceWriteFencing !== 'required') {
+      if (resetObservedThreadCursor) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'resetObservedThreadCursor requires observational memory with sourceWriteFencing set to "required".',
+        );
+      }
+      return undefined;
+    }
     const om = await this.omEngine;
     if (!om || om.sourceWriteFencing !== 'required') {
       throw new ObservationalMemorySourceWriteConflictError(
         'Observational memory source write fencing is required but the native OM engine is unavailable.',
       );
     }
-    const resetObservedThreadCursor = options?.resetObservedThreadCursor === true;
     if (resetObservedThreadCursor) {
       const memoryStore = await this.getMemoryStore();
       if (memoryStore.supportsObservationalMemoryThreadCursorReset !== true) {

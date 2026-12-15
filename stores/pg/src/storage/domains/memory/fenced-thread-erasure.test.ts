@@ -536,5 +536,115 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
       await blocker.query('ROLLBACK').catch(() => {});
       blocker.release();
     }
+
+    // Buffered chunks and in-progress observation flags are treated as observation activity in PG.
+    const actThreadId = `thr-pg-activity-${randomUUID()}`;
+    const actNow = new Date();
+    await memoryA.saveThread({
+      thread: {
+        id: actThreadId,
+        resourceId,
+        title: 'PG Activity',
+        metadata: {},
+        createdAt: actNow,
+        updatedAt: actNow,
+      },
+    });
+    const actOm1 = await memoryA.initializeObservationalMemory({
+      threadId: actThreadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+    });
+    await memoryA.setObservingFlag(actOm1.id, true);
+    await expect(
+      memoryA.saveMessages({
+        messages: [
+          {
+            id: `msg-pg-obs-${randomUUID()}`,
+            threadId: actThreadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date(actNow.getTime() - 10_000),
+            content: { format: 2, parts: [{ type: 'text', text: 'pg observing backfill' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: { recordId: actOm1.id, threadId: actThreadId, resourceId },
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    const actOm2 = await memoryA.initializeObservationalMemory({
+      threadId: actThreadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    expect(actOm2.id).not.toBe(actOm1.id);
+
+    await memoryA.appendBufferedObservations({
+      id: actOm2.id,
+      chunk: {
+        cycleId: `cyc-${randomUUID()}`,
+        observations: 'PG buffered obs',
+        tokenCount: 4,
+        messageIds: ['m1'],
+        messageTokens: 8,
+        lastObservedAt: actNow,
+      },
+      lastBufferedAtTime: actNow,
+    });
+    await expect(
+      memoryA.saveMessages({
+        messages: [
+          {
+            id: `msg-pg-buf-${randomUUID()}`,
+            threadId: actThreadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date(actNow.getTime() - 10_000),
+            content: { format: 2, parts: [{ type: 'text', text: 'pg buffered backfill' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: { recordId: actOm2.id, threadId: actThreadId, resourceId },
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    const actOm3 = await memoryA.initializeObservationalMemory({
+      threadId: actThreadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    expect(actOm3.id).not.toBe(actOm2.id);
+    expect(actOm3.bufferedObservationChunks ?? []).toHaveLength(0);
+
+    // retractObservationalMemory single-reads managedWorkingMemoryScope and snapshots sourceWriteSuccessor.
+    let scopeReads = 0;
+    let successorReads = 0;
+    const successorId = `succ-${randomUUID()}`;
+    const retractResult = await memoryA.retractObservationalMemory({
+      resourceId,
+      threadId: actThreadId,
+      get managedWorkingMemoryScope() {
+        scopeReads += 1;
+        return undefined;
+      },
+      get sourceWriteSuccessor() {
+        successorReads += 1;
+        return {
+          successorRecordId: successorId,
+          predecessor: { recordId: actOm3.id, threadId: actThreadId, resourceId },
+        };
+      },
+    });
+    expect(scopeReads).toBe(1);
+    expect(successorReads).toBe(1);
+    expect(retractResult.sourceWriteGuard?.recordId).toBe(successorId);
   });
 });
