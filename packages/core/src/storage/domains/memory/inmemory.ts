@@ -2973,6 +2973,14 @@ export class InMemoryMemory extends MemoryStorage {
     if (record.supersededBy) {
       return { applied: false, reason: 'retired' };
     }
+    if (record.threadId !== null) {
+      const owningThread = this.db.threads.get(record.threadId);
+      if (owningThread && owningThread.resourceId !== record.resourceId) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Thread ownership no longer matches the observational memory record.',
+        );
+      }
+    }
     if (
       input.expectedActiveObservations !== undefined &&
       input.expectedActiveObservations !== record.activeObservations
@@ -3010,6 +3018,14 @@ export class InMemoryMemory extends MemoryStorage {
     }
     // A superseded id is redirected to the head generation.
     const record = this.resolveLiveObservationalMemoryRecord(id)!;
+    if (record.threadId !== null) {
+      const owningThread = this.db.threads.get(record.threadId);
+      if (owningThread && owningThread.resourceId !== record.resourceId) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Thread ownership no longer matches the observational memory record.',
+        );
+      }
+    }
 
     const existingChunks = Array.isArray(record.bufferedObservationChunks) ? record.bufferedObservationChunks : [];
     if (

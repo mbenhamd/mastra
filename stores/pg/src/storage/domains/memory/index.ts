@@ -3170,7 +3170,7 @@ export class MemoryPG extends MemoryStorage {
           resourceId: rawSourceWriteGuard.resourceId,
         }
       : undefined;
-    const retractOm = retractObservationalMemory === true;
+    const retractOm = Boolean(retractObservationalMemory);
     const replaceContent = rawReplaceContent === true;
     if (observationalMemorySourceWriteGuard && retractOm) {
       throw new ObservationalMemorySourceWriteConflictError(
@@ -3297,7 +3297,7 @@ export class MemoryPG extends MemoryStorage {
             );
       const threadResources = new Map(discoveredThreadRows.map(thread => [thread.id, thread.resourceId]));
 
-      if (retractObservationalMemory) {
+      if (retractOm) {
         const retractionRows = coordinateRows.flatMap(existingMessage => {
           const update = updatesById.get(existingMessage.id);
           const destinationThreadId = update?.threadId ?? existingMessage.threadId;
@@ -3468,7 +3468,15 @@ export class MemoryPG extends MemoryStorage {
 
     if (existingMessages.length === 0) return [];
 
-    const updatedMessages = await this.#db.client.manyOrNone<MessageRowFromDB>(selectQuery, messageIds);
+    // Re-read ONLY the IDs that existed and were locked inside the transaction
+    // so a concurrent insertion for a missing ID in a mixed batch is never
+    // reported as updated.
+    const lockedIds = existingMessages.map(message => message.id);
+    const updatedSelectQuery = `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
+      FROM ${messageTableName}
+      WHERE id IN (${inPlaceholders(lockedIds.length)})
+      ORDER BY id`;
+    const updatedMessages = await this.#db.client.manyOrNone<MessageRowFromDB>(updatedSelectQuery, lockedIds);
 
     return (updatedMessages || []).map((row: MessageRowFromDB) => {
       const message = this.normalizeMessageRow(row);
@@ -5943,6 +5951,21 @@ export class MemoryPG extends MemoryStorage {
           });
         }
         if (row.supersededBy) return { applied: false, reason: 'retired' as const };
+        if (row.threadId) {
+          const threadTableName = getTableName({
+            indexName: TABLE_THREADS,
+            schemaName: getSchemaName(this.#schema),
+          });
+          const owningThread = await t.oneOrNone<{ resourceId: string }>(
+            `SELECT "resourceId" FROM ${threadTableName} WHERE id = $1 FOR SHARE`,
+            [row.threadId],
+          );
+          if (owningThread && owningThread.resourceId !== row.resourceId) {
+            throw new ObservationalMemorySourceWriteConflictError(
+              'Thread ownership no longer matches the observational memory record.',
+            );
+          }
+        }
         if (
           input.expectedActiveObservations !== undefined &&
           input.expectedActiveObservations !== (row.activeObservations || '')
@@ -5979,7 +6002,11 @@ export class MemoryPG extends MemoryStorage {
         return { applied: true };
       });
     } catch (error) {
-      if (error instanceof MastraError || isRunFenceConflictError(error)) {
+      if (
+        error instanceof MastraError ||
+        error instanceof ObservationalMemorySourceWriteConflictError ||
+        isRunFenceConflictError(error)
+      ) {
         throw error;
       }
       throw new MastraError(
@@ -6896,6 +6923,21 @@ export class MemoryPG extends MemoryStorage {
         }
         // A retired id is redirected to the head.
         const target = this.parseOMRow(await this.#resolveLiveOMRow(t, tableName, row));
+        if (target.threadId) {
+          const threadTableName = getTableName({
+            indexName: TABLE_THREADS,
+            schemaName: getSchemaName(this.#schema),
+          });
+          const owningThread = await t.oneOrNone<{ resourceId: string }>(
+            `SELECT "resourceId" FROM ${threadTableName} WHERE id = $1 FOR SHARE`,
+            [target.threadId],
+          );
+          if (owningThread && owningThread.resourceId !== target.resourceId) {
+            throw new ObservationalMemorySourceWriteConflictError(
+              'Thread ownership no longer matches the observational memory record.',
+            );
+          }
+        }
         const existingChunks = Array.isArray(target.bufferedObservationChunks) ? target.bufferedObservationChunks : [];
 
         // Skip a retried append (same cycle) and a chunk the cursor already wholly covers.
@@ -6923,7 +6965,11 @@ export class MemoryPG extends MemoryStorage {
         return { persisted: true, recordId: target.id };
       });
     } catch (error) {
-      if (error instanceof MastraError || isRunFenceConflictError(error)) {
+      if (
+        error instanceof MastraError ||
+        error instanceof ObservationalMemorySourceWriteConflictError ||
+        isRunFenceConflictError(error)
+      ) {
         throw error;
       }
       throw new MastraError(
@@ -7148,7 +7194,11 @@ export class MemoryPG extends MemoryStorage {
         };
       });
     } catch (error) {
-      if (error instanceof MastraError || isRunFenceConflictError(error)) {
+      if (
+        error instanceof MastraError ||
+        error instanceof ObservationalMemorySourceWriteConflictError ||
+        isRunFenceConflictError(error)
+      ) {
         throw error;
       }
       throw new MastraError(
@@ -7208,7 +7258,11 @@ export class MemoryPG extends MemoryStorage {
         });
       }
     } catch (error) {
-      if (error instanceof MastraError || isRunFenceConflictError(error)) {
+      if (
+        error instanceof MastraError ||
+        error instanceof ObservationalMemorySourceWriteConflictError ||
+        isRunFenceConflictError(error)
+      ) {
         throw error;
       }
       throw new MastraError(
@@ -7300,7 +7354,11 @@ export class MemoryPG extends MemoryStorage {
         return newRecord;
       });
     } catch (error) {
-      if (error instanceof MastraError || isRunFenceConflictError(error)) {
+      if (
+        error instanceof MastraError ||
+        error instanceof ObservationalMemorySourceWriteConflictError ||
+        isRunFenceConflictError(error)
+      ) {
         throw error;
       }
       throw new MastraError(

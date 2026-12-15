@@ -1643,6 +1643,11 @@ export class ObservationalMemory {
           'resetObservedThreadCursor cannot be combined with an existing sourceWriteGuard.',
         );
       }
+      if (resourceId !== undefined && resourceId !== sourceWriteGuard.resourceId) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Requested resourceId does not match the observational memory source write guard.',
+        );
+      }
       this.assertSourceWriteReady(sourceWriteGuard);
       return this.storage.getObservationalMemoryForSourceWrite({
         threadId,
@@ -1825,7 +1830,9 @@ export class ObservationalMemory {
           if (!alreadyPresent && updatedInStorage !== false) msg.content.parts.push(marker as any);
         } catch (e) {
           if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
-          if (!alreadyPresent) msg.content.parts.push(marker as any);
+          if (!alreadyPresent && !(e instanceof Error && e.name === 'MessageMutationConflictError')) {
+            msg.content.parts.push(marker as any);
+          }
           omDebug(`[OM:persistMarker] failed to save marker to DB: ${e}`);
           return false;
         }
@@ -1962,10 +1969,17 @@ export class ObservationalMemory {
    * persistence call (for example a cross-process OM reset) can restore the
    * live messages cleanly without leaving unsaved messages marked sealed.
    */
-  private snapshotMessageSealState(messages: MastraDBMessage[]): () => void {
+  /**
+   * Snapshot the exact fields mutated by `sealMessagesForBuffering` so a failed
+   * persistence call (for example a cross-process OM reset) can restore the
+   * live messages cleanly without leaving unsaved messages marked sealed.
+   * @internal Used by ObservationStep and internal buffering lanes.
+   */
+  snapshotMessageSealState(messages: MastraDBMessage[]): () => void {
     type PartMetaSnapshot = {
       part: { metadata?: Record<string, unknown> };
       hadMeta: boolean;
+      rawMeta: unknown;
       hadMastra: boolean;
       hadSealedAt: boolean;
       sealedAt: unknown;
@@ -1973,6 +1987,7 @@ export class ObservationalMemory {
     type MsgSealSnapshot = {
       msg: MastraDBMessage;
       hadMeta: boolean;
+      rawMeta: unknown;
       hadMastra: boolean;
       hadSealed: boolean;
       sealed: unknown;
@@ -1982,19 +1997,26 @@ export class ObservationalMemory {
     for (const msg of messages) {
       const parts = msg.content?.parts;
       if (!parts?.length) continue;
-      const meta = msg.content.metadata as Record<string, unknown> | undefined;
-      const hadMeta = Object.prototype.hasOwnProperty.call(msg.content, 'metadata') && meta !== undefined;
+      const hadMeta = Object.prototype.hasOwnProperty.call(msg.content, 'metadata');
+      const rawMeta: unknown = msg.content.metadata;
+      const meta = rawMeta !== null && typeof rawMeta === 'object' ? (rawMeta as Record<string, unknown>) : undefined;
       const mastra =
-        meta && typeof meta === 'object' ? (meta.mastra as Record<string, unknown> | undefined) : undefined;
+        meta && meta.mastra !== null && typeof meta.mastra === 'object'
+          ? (meta.mastra as Record<string, unknown>)
+          : undefined;
       const hadMastra = Boolean(meta && Object.prototype.hasOwnProperty.call(meta, 'mastra') && mastra !== undefined);
       const hadSealed = Boolean(mastra && Object.prototype.hasOwnProperty.call(mastra, 'sealed'));
       const sealed = mastra?.sealed;
 
       const lastPart = parts[parts.length - 1] as { metadata?: Record<string, unknown> };
-      const partMeta = lastPart.metadata;
-      const partHadMeta = Object.prototype.hasOwnProperty.call(lastPart, 'metadata') && partMeta !== undefined;
+      const partHadMeta = Object.prototype.hasOwnProperty.call(lastPart, 'metadata');
+      const partRawMeta: unknown = lastPart.metadata;
+      const partMeta =
+        partRawMeta !== null && typeof partRawMeta === 'object' ? (partRawMeta as Record<string, unknown>) : undefined;
       const partMastra =
-        partMeta && typeof partMeta === 'object' ? (partMeta.mastra as Record<string, unknown> | undefined) : undefined;
+        partMeta && partMeta.mastra !== null && typeof partMeta.mastra === 'object'
+          ? (partMeta.mastra as Record<string, unknown>)
+          : undefined;
       const partHadMastra = Boolean(
         partMeta && Object.prototype.hasOwnProperty.call(partMeta, 'mastra') && partMastra !== undefined,
       );
@@ -2004,12 +2026,14 @@ export class ObservationalMemory {
       snapshots.push({
         msg,
         hadMeta,
+        rawMeta,
         hadMastra,
         hadSealed,
         sealed,
         lastPart: {
           part: lastPart,
           hadMeta: partHadMeta,
+          rawMeta: partRawMeta,
           hadMastra: partHadMastra,
           hadSealedAt: partHadSealedAt,
           sealedAt,
@@ -2021,6 +2045,8 @@ export class ObservationalMemory {
       for (const snap of snapshots) {
         if (!snap.hadMeta) {
           delete snap.msg.content.metadata;
+        } else if (snap.rawMeta === null || snap.rawMeta === undefined) {
+          (snap.msg.content as Record<string, unknown>).metadata = snap.rawMeta;
         } else {
           const meta = snap.msg.content.metadata as Record<string, unknown> | undefined;
           if (meta) {
@@ -2041,6 +2067,8 @@ export class ObservationalMemory {
         const lp = snap.lastPart;
         if (!lp.hadMeta) {
           delete lp.part.metadata;
+        } else if (lp.rawMeta === null || lp.rawMeta === undefined) {
+          (lp.part as Record<string, unknown>).metadata = lp.rawMeta;
         } else if (lp.part.metadata) {
           if (!lp.hadMastra) {
             delete lp.part.metadata.mastra;
@@ -2060,10 +2088,10 @@ export class ObservationalMemory {
   }
 
   /**
-   * Re-verify live OM lineage and thread ownership before sealing messages,
+   * Re-verify live thread ownership and OM lineage before sealing messages,
    * running observers, or persisting markers. Even when a caller supplies an
-   * explicit `sourceWriteGuard`, verify the thread has not been transferred to
-   * another resource; when no explicit guard was provided on a guard-capable
+   * explicit `sourceWriteGuard`, verify both the requested `resourceId` and the
+   * thread's current owner; when no explicit guard was provided on a guard-capable
    * adapter, derive one bound to `record` (including when the thread does not
    * yet exist) so concurrent erasure cannot be undone by start/failed markers.
    */
@@ -2071,24 +2099,20 @@ export class ObservationalMemory {
     threadId: string,
     record: ObservationalMemoryRecord,
     explicitGuard?: ObservationalMemorySourceWriteGuard,
+    requestedResourceId?: string,
   ): Promise<{ ok: true; guard: ObservationalMemorySourceWriteGuard | undefined } | { ok: false }> {
     if (this.storage.supportsObservationalMemorySourceWriteGuards !== true || !record.resourceId) {
       return { ok: true, guard: explicitGuard };
     }
     if (
-      explicitGuard &&
-      (explicitGuard.resourceId !== record.resourceId ||
-        (explicitGuard.threadId !== null && explicitGuard.threadId !== threadId))
+      (requestedResourceId !== undefined && requestedResourceId !== record.resourceId) ||
+      (explicitGuard &&
+        (explicitGuard.resourceId !== record.resourceId ||
+          (explicitGuard.threadId !== null && explicitGuard.threadId !== threadId)))
     ) {
-      throw new ObservationalMemorySourceWriteConflictError(
-        'Observational memory source write guard does not match the observation scope.',
-      );
-    }
-    const liveHead = await getLineageHead(this.storage, record);
-    if (!liveHead) {
       if (explicitGuard) {
         throw new ObservationalMemorySourceWriteConflictError(
-          'Observational memory record is no longer live for this observation cycle.',
+          'Observational memory source write guard does not match the observation scope.',
         );
       }
       return { ok: false };
@@ -2098,6 +2122,15 @@ export class ObservationalMemory {
       if (explicitGuard) {
         throw new ObservationalMemorySourceWriteConflictError(
           'Thread ownership no longer matches the observational memory source write guard.',
+        );
+      }
+      return { ok: false };
+    }
+    const liveHead = await getLineageHead(this.storage, record);
+    if (!liveHead) {
+      if (explicitGuard) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory record is no longer live for this observation cycle.',
         );
       }
       return { ok: false };
@@ -2652,6 +2685,7 @@ export class ObservationalMemory {
     threadId: string,
     resourceId: string | undefined,
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard,
+    opts?: { updateExistingOnly?: boolean },
   ): Promise<void> {
     if (messagesToSave.length === 0) return;
 
@@ -2662,6 +2696,7 @@ export class ObservationalMemory {
       threadId,
       resourceId,
       observationalMemorySourceWriteGuard: sourceWriteGuard,
+      ...(opts?.updateExistingOnly ? { updateExistingOnly: true } : {}),
     });
   }
 
@@ -3130,7 +3165,12 @@ ${formattedMessages}
     // Re-verify lineage and thread ownership (even for explicit guards) and
     // derive a source-write guard before sealing messages so neither cross-process
     // resets nor thread transfers can leave unsaved live messages sealed.
-    const guardCheck = await this.resolveLiveObservationGuard(threadId, freshRecord, capturedSourceWriteGuard);
+    const guardCheck = await this.resolveLiveObservationGuard(
+      threadId,
+      freshRecord,
+      capturedSourceWriteGuard,
+      freshRecord.resourceId ?? undefined,
+    );
     if (!guardCheck.ok) {
       return;
     }
@@ -3145,12 +3185,8 @@ ${formattedMessages}
     const rollbackSeal = this.snapshotMessageSealState(messagesToBuffer);
     this.sealMessagesForBuffering(messagesToBuffer);
 
-    // CRITICAL: Persist the sealed messages to storage immediately.
-    // This ensures that:
-    // 1. The seal metadata (sealedAt on last part) is saved to the database
-    // 2. When MessageList creates new messages for streaming content after the seal,
-    //    those new messages have their own IDs and don't overwrite the sealed messages
-    // 3. The sealed messages remain intact with their content at the time of buffering
+    // CRITICAL: Persist the sealed messages in place (updateExistingOnly: true)
+    // so selectively deleted history rows are never resurrected by async buffering.
     const sealedMessagesToPersist =
       effectiveSourceWriteGuard && freshRecord.resourceId
         ? messagesToBuffer.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: freshRecord.resourceId! }))
@@ -3161,6 +3197,7 @@ ${formattedMessages}
         threadId,
         resourceId: freshRecord.resourceId ?? undefined,
         observationalMemorySourceWriteGuard: effectiveSourceWriteGuard,
+        updateExistingOnly: true,
       });
     } catch (err) {
       rollbackSeal();
@@ -4258,6 +4295,8 @@ ${formattedMessages}
       }
     }
 
+    let rollbackBufferSeal: (() => void) | undefined;
+    let didBuffer = false;
     try {
       if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
         return { buffered: false, record };
@@ -4327,7 +4366,7 @@ ${formattedMessages}
       // Re-verify lineage and thread ownership (even for explicit guards) and
       // derive a source-write guard before sealing or invoking beforeBuffer so
       // cross-process resets and thread transfers abort cleanly.
-      const guardCheck = await this.resolveLiveObservationGuard(threadId, record, sourceWriteGuard);
+      const guardCheck = await this.resolveLiveObservationGuard(threadId, record, sourceWriteGuard, resourceId);
       if (!guardCheck.ok) {
         return { buffered: false, record };
       }
@@ -4338,10 +4377,11 @@ ${formattedMessages}
 
       // Seal candidates before the observer runs.
       // If a beforeBuffer callback is provided (processor path), it handles sealing + persistence.
-      // Otherwise, seal automatically so external consumers don't need to deal with it.
+      // Otherwise, seal automatically and roll back the seal if buffering aborts before committing.
       if (opts.beforeBuffer) {
         await opts.beforeBuffer(candidateMessages);
       } else if (opts.messages) {
+        rollbackBufferSeal = this.snapshotMessageSealState(candidateMessages);
         this.sealMessagesForBuffering(candidateMessages);
       }
 
@@ -4470,11 +4510,15 @@ ${formattedMessages}
       if (!updatedRecord) {
         return { buffered: false, record };
       }
+      didBuffer = true;
       return { buffered: true, record: updatedRecord };
     } catch (error) {
       omError('[OM] buffer() failed', error);
       return { buffered: false, record };
     } finally {
+      if (!didBuffer) {
+        rollbackBufferSeal?.();
+      }
       releaseChunkWrite();
       unregisterOp(opRecordId, 'bufferingObservation');
       // A later call may already have registered itself behind this op; keep its entry.
@@ -4960,6 +5004,8 @@ ${formattedMessages}
     observed: boolean;
     reflected: boolean;
     record: ObservationalMemoryRecord;
+    /** @internal Effective OM source-write guard bound to the cycle's record. */
+    sourceWriteGuard?: ObservationalMemorySourceWriteGuard;
   }> {
     this.assertSourceWriteReady(opts.sourceWriteGuard);
     const { threadId, resourceId, messages, requestContext } = opts;
@@ -4978,6 +5024,7 @@ ${formattedMessages}
     let observationStarted = false;
     let generationBefore = -1;
     let recordInsideLock!: ObservationalMemoryRecord;
+    let observedSourceWriteGuard: ObservationalMemorySourceWriteGuard | undefined = opts.sourceWriteGuard;
 
     try {
       await this.withLock(lockKey, async () => {
@@ -4989,11 +5036,18 @@ ${formattedMessages}
         // and derive a source-write guard bound to `freshRecord` (including when
         // the thread does not yet exist) so concurrent resets, transfers, or
         // erasures cannot be undone by start/end/failed markers.
-        const guardCheck = await this.resolveLiveObservationGuard(threadId, freshRecord, opts.sourceWriteGuard);
+        const guardCheck = await this.resolveLiveObservationGuard(
+          threadId,
+          freshRecord,
+          opts.sourceWriteGuard,
+          resourceId,
+        );
         if (!guardCheck.ok) {
           return;
         }
         const effectiveSourceWriteGuard = guardCheck.guard;
+        observedSourceWriteGuard = effectiveSourceWriteGuard;
+        const effectiveResourceId = freshRecord.resourceId ?? resourceId;
 
         // Mark observation in progress under a unique per-invocation owner ID
         // BEFORE snapshotting messages so concurrent observers cannot clear
@@ -5017,9 +5071,23 @@ ${formattedMessages}
             ? this.getUnobservedMessages(messages, freshRecord)
             : await this.loadMessagesFromStorage(
                 threadId,
-                resourceId,
+                effectiveResourceId,
                 freshRecord.lastObservedAt ? new Date(freshRecord.lastObservedAt) : undefined,
               );
+          if (
+            freshRecord.resourceId &&
+            unobservedMessages.some(
+              msg =>
+                msg.resourceId !== undefined && msg.resourceId !== null && msg.resourceId !== freshRecord.resourceId,
+            )
+          ) {
+            if (opts.sourceWriteGuard) {
+              throw new ObservationalMemorySourceWriteConflictError(
+                'Loaded messages no longer match the observational memory source write guard resource.',
+              );
+            }
+            return;
+          }
 
           if (opts.force) {
             if (unobservedMessages.length === 0) return;
@@ -5039,7 +5107,7 @@ ${formattedMessages}
             result = await ObservationStrategy.create(this, {
               record: freshRecord,
               threadId,
-              resourceId,
+              resourceId: effectiveResourceId,
               messages: unobservedMessages,
               messageList: opts.messageList,
               reflectionHooks,
@@ -5103,7 +5171,12 @@ ${formattedMessages}
     const record = (await this.getRecord(threadId, resourceId)) ?? recordInsideLock;
     const reflected = record.generationCount > generationBefore && generationBefore >= 0;
 
-    return { observed, reflected, record };
+    return {
+      observed,
+      reflected,
+      record,
+      ...(observedSourceWriteGuard ? { sourceWriteGuard: observedSourceWriteGuard } : {}),
+    };
   }
 
   /**

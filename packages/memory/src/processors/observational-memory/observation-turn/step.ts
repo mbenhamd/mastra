@@ -1,5 +1,6 @@
 import type { MastraDBMessage, MessageList } from '@mastra/core/agent';
 import { getThreadOMMetadata } from '@mastra/core/memory';
+import { ObservationalMemorySourceWriteConflictError } from '@mastra/core/storage';
 
 import { omDebug } from '../debug';
 import { isOmModelExecutionError } from '../error';
@@ -207,6 +208,8 @@ export class ObservationStep {
       // records the boundary and this interval doesn't re-trigger every step.
       const deferred = candidates.length > 0 && safeCandidates.length === 0;
       if (safeCandidates.length > 0) {
+        const memoryCandidateIds = messageList.makeMessageSourceChecker().memory;
+        const rollbackSeal = om.snapshotMessageSealState(safeCandidates);
         om.sealMessagesForBuffering(safeCandidates);
 
         try {
@@ -218,11 +221,40 @@ export class ObservationStep {
         }
 
         if (this.turn.memory) {
-          if (om.toolCallFilter === undefined) {
-            // Preserve the pre-filter OM buffering path when no policy is configured.
-            await this.turn.memory.persistMessages(safeCandidates, this.turn.sourceWriteGuard);
-          } else {
-            await om.persistMessagesForBuffering(safeCandidates, threadId, resourceId, this.turn.sourceWriteGuard);
+          const existingCandidates = safeCandidates.filter(msg => memoryCandidateIds.has(msg.id));
+          const newCandidates = safeCandidates.filter(msg => !memoryCandidateIds.has(msg.id));
+          try {
+            if (om.toolCallFilter === undefined) {
+              // Preserve the pre-filter OM buffering path when no policy is configured,
+              // keeping already-stored memory messages update-only so selectively deleted
+              // history cannot be resurrected.
+              if (existingCandidates.length > 0) {
+                await this.turn.memory.persistMessages(existingCandidates, this.turn.sourceWriteGuard, {
+                  updateExistingOnly: true,
+                });
+              }
+              if (newCandidates.length > 0) {
+                await this.turn.memory.persistMessages(newCandidates, this.turn.sourceWriteGuard);
+              }
+            } else {
+              if (existingCandidates.length > 0) {
+                await om.persistMessagesForBuffering(
+                  existingCandidates,
+                  threadId,
+                  resourceId,
+                  this.turn.sourceWriteGuard,
+                  {
+                    updateExistingOnly: true,
+                  },
+                );
+              }
+              if (newCandidates.length > 0) {
+                await om.persistMessagesForBuffering(newCandidates, threadId, resourceId, this.turn.sourceWriteGuard);
+              }
+            }
+          } catch (error) {
+            rollbackSeal();
+            throw error;
           }
         }
 
@@ -698,9 +730,6 @@ export class ObservationStep {
         messageToSeal = undefined;
       }
       const messagesToSeal = messageToSeal ? [messageToSeal] : [];
-      const isMemoryMessageToSeal = messageToSeal
-        ? messageList.makeMessageSourceChecker().memory.has(messageToSeal.id)
-        : false;
       om.sealMessagesForBuffering(messagesToSeal);
 
       // Suppress the response-id rotation when this step seeded the response message:
@@ -720,9 +749,18 @@ export class ObservationStep {
       }
 
       if (messagesToSeal.length > 0) {
-        await om.persistMessages(messagesToSeal, threadId, resourceId, this.turn.sourceWriteGuard, {
-          updateExistingOnly: isMemoryMessageToSeal,
-        });
+        const sealGuard = this.turn.sourceWriteGuard ?? obsResult.sourceWriteGuard;
+        try {
+          await om.persistMessages(messagesToSeal, threadId, resourceId, sealGuard, {
+            updateExistingOnly: true,
+          });
+        } catch (error) {
+          if (!this.turn.sourceWriteGuard && error instanceof ObservationalMemorySourceWriteConflictError) {
+            omDebug('[OM:observe] skipped final seal persistence after concurrent OM cursor reset');
+          } else {
+            throw error;
+          }
+        }
       }
     }
 

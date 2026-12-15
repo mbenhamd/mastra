@@ -140,6 +140,13 @@ export abstract class ObservationStrategy {
   /** Settles `true` once this cycle commits its observations, `false` if it fails or skips the commit. Never rejects. */
   protected readonly observationCommitted: Promise<boolean>;
   private settleObservationCommit!: (committed: boolean) => void;
+  /**
+   * Live (non-memory) message IDs already written to storage by an earlier
+   * marker in this cycle (e.g. start marker). Subsequent end/failed markers for
+   * those IDs use `updateExistingOnly: true` so a selective deletion during
+   * observation cannot be undone by a completion or failure marker.
+   */
+  private readonly persistedLiveMarkerMessageIds = new Set<string>();
 
   /** Select the right strategy based on scope and mode. Wired up by index.ts. */
   static create: (om: unknown, opts: ObservationRunOpts) => ObservationStrategy;
@@ -764,8 +771,9 @@ export abstract class ObservationStrategy {
           ...msg,
           content: { ...msg.content, parts: [...parts.slice(0, index), marker as any, ...parts.slice(index)] },
         };
+    const useUpdateExistingOnly = updateOnly || this.persistedLiveMarkerMessageIds.has(msg.id);
     const messageToPersist =
-      !updateOnly && guard && !message.resourceId ? { ...message, resourceId: guard.resourceId } : message;
+      !useUpdateExistingOnly && guard && !message.resourceId ? { ...message, resourceId: guard.resourceId } : message;
     try {
       let updatedInStorage: boolean | undefined;
       await this.messageHistory.persistMessages({
@@ -773,7 +781,7 @@ export abstract class ObservationStrategy {
         threadId,
         resourceId,
         observationalMemorySourceWriteGuard: guard,
-        ...(updateOnly
+        ...(useUpdateExistingOnly
           ? {
               updateExistingOnly: true,
               onUpdatedIds: ids => {
@@ -782,10 +790,15 @@ export abstract class ObservationStrategy {
             }
           : {}),
       });
+      if (!useUpdateExistingOnly) {
+        this.persistedLiveMarkerMessageIds.add(msg.id);
+      }
       if (!alreadyPresent && updatedInStorage !== false) parts.splice(index, 0, marker as any);
     } catch (e) {
       if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
-      if (!alreadyPresent) parts.splice(index, 0, marker as any);
+      if (!alreadyPresent && !(e instanceof Error && e.name === 'MessageMutationConflictError')) {
+        parts.splice(index, 0, marker as any);
+      }
       omDebug(`[OM:persistMarkerToObservedMessage] failed to save marker to DB: ${e}`);
     }
   }
@@ -897,8 +910,11 @@ export abstract class ObservationStrategy {
               },
             };
         const isMemoryMessage = memoryMessageIds.has(msg.id);
+        const useUpdateExistingOnly = isMemoryMessage || this.persistedLiveMarkerMessageIds.has(msg.id);
         const messageToPersist =
-          !isMemoryMessage && guard && !message.resourceId ? { ...message, resourceId: guard.resourceId } : message;
+          !useUpdateExistingOnly && guard && !message.resourceId
+            ? { ...message, resourceId: guard.resourceId }
+            : message;
         try {
           let updatedInStorage: boolean | undefined;
           await this.messageHistory.persistMessages({
@@ -906,7 +922,7 @@ export abstract class ObservationStrategy {
             threadId,
             resourceId,
             observationalMemorySourceWriteGuard: guard,
-            ...(isMemoryMessage
+            ...(useUpdateExistingOnly
               ? {
                   updateExistingOnly: true,
                   onUpdatedIds: ids => {
@@ -915,10 +931,15 @@ export abstract class ObservationStrategy {
                 }
               : {}),
           });
+          if (!useUpdateExistingOnly) {
+            this.persistedLiveMarkerMessageIds.add(msg.id);
+          }
           if (!alreadyPresent && updatedInStorage !== false) msg.content.parts.push(marker as any);
         } catch (e) {
           if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
-          if (!alreadyPresent) msg.content.parts.push(marker as any);
+          if (!alreadyPresent && !(e instanceof Error && e.name === 'MessageMutationConflictError')) {
+            msg.content.parts.push(marker as any);
+          }
           omDebug(`[OM:persistMarker] failed to save marker to DB: ${e}`);
         }
         return true;

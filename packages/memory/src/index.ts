@@ -3365,6 +3365,7 @@ ${workingMemory}`;
   async persistMessages(
     messages: MastraDBMessage[],
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard,
+    opts?: { updateExistingOnly?: boolean },
   ): Promise<void> {
     if (messages.length === 0) return;
 
@@ -3386,6 +3387,21 @@ ${workingMemory}`;
           'Observational memory source write fencing is required but the storage adapter does not support it.',
         );
       }
+    }
+    if (
+      opts?.updateExistingOnly === true &&
+      memoryStore.supportsObservationalMemorySourceWriteGuards === true &&
+      typeof memoryStore.updateMessages === 'function'
+    ) {
+      await memoryStore.updateMessages({
+        messages: persistableMessages.map(message => ({
+          id: message.id,
+          content: message.content,
+        })),
+        replaceContent: true,
+        ...(observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
+      });
+      return;
     }
     await memoryStore.saveMessages({
       messages: persistableMessages,

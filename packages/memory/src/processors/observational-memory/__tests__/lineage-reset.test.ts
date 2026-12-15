@@ -975,4 +975,167 @@ describe('a cycle that spans a clear', () => {
     expect(beforeBuffer).not.toHaveBeenCalled();
     expect((liveMsg.content.metadata as any)?.mastra?.sealed).toBeUndefined();
   });
+
+  it('rejects explicit sourceWriteGuard when requested resourceId differs from guard resourceId', async () => {
+    const db = new InMemoryDB();
+    const storage = new InMemoryMemory({ db });
+    const resA = `res-a-${randomUUID()}`;
+    const resB = `res-b-${randomUUID()}`;
+    const threadId = `thr-mismatch-${randomUUID()}`;
+    const now = new Date('2026-10-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId: resB, title: 'ResB', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    await storage.saveMessages({
+      messages: [
+        {
+          id: `msg-res-b-${randomUUID()}`,
+          threadId,
+          resourceId: resB,
+          role: 'user',
+          type: 'v2',
+          createdAt: now,
+          content: { format: 2, parts: [{ type: 'text', text: 'Resource B secret '.repeat(25) }] },
+        },
+      ],
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'resource',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 20, bufferTokens: false },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const recordA = await om.getOrCreateRecord(threadId, resA);
+    const callSpy = vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'LEAK' } as any);
+
+    await expect(
+      om.observe({
+        threadId,
+        resourceId: resB,
+        sourceWriteGuard: { recordId: recordA.id, threadId: null, resourceId: resA },
+        force: true,
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+    expect(callSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not resurrect a live response message selectively deleted after its start marker persisted it', async () => {
+    const db = new InMemoryDB();
+    const storage = new InMemoryMemory({ db });
+    const owner = new InMemoryMemory({ db });
+    const threadId = `live-sel-${randomUUID()}`;
+    const resourceId = `res-${randomUUID()}`;
+    const now = new Date('2026-10-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'LiveSel', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 20, bufferTokens: false },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const observerStarted = deferred();
+    const allowObserverFinish = deferred();
+    vi.spyOn(om.observer, 'call').mockImplementation(async () => {
+      observerStarted.resolve();
+      await allowObserverFinish.promise;
+      return { observations: 'OBS_LIVE_DELETED' } as any;
+    });
+
+    const msgId = `live-resp-${randomUUID()}`;
+    const msgList = new MessageList({ threadId, resourceId });
+    msgList.add(
+      {
+        id: msgId,
+        threadId,
+        resourceId,
+        role: 'assistant',
+        type: 'v2',
+        createdAt: now,
+        content: { format: 2, parts: [{ type: 'text', text: 'Live response content '.repeat(25) }] },
+      },
+      'response',
+    );
+
+    const observePromise = om.observe({
+      threadId,
+      resourceId,
+      messages: msgList.get.all.db(),
+      messageList: msgList,
+      force: true,
+    });
+    await observerStarted.promise;
+
+    // Start marker persisted the live response; now selectively delete it while keeping OM intact.
+    expect((await owner.listMessages({ threadId })).messages.map(m => m.id)).toEqual([msgId]);
+    await owner.eraseThreadConditionally({
+      threadId,
+      resourceId,
+      decide: () => ({ action: 'delete-messages', deleteMessageIds: [msgId], retractObservationalMemory: false }),
+    });
+    expect((await owner.listMessages({ threadId })).messages).toHaveLength(0);
+
+    allowObserverFinish.resolve();
+    await observePromise;
+
+    // End marker MUST NOT resurrect the deleted response row or attach an end marker in memory.
+    expect((await owner.listMessages({ threadId })).messages).toHaveLength(0);
+    expect(msgList.get.all.db()[0]!.content.parts.some((p: any) => p?.type === 'data-om-observation-end')).toBe(false);
+  });
+
+  it('rejects commitActiveObservations when thread ownership transfers mid-observation with user-only messages', async () => {
+    const db = new InMemoryDB();
+    const storage = new InMemoryMemory({ db });
+    const threadId = `mid-xfer-${randomUUID()}`;
+    const oldRes = `res-old-${randomUUID()}`;
+    const newRes = `res-new-${randomUUID()}`;
+    const now = new Date('2026-10-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId: oldRes, title: 'MidXfer', metadata: {}, createdAt: now, updatedAt: now },
+    });
+    await storage.saveMessages({
+      messages: [
+        {
+          id: `user-only-${randomUUID()}`,
+          threadId,
+          resourceId: oldRes,
+          role: 'user',
+          type: 'v2',
+          createdAt: now,
+          content: { format: 2, parts: [{ type: 'text', text: 'User only content '.repeat(25) }] },
+        },
+      ],
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 20, bufferTokens: false },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+    const record = await om.getOrCreateRecord(threadId, oldRes);
+    const observerStarted = deferred();
+    const allowObserverFinish = deferred();
+    vi.spyOn(om.observer, 'call').mockImplementation(async () => {
+      observerStarted.resolve();
+      await allowObserverFinish.promise;
+      return { observations: 'SHOULD_NOT_COMMIT' } as any;
+    });
+
+    const observePromise = om.observe({
+      threadId,
+      resourceId: oldRes,
+      sourceWriteGuard: { recordId: record.id, threadId, resourceId: oldRes },
+      force: true,
+    });
+    await observerStarted.promise;
+
+    // Transfer thread ownership while observer is in flight (preserving old OM record).
+    db.threads.set(threadId, { ...db.threads.get(threadId)!, resourceId: newRes });
+
+    allowObserverFinish.resolve();
+    await expect(observePromise).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+    const afterRecord = await storage.getObservationalMemory(threadId, oldRes);
+    expect(afterRecord?.activeObservations ?? '').not.toContain('SHOULD_NOT_COMMIT');
+  });
 });
