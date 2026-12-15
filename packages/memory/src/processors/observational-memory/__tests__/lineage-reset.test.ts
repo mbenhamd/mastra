@@ -1155,7 +1155,17 @@ describe('a cycle that spans a clear', () => {
       reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
     });
     const record = await om.getOrCreateRecord(threadId, resourceId);
-    vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'BUFFERED_UNSAVED' } as any);
+    const existingMemoryMsg: MastraDBMessage = {
+      id: `existing-mem-${randomUUID()}`,
+      threadId,
+      resourceId,
+      role: 'user',
+      type: 'v2',
+      createdAt: new Date(now.getTime() - 1000),
+      content: { format: 2, parts: [{ type: 'text', text: 'Existing memory message '.repeat(25) }] },
+    };
+    await storage.saveMessages({ messages: [existingMemoryMsg] });
+    const observerSpy = vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'BUFFERED_UNSAVED' } as any);
 
     const unsavedMsg: MastraDBMessage = {
       id: `unsaved-${randomUUID()}`,
@@ -1182,15 +1192,20 @@ describe('a cycle that spans a clear', () => {
       record,
       pendingTokens: 500,
       unbufferedPendingTokens: 500,
-      unobservedMessages: [unsavedMsg, deletedMemoryMsg],
+      unobservedMessages: [existingMemoryMsg, unsavedMsg, deletedMemoryMsg],
       threshold: 1000,
-      memoryMessageIds: new Set([deletedMemoryMsg.id]),
+      memoryMessageIds: new Set([existingMemoryMsg.id, deletedMemoryMsg.id]),
     });
     expect(triggered).toBe(true);
     await om.waitForBuffering(threadId, resourceId, 5000);
 
     const stored = (await storage.listMessages({ threadId })).messages;
-    expect(stored.map(m => m.id)).toEqual([unsavedMsg.id]);
-    expect((stored[0]?.content.metadata as any)?.mastra?.sealed).toBe(true);
+    expect(stored.map(m => m.id).sort()).toEqual([existingMemoryMsg.id, unsavedMsg.id].sort());
+    for (const msg of stored) {
+      expect((msg.content.metadata as any)?.mastra?.sealed).toBe(true);
+    }
+    expect((deletedMemoryMsg.content.metadata as any)?.mastra?.sealed).toBeUndefined();
+    const observedPrompt = JSON.stringify(observerSpy.mock.calls[0] ?? []);
+    expect(observedPrompt).not.toContain('Deleted memory message');
   });
 });

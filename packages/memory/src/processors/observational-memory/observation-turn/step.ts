@@ -209,6 +209,7 @@ export class ObservationStep {
       // When there simply are no candidates, still call buffer() (as before) so it
       // records the boundary and this interval doesn't re-trigger every step.
       const deferred = candidates.length > 0 && safeCandidates.length === 0;
+      let candidatesForBuffer = safeCandidates;
       if (safeCandidates.length > 0) {
         const guardCheck = await om.resolveLiveObservationGuard(
           threadId,
@@ -225,8 +226,9 @@ export class ObservationStep {
         const memoryCandidateIds = messageList.makeMessageSourceChecker().memory;
         const existingCandidates = safeCandidates.filter(msg => memoryCandidateIds.has(msg.id));
         const newCandidates = safeCandidates.filter(msg => !memoryCandidateIds.has(msg.id));
-        const rollbackExisting =
-          existingCandidates.length > 0 ? om.snapshotMessageSealState(existingCandidates) : undefined;
+        const rollbackExistingById = new Map(
+          existingCandidates.map(msg => [msg.id, om.snapshotMessageSealState([msg])] as const),
+        );
         const rollbackNew = newCandidates.length > 0 ? om.snapshotMessageSealState(newCandidates) : undefined;
         om.sealMessagesForBuffering(safeCandidates);
 
@@ -238,6 +240,7 @@ export class ObservationStep {
           );
         }
 
+        let updatedExistingIds: ReadonlySet<string> | undefined;
         if (this.turn.memory) {
           const normalizedNewCandidates =
             bufferPersistGuard && newCandidates.length > 0
@@ -255,6 +258,9 @@ export class ObservationStep {
               if (existingCandidates.length > 0) {
                 await this.turn.memory.persistMessages(existingCandidates, bufferPersistGuard, {
                   updateExistingOnly: true,
+                  onUpdatedIds: ids => {
+                    updatedExistingIds = ids;
+                  },
                 });
                 persistedExisting = true;
               }
@@ -265,6 +271,9 @@ export class ObservationStep {
               if (existingCandidates.length > 0) {
                 await om.persistMessagesForBuffering(existingCandidates, threadId, resourceId, bufferPersistGuard, {
                   updateExistingOnly: true,
+                  onUpdatedIds: ids => {
+                    updatedExistingIds = ids;
+                  },
                 });
                 persistedExisting = true;
               }
@@ -273,10 +282,26 @@ export class ObservationStep {
               }
             }
           } catch (error) {
-            if (!persistedExisting) rollbackExisting?.();
+            if (!persistedExisting) {
+              for (const rollback of rollbackExistingById.values()) rollback();
+            }
             rollbackNew?.();
             throw error;
           }
+        }
+
+        const skippedExistingIds = new Set<string>();
+        if (updatedExistingIds !== undefined) {
+          for (const msg of existingCandidates) {
+            if (!updatedExistingIds.has(msg.id)) {
+              skippedExistingIds.add(msg.id);
+              rollbackExistingById.get(msg.id)?.();
+            }
+          }
+        }
+        if (skippedExistingIds.size > 0) {
+          messageList.removeByIds([...skippedExistingIds]);
+          candidatesForBuffer = safeCandidates.filter(msg => !skippedExistingIds.has(msg.id));
         }
 
         // Once a buffered chunk has been sealed and persisted, it should no longer
@@ -285,20 +310,20 @@ export class ObservationStep {
         // again under the old response id. Input messages stay put: they don't grow,
         // and semantic recall embeds the turn's new user messages from the input bucket.
         const inputIds = new Set(messageList.get.input.db().map(msg => msg.id));
-        const sealedOutput = safeCandidates.filter(msg => !inputIds.has(msg.id));
+        const sealedOutput = candidatesForBuffer.filter(msg => !inputIds.has(msg.id));
         messageList.removeByIds(sealedOutput.map(msg => msg.id));
         for (const msg of sealedOutput) {
           messageList.add(msg, 'memory');
         }
       }
 
-      if (!deferred) {
+      if (!deferred && (safeCandidates.length === 0 || candidatesForBuffer.length > 0)) {
         void om.trackBackgroundWork(
           om
             .buffer({
               threadId,
               resourceId,
-              messages: safeCandidates,
+              messages: candidatesForBuffer,
               pendingTokens: statusSnapshot.pendingTokens,
               record: statusSnapshot.record,
               writer: this.turn.writer,

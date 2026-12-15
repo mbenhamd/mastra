@@ -389,6 +389,7 @@ function hasObservationalMemoryRowActivity(row: {
   lastReflectionAt?: Date | string | null;
   lastReflectionAtZ?: Date | string | null;
   bufferedObservationChunks?: unknown;
+  bufferedReflection?: string | null;
   activeObservations?: string | null;
 }): boolean {
   return (
@@ -409,6 +410,7 @@ function hasObservationalMemoryRowActivity(row: {
     (row.lastReflectionAtZ !== undefined && row.lastReflectionAtZ !== null) ||
     (row.lastReflectionAt !== undefined && row.lastReflectionAt !== null) ||
     hasNonEmptyBufferedChunks(row.bufferedObservationChunks) ||
+    (typeof row.bufferedReflection === 'string' && row.bufferedReflection.length > 0) ||
     (typeof row.activeObservations === 'string' && row.activeObservations.length > 0)
   );
 }
@@ -1917,6 +1919,24 @@ export class MemoryPG extends MemoryStorage {
               threadId,
               deleteMessageIds,
             ]);
+            const messageVectorTables = await t.manyOrNone<{ tablename: string }>(
+              `
+              SELECT tablename
+              FROM pg_tables
+              WHERE schemaname = $1
+                AND (
+                  tablename = 'memory_messages'
+                  OR tablename LIKE 'memory\\_messages\\_%' ESCAPE '\\'
+                )
+            `,
+              [schemaName],
+            );
+            for (const { tablename } of messageVectorTables) {
+              const vectorTableName = getTableName({ indexName: tablename, schemaName: getSchemaName(this.#schema) });
+              await t.none(`DELETE FROM ${vectorTableName} WHERE metadata->>'message_id' = ANY($1::text[])`, [
+                deleteMessageIds,
+              ]);
+            }
           }
           return {
             deletedThread: false,
@@ -3193,10 +3213,17 @@ export class MemoryPG extends MemoryStorage {
       role?: MastraDBMessage['role'];
       type?: string;
       content?: MastraMessageContentV2 | Record<string, unknown>;
-      extraFields: Record<string, unknown>;
     };
+    const allowedUpdateKeys = new Set(['id', 'threadId', 'resourceId', 'role', 'type', 'content']);
     const updatesById = new Map<string, PreparedPgMessageUpdate>();
     for (const message of rawMessages) {
+      for (const key of Object.keys(message)) {
+        if (!allowedUpdateKeys.has(key) && (message as Record<string, unknown>)[key] !== undefined) {
+          throw new ObservationalMemorySourceWriteConflictError(
+            `Unsupported message update field "${key}" in updateMessages.`,
+          );
+        }
+      }
       const id = message.id;
       const threadId = message.threadId;
       const resourceId = message.resourceId;
@@ -3208,23 +3235,6 @@ export class MemoryPG extends MemoryStorage {
         const serialized = JSON.stringify(rawContent);
         content = serialized === undefined ? undefined : JSON.parse(serialized);
       }
-      const extraFields: Record<string, unknown> = {};
-      for (const key of Object.keys(message)) {
-        if (
-          key === 'id' ||
-          key === 'threadId' ||
-          key === 'resourceId' ||
-          key === 'role' ||
-          key === 'type' ||
-          key === 'content'
-        ) {
-          continue;
-        }
-        const value = (message as Record<string, unknown>)[key];
-        if (value !== undefined) {
-          extraFields[key] = typeof value === 'object' && value !== null ? JSON.parse(JSON.stringify(value)) : value;
-        }
-      }
       updatesById.set(id, {
         id,
         ...(threadId !== undefined ? { threadId } : {}),
@@ -3232,7 +3242,6 @@ export class MemoryPG extends MemoryStorage {
         ...(role !== undefined ? { role } : {}),
         ...(type !== undefined ? { type } : {}),
         ...(content !== undefined ? { content } : {}),
-        extraFields,
       });
     }
     const messageIds = [...updatesById.keys()];
@@ -3398,8 +3407,8 @@ export class MemoryPG extends MemoryStorage {
         const updatePayload = updatesById.get(existingMessage.id);
         if (!updatePayload) continue;
 
-        const { id, content: updateContent, extraFields, ...knownFields } = updatePayload;
-        const updatableFields: Record<string, unknown> = { ...extraFields, ...knownFields };
+        const { id, content: updateContent, ...knownFields } = updatePayload;
+        const updatableFields: Record<string, unknown> = { ...knownFields };
         if (updateContent === undefined && Object.keys(updatableFields).length === 0) continue;
 
         threadIdsToUpdate.add(existingMessage.threadId!);
@@ -5201,11 +5210,12 @@ export class MemoryPG extends MemoryStorage {
       lastReflectionAt?: Date | string | null;
       lastReflectionAtZ?: Date | string | null;
       bufferedObservationChunks?: unknown;
+      bufferedReflection?: string | null;
       activeObservations?: string | null;
     }>(
       `SELECT ${
         requireUnobserved
-          ? 'id, "lastObservedAt", "lastObservedAtZ", "supersededBy", "generationCount", "isObserving", "isReflecting", "isBufferingObservation", "isBufferingReflection", "lastBufferedAtTime", "lastBufferedAtTokens", "lastReflectionAt", "lastReflectionAtZ", "bufferedObservationChunks", "activeObservations"'
+          ? 'id, "lastObservedAt", "lastObservedAtZ", "supersededBy", "generationCount", "isObserving", "isReflecting", "isBufferingObservation", "isBufferingReflection", "lastBufferedAtTime", "lastBufferedAtTokens", "lastReflectionAt", "lastReflectionAtZ", "bufferedObservationChunks", "bufferedReflection", "activeObservations"'
           : 'id'
       } FROM ${tableName}
        WHERE id = $1
@@ -5711,6 +5721,7 @@ export class MemoryPG extends MemoryStorage {
             if (Object.prototype.hasOwnProperty.call(mastra, 'om')) {
               const om = asRecord(mastra.om);
               const derivedTitle = typeof om.threadTitle === 'string' ? om.threadTitle : undefined;
+              const isTitlePinned = om.titlePinned === true;
               delete mastra.om;
               const nextMetadata: Record<string, unknown> = { ...metadata, mastra };
               await t.none(
@@ -5718,7 +5729,7 @@ export class MemoryPG extends MemoryStorage {
                  SET title = $1, metadata = $2, "updatedAt" = $3, "updatedAtZ" = $4
                  WHERE id = $5`,
                 [
-                  derivedTitle === threadRow.title ? '' : threadRow.title,
+                  !isTitlePinned && derivedTitle === threadRow.title ? '' : threadRow.title,
                   JSON.stringify(nextMetadata),
                   nowStr,
                   nowStr,

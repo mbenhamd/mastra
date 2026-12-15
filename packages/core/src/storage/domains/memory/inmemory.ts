@@ -330,6 +330,7 @@ function hasObservationalMemoryActivity(record: ObservationalMemoryRecord): bool
     record.lastBufferedAtTime != null ||
     (record.lastBufferedAtTokens ?? 0) > 0 ||
     (Array.isArray(record.bufferedObservationChunks) && record.bufferedObservationChunks.length > 0) ||
+    (typeof record.bufferedReflection === 'string' && record.bufferedReflection.length > 0) ||
     record.activeObservations.length > 0
   );
 }
@@ -2833,11 +2834,16 @@ export class InMemoryMemory extends MemoryStorage {
         // row currently exists, while leaving thread working memory untouched.
         const thread = this.db.threads.get(threadId);
         if (thread) {
+          const isTitlePinned =
+            isRecord(thread.metadata) &&
+            isRecord(thread.metadata.mastra) &&
+            isRecord(thread.metadata.mastra.om) &&
+            thread.metadata.mastra.om.titlePinned === true;
           const cleaned = removeObservationalMemoryMetadata(thread.metadata, false);
           if (cleaned.removed) {
             this.db.threads.set(threadId, {
               ...thread,
-              title: cleaned.derivedTitle === thread.title ? '' : thread.title,
+              title: !isTitlePinned && cleaned.derivedTitle === thread.title ? '' : thread.title,
               metadata: cleaned.metadata,
               updatedAt: new Date(),
             });

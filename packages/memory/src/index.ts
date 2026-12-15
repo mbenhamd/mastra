@@ -3365,7 +3365,7 @@ ${workingMemory}`;
   async persistMessages(
     messages: MastraDBMessage[],
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard,
-    opts?: { updateExistingOnly?: boolean },
+    opts?: { updateExistingOnly?: boolean; onUpdatedIds?: (updatedIds: ReadonlySet<string>) => void },
   ): Promise<void> {
     if (messages.length === 0) return;
 
@@ -3391,7 +3391,7 @@ ${workingMemory}`;
     if (opts?.updateExistingOnly === true) {
       if (typeof memoryStore.updateMessages === 'function') {
         const supportsGuards = memoryStore.supportsObservationalMemorySourceWriteGuards === true;
-        await memoryStore.updateMessages({
+        const updated = await memoryStore.updateMessages({
           messages: persistableMessages.map(message => ({
             id: message.id,
             content: message.content,
@@ -3399,18 +3399,29 @@ ${workingMemory}`;
           ...(supportsGuards ? { replaceContent: true } : {}),
           ...(supportsGuards && observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
         });
+        opts.onUpdatedIds?.(new Set((updated ?? []).map(message => message.id)));
         return;
       }
-      const existing = await memoryStore.listMessagesById({
-        messageIds: persistableMessages.map(message => message.id),
-      });
-      const existingIds = new Set(existing.messages.map(message => message.id));
-      const existingOnly = persistableMessages.filter(message => existingIds.has(message.id));
-      if (existingOnly.length === 0) return;
+      if (observationalMemorySourceWriteGuard || memoryStore.supportsObservationalMemorySourceWriteGuards === true) {
+        opts.onUpdatedIds?.(new Set());
+        return;
+      }
+      let existingOnly = persistableMessages;
+      if (typeof memoryStore.listMessagesById === 'function') {
+        const existing = await memoryStore.listMessagesById({
+          messageIds: persistableMessages.map(message => message.id),
+        });
+        const existingIds = new Set(existing.messages.map(message => message.id));
+        existingOnly = persistableMessages.filter(message => existingIds.has(message.id));
+        if (existingOnly.length === 0) {
+          opts.onUpdatedIds?.(new Set());
+          return;
+        }
+      }
       await memoryStore.saveMessages({
         messages: existingOnly,
-        observationalMemorySourceWriteGuard,
       });
+      opts.onUpdatedIds?.(new Set(existingOnly.map(message => message.id)));
       return;
     }
     await memoryStore.saveMessages({

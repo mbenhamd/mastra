@@ -2695,7 +2695,7 @@ export class ObservationalMemory {
     threadId: string,
     resourceId: string | undefined,
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard,
-    opts?: { updateExistingOnly?: boolean },
+    opts?: { updateExistingOnly?: boolean; onUpdatedIds?: (updatedIds: ReadonlySet<string>) => void },
   ): Promise<void> {
     if (messagesToSave.length === 0) return;
 
@@ -2707,6 +2707,7 @@ export class ObservationalMemory {
       resourceId,
       observationalMemorySourceWriteGuard: sourceWriteGuard,
       ...(opts?.updateExistingOnly ? { updateExistingOnly: true } : {}),
+      ...(opts?.onUpdatedIds ? { onUpdatedIds: opts.onUpdatedIds } : {}),
     });
   }
 
@@ -3174,7 +3175,7 @@ ${formattedMessages}
       return; // Not enough new content to buffer
     }
 
-    const messagesToBuffer = candidateMessages;
+    let messagesToBuffer = candidateMessages;
 
     // Abort BEFORE sealing if the thread's OM cursor was reset during token
     // counting so we never leave unsaved live messages marked sealed.
@@ -3207,7 +3208,9 @@ ${formattedMessages}
     const newToBuffer = memoryMessageIds
       ? messagesToBuffer.filter(msg => !memoryMessageIds.has(msg.id))
       : messagesToBuffer;
-    const rollbackExisting = existingToBuffer.length > 0 ? this.snapshotMessageSealState(existingToBuffer) : undefined;
+    const rollbackExistingById = new Map(
+      existingToBuffer.map(msg => [msg.id, this.snapshotMessageSealState([msg])] as const),
+    );
     const rollbackNew = newToBuffer.length > 0 ? this.snapshotMessageSealState(newToBuffer) : undefined;
     this.sealMessagesForBuffering(messagesToBuffer);
 
@@ -3215,6 +3218,7 @@ ${formattedMessages}
       effectiveSourceWriteGuard && freshRecord.resourceId
         ? msgs.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: freshRecord.resourceId! }))
         : msgs;
+    let updatedExistingIds: ReadonlySet<string> | undefined;
     let persistedExisting = false;
     try {
       if (existingToBuffer.length > 0) {
@@ -3224,6 +3228,9 @@ ${formattedMessages}
           resourceId: freshRecord.resourceId ?? undefined,
           observationalMemorySourceWriteGuard: effectiveSourceWriteGuard,
           updateExistingOnly: true,
+          onUpdatedIds: ids => {
+            updatedExistingIds = ids;
+          },
         });
         persistedExisting = true;
       }
@@ -3236,10 +3243,28 @@ ${formattedMessages}
         });
       }
     } catch (err) {
-      if (!persistedExisting) rollbackExisting?.();
+      if (!persistedExisting) {
+        for (const rollback of rollbackExistingById.values()) rollback();
+      }
       rollbackNew?.();
       omError('[OM] Failed to persist sealed messages before buffering — skipping observation cycle', err);
       return;
+    }
+
+    if (updatedExistingIds !== undefined) {
+      const skippedIds = new Set<string>();
+      for (const msg of existingToBuffer) {
+        if (!updatedExistingIds.has(msg.id)) {
+          skippedIds.add(msg.id);
+          rollbackExistingById.get(msg.id)?.();
+        }
+      }
+      if (skippedIds.size > 0) {
+        messagesToBuffer = messagesToBuffer.filter(msg => !skippedIds.has(msg.id));
+        if (messagesToBuffer.length === 0) {
+          return;
+        }
+      }
     }
 
     // Generate cycle ID and capture start time
@@ -5177,9 +5202,26 @@ ${formattedMessages}
           observationError = result.error;
         } finally {
           if (didSetObserving) {
-            await runOMCommit(lockKey, () =>
-              this.storage.setObservingFlag(freshRecord.id, false, observerOwnerId),
-            ).catch(() => {});
+            let releaseError: unknown;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                await runOMCommit(lockKey, () => this.storage.setObservingFlag(freshRecord.id, false, observerOwnerId));
+                releaseError = undefined;
+                break;
+              } catch (err) {
+                releaseError = err;
+                if (!(await getLineageHead(this.storage, freshRecord).catch(() => null))) {
+                  releaseError = undefined;
+                  break;
+                }
+                if (attempt < 2) {
+                  await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+                }
+              }
+            }
+            if (releaseError !== undefined) {
+              omError('[OM] Failed to release observing owner flag after retries', releaseError);
+            }
           }
         }
       });

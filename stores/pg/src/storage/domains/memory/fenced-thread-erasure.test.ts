@@ -820,5 +820,106 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
     await memoryA.setObservingFlag(pgReflGen.id, true, 'pg-obs-2');
     await memoryA.setObservingFlag(pgReflGen.id, false, 'pg-obs-2');
     expect((await memoryA.getObservationalMemory(noOmThreadId, resourceId))?.isObserving).toBe(false);
+
+    // updateMessages rejects unsupported raw snake_case columns (e.g. thread_id) to prevent guard bypass.
+    await expect(
+      memoryA.updateMessages({
+        messages: [{ id: metaMsgId, thread_id: foreignThreadId } as any],
+        observationalMemorySourceWriteGuard: { recordId: rotatedOm.id, threadId: actThreadId, resourceId },
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    // resetObservedThreadCursor preserves title when metadata.mastra.om.titlePinned is true.
+    const pinnedThreadId = `thr-pinned-${randomUUID()}`;
+    await memoryA.saveThread({
+      thread: {
+        id: pinnedThreadId,
+        resourceId,
+        title: 'User Pinned Title',
+        metadata: {
+          mastra: {
+            om: {
+              threadTitle: 'User Pinned Title',
+              titlePinned: true,
+            },
+          },
+        },
+        createdAt: actNow,
+        updatedAt: actNow,
+      },
+    });
+    const pinnedOm = await memoryA.initializeObservationalMemory({
+      threadId: pinnedThreadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    const afterPinnedReset = await memoryA.getThreadById({ threadId: pinnedThreadId });
+    expect(afterPinnedReset?.title).toBe('User Pinned Title');
+    expect((afterPinnedReset?.metadata as any)?.mastra?.om).toBeUndefined();
+
+    // requireUnobservedObservationalMemory rejects a record with bufferedReflection populated.
+    await memoryA.updateBufferedReflection({
+      id: pinnedOm.id,
+      reflection: 'Buffered PG reflection',
+      tokenCount: 5,
+      inputTokenCount: 10,
+      reflectedObservationLineCount: 1,
+    });
+    await expect(
+      memoryA.saveMessages({
+        messages: [
+          {
+            id: `msg-pg-bufrefl-${randomUUID()}`,
+            threadId: pinnedThreadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: actNow,
+            content: { format: 2, parts: [{ type: 'text', text: 'blocked by bufferedReflection' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: { recordId: pinnedOm.id, threadId: pinnedThreadId, resourceId },
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
+
+    // eraseThreadConditionally delete-messages removes matching vectors in the same transaction.
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS "${schemaName}"."memory_messages_testvec" (id text primary key, metadata jsonb)`,
+    );
+    const vecKeepId = `msg-vec-keep-${randomUUID()}`;
+    const vecDropId = `msg-vec-drop-${randomUUID()}`;
+    const vecThreadId = `thr-vec-${randomUUID()}`;
+    await memoryA.saveThread({
+      thread: { id: vecThreadId, resourceId, title: 'Vec', metadata: {}, createdAt: actNow, updatedAt: actNow },
+    });
+    await memoryA.saveMessages({
+      messages: [vecKeepId, vecDropId].map(id => ({
+        id,
+        threadId: vecThreadId,
+        resourceId,
+        role: 'user' as const,
+        type: 'v2' as const,
+        createdAt: actNow,
+        content: { format: 2, parts: [{ type: 'text', text: id }] },
+      })),
+    });
+    await pool.query(
+      `INSERT INTO "${schemaName}"."memory_messages_testvec" (id, metadata) VALUES ($1, $2::jsonb), ($3, $4::jsonb)`,
+      ['v-keep', JSON.stringify({ message_id: vecKeepId }), 'v-drop', JSON.stringify({ message_id: vecDropId })],
+    );
+    await expect(
+      memoryA.eraseThreadConditionally({
+        threadId: vecThreadId,
+        resourceId,
+        decide: () => ({ action: 'delete-messages', deleteMessageIds: [vecDropId] }),
+      }),
+    ).resolves.toMatchObject({ deletedThread: false, deletedMessageIds: [vecDropId] });
+    const remainingVecs = await pool.query<{ id: string }>(
+      `SELECT id FROM "${schemaName}"."memory_messages_testvec" ORDER BY id`,
+    );
+    expect(remainingVecs.rows).toEqual([{ id: 'v-keep' }]);
   });
 });

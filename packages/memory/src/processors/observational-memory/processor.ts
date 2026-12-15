@@ -59,7 +59,7 @@ export interface MemoryContextProvider {
   persistMessages(
     messages: MastraDBMessage[],
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard,
-    opts?: { updateExistingOnly?: boolean },
+    opts?: { updateExistingOnly?: boolean; onUpdatedIds?: (updatedIds: ReadonlySet<string>) => void },
   ): Promise<void>;
   getPersistedMessages?(threadId: string, ids: string[]): Promise<MastraDBMessage[]>;
 }
