@@ -261,7 +261,6 @@ describe('a cycle that spans a clear', () => {
       recordId: original.id,
       threadId,
       resourceId,
-      requireUnobserved: true,
     };
     const messageList = new MessageList({
       threadId,

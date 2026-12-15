@@ -23,7 +23,6 @@ import { loadMemoryContextMessages } from './observation-turn/load-memory-contex
 import { getPartKeys } from './observation-turn/step';
 import type { ObservationalMemory } from './observational-memory';
 import { isOmReproCaptureEnabled, safeCaptureJson, writeProcessInputStepReproCapture } from './repro-capture';
-import { relaxRequireUnobservedSourceWriteGuard } from './source-write-guard';
 import { insertTemporalGapMarkers } from './temporal-markers';
 import type { TokenCounterModelContext } from './token-counter';
 import type { ObservationModelContext } from './types';
@@ -586,13 +585,6 @@ export class ObservationalMemoryProcessor implements Processor<'observational-me
     // threshold. Activate buffered observations and observe what's left regardless of it; the
     // retry's input step then drops the observed messages from the prompt.
     const { threadId, resourceId } = context;
-    const activeTurn = asLiveTurn(state.__omTurn) ?? this.turn;
-    // Pin overflow recovery to the active turn's captured guard identity so a
-    // replacement guard attached to MessageList after retraction cannot hijack it.
-    let sourceWriteGuard =
-      activeTurn !== undefined
-        ? activeTurn.sourceWriteGuard
-        : this.engine.getObservationalMemorySourceWriteGuardFromMessageList(messageList);
     await this.engine.waitForBuffering(threadId, resourceId);
     const messages = getObservableMessages(messageList);
     const { activated } = await this.engine.activate({
@@ -600,13 +592,8 @@ export class ObservationalMemoryProcessor implements Processor<'observational-me
       resourceId,
       messages,
       messageList,
-      requestContext,
       writer: args.writer,
-      ...(sourceWriteGuard ? { sourceWriteGuard } : {}),
     });
-    if (activated && sourceWriteGuard?.requireUnobserved) {
-      sourceWriteGuard = relaxRequireUnobservedSourceWriteGuard(sourceWriteGuard);
-    }
     const { observed } = await this.engine
       .getTokenCounter()
       .runWithModelContext(state.__omActorModelContext as TokenCounterModelContext | undefined, () =>
@@ -623,7 +610,6 @@ export class ObservationalMemoryProcessor implements Processor<'observational-me
           currentModel: state.__omActorModelContext as ObservationModelContext | undefined,
           writer: args.writer,
           observabilityContext: getOmObservabilityContext(args),
-          ...(sourceWriteGuard ? { sourceWriteGuard } : {}),
         }),
       );
 

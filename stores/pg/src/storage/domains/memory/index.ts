@@ -1266,8 +1266,7 @@ export class MemoryPG extends MemoryStorage {
     try {
       const createdAt = toUtcISOString(thread.createdAt);
       const updatedAt = toUtcISOString(thread.updatedAt);
-      const rawResolvedFence = resolveRunFence(this, fence ? { ...fence } : undefined);
-      const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+      const resolvedFence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(fence)));
       return await this.#db.client.tx(async t => {
         if (resolvedFence) await assertRunFence(t, this.#runFencesTable(), resolvedFence, 'saveThread');
         await this.lockThreadLifecycles(t, [thread.id]);
@@ -1374,8 +1373,7 @@ export class MemoryPG extends MemoryStorage {
       );
     }
     try {
-      const rawResolvedFence = resolveRunFence(this, fence ? { ...fence } : undefined);
-      const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+      const resolvedFence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(fence)));
       return await this.#db.client.tx(async t => {
         if (resolvedFence) await assertRunFence(t, this.#runFencesTable(), resolvedFence, 'updateThread');
         if (observationalMemorySourceWriteGuard) {
@@ -2781,13 +2779,28 @@ export class MemoryPG extends MemoryStorage {
 
   async saveMessages({
     messages,
-    observationalMemorySourceWriteGuard,
+    observationalMemorySourceWriteGuard: rawSourceWriteGuard,
+    requireUnobservedObservationalMemory,
     fence: explicitFence,
   }: {
     messages: MastraDBMessage[];
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    requireUnobservedObservationalMemory?: boolean;
     fence?: RunFence;
   }): Promise<{ messages: MastraDBMessage[] }> {
+    const requireUnobserved = requireUnobservedObservationalMemory === true;
+    const observationalMemorySourceWriteGuard = rawSourceWriteGuard
+      ? {
+          recordId: rawSourceWriteGuard.recordId,
+          threadId: rawSourceWriteGuard.threadId,
+          resourceId: rawSourceWriteGuard.resourceId,
+        }
+      : undefined;
+    if (requireUnobserved && !observationalMemorySourceWriteGuard) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'requireUnobservedObservationalMemory requires an observationalMemorySourceWriteGuard.',
+      );
+    }
     if (messages.length === 0) return { messages: [] };
     const fence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(explicitFence)));
 
@@ -2862,7 +2875,11 @@ export class MemoryPG extends MemoryStorage {
         await this.lockThreadLifecycles(t, threadIds);
         if (observationalMemorySourceWriteGuard) {
           await this.lockObservationalMemoryResource(t, observationalMemorySourceWriteGuard.resourceId);
-          await this.assertObservationalMemorySourceRecordExists(t, observationalMemorySourceWriteGuard);
+          await this.assertObservationalMemorySourceRecordExists(
+            t,
+            observationalMemorySourceWriteGuard,
+            requireUnobserved,
+          );
         }
         const sortedThreadIds = sortedUniqueStrings(threadIds);
         const lockedThreads = await this.lockThreadRows(t, sortedThreadIds);
@@ -4891,6 +4908,7 @@ export class MemoryPG extends MemoryStorage {
   private async assertObservationalMemorySourceRecordExists(
     t: TxClient,
     guard: ObservationalMemorySourceWriteGuard,
+    requireUnobserved = false,
   ): Promise<void> {
     const tableName = getTableName({
       indexName: OM_TABLE,
@@ -4908,14 +4926,14 @@ export class MemoryPG extends MemoryStorage {
          AND "resourceId" = $3
          AND "threadId" IS NOT DISTINCT FROM $4
        LIMIT 1
-       ${guard.requireUnobserved === true ? 'FOR SHARE' : ''}`,
+       ${requireUnobserved ? 'FOR SHARE' : ''}`,
       [guard.recordId, this.getOMKey(guard.threadId, guard.resourceId), guard.resourceId, guard.threadId],
     );
     if (current?.id !== guard.recordId) {
       throw new ObservationalMemorySourceWriteConflictError();
     }
     if (
-      guard.requireUnobserved === true &&
+      requireUnobserved &&
       (current.lastObservedAtZ !== null || current.lastObservedAt !== null || current.supersededBy !== null)
     ) {
       throw new ObservationalMemorySourceWriteConflictError(
@@ -5273,8 +5291,9 @@ export class MemoryPG extends MemoryStorage {
     const scope = input.scope;
     const threadId = input.threadId;
     const resourceId = input.resourceId;
-    const configJson = toPgJson(input.config ?? {});
-    const config = JSON.parse(configJson) as Record<string, unknown>;
+    const rawConfig = input.config;
+    const configJson = rawConfig === undefined ? null : toPgJson(rawConfig);
+    const config = (configJson === null ? undefined : JSON.parse(configJson)) as Record<string, unknown>;
     const observedTimezone = input.observedTimezone;
     const resetObservedThreadCursor = input.resetObservedThreadCursor === true;
     const explicitFence = snapshotRunFence(input.fence);

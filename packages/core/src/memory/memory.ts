@@ -551,6 +551,12 @@ https://mastra.ai/en/docs/memory/overview`,
     observabilityContext?: Partial<ObservabilityContext>;
     /** @internal Captured OM fence for source transcript writes. */
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /**
+     * @internal When `true` alongside `observationalMemorySourceWriteGuard`,
+     * atomically verifies the guarded OM record is still unobserved before
+     * persisting backfilled messages.
+     */
+    requireUnobservedObservationalMemory?: boolean;
   }): Promise<{ messages: MastraDBMessage[]; usage?: { tokens: number } }>;
 
   /**

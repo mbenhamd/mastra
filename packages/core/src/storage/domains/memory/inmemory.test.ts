@@ -597,8 +597,8 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
     expect(updatedThread?.metadata?.workingMemory).toBe('# Thread Notes');
     expect((updatedThread?.metadata?.mastra as Record<string, unknown> | undefined)?.om).toBeUndefined();
 
-    // A guard with requireUnobserved rejects writes once a concurrent observer advances lastObservedAt.
-    const guard = { recordId: resetOm.id, threadId, resourceId, requireUnobserved: true };
+    // saveMessages with requireUnobservedObservationalMemory rejects writes once a concurrent observer advances lastObservedAt.
+    const guard = { recordId: resetOm.id, threadId, resourceId };
     await memory.updateActiveObservations({
       id: resetOm.id,
       observations: 'Concurrent observer advanced cursor',
@@ -619,6 +619,7 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
           },
         ],
         observationalMemorySourceWriteGuard: guard,
+        requireUnobservedObservationalMemory: true,
       }),
     ).rejects.toThrow(/already observed/);
   });
@@ -1177,5 +1178,38 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
       }),
     ).rejects.toThrow(/Rejected initializeObservationalMemory/);
     expect(fenceReads).toBe(1);
+
+    // Non-plain mutable config instances do not alias stored OM config, and retractObservationalMemory
+    // snapshots coordinates before fence validation so getters cannot advance ownership after check.
+    class MutableConfig {
+      _managedWorkingMemoryScope: 'resource' | null = null;
+    }
+    const cfgInstance = new MutableConfig();
+    const nonPlainThread = 'thr-nonplain-cfg';
+    await memory.initializeObservationalMemory({
+      threadId: nonPlainThread,
+      resourceId,
+      scope: 'thread',
+      config: cfgInstance as unknown as Record<string, unknown>,
+    });
+    cfgInstance._managedWorkingMemoryScope = 'resource';
+    const storedCfgOm = await memory.getObservationalMemory(nonPlainThread, resourceId);
+    expect(storedCfgOm?.config?._managedWorkingMemoryScope).toBeNull();
+
+    const retractRunId = 'run-retract-getter';
+    const retractFence1: RunFence = { runId: retractRunId, generation: 1, ownerId: 'owner-1' };
+    const retractFence2: RunFence = { runId: retractRunId, generation: 2, ownerId: 'owner-2' };
+    await memory.raiseRunFence(retractFence1);
+    await expect(
+      memory.retractObservationalMemory({
+        get resourceId() {
+          void memory.raiseRunFence(retractFence2);
+          return resourceId;
+        },
+        threadId: nonPlainThread,
+        fence: retractFence1,
+      }),
+    ).rejects.toThrow(/Rejected retractObservationalMemory/);
+    await expect(memory.getObservationalMemory(nonPlainThread, resourceId)).resolves.not.toBeNull();
   });
 });

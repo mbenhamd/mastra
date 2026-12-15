@@ -454,6 +454,16 @@ function ownDataEquals(left: unknown, right: unknown, seen = new WeakMap<object,
   return true;
 }
 
+function cloneOmConfigBoundary(config: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (config === null || typeof config !== 'object') return config as unknown as Record<string, unknown>;
+  if (Array.isArray(config)) return cloneMemoryBoundaryValue(config);
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(config)) {
+    copy[key] = cloneMemoryBoundaryValue(config[key]);
+  }
+  return copy;
+}
+
 export class InMemoryMemory extends MemoryStorage {
   override readonly supportsPartialThreadUpdate: boolean = true;
   readonly supportsObservationalMemory = true;
@@ -937,6 +947,12 @@ export class InMemoryMemory extends MemoryStorage {
           clearedScopes = retraction.clearedScopes;
           clearedResourceWorkingMemory = retraction.clearedResourceWorkingMemory;
           clearedThreadMetadata = retraction.clearedThreadMetadata;
+          // Re-verify fences after retraction inside the rollback scope so
+          // metadata getters invoked during retraction cannot advance fences.
+          if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+            throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+          }
+          this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
         }
         for (const messageId of deleteMessageIds) {
           this.db.messages.delete(messageId);
@@ -973,6 +989,10 @@ export class InMemoryMemory extends MemoryStorage {
         clearedScopes = retraction.clearedScopes;
         clearedResourceWorkingMemory = retraction.clearedResourceWorkingMemory;
         clearedThreadMetadata = retraction.clearedThreadMetadata;
+        if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+          throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+        }
+        this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
       } else if (omRecords.length > 0) {
         this.forgetObservationalMemoryGenerations(omRecords);
         this.db.observationalMemory.delete(threadKey);
@@ -1312,11 +1332,22 @@ export class InMemoryMemory extends MemoryStorage {
   async saveMessages(args: {
     messages: MastraDBMessage[];
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    requireUnobservedObservationalMemory?: boolean;
     fence?: RunFence;
   }): Promise<{ messages: MastraDBMessage[] }> {
     const { messages } = args;
-    this.assertFence(args.fence, 'saveMessages');
-    const sourceWriteGuard = args.observationalMemorySourceWriteGuard;
+    const explicitFence = snapshotRunFence(args.fence);
+    this.assertFence(explicitFence, 'saveMessages');
+    const rawGuard = args.observationalMemorySourceWriteGuard;
+    const sourceWriteGuard = rawGuard
+      ? { recordId: rawGuard.recordId, threadId: rawGuard.threadId, resourceId: rawGuard.resourceId }
+      : undefined;
+    const requireUnobserved = args.requireUnobservedObservationalMemory === true;
+    if (requireUnobserved && !sourceWriteGuard) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'requireUnobservedObservationalMemory requires an observationalMemorySourceWriteGuard.',
+      );
+    }
 
     // Keep this validation synchronous with the mutation below. The source
     // fence authorizes an existing record, including archived generations;
@@ -1338,10 +1369,7 @@ export class InMemoryMemory extends MemoryStorage {
       ) {
         throw new ObservationalMemorySourceWriteConflictError();
       }
-      if (
-        sourceWriteGuard.requireUnobserved === true &&
-        (record.lastObservedAt !== undefined || record.supersededBy != null)
-      ) {
+      if (requireUnobserved && (record.lastObservedAt !== undefined || record.supersededBy != null)) {
         throw new ObservationalMemorySourceWriteConflictError(
           'Observational memory record has already observed messages.',
         );
@@ -2435,14 +2463,6 @@ export class InMemoryMemory extends MemoryStorage {
     if (!captured || captured.threadId !== sourceWriteGuard.threadId || captured.resourceId !== resourceId) {
       throw new ObservationalMemorySourceWriteConflictError();
     }
-    if (
-      sourceWriteGuard.requireUnobserved === true &&
-      (captured.lastObservedAt !== undefined || captured.supersededBy != null)
-    ) {
-      throw new ObservationalMemorySourceWriteConflictError(
-        'Observational memory record has already observed messages.',
-      );
-    }
 
     const active = this.getStoredObservationalMemoryHeadFrom(records);
     if (!active) {
@@ -2513,9 +2533,9 @@ export class InMemoryMemory extends MemoryStorage {
     const threadId = input.threadId;
     const resourceId = input.resourceId;
     const scope = input.scope;
-    // Clone config before fence validation so getters evaluate once up front and
-    // cannot mutate the fence or alter the record after validation.
-    const config = cloneMemoryBoundaryValue(input.config);
+    // Clone config into a plain object before fence validation so getters and
+    // non-plain class instances cannot mutate the fence or alias stored config.
+    const config = cloneOmConfigBoundary(input.config);
     const observedTimezone = input.observedTimezone;
     const resetObservedThreadCursor = input.resetObservedThreadCursor === true;
     const explicitFence = snapshotRunFence(input.fence);
@@ -3335,9 +3355,38 @@ export class InMemoryMemory extends MemoryStorage {
   }
 
   async retractObservationalMemory(input: RetractObservationalMemoryInput): Promise<RetractObservationalMemoryResult> {
+    const resourceId = input.resourceId;
+    const threadId = input.threadId;
+    const managedWorkingMemoryScope = input.managedWorkingMemoryScope;
+    const rawSuccessor = input.sourceWriteSuccessor;
+    const sourceWriteSuccessor = rawSuccessor
+      ? {
+          successorRecordId: rawSuccessor.successorRecordId,
+          predecessor: {
+            recordId: rawSuccessor.predecessor.recordId,
+            threadId: rawSuccessor.predecessor.threadId,
+            resourceId: rawSuccessor.predecessor.resourceId,
+          },
+        }
+      : undefined;
     const explicitFence = snapshotRunFence(input.fence);
-    this.assertFence(explicitFence, 'retractObservationalMemory');
-    return this.withMemoryStateRollback(true, () => this.retractObservationalMemoryState(input));
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
+    const assertCurrentFence = () => {
+      if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+        throw new RunFenceConflictError(resolvedFence, 'retractObservationalMemory');
+      }
+    };
+    assertCurrentFence();
+    return this.withMemoryStateRollback(true, () => {
+      const result = this.retractObservationalMemoryState({
+        resourceId,
+        threadId,
+        ...(managedWorkingMemoryScope ? { managedWorkingMemoryScope } : {}),
+        ...(sourceWriteSuccessor ? { sourceWriteSuccessor } : {}),
+      });
+      assertCurrentFence();
+      return result;
+    });
   }
 
   async setPendingMessageTokens(id: string, tokenCount: number): Promise<void> {
@@ -3388,11 +3437,6 @@ export class InMemoryMemory extends MemoryStorage {
     const record = this.findObservationalMemoryRecordById(guard.recordId);
     if (!record || record.threadId !== guard.threadId || record.resourceId !== guard.resourceId) {
       throw new ObservationalMemorySourceWriteConflictError();
-    }
-    if (guard.requireUnobserved === true && (record.lastObservedAt !== undefined || record.supersededBy != null)) {
-      throw new ObservationalMemorySourceWriteConflictError(
-        'Observational memory record has already observed messages.',
-      );
     }
   }
 }

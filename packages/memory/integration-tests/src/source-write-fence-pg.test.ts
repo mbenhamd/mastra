@@ -171,7 +171,7 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
       resetObservedThreadCursor: true,
     }))!;
     expect(resetGuard.recordId).not.toBe(firstGuard.recordId);
-    expect(resetGuard.requireUnobserved).toBe(true);
+    expect(resetGuard).toEqual({ recordId: resetGuard.recordId, threadId, resourceId });
     await expect(memoryStore.getObservationalMemory(threadId, resourceId)).resolves.toMatchObject({
       id: resetGuard.recordId,
       lastObservedAt: undefined,
@@ -180,7 +180,7 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
       workingMemory: '# Global Notes\n- Preserve across thread cursor reset',
     });
 
-    // If an observer advances the fresh record before saveMessages, requireUnobserved rejects the write.
+    // If an observer advances the fresh record before saveMessages, requireUnobservedObservationalMemory rejects the write.
     await memoryStore.updateActiveObservations({
       id: resetGuard.recordId,
       observations: 'Concurrent observation',
@@ -202,17 +202,9 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
         ],
         memoryConfig: { semanticRecall: false },
         observationalMemorySourceWriteGuard: resetGuard,
+        requireUnobservedObservationalMemory: true,
       }),
     ).rejects.toThrow();
-
-    // MessageList preserves requireUnobserved when carrying the guard.
-    const { MessageList } = await import('@mastra/core/agent');
-    const list = new MessageList({
-      threadId,
-      resourceId,
-      observationalMemorySourceWriteGuard: resetGuard,
-    });
-    expect(list.serialize().memoryInfo?.observationalMemorySourceWriteGuard).toEqual(resetGuard);
   });
 
   it('allows reusing a reset guard across backfill and an observation-triggering turn, clears in-process buffer cursors, and rejects unsupported adapters', async () => {
@@ -320,9 +312,9 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
     const resetGuard = (await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
       resetObservedThreadCursor: true,
     }))!;
-    expect(resetGuard.requireUnobserved).toBe(true);
+    expect(resetGuard).toEqual({ recordId: resetGuard.recordId, threadId, resourceId });
 
-    // Backfill messages that exceed the observation threshold (15 tokens).
+    // Backfill messages that exceed the observation threshold (15 tokens) under requireUnobservedObservationalMemory.
     await memory.saveMessages({
       messages: [
         {
@@ -345,6 +337,7 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
       ],
       memoryConfig: { semanticRecall: false },
       observationalMemorySourceWriteGuard: resetGuard,
+      requireUnobservedObservationalMemory: true,
     });
 
     // Reuse the SAME resetGuard directly on an agent turn whose own observer sets lastObservedAt.
@@ -407,7 +400,8 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
             content: { format: 2, parts: [{ type: 'text', text: 'should reject' }] },
           },
         ],
-        observationalMemorySourceWriteGuard: { ...resetGuard, requireUnobserved: true },
+        observationalMemorySourceWriteGuard: resetGuard,
+        requireUnobservedObservationalMemory: true,
       }),
     ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
   });

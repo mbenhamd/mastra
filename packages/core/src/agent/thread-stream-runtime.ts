@@ -193,8 +193,7 @@ function resolveSignalSourceWriteGuard(streamOptions?: {
     contextual &&
     (explicit.recordId !== contextual.recordId ||
       explicit.threadId !== contextual.threadId ||
-      explicit.resourceId !== contextual.resourceId ||
-      Boolean(explicit.requireUnobserved) !== Boolean(contextual.requireUnobserved))
+      explicit.resourceId !== contextual.resourceId)
   ) {
     throw new ObservationalMemorySourceWriteConflictError(
       'Signal stream options and memory request context carry different observational memory source-write guards.',

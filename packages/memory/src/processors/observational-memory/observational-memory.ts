@@ -358,7 +358,6 @@ import type { CompressionLevel } from './reflector-agent';
 import { isReflectionApplied, ReflectorRunner } from './reflector-runner';
 import { isOmReproCaptureEnabled, writeObserverExchangeReproCapture } from './repro-capture';
 import { RETRY_CONFIG } from './retry';
-import { relaxRequireUnobservedSourceWriteGuard, relaxTurnSourceWriteGuard } from './source-write-guard';
 import { updateThreadFromObservationalMemory } from './storage-compat';
 import {
   calculateDynamicThreshold,
@@ -1030,16 +1029,10 @@ export class ObservationalMemory {
       recordId: guard.recordId,
       threadId: guard.threadId ?? null,
       resourceId: guard.resourceId,
-      ...(guard.requireUnobserved === true ? { requireUnobserved: true } : {}),
     };
   }
 
   private assertSourceWriteReady(guard: ObservationalMemorySourceWriteGuard | undefined): void {
-    if (guard?.requireUnobserved === true && this.storage.supportsObservationalMemoryThreadCursorReset !== true) {
-      throw new ObservationalMemorySourceWriteConflictError(
-        'An unobserved observational memory source write guard was supplied but the storage adapter does not support it.',
-      );
-    }
     if (this.sourceWriteFencing !== 'required') return;
     if (!this.storage.supportsObservationalMemorySourceWriteGuards) {
       throw new ObservationalMemorySourceWriteConflictError(
@@ -2887,11 +2880,8 @@ ${formattedMessages}
     if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
       return;
     }
-    // Re-fetch record to get latest state after waiting; preserve
-    // `capturedSourceWriteGuard` (including `requireUnobserved`) so a
-    // concurrent observation still rejects sealed-message persistence. When
-    // unguarded, stay within `record`'s lineage so a queued buffer op never
-    // crosses a reset/clear.
+    // Re-fetch record to get latest state after waiting. When unguarded, stay
+    // within `record`'s lineage so a queued buffer op never crosses a reset/clear.
     const freshRecord = capturedSourceWriteGuard
       ? await this.storage.getObservationalMemoryForSourceWrite({
           threadId,
@@ -2954,12 +2944,27 @@ ${formattedMessages}
     // 2. When MessageList creates new messages for streaming content after the seal,
     //    those new messages have their own IDs and don't overwrite the sealed messages
     // 3. The sealed messages remain intact with their content at the time of buffering
+    if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+      return;
+    }
+    // Fence sealed-message persistence to the live OM record when the storage
+    // adapter supports source-write guards, so a concurrent thread erasure or
+    // reset during token counting cannot be undone by resurrecting stale messages.
+    const sealPersistGuard: ObservationalMemorySourceWriteGuard | undefined =
+      capturedSourceWriteGuard ??
+      (this.storage.supportsObservationalMemorySourceWriteGuards && freshRecord.resourceId
+        ? {
+            recordId: freshRecord.id,
+            threadId: freshRecord.threadId,
+            resourceId: freshRecord.resourceId,
+          }
+        : undefined);
     try {
       await this.messageHistory.persistMessages({
         messages: messagesToBuffer,
         threadId,
         resourceId: freshRecord.resourceId ?? undefined,
-        observationalMemorySourceWriteGuard: capturedSourceWriteGuard,
+        observationalMemorySourceWriteGuard: sealPersistGuard,
       });
     } catch (err) {
       omError('[OM] Failed to persist sealed messages before buffering — skipping observation cycle', err);
@@ -3795,8 +3800,7 @@ ${formattedMessages}
     reflected: boolean;
     record: ObservationalMemoryRecord;
   }> {
-    const { threadId, resourceId, messages } = opts;
-    let sourceWriteGuard = opts.sourceWriteGuard;
+    const { threadId, resourceId, messages, sourceWriteGuard } = opts;
     this.assertSourceWriteReady(sourceWriteGuard);
     let activated = false;
     let observed = false;
@@ -3810,9 +3814,6 @@ ${formattedMessages}
     if (preStatus.canActivate) {
       const actResult = await this.activate({ threadId, resourceId, messages, sourceWriteGuard });
       activated = actResult.activated;
-      if (activated) {
-        sourceWriteGuard = relaxRequireUnobservedSourceWriteGuard(sourceWriteGuard);
-      }
     }
 
     // Observe if threshold is crossed (advances the cursor)
@@ -3820,9 +3821,6 @@ ${formattedMessages}
     if (postStatus.shouldObserve) {
       const obsResult = await this.observe({ threadId, resourceId, messages, sourceWriteGuard });
       observed = obsResult.observed;
-      if (observed) {
-        sourceWriteGuard = relaxRequireUnobservedSourceWriteGuard(sourceWriteGuard);
-      }
     }
 
     // Reflect if observation tokens exceed reflection threshold
@@ -4194,14 +4192,19 @@ ${formattedMessages}
 
       await recordBufferedChunk();
 
-      const updatedRecord =
-        (sourceWriteGuard
-          ? await this.storage.getObservationalMemoryForSourceWrite({
-              threadId,
-              resourceId: sourceWriteGuard.resourceId,
-              sourceWriteGuard,
-            })
-          : await this.storage.getObservationalMemory(record.threadId, record.resourceId)) ?? record;
+      if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+        return { buffered: false, record };
+      }
+      const updatedRecord = sourceWriteGuard
+        ? await this.storage.getObservationalMemoryForSourceWrite({
+            threadId,
+            resourceId: sourceWriteGuard.resourceId,
+            sourceWriteGuard,
+          })
+        : await getLineageHead(this.storage, record);
+      if (!updatedRecord) {
+        return { buffered: false, record };
+      }
       return { buffered: true, record: updatedRecord };
     } catch (error) {
       omError('[OM] buffer() failed', error);
@@ -4264,8 +4267,6 @@ ${formattedMessages}
     writer?: ProcessorStreamWriter;
     /** MessageList for persisting activation markers on the last assistant message. */
     messageList?: MessageList;
-    /** RequestContext for keeping turn source-write guard state aligned after activation. */
-    requestContext?: RequestContext;
     /** Captured OM record fence for activation marker writes. */
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard;
   }): Promise<{
@@ -4274,7 +4275,7 @@ ${formattedMessages}
     activatedMessageIds?: string[];
   }> {
     const { threadId, resourceId } = opts;
-    let sourceWriteGuard = opts.sourceWriteGuard;
+    const sourceWriteGuard = opts.sourceWriteGuard;
     this.assertSourceWriteReady(sourceWriteGuard);
 
     const record = sourceWriteGuard
@@ -4459,9 +4460,6 @@ ${formattedMessages}
     }
     if (!freshRecord || !activationResult || activationResult.retired) {
       return { activated: false, record: (await this.getRecord(threadId, resourceId)) ?? record };
-    }
-    if (activationResult.messagesActivated > 0 || activationResult.activatedCycleIds.length > 0) {
-      sourceWriteGuard = relaxTurnSourceWriteGuard(sourceWriteGuard, opts.messageList, opts.requestContext);
     }
 
     // Clear buffering flag

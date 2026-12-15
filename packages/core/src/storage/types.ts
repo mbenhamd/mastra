@@ -2955,19 +2955,14 @@ export interface ObservationalMemorySourceWriteGuard {
   recordId: string;
   threadId: string | null;
   resourceId: string;
-  /**
-   * @internal When `true`, guarded writes also verify that the captured OM
-   * record has not observed any messages yet (`lastObservedAt == null`) and
-   * has not been superseded, rejecting concurrent observation races atomically.
-   */
-  requireUnobserved?: boolean;
 }
 
 export interface PrepareObservationalMemorySourceWriteGuardOptions {
   /**
    * @internal Atomically reset an already-observed thread-scoped OM cursor
-   * without touching resource OM or working memory, and mark the returned
-   * guard with `requireUnobserved: true`.
+   * without touching resource OM or working memory. Pair the returned guard
+   * with `requireUnobservedObservationalMemory: true` on backfill `saveMessages`
+   * calls to reject concurrent observation atomically.
    */
   resetObservedThreadCursor?: boolean;
 }

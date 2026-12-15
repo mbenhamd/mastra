@@ -1,7 +1,6 @@
 import { MockLanguageModelV2 } from '@internal/ai-sdk-v5/test';
 import { describe, expect, it, vi } from 'vitest';
 import { MockMemory } from '../../memory/mock';
-import { RequestContext } from '../../request-context';
 import { ObservationalMemorySourceWriteConflictError } from '../../storage';
 import { Agent } from '../agent';
 import { MessageList } from '../message-list';
@@ -94,34 +93,5 @@ describe('direct signal writes honor the captured source-write guard', () => {
     expect(messageList.get.all.db()).toHaveLength(0);
     expect(beforeAddSignal).not.toHaveBeenCalled();
     expect(writeSignal).not.toHaveBeenCalled();
-  });
-
-  it('rejects a direct signal write when explicit and contextual guards disagree on requireUnobserved', async () => {
-    const threadId = 'signal-fence-unobserved-mismatch';
-    const resourceId = 'signal-fence-resource';
-    const { memory, guard, agent } = await setup(threadId, resourceId);
-    const requestContext = new RequestContext();
-    requestContext.set('MastraMemory', {
-      observationalMemorySourceWriteGuard: { ...guard, requireUnobserved: true },
-    });
-
-    const result = agent.sendSignal(
-      { type: 'user-message', contents: 'conflicting guard' },
-      {
-        resourceId,
-        threadId,
-        ifIdle: {
-          behavior: 'persist',
-          streamOptions: {
-            requestContext,
-            observationalMemorySourceWriteGuard: guard,
-          },
-        },
-      },
-    );
-    await expect(result.persisted).rejects.toBeInstanceOf(ObservationalMemorySourceWriteConflictError);
-
-    const { messages } = await memory.recall({ threadId, resourceId });
-    expect(messages).toHaveLength(0);
   });
 });

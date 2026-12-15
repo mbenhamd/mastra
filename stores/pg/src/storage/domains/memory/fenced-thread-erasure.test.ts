@@ -164,7 +164,7 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
     expect(threadAfterReset?.metadata?.workingMemory).toBe('# Thread WM\n- Keep me');
     expect((threadAfterReset?.metadata?.mastra as Record<string, unknown> | undefined)?.om).toBeUndefined();
 
-    // Concurrent observation before saveMessages triggers ObservationalMemorySourceWriteConflictError when requireUnobserved is true.
+    // Concurrent observation before saveMessages triggers ObservationalMemorySourceWriteConflictError when requireUnobservedObservationalMemory is true.
     await memoryB.updateActiveObservations({
       id: freshOm.id,
       observations: 'Concurrent observer advanced cursor',
@@ -188,8 +188,8 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
           recordId: freshOm.id,
           threadId,
           resourceId,
-          requireUnobserved: true,
         },
+        requireUnobservedObservationalMemory: true,
         fence: fenceA,
       }),
     ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);

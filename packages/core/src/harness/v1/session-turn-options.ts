@@ -90,14 +90,10 @@ export function normalizeObservationalMemorySourceWriteGuard(
   if (typeof value.resourceId !== 'string' || value.resourceId.length === 0) {
     throw new HarnessValidationError(`${field}.resourceId`, 'must be a non-empty string');
   }
-  if (value.requireUnobserved !== undefined && typeof value.requireUnobserved !== 'boolean') {
-    throw new HarnessValidationError(`${field}.requireUnobserved`, 'must be a boolean');
-  }
   return {
     recordId: value.recordId,
     threadId: value.threadId,
     resourceId: value.resourceId,
-    ...(value.requireUnobserved === true ? { requireUnobserved: true } : {}),
   };
 }
 
@@ -106,10 +102,7 @@ export function sameObservationalMemorySourceWriteGuard(
   right: ObservationalMemorySourceWriteGuard | undefined,
 ): boolean {
   return (
-    left?.recordId === right?.recordId &&
-    left?.threadId === right?.threadId &&
-    left?.resourceId === right?.resourceId &&
-    (left?.requireUnobserved === true) === (right?.requireUnobserved === true)
+    left?.recordId === right?.recordId && left?.threadId === right?.threadId && left?.resourceId === right?.resourceId
   );
 }
 

@@ -104,15 +104,13 @@ function readResumeSourceWriteGuard(
       recordId: guard.recordId,
       threadId: guard.threadId ?? null,
       resourceId: guard.resourceId,
-      ...(guard.requireUnobserved === true ? { requireUnobserved: true } : {}),
     } satisfies ObservationalMemorySourceWriteGuard;
     if (
       !guards.some(
         existing =>
           existing.recordId === normalized.recordId &&
           existing.threadId === normalized.threadId &&
-          existing.resourceId === normalized.resourceId &&
-          (existing.requireUnobserved === true) === (normalized.requireUnobserved === true),
+          existing.resourceId === normalized.resourceId,
       )
     ) {
       guards.push(normalized);
@@ -193,10 +191,7 @@ export function createPrepareMemoryStep<OUTPUT = undefined>({
         }
       }
       if (observationalMemorySourceWriteGuard && memory) {
-        assertObservationalMemorySourceWriteGuardSupported(
-          await memory.storage.getStore('memory'),
-          observationalMemorySourceWriteGuard,
-        );
+        assertObservationalMemorySourceWriteGuardSupported(await memory.storage.getStore('memory'));
       }
       const messageList = new MessageList({
         threadId: thread?.id,
