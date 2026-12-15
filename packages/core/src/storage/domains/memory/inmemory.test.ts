@@ -960,5 +960,58 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
         resetObservedThreadCursor: true,
       }),
     ).rejects.toThrow(/does not belong to the requested resource/);
+
+    // Same-ID OM mutation during decide is detected and rolled back cleanly.
+    const omMutThread = 'thr-om-mut';
+    await memory.saveThread({
+      thread: { id: omMutThread, resourceId, title: 'OM', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+    });
+    const omMutRecord = await memory.initializeObservationalMemory({
+      threadId: omMutThread,
+      resourceId,
+      scope: 'thread',
+      config: {},
+    });
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: omMutThread,
+        resourceId,
+        decide: () => {
+          void memory.commitActiveObservations({
+            id: omMutRecord.id,
+            observations: 'reentrant observation',
+            tokenCount: 5,
+            lastObservedAt: new Date('2026-10-02T00:00:00Z'),
+          });
+          return { action: 'erase-thread', deleteMessageIds: [] };
+        },
+      }),
+    ).rejects.toThrow(/changed reentrantly/);
+    await expect(memory.getObservationalMemory(omMutThread, resourceId)).resolves.toMatchObject({
+      id: omMutRecord.id,
+      activeObservations: '',
+      lastObservedAt: undefined,
+    });
+
+    // Getter on decision object raising the fence is caught by post-materialization fence revalidation.
+    const runGetter = 'run-getter';
+    const getterFence1: RunFence = { runId: runGetter, generation: 1, ownerId: 'owner-1' };
+    const getterFence2: RunFence = { runId: runGetter, generation: 2, ownerId: 'owner-2' };
+    await memory.raiseRunFence(getterFence1);
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: omMutThread,
+        resourceId,
+        fence: getterFence1,
+        decide: () => ({
+          action: 'erase-thread',
+          get deleteMessageIds() {
+            void memory.raiseRunFence(getterFence2);
+            return [];
+          },
+        }),
+      }),
+    ).rejects.toThrow(/Rejected eraseThreadConditionally/);
+    await expect(memory.getThreadById({ threadId: omMutThread })).resolves.toMatchObject({ id: omMutThread });
   });
 });

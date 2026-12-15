@@ -383,7 +383,12 @@ export class InMemoryMemory extends MemoryStorage {
     const threads = new Map([...this.db.threads].map(([key, value]) => [key, cloneThreadBoundary(value, true)]));
     const messages = new Map([...this.db.messages].map(([key, value]) => [key, { ...value }]));
     const resources = new Map([...this.db.resources].map(([key, value]) => [key, cloneResourceBoundary(value, true)]));
-    const observationalMemory = new Map([...this.db.observationalMemory].map(([key, value]) => [key, [...value]]));
+    const observationalMemory = new Map(
+      [...this.db.observationalMemory].map(([key, value]) => [
+        key,
+        value.map(record => cloneObservationalMemoryBoundary(record, true)),
+      ]),
+    );
     const threadGenerations = new Map(this.db.memoryThreadGenerations);
     const observationalGenerations = new Map(this.db.memoryObservationalGenerations);
     const restore = <K, V>(target: Map<K, V>, snapshot: Map<K, V>) => {
@@ -648,12 +653,26 @@ export class InMemoryMemory extends MemoryStorage {
         throw new ObservationalMemorySourceWriteConflictError('Thread owner does not match resourceId.');
       }
       const initialThreadGeneration = this.db.memoryThreadGenerations.get(threadId);
-      const initialOmIds = omRecords.map(record => record.id);
+      const initialOmSnapshot = omRecords.map(record => ({
+        id: record.id,
+        generation: this.db.memoryObservationalGenerations.get(record.id),
+        lastObservedAtMs: record.lastObservedAt?.getTime() ?? null,
+        activeObservations: record.activeObservations,
+      }));
 
       const lockedMessages = [...this.db.messages.values()]
         .filter(message => message.thread_id === threadId)
         .sort((left, right) => left.id.localeCompare(right.id));
       const lockedMessageIds = new Set(lockedMessages.map(message => message.id));
+      const initialMessageSnapshots = lockedMessages.map(message => ({
+        ref: message,
+        id: message.id,
+        threadId: message.thread_id,
+        resourceId: message.resourceId ?? null,
+        role: message.role,
+        type: message.type,
+        content: typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
+      }));
 
       const snapshotMessages = lockedMessages.map(message => {
         let parsed: unknown;
@@ -698,48 +717,77 @@ export class InMemoryMemory extends MemoryStorage {
         }
         throw new Error('Conditional thread erasure decide callback must synchronously return a decision object.');
       }
-      if (decision.action !== 'noop' && decision.action !== 'delete-messages' && decision.action !== 'erase-thread') {
-        throw new Error(
-          `Conditional thread erasure received invalid action "${String((decision as { action?: unknown }).action)}".`,
-        );
+      // Materialize all decision fields once before final revalidation so
+      // property getters on `decision` cannot mutate state or fences afterwards.
+      const decisionAction = decision.action;
+      const decisionDeleteMessageIds = decision.deleteMessageIds;
+      const decisionRetractOm = decision.retractObservationalMemory === true;
+      const decisionManagedWmScope = decision.managedWorkingMemoryScope;
+      if (decisionAction !== 'noop' && decisionAction !== 'delete-messages' && decisionAction !== 'erase-thread') {
+        throw new Error(`Conditional thread erasure received invalid action "${String(decisionAction)}".`);
       }
       if (
-        decision.deleteMessageIds !== undefined &&
-        (!Array.isArray(decision.deleteMessageIds) || decision.deleteMessageIds.some(id => typeof id !== 'string'))
+        decisionDeleteMessageIds !== undefined &&
+        (!Array.isArray(decisionDeleteMessageIds) || decisionDeleteMessageIds.some(id => typeof id !== 'string'))
       ) {
         throw new Error('Conditional thread erasure deleteMessageIds must be an array of strings.');
       }
+      const deleteMessageIds = [...new Set(decisionDeleteMessageIds ?? [])];
 
-      // Revalidate fences and snapshot state in case the synchronous `decide`
-      // callback mutated this in-memory store reentrantly.
-      this.assertFence(explicitFence, 'eraseThreadConditionally');
+      // Revalidate the captured resolved fence (not re-resolved from ambient
+      // scope), ceiling, and locked snapshot state after `decide` and decision
+      // materialization complete.
+      if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+        throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+      }
       this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
-      const currentOmIds = (this.db.observationalMemory.get(threadKey) ?? []).map(record => record.id);
-      const currentMessageIds = [...this.db.messages.values()]
+      const currentOmRecords = this.db.observationalMemory.get(threadKey) ?? [];
+      const currentMessages = [...this.db.messages.values()]
         .filter(message => message.thread_id === threadId)
-        .map(message => message.id)
-        .sort((left, right) => left.localeCompare(right));
+        .sort((left, right) => left.id.localeCompare(right.id));
+      const omUnchanged =
+        currentOmRecords.length === initialOmSnapshot.length &&
+        currentOmRecords.every((record, idx) => {
+          const snap = initialOmSnapshot[idx]!;
+          return (
+            record.id === snap.id &&
+            this.db.memoryObservationalGenerations.get(record.id) === snap.generation &&
+            (record.lastObservedAt?.getTime() ?? null) === snap.lastObservedAtMs &&
+            record.activeObservations === snap.activeObservations
+          );
+        });
+      const messagesUnchanged =
+        currentMessages.length === initialMessageSnapshots.length &&
+        currentMessages.every((message, idx) => {
+          const snap = initialMessageSnapshots[idx]!;
+          return (
+            message === snap.ref &&
+            message.id === snap.id &&
+            message.thread_id === snap.threadId &&
+            (message.resourceId ?? null) === snap.resourceId &&
+            message.role === snap.role &&
+            message.type === snap.type &&
+            (typeof message.content === 'string' ? message.content : JSON.stringify(message.content)) === snap.content
+          );
+        });
       if (
         this.db.threads.get(threadId) !== rawThread ||
         this.db.memoryThreadGenerations.get(threadId) !== initialThreadGeneration ||
-        currentOmIds.length !== initialOmIds.length ||
-        currentOmIds.some((id, idx) => id !== initialOmIds[idx]) ||
-        currentMessageIds.length !== lockedMessages.length ||
-        currentMessageIds.some((id, idx) => id !== lockedMessages[idx]!.id)
+        !omUnchanged ||
+        !messagesUnchanged
       ) {
         throw new ObservationalMemorySourceWriteConflictError(
           'Thread state changed reentrantly during conditional thread erasure.',
         );
       }
 
-      const deleteMessageIds = [...new Set(decision.deleteMessageIds ?? [])];
       for (const messageId of deleteMessageIds) {
         if (!lockedMessageIds.has(messageId)) {
           throw new Error(`Conditional thread erasure requested deletion of unknown message "${messageId}".`);
         }
       }
 
-      if (decision.action === 'noop') {
+      if (decisionAction === 'noop') {
         return {
           deletedThread: false,
           deletedMessageIds: [],
@@ -749,17 +797,15 @@ export class InMemoryMemory extends MemoryStorage {
         };
       }
 
-      if (decision.action === 'delete-messages') {
+      if (decisionAction === 'delete-messages') {
         let clearedScopes: Array<'resource' | 'thread'> = [];
         let clearedResourceWorkingMemory = false;
         let clearedThreadMetadata = false;
-        if (decision.retractObservationalMemory === true) {
+        if (decisionRetractOm) {
           const retraction = this.retractObservationalMemoryState({
             resourceId,
             threadId,
-            ...(decision.managedWorkingMemoryScope
-              ? { managedWorkingMemoryScope: decision.managedWorkingMemoryScope }
-              : {}),
+            ...(decisionManagedWmScope ? { managedWorkingMemoryScope: decisionManagedWmScope } : {}),
           });
           clearedScopes = retraction.clearedScopes;
           clearedResourceWorkingMemory = retraction.clearedResourceWorkingMemory;
@@ -780,7 +826,7 @@ export class InMemoryMemory extends MemoryStorage {
         };
       }
 
-      if (decision.action !== 'erase-thread') {
+      if (decisionAction !== 'erase-thread') {
         throw new Error('Conditional thread erasure decision action was not handled.');
       }
 
@@ -791,13 +837,11 @@ export class InMemoryMemory extends MemoryStorage {
       let clearedScopes: Array<'resource' | 'thread'> = [];
       let clearedResourceWorkingMemory = false;
       let clearedThreadMetadata = false;
-      if (decision.retractObservationalMemory === true) {
+      if (decisionRetractOm) {
         const retraction = this.retractObservationalMemoryState({
           resourceId,
           threadId,
-          ...(decision.managedWorkingMemoryScope
-            ? { managedWorkingMemoryScope: decision.managedWorkingMemoryScope }
-            : {}),
+          ...(decisionManagedWmScope ? { managedWorkingMemoryScope: decisionManagedWmScope } : {}),
         });
         clearedScopes = retraction.clearedScopes;
         clearedResourceWorkingMemory = retraction.clearedResourceWorkingMemory;

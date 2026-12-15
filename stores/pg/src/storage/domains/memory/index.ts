@@ -1613,9 +1613,10 @@ export class MemoryPG extends MemoryStorage {
           `SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename = $2`,
           [schemaName, OM_TABLE],
         );
-        // Lock OM generations oldest-first (`generationCount ASC`) to match
-        // delayed OM writers (`#resolveLiveOMRow`) that follow `supersededBy`
-        // from an older generation to the head.
+        // Lock retired OM rows (`supersededBy IS NOT NULL`) BEFORE live rows
+        // (`supersededBy IS NULL`) and oldest-first (`generationCount ASC`) so
+        // lock acquisition matches `#resolveLiveOMRow` even for equal-generation
+        // backfilled duplicates.
         const allOmRows =
           omTableExists !== null
             ? await t.manyOrNone<{
@@ -1628,7 +1629,7 @@ export class MemoryPG extends MemoryStorage {
                 `SELECT id, "lookupKey", "resourceId", "lastObservedAt", "lastObservedAtZ"
                  FROM ${omTableName}
                  WHERE "lookupKey" IN ($1, $2)
-                 ORDER BY "lookupKey" ASC, "generationCount" ASC, "createdAt" ASC, id ASC
+                 ORDER BY "lookupKey" ASC, ("supersededBy" IS NULL) ASC, "generationCount" ASC, "createdAt" ASC, id ASC
                  FOR UPDATE`,
                 [resourceLookupKey, threadLookupKey],
               )
@@ -1682,7 +1683,7 @@ export class MemoryPG extends MemoryStorage {
           `SELECT id, content, "resourceId"
            FROM ${messageTableName}
            WHERE thread_id = $1
-           ORDER BY id
+           ORDER BY id COLLATE "C"
            FOR UPDATE`,
           [threadId],
         );
@@ -1748,26 +1749,28 @@ export class MemoryPG extends MemoryStorage {
           }
           throw new Error('Conditional thread erasure decide callback must synchronously return a decision object.');
         }
-        if (decision.action !== 'noop' && decision.action !== 'delete-messages' && decision.action !== 'erase-thread') {
-          throw new Error(
-            `Conditional thread erasure received invalid action "${String((decision as { action?: unknown }).action)}".`,
-          );
+        const decisionAction = decision.action;
+        const decisionDeleteMessageIds = decision.deleteMessageIds;
+        const decisionRetractOm = decision.retractObservationalMemory === true;
+        const decisionManagedWmScope = decision.managedWorkingMemoryScope;
+        if (decisionAction !== 'noop' && decisionAction !== 'delete-messages' && decisionAction !== 'erase-thread') {
+          throw new Error(`Conditional thread erasure received invalid action "${String(decisionAction)}".`);
         }
         if (
-          decision.deleteMessageIds !== undefined &&
-          (!Array.isArray(decision.deleteMessageIds) || decision.deleteMessageIds.some(id => typeof id !== 'string'))
+          decisionDeleteMessageIds !== undefined &&
+          (!Array.isArray(decisionDeleteMessageIds) || decisionDeleteMessageIds.some(id => typeof id !== 'string'))
         ) {
           throw new Error('Conditional thread erasure deleteMessageIds must be an array of strings.');
         }
 
-        const deleteMessageIds = [...new Set(decision.deleteMessageIds ?? [])];
+        const deleteMessageIds = [...new Set(decisionDeleteMessageIds ?? [])];
         for (const messageId of deleteMessageIds) {
           if (!lockedMessageIds.has(messageId)) {
             throw new Error(`Conditional thread erasure requested deletion of unknown message "${messageId}".`);
           }
         }
 
-        if (decision.action === 'noop') {
+        if (decisionAction === 'noop') {
           return {
             deletedThread: false,
             deletedMessageIds: [],
@@ -1777,17 +1780,15 @@ export class MemoryPG extends MemoryStorage {
           };
         }
 
-        if (decision.action === 'delete-messages') {
+        if (decisionAction === 'delete-messages') {
           let clearedScopes: Array<'resource' | 'thread'> = [];
           let clearedResourceWorkingMemory = false;
           let clearedThreadMetadata = false;
-          if (decision.retractObservationalMemory === true && omTableExists !== null) {
+          if (decisionRetractOm && omTableExists !== null) {
             const retraction = await this.retractObservationalMemoryInTransaction(t, {
               resourceId,
               threadId,
-              ...(decision.managedWorkingMemoryScope
-                ? { managedWorkingMemoryScope: decision.managedWorkingMemoryScope }
-                : {}),
+              ...(decisionManagedWmScope ? { managedWorkingMemoryScope: decisionManagedWmScope } : {}),
             });
             clearedScopes = retraction.clearedScopes;
             clearedResourceWorkingMemory = retraction.clearedResourceWorkingMemory;
@@ -1808,7 +1809,7 @@ export class MemoryPG extends MemoryStorage {
           };
         }
 
-        if (decision.action !== 'erase-thread') {
+        if (decisionAction !== 'erase-thread') {
           throw new Error('Conditional thread erasure decision action was not handled.');
         }
 
@@ -1819,13 +1820,11 @@ export class MemoryPG extends MemoryStorage {
         let clearedScopes: Array<'resource' | 'thread'> = [];
         let clearedResourceWorkingMemory = false;
         let clearedThreadMetadata = false;
-        if (decision.retractObservationalMemory === true && omTableExists !== null) {
+        if (decisionRetractOm && omTableExists !== null) {
           const retraction = await this.retractObservationalMemoryInTransaction(t, {
             resourceId,
             threadId,
-            ...(decision.managedWorkingMemoryScope
-              ? { managedWorkingMemoryScope: decision.managedWorkingMemoryScope }
-              : {}),
+            ...(decisionManagedWmScope ? { managedWorkingMemoryScope: decisionManagedWmScope } : {}),
           });
           clearedScopes = retraction.clearedScopes;
           clearedResourceWorkingMemory = retraction.clearedResourceWorkingMemory;
@@ -2841,18 +2840,11 @@ export class MemoryPG extends MemoryStorage {
             'Observational memory source write guard does not match the stored thread owner.',
           );
         }
-        // Lock any pre-existing message rows in PostgreSQL's deterministic
-        // `ORDER BY id` order before upserting so concurrent upserts/erasures
-        // referencing overlapping message IDs cannot deadlock on caller order.
-        const sortedMessageIds = messagesToSave.map(message => message.id);
-        if (sortedMessageIds.length > 0) {
-          await t.manyOrNone<{ id: string }>(
-            `SELECT id FROM ${tableName} WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE`,
-            [sortedMessageIds],
-          );
-        }
+        // Upsert in UTF-8 byte order (identical to PostgreSQL `ORDER BY id
+        // COLLATE "C"`) without a separate pre-lock query so neither concurrent
+        // inserts nor overlapping upserts/erasures can invert row lock order.
         const orderedMessagesToSave = [...messagesToSave].sort((left, right) =>
-          left.id < right.id ? -1 : left.id > right.id ? 1 : 0,
+          Buffer.compare(Buffer.from(left.id, 'utf8'), Buffer.from(right.id, 'utf8')),
         );
         for (let offset = 0; offset < orderedMessagesToSave.length; offset += MAX_MESSAGES_PER_INSERT) {
           const batch = orderedMessagesToSave.slice(offset, offset + MAX_MESSAGES_PER_INSERT);
@@ -4752,7 +4744,7 @@ export class MemoryPG extends MemoryStorage {
       `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
        FROM ${messageTableName}
        WHERE id IN (${inPlaceholders(sortedMessageIds.length)})
-       ORDER BY id
+       ORDER BY id COLLATE "C"
        FOR UPDATE`,
       sortedMessageIds,
     );
@@ -5310,15 +5302,15 @@ export class MemoryPG extends MemoryStorage {
           await this.lockThreadLifecycles(t, [input.threadId]);
         }
         await this.lockObservationalMemoryResource(t, input.resourceId);
-        // Lock existing OM rows oldest-first (`generationCount ASC`) BEFORE the
-        // thread row to match delayed OM writers (`#resolveLiveOMRow`) and
-        // `retractObservationalMemoryInTransaction`.
+        // Lock retired OM rows (`supersededBy IS NOT NULL`) BEFORE live rows
+        // (`supersededBy IS NULL`) and oldest-first (`generationCount ASC`) to
+        // match `#resolveLiveOMRow` even for equal-generation duplicates.
         const existingRows =
           input.resetObservedThreadCursor === true
             ? await t.manyOrNone<any>(
                 `SELECT * FROM ${tableName}
                  WHERE "lookupKey" = $1
-                 ORDER BY "generationCount" ASC, "createdAt" ASC, id ASC
+                 ORDER BY ("supersededBy" IS NULL) ASC, "generationCount" ASC, "createdAt" ASC, id ASC
                  FOR UPDATE`,
                 [lookupKey],
               )
@@ -5344,29 +5336,10 @@ export class MemoryPG extends MemoryStorage {
             );
           }
         }
-        // Another caller (possibly in another process) may have created the record
-        // while this one was waiting for the lock. Return theirs instead of adding
-        // a duplicate, using the shared stable generation ordering — unless
-        // `resetObservedThreadCursor` is requested on an observed/reflected thread OM.
-        let existing: any = null;
-        if (input.resetObservedThreadCursor === true) {
-          for (const row of existingRows) {
-            if (
-              existing === null ||
-              Number(row.generationCount) > Number(existing.generationCount) ||
-              (Number(row.generationCount) === Number(existing.generationCount) &&
-                (new Date(row.createdAtZ || row.createdAt).getTime() <
-                  new Date(existing.createdAtZ || existing.createdAt).getTime() ||
-                  (new Date(row.createdAtZ || row.createdAt).getTime() ===
-                    new Date(existing.createdAtZ || existing.createdAt).getTime() &&
-                    String(row.id) < String(existing.id))))
-            ) {
-              existing = row;
-            }
-          }
-        } else {
-          existing = await this.#getLatestOMRow(t, tableName, lookupKey);
-        }
+        // Select the head via PostgreSQL's own `OM_GENERATION_ORDER` query on
+        // the already-locked rows so head selection never diverges on JS
+        // timestamp precision or collation.
+        const existing = await this.#getLatestOMRow(t, tableName, lookupKey);
         if (existing !== null) {
           const parsedExisting = this.parseOMRow(existing);
           if (parsedExisting.resourceId !== input.resourceId) {
