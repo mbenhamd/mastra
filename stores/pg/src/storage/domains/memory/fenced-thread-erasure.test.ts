@@ -408,6 +408,46 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
         decide: () => ({ action: 'invalid' as 'noop' }),
       }),
     ).rejects.toThrow(/invalid action/);
+    // Invalid decide return throws unwrapped Error (matching InMemory parity), and empty fenceCeiling.runId is rejected.
+    const invalidDecisionErr = await memoryA
+      .eraseThreadConditionally({
+        threadId,
+        resourceId,
+        decide: () => ({ action: 'invalid' as 'noop' }),
+      })
+      .catch((e: unknown) => e);
+    expect(invalidDecisionErr).toBeInstanceOf(Error);
+    expect((invalidDecisionErr as Error).name).toBe('Error');
+    expect((invalidDecisionErr as Error).message).toMatch(/invalid action/);
+
+    const emptyCeilingErr = await memoryA
+      .eraseThreadConditionally({
+        threadId,
+        resourceId,
+        fenceCeiling: { runId: '  ', maxGeneration: 1 },
+        decide: () => ({ action: 'noop' }),
+      })
+      .catch((e: unknown) => e);
+    expect(isRunFenceConflictError(emptyCeilingErr)).toBe(true);
+
+    // Mutable input getters on initializeObservationalMemory cannot diverge after initial validation.
+    const mutableThreadId = `thr-mut-input-${randomUUID()}`;
+    let reads = 0;
+    const mutableInput = {
+      get threadId() {
+        reads += 1;
+        return reads === 1 ? mutableThreadId : '';
+      },
+      resourceId,
+      scope: 'thread' as const,
+      config: {},
+      resetObservedThreadCursor: true,
+    };
+    const stableOm = await memoryA.initializeObservationalMemory(mutableInput);
+    expect(stableOm.threadId).toBe(mutableThreadId);
+    expect(reads).toBe(1);
+    expect(memoryA.supportsObservationalMemoryThreadCursorReset).toBe(true);
+
     await expect(memoryA.getThreadById({ threadId })).resolves.not.toBeNull();
 
     // Unrelated runId on fenceCeiling does not compare against a different fence's generation.

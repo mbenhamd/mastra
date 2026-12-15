@@ -863,7 +863,10 @@ export async function prepareForDurableExecution<OUTPUT = undefined>(
       }
     }
     if (observationalMemorySourceWriteGuard && memory) {
-      assertObservationalMemorySourceWriteGuardSupported(await memory.storage.getStore('memory'));
+      assertObservationalMemorySourceWriteGuardSupported(
+        await memory.storage.getStore('memory'),
+        observationalMemorySourceWriteGuard,
+      );
     }
     if (memory && threadId && resourceId) {
       const existingThread = await memory.getThreadById({ threadId });

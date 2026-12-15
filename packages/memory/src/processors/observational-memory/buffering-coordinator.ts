@@ -67,6 +67,34 @@ export class BufferingCoordinator {
   static lastBufferedAtTime = new Map<string, Date>();
 
   /**
+   * Monotonic counter incremented when a thread's OM cursor is reset so an
+   * already-in-flight async buffering op cannot write its pre-reset timestamp
+   * back into `lastBufferedAtTime`.
+   * Key format: "obs:{lockKey}"
+   */
+  static resetGenerations = new Map<string, number>();
+
+  static getResetGeneration(bufferKey: string): number {
+    return BufferingCoordinator.resetGenerations.get(bufferKey) ?? 0;
+  }
+
+  /**
+   * Clear in-process observation/reflection buffer cursors for a thread whose
+   * OM cursor was reset, and bump its reset generation so stale in-flight
+   * buffer ops do not repopulate `lastBufferedAtTime`.
+   */
+  static invalidateThreadBufferState(lockKey: string): void {
+    const obsBufKey = `obs:${lockKey}`;
+    const reflBufKey = `refl:${lockKey}`;
+    BufferingCoordinator.resetGenerations.set(obsBufKey, BufferingCoordinator.getResetGeneration(obsBufKey) + 1);
+    BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
+    BufferingCoordinator.lastBufferedBoundary.delete(obsBufKey);
+    BufferingCoordinator.observationBoundaryOwners.delete(obsBufKey);
+    BufferingCoordinator.lastBufferedBoundary.delete(reflBufKey);
+    BufferingCoordinator.reflectionBufferCycleIds.delete(reflBufKey);
+  }
+
+  /**
    * Tracks cycleId for in-flight buffered reflections.
    * Key format: "refl:{lockKey}"
    */

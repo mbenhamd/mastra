@@ -592,7 +592,10 @@ export class SessionSettlementNoticeDelivery {
         // PF-8034: an adapter that cannot check a guard is a configuration
         // error, not a revocation: the notice stays owed.
         if (sourceWriteGuard !== undefined) {
-          assertObservationalMemorySourceWriteGuardSupported(await resolved.memory.storage.getStore('memory'));
+          assertObservationalMemorySourceWriteGuardSupported(
+            await resolved.memory.storage.getStore('memory'),
+            sourceWriteGuard,
+          );
         }
         try {
           await resolved.memory.saveMessages({

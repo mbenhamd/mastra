@@ -9,6 +9,7 @@ import { omDebug } from '../debug';
 import { getObservableMessages } from '../message-utils';
 import type { ObservationalMemory } from '../observational-memory';
 import type { MemoryContextProvider } from '../processor';
+import { relaxTurnSourceWriteGuard } from '../source-write-guard';
 import type { ObservationModelContext } from '../types';
 
 import { loadMemoryContextMessages } from './load-memory-context';
@@ -134,7 +135,8 @@ export class ObservationTurn {
 
   /** Captured source-write fence for this execution. */
   get sourceWriteGuard(): ObservationalMemorySourceWriteGuard | undefined {
-    return this._sourceWriteGuard;
+    if (!this._sourceWriteGuard) return undefined;
+    return this.om.getObservationalMemorySourceWriteGuardFromMessageList(this.messageList) ?? this._sourceWriteGuard;
   }
 
   /** The context loaded during start(). */
@@ -262,7 +264,7 @@ export class ObservationTurn {
     const unsavedOutput = messageList.get.response.db();
     const unsavedMessages = [...unsavedInput, ...unsavedOutput];
     if (unsavedMessages.length > 0) {
-      await this.om.persistMessages(unsavedMessages, this.threadId, this.resourceId, this._sourceWriteGuard);
+      await this.om.persistMessages(unsavedMessages, this.threadId, this.resourceId, this.sourceWriteGuard);
     }
 
     if (options.skipObservation) {
@@ -292,9 +294,16 @@ export class ObservationTurn {
         requestContext: this.requestContext,
         writer: this.writer,
         observabilityContext: this.observabilityContext,
-        sourceWriteGuard: this._sourceWriteGuard,
+        sourceWriteGuard: this.sourceWriteGuard,
       });
       if (observeResult.observed) {
+        if (this.sourceWriteGuard?.requireUnobserved) {
+          this._sourceWriteGuard = relaxTurnSourceWriteGuard(
+            this.sourceWriteGuard,
+            this.messageList,
+            this.requestContext,
+          );
+        }
         omDebug(`[OM:turn.end] synchronous end-of-turn observation ran (gen=${observeResult.record.generationCount})`);
       }
     }
@@ -320,7 +329,7 @@ export class ObservationTurn {
               requestContext: this.requestContext,
               currentModel: this.actorModelContext,
               observabilityContext: this.observabilityContext,
-              sourceWriteGuard: this._sourceWriteGuard,
+              sourceWriteGuard: this.sourceWriteGuard,
               skipMinimumTokenCheck: true,
             })
             .catch((err: Error) => {
@@ -339,8 +348,8 @@ export class ObservationTurn {
    * @internal
    */
   async refreshRecord(): Promise<void> {
-    this.om.assertObservationalMemorySourceWriteGuard(this._sourceWriteGuard);
-    this.setRecord(await this.om.getOrCreateRecord(this.threadId, this.resourceId, this._sourceWriteGuard));
+    this.om.assertObservationalMemorySourceWriteGuard(this.sourceWriteGuard);
+    this.setRecord(await this.om.getOrCreateRecord(this.threadId, this.resourceId, this.sourceWriteGuard));
   }
 
   /**
@@ -348,7 +357,7 @@ export class ObservationTurn {
    * @internal
    */
   async refreshOtherThreadsContext(): Promise<string | undefined> {
-    this.om.assertObservationalMemorySourceWriteGuard(this._sourceWriteGuard);
+    this.om.assertObservationalMemorySourceWriteGuard(this.sourceWriteGuard);
     if (this.om.scope === 'resource' && this.resourceId) {
       const otherThreadsContext = await this.om.getOtherThreadsContext(this.resourceId!, this.threadId);
       if (this._context) {

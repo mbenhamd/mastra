@@ -11,6 +11,7 @@ import type { MastraDBMessage } from '@mastra/core/agent';
 import { InMemoryDB, InMemoryMemory } from '@mastra/core/storage';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { BufferingCoordinator } from '../buffering-coordinator';
 import { ObservationalMemory } from '../observational-memory';
 
 const DELETED_FACT = 'DELETED_PRIVATE_FACT_41c2';
@@ -174,5 +175,66 @@ describe('a cycle that spans a clear', () => {
     expect(head.id).toBe(recreated!.id);
     expect(head.bufferedObservationChunks ?? []).toHaveLength(0);
     expect(JSON.stringify(head)).not.toContain(DELETED_FACT);
+  });
+
+  it('resetObservedThreadCursor clears in-process BufferingCoordinator cursors so backfilled older messages are buffered', async () => {
+    const storage = new InMemoryMemory({ db: new InMemoryDB() });
+    const threadId = randomUUID();
+    const resourceId = randomUUID();
+    const tNative = new Date('2026-10-02T00:00:00Z');
+    const tBackfill = new Date('2026-09-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'mixed', createdAt: tNative, updatedAt: tNative },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: {
+        model: 'openai/gpt-4o-mini',
+        messageTokens: 1000,
+        bufferTokens: 50,
+      },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+
+    const initial = await om.getOrCreateRecord(threadId, resourceId);
+    await storage.updateActiveObservations({
+      id: initial.id,
+      observations: 'OLD_OBSERVATION',
+      tokenCount: 10,
+      lastObservedAt: tNative,
+    });
+
+    const lockKey = om.buffering.getLockKey(threadId, resourceId);
+    const obsBufKey = om.buffering.getObservationBufferKey(lockKey);
+    const genBefore = BufferingCoordinator.getResetGeneration(obsBufKey);
+    BufferingCoordinator.lastBufferedAtTime.set(obsBufKey, new Date('2026-10-03T00:00:00Z'));
+
+    const reset = await om.getOrCreateRecord(threadId, resourceId, undefined, { resetObservedThreadCursor: true });
+    expect(reset.id).not.toBe(initial.id);
+    expect(BufferingCoordinator.lastBufferedAtTime.has(obsBufKey)).toBe(false);
+    expect(BufferingCoordinator.getResetGeneration(obsBufKey)).toBe(genBefore + 1);
+
+    // Backfill an older message (before the old 2026-10-03 buffer cursor) and confirm om.buffer sees it.
+    const backfilledMsg: MastraDBMessage = {
+      id: `backfill-${randomUUID()}`,
+      role: 'user',
+      type: 'text',
+      threadId,
+      resourceId,
+      createdAt: tBackfill,
+      content: { format: 2, parts: [{ type: 'text', text: `BACKFILL_FACT ${'alpha '.repeat(80)}` }] },
+    };
+    await storage.saveMessages({ messages: [backfilledMsg] });
+
+    const observedPrompts: string[] = [];
+    vi.spyOn(om.observer, 'call').mockImplementation(async (...args: unknown[]) => {
+      observedPrompts.push(JSON.stringify(args));
+      return { observations: 'OBSERVED_BACKFILL_FACT' } as any;
+    });
+
+    await om.buffer({ threadId, resourceId, record: reset, skipMinimumTokenCheck: true });
+    expect(observedPrompts.length).toBeGreaterThanOrEqual(1);
+    expect(observedPrompts[0]).toContain('BACKFILL_FACT');
   });
 });

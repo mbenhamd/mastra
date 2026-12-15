@@ -71,11 +71,23 @@ export class ObservationalMemorySourceWriteConflictError extends Error {
  * Reject before any read or write that would rely on the guard.
  */
 export function assertObservationalMemorySourceWriteGuardSupported(
-  store: { supportsObservationalMemorySourceWriteGuards?: boolean } | null | undefined,
+  store:
+    | {
+        supportsObservationalMemorySourceWriteGuards?: boolean;
+        supportsObservationalMemoryThreadCursorReset?: boolean;
+      }
+    | null
+    | undefined,
+  guard?: Pick<ObservationalMemorySourceWriteGuard, 'requireUnobserved'>,
 ): void {
   if (!store?.supportsObservationalMemorySourceWriteGuards) {
     throw new ObservationalMemorySourceWriteConflictError(
       'An observational memory source write guard was supplied but the storage adapter does not support it.',
+    );
+  }
+  if (guard?.requireUnobserved === true && store.supportsObservationalMemoryThreadCursorReset !== true) {
+    throw new ObservationalMemorySourceWriteConflictError(
+      'An unobserved observational memory source write guard was supplied but the storage adapter does not support it.',
     );
   }
 }
@@ -131,6 +143,13 @@ export abstract class MemoryStorage extends StorageDomain {
 
   /** Whether source transcript writes can be fenced to an existing OM record. */
   readonly supportsObservationalMemorySourceWriteGuards?: boolean = false;
+
+  /**
+   * Whether this adapter enforces atomic thread-only OM cursor reset
+   * (`initializeObservationalMemory({ resetObservedThreadCursor: true })`)
+   * and unobserved-cursor source-write guards (`requireUnobserved: true`).
+   */
+  readonly supportsObservationalMemoryThreadCursorReset?: boolean = false;
 
   /** Whether edit/delete retraction and guarded derived writes are atomic. */
   readonly supportsAtomicObservationalMemoryRetraction?: boolean = false;

@@ -23,6 +23,7 @@ import type { ObserverRunner } from '../observer-runner';
 import { getLineageHead } from '../record-lineage';
 import type { ReflectorRunner } from '../reflector-runner';
 import { withRetry } from '../retry';
+import { relaxTurnSourceWriteGuard } from '../source-write-guard';
 import { stripSubconsciousSignals } from '../subconscious/origin';
 import { getMaxThreshold } from '../thresholds';
 import type { TokenCounter } from '../token-counter';
@@ -566,7 +567,16 @@ export abstract class ObservationStrategy {
           alreadyCovered: true,
         };
       }
-      if (result.applied) return { processed, record: target };
+      if (result.applied) {
+        if (this.opts.sourceWriteGuard?.requireUnobserved) {
+          this.opts.sourceWriteGuard = relaxTurnSourceWriteGuard(
+            this.opts.sourceWriteGuard,
+            this.opts.messageList,
+            this.opts.requestContext,
+          );
+        }
+        return { processed, record: target };
+      }
       omDebug(`[OM:observe] commit to ${target.id} not applied (${result.reason}); retrying against the head`);
     }
     return null;

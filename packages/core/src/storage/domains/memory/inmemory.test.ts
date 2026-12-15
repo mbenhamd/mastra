@@ -1013,5 +1013,114 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
       }),
     ).rejects.toThrow(/Rejected eraseThreadConditionally/);
     await expect(memory.getThreadById({ threadId: omMutThread })).resolves.toMatchObject({ id: omMutThread });
+
+    // After rollback, OM records (including on unrelated threads) stay unfrozen so later observation commits succeed.
+    const unrelatedThread = 'thr-unrelated-om';
+    const unrelatedOm = await memory.initializeObservationalMemory({
+      threadId: unrelatedThread,
+      resourceId,
+      scope: 'thread',
+      config: {},
+    });
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: omMutThread,
+        resourceId,
+        decide: () => {
+          throw new Error('force-rollback');
+        },
+      }),
+    ).rejects.toThrow('force-rollback');
+    await expect(
+      memory.commitActiveObservations({
+        id: unrelatedOm.id,
+        observations: 'post-rollback observation succeeds',
+        tokenCount: 4,
+        lastObservedAt: new Date('2026-10-03T00:00:00Z'),
+      }),
+    ).resolves.toMatchObject({ applied: true });
+    await expect(
+      memory.commitActiveObservations({
+        id: omMutRecord.id,
+        observations: 'target thread observation succeeds too',
+        tokenCount: 4,
+        lastObservedAt: new Date('2026-10-03T00:00:00Z'),
+      }),
+    ).resolves.toMatchObject({ applied: true });
+
+    // Mutating a shared ambient RunFence object inside decide cannot defeat fence revalidation.
+    const ambientStorage = new AsyncLocalStorage<RunFenceScope | undefined>();
+    const ambientContext = setRunFenceContext({
+      current: () => ambientStorage.getStore(),
+      run: (scope, fn) => ambientStorage.run(scope, fn),
+    });
+    const ambientRunId = 'run-ambient-mutable';
+    const mutableAmbientFence = { runId: ambientRunId, generation: 1, ownerId: 'owner-1' };
+    await memory.raiseRunFence({ ...mutableAmbientFence });
+    await expect(
+      ambientContext.run({ fenceFor: () => mutableAmbientFence }, () =>
+        memory.eraseThreadConditionally({
+          threadId: omMutThread,
+          resourceId,
+          decide: () => {
+            void memory.raiseRunFence({ runId: ambientRunId, generation: 2, ownerId: 'owner-2' });
+            mutableAmbientFence.generation = 2;
+            mutableAmbientFence.ownerId = 'owner-2';
+            return { action: 'erase-thread', deleteMessageIds: [] };
+          },
+        }),
+      ),
+    ).rejects.toThrow(/Rejected eraseThreadConditionally/);
+
+    // Reentrant resource-OM mutation and date-only orphaned message update during decide are detected.
+    const resOm = await memory.initializeObservationalMemory({
+      threadId: null,
+      resourceId,
+      scope: 'resource',
+      config: {},
+    });
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: omMutThread,
+        resourceId,
+        decide: () => {
+          void memory.commitActiveObservations({
+            id: resOm.id,
+            observations: 'reentrant resource om',
+            tokenCount: 3,
+            lastObservedAt: new Date('2026-10-04T00:00:00Z'),
+          });
+          return { action: 'delete-messages', deleteMessageIds: [], retractObservationalMemory: true };
+        },
+      }),
+    ).rejects.toThrow(/changed reentrantly/);
+
+    const orphanThread = 'thr-orphan-date-mut';
+    const orphanMsgId = 'msg-orphan-date';
+    await memory.saveMessages({
+      messages: [makeMessage({ id: orphanMsgId, threadId: orphanThread, resourceId, text: 'orphan', minute: 1 })],
+    });
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: orphanThread,
+        resourceId,
+        decide: () => {
+          void memory.saveMessages({
+            messages: [makeMessage({ id: orphanMsgId, threadId: orphanThread, resourceId, text: 'orphan', minute: 9 })],
+          });
+          return { action: 'delete-messages', deleteMessageIds: [orphanMsgId] };
+        },
+      }),
+    ).rejects.toThrow(/changed reentrantly/);
+
+    // Empty fenceCeiling.runId is rejected.
+    await expect(
+      memory.eraseThreadConditionally({
+        threadId: omMutThread,
+        resourceId,
+        fenceCeiling: { runId: '   ', maxGeneration: 1 },
+        decide: () => ({ action: 'noop' }),
+      }),
+    ).rejects.toThrow(/Rejected eraseThreadConditionally/);
   });
 });

@@ -1347,7 +1347,10 @@ export class Memory extends MastraMemory {
   }): Promise<StorageThreadType> {
     const config = this.getMergedThreadConfig(memoryConfig || {});
     if (observationalMemorySourceWriteGuard) {
-      assertObservationalMemorySourceWriteGuardSupported(await this.getMemoryStore());
+      assertObservationalMemorySourceWriteGuardSupported(
+        await this.getMemoryStore(),
+        observationalMemorySourceWriteGuard,
+      );
     }
     const managedWorkingMemory = this.getManagedWorkingMemoryFromMetadata({
       workingMemory: thread.metadata?.workingMemory,
@@ -1508,7 +1511,10 @@ export class Memory extends MastraMemory {
   }): Promise<StorageThreadType> {
     const config = this.getMergedThreadConfig(memoryConfig || {});
     if (observationalMemorySourceWriteGuard) {
-      assertObservationalMemorySourceWriteGuardSupported(await this.getMemoryStore());
+      assertObservationalMemorySourceWriteGuardSupported(
+        await this.getMemoryStore(),
+        observationalMemorySourceWriteGuard,
+      );
     }
     const managedWorkingMemory = this.getManagedWorkingMemoryFromMetadata({
       workingMemory: metadata?.workingMemory,
@@ -2672,7 +2678,7 @@ ${workingMemory}`;
 
       const memoryStore = await this.getMemoryStore();
       if (observationalMemorySourceWriteGuard) {
-        assertObservationalMemorySourceWriteGuardSupported(memoryStore);
+        assertObservationalMemorySourceWriteGuardSupported(memoryStore, observationalMemorySourceWriteGuard);
       }
       if (omConfig?.sourceWriteFencing === 'required' && !memoryStore.supportsObservationalMemorySourceWriteGuards) {
         throw new ObservationalMemorySourceWriteConflictError(
@@ -3141,6 +3147,9 @@ ${workingMemory}`;
       );
     }
     const memoryStore = await this.getMemoryStore();
+    if (observationalMemorySourceWriteGuard) {
+      assertObservationalMemorySourceWriteGuardSupported(memoryStore, observationalMemorySourceWriteGuard);
+    }
     if (omConfig?.sourceWriteFencing === 'required' && !memoryStore.supportsObservationalMemorySourceWriteGuards) {
       throw new ObservationalMemorySourceWriteConflictError(
         'Observational memory source write fencing is required but the storage adapter does not support it.',
@@ -3357,6 +3366,9 @@ ${workingMemory}`;
       }
     }
     const memoryStore = await this.getMemoryStore();
+    if (observationalMemorySourceWriteGuard) {
+      assertObservationalMemorySourceWriteGuardSupported(memoryStore, observationalMemorySourceWriteGuard);
+    }
     if (omConfig?.sourceWriteFencing === 'required') {
       if (!memoryStore.supportsObservationalMemorySourceWriteGuards) {
         throw new ObservationalMemorySourceWriteConflictError(
@@ -3389,6 +3401,14 @@ ${workingMemory}`;
       );
     }
     const resetObservedThreadCursor = options?.resetObservedThreadCursor === true;
+    if (resetObservedThreadCursor) {
+      const memoryStore = await this.getMemoryStore();
+      if (memoryStore.supportsObservationalMemoryThreadCursorReset !== true) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory thread cursor reset is not supported by this storage adapter.',
+        );
+      }
+    }
     const record = resetObservedThreadCursor
       ? await om.getOrCreateRecord(threadId, resourceId, undefined, { resetObservedThreadCursor: true })
       : await om.getOrCreateRecord(threadId, resourceId);

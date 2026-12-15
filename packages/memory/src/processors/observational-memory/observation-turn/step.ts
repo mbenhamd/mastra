@@ -93,6 +93,7 @@ export class ObservationStep {
         currentModel: this.turn.actorModelContext,
         writer: this.turn.writer,
         messageList,
+        requestContext: this.turn.requestContext,
         sourceWriteGuard: this.turn.sourceWriteGuard,
       });
 
@@ -552,6 +553,7 @@ export class ObservationStep {
         currentModel: this.turn.actorModelContext,
         writer: this.turn.writer,
         messageList,
+        requestContext: this.turn.requestContext,
         sourceWriteGuard: this.turn.sourceWriteGuard,
       });
       this.turn.setRecord(activation.record);

@@ -357,10 +357,30 @@ function matchesSourceWriteSuccessor(
   );
 }
 
+const utf8Encoder = new TextEncoder();
+
+function compareUtf8Bytes(left: string, right: string): number {
+  if (left === right) return 0;
+  const a = utf8Encoder.encode(left);
+  const b = utf8Encoder.encode(right);
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i]! !== b[i]!) return a[i]! - b[i]!;
+  }
+  return a.length - b.length;
+}
+
+function serializeTimestampKey(value: Date | string | undefined | null): string | null {
+  if (value === undefined || value === null) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? 'Invalid Date' : String(value.getTime());
+  return String(value);
+}
+
 export class InMemoryMemory extends MemoryStorage {
   override readonly supportsPartialThreadUpdate: boolean = true;
   readonly supportsObservationalMemory = true;
   readonly supportsObservationalMemorySourceWriteGuards = true;
+  readonly supportsObservationalMemoryThreadCursorReset = true;
   readonly supportsAtomicObservationalMemoryRetraction = true;
   readonly supportsConditionalThreadErasure = true;
   readonly supportsFencedThreadLifecycle = true;
@@ -381,12 +401,12 @@ export class InMemoryMemory extends MemoryStorage {
     if (!enabled) return operation();
 
     const threads = new Map([...this.db.threads].map(([key, value]) => [key, cloneThreadBoundary(value, true)]));
-    const messages = new Map([...this.db.messages].map(([key, value]) => [key, { ...value }]));
+    const messages = new Map([...this.db.messages].map(([key, value]) => [key, cloneMemoryBoundaryValue(value)]));
     const resources = new Map([...this.db.resources].map(([key, value]) => [key, cloneResourceBoundary(value, true)]));
     const observationalMemory = new Map(
       [...this.db.observationalMemory].map(([key, value]) => [
         key,
-        value.map(record => cloneObservationalMemoryBoundary(record, true)),
+        value.map(record => cloneObservationalMemoryBoundary(record, false)),
       ]),
     );
     const threadGenerations = new Map(this.db.memoryThreadGenerations);
@@ -439,9 +459,14 @@ export class InMemoryMemory extends MemoryStorage {
     operation: string,
   ): void {
     if (!ceiling) return;
-    if (!Number.isSafeInteger(ceiling.maxGeneration) || ceiling.maxGeneration < 1) {
+    if (
+      typeof ceiling.runId !== 'string' ||
+      ceiling.runId.trim().length === 0 ||
+      !Number.isSafeInteger(ceiling.maxGeneration) ||
+      ceiling.maxGeneration < 1
+    ) {
       throw new RunFenceConflictError(
-        { runId: ceiling.runId, generation: ceiling.maxGeneration, ownerId: '' },
+        { runId: ceiling.runId ?? '', generation: ceiling.maxGeneration, ownerId: '' },
         operation,
       );
     }
@@ -633,13 +658,20 @@ export class InMemoryMemory extends MemoryStorage {
     if (!resourceId || resourceId.trim().length === 0) {
       throw new Error('Conditional thread erasure requires a non-empty resourceId.');
     }
-    const resolvedFence = resolveRunFence(this, explicitFence);
-    this.assertFence(explicitFence, 'eraseThreadConditionally');
+    const rawResolvedFence = resolveRunFence(this, explicitFence);
+    // Snapshot the resolved fence by value so a reentrant `decide` callback
+    // cannot mutate an ambient RunFence object to defeat post-callback validation.
+    const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+    if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+      throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+    }
     this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
 
     return this.withMemoryStateRollback(true, () => {
       const threadKey = this.getObservationalMemoryKey(threadId, resourceId);
+      const resourceKey = this.getObservationalMemoryKey(null, resourceId);
       const omRecords = this.db.observationalMemory.get(threadKey) ?? [];
+      const resourceOmRecords = this.db.observationalMemory.get(resourceKey) ?? [];
       for (const omRecord of omRecords) {
         if (omRecord.resourceId !== resourceId) {
           throw new ObservationalMemorySourceWriteConflictError(
@@ -652,17 +684,24 @@ export class InMemoryMemory extends MemoryStorage {
       if (rawThread && rawThread.resourceId !== resourceId) {
         throw new ObservationalMemorySourceWriteConflictError('Thread owner does not match resourceId.');
       }
+      const rawResource = this.db.resources.get(resourceId);
       const initialThreadGeneration = this.db.memoryThreadGenerations.get(threadId);
-      const initialOmSnapshot = omRecords.map(record => ({
-        id: record.id,
-        generation: this.db.memoryObservationalGenerations.get(record.id),
-        lastObservedAtMs: record.lastObservedAt?.getTime() ?? null,
-        activeObservations: record.activeObservations,
-      }));
+      const initialThreadSerialized = rawThread ? JSON.stringify(rawThread) : null;
+      const initialResourceSerialized = rawResource ? JSON.stringify(rawResource) : null;
+      const snapshotOmList = (records: readonly ObservationalMemoryRecord[]) => ({
+        serialized: JSON.stringify(records),
+        entries: records.map(record => ({
+          ref: record,
+          id: record.id,
+          generation: this.db.memoryObservationalGenerations.get(record.id),
+        })),
+      });
+      const initialOmSnapshot = snapshotOmList(omRecords);
+      const initialResourceOmSnapshot = snapshotOmList(resourceOmRecords);
 
       const lockedMessages = [...this.db.messages.values()]
         .filter(message => message.thread_id === threadId)
-        .sort((left, right) => left.id.localeCompare(right.id));
+        .sort((left, right) => compareUtf8Bytes(left.id, right.id));
       const lockedMessageIds = new Set(lockedMessages.map(message => message.id));
       const initialMessageSnapshots = lockedMessages.map(message => ({
         ref: message,
@@ -671,6 +710,7 @@ export class InMemoryMemory extends MemoryStorage {
         resourceId: message.resourceId ?? null,
         role: message.role,
         type: message.type,
+        createdAt: serializeTimestampKey(message.createdAt),
         content: typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
       }));
 
@@ -742,20 +782,35 @@ export class InMemoryMemory extends MemoryStorage {
       }
       this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
       const currentOmRecords = this.db.observationalMemory.get(threadKey) ?? [];
+      const currentResourceOmRecords = this.db.observationalMemory.get(resourceKey) ?? [];
+      const currentThread = this.db.threads.get(threadId);
+      const currentResource = this.db.resources.get(resourceId);
       const currentMessages = [...this.db.messages.values()]
         .filter(message => message.thread_id === threadId)
-        .sort((left, right) => left.id.localeCompare(right.id));
-      const omUnchanged =
-        currentOmRecords.length === initialOmSnapshot.length &&
-        currentOmRecords.every((record, idx) => {
-          const snap = initialOmSnapshot[idx]!;
+        .sort((left, right) => compareUtf8Bytes(left.id, right.id));
+      const omListUnchanged = (
+        current: readonly ObservationalMemoryRecord[],
+        snap: ReturnType<typeof snapshotOmList>,
+      ) =>
+        current.length === snap.entries.length &&
+        current.every((record, idx) => {
+          const entry = snap.entries[idx]!;
           return (
-            record.id === snap.id &&
-            this.db.memoryObservationalGenerations.get(record.id) === snap.generation &&
-            (record.lastObservedAt?.getTime() ?? null) === snap.lastObservedAtMs &&
-            record.activeObservations === snap.activeObservations
+            record === entry.ref &&
+            record.id === entry.id &&
+            this.db.memoryObservationalGenerations.get(record.id) === entry.generation
           );
-        });
+        }) &&
+        JSON.stringify(current) === snap.serialized;
+      const omUnchanged = omListUnchanged(currentOmRecords, initialOmSnapshot);
+      const resourceOmUnchanged = omListUnchanged(currentResourceOmRecords, initialResourceOmSnapshot);
+      const threadUnchanged =
+        currentThread === rawThread &&
+        this.db.memoryThreadGenerations.get(threadId) === initialThreadGeneration &&
+        (currentThread ? JSON.stringify(currentThread) : null) === initialThreadSerialized;
+      const resourceUnchanged =
+        currentResource === rawResource &&
+        (currentResource ? JSON.stringify(currentResource) : null) === initialResourceSerialized;
       const messagesUnchanged =
         currentMessages.length === initialMessageSnapshots.length &&
         currentMessages.every((message, idx) => {
@@ -767,15 +822,11 @@ export class InMemoryMemory extends MemoryStorage {
             (message.resourceId ?? null) === snap.resourceId &&
             message.role === snap.role &&
             message.type === snap.type &&
+            serializeTimestampKey(message.createdAt) === snap.createdAt &&
             (typeof message.content === 'string' ? message.content : JSON.stringify(message.content)) === snap.content
           );
         });
-      if (
-        this.db.threads.get(threadId) !== rawThread ||
-        this.db.memoryThreadGenerations.get(threadId) !== initialThreadGeneration ||
-        !omUnchanged ||
-        !messagesUnchanged
-      ) {
+      if (!threadUnchanged || !resourceUnchanged || !omUnchanged || !resourceOmUnchanged || !messagesUnchanged) {
         throw new ObservationalMemorySourceWriteConflictError(
           'Thread state changed reentrantly during conditional thread erasure.',
         );
@@ -2383,17 +2434,23 @@ export class InMemoryMemory extends MemoryStorage {
   }
 
   async initializeObservationalMemory(input: CreateObservationalMemoryInput): Promise<ObservationalMemoryRecord> {
-    this.assertFence(input.fence, 'initializeObservationalMemory');
-    const { threadId, resourceId, scope, config, observedTimezone, resetObservedThreadCursor } = input;
+    const threadId = input.threadId;
+    const resourceId = input.resourceId;
+    const scope = input.scope;
+    const config = input.config;
+    const observedTimezone = input.observedTimezone;
+    const resetObservedThreadCursor = input.resetObservedThreadCursor === true;
+    const explicitFence = input.fence ? { ...input.fence } : undefined;
+    this.assertFence(explicitFence, 'initializeObservationalMemory');
     if (
-      resetObservedThreadCursor === true &&
+      resetObservedThreadCursor &&
       (scope !== 'thread' || !threadId || threadId.trim().length === 0 || !resourceId || resourceId.trim().length === 0)
     ) {
       throw new ObservationalMemorySourceWriteConflictError(
         'resetObservedThreadCursor requires a thread-scoped observational memory record.',
       );
     }
-    return this.withMemoryStateRollback(resetObservedThreadCursor === true, () => {
+    return this.withMemoryStateRollback(resetObservedThreadCursor, () => {
       if (scope === 'thread' && threadId) {
         const thread = this.db.threads.get(threadId);
         if (thread?.resourceId && thread.resourceId !== resourceId) {

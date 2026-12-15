@@ -357,6 +357,7 @@ import type { CompressionLevel } from './reflector-agent';
 import { isReflectionApplied, ReflectorRunner } from './reflector-runner';
 import { isOmReproCaptureEnabled, writeObserverExchangeReproCapture } from './repro-capture';
 import { RETRY_CONFIG } from './retry';
+import { relaxRequireUnobservedSourceWriteGuard, relaxTurnSourceWriteGuard } from './source-write-guard';
 import { updateThreadFromObservationalMemory } from './storage-compat';
 import {
   calculateDynamicThreshold,
@@ -1033,6 +1034,11 @@ export class ObservationalMemory {
   }
 
   private assertSourceWriteReady(guard: ObservationalMemorySourceWriteGuard | undefined): void {
+    if (guard?.requireUnobserved === true && this.storage.supportsObservationalMemoryThreadCursorReset !== true) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'An unobserved observational memory source write guard was supplied but the storage adapter does not support it.',
+      );
+    }
     if (this.sourceWriteFencing !== 'required') return;
     if (!this.storage.supportsObservationalMemorySourceWriteGuards) {
       throw new ObservationalMemorySourceWriteConflictError(
@@ -1657,12 +1663,17 @@ export class ObservationalMemory {
           'resetObservedThreadCursor requires thread-scoped observational memory.',
         );
       }
+      if (this.storage.supportsObservationalMemoryThreadCursorReset !== true) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory thread cursor reset is not supported by this storage adapter.',
+        );
+      }
       const ids =
         resourceId !== undefined
           ? this.getStorageIds(threadId, resourceId)
           : (await this.resolveMutationStorageState(threadId, resourceId)).ids;
       const observedTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      return this.storage.initializeObservationalMemory({
+      const resetRecord = await this.storage.initializeObservationalMemory({
         threadId: ids.threadId,
         resourceId: ids.resourceId,
         scope: this.scope,
@@ -1675,6 +1686,8 @@ export class ObservationalMemory {
         observedTimezone,
         resetObservedThreadCursor: true,
       });
+      BufferingCoordinator.invalidateThreadBufferState(this.buffering.getLockKey(ids.threadId, ids.resourceId));
+      return resetRecord;
     }
 
     const lookupIds = this.getStorageIds(threadId, resourceId);
@@ -2864,12 +2877,18 @@ ${formattedMessages}
     observabilityContext?: ObservabilityContext,
     capturedSourceWriteGuard?: ObservationalMemorySourceWriteGuard,
   ): Promise<void> {
+    const startResetGen = BufferingCoordinator.getResetGeneration(bufferKey);
+    // Async buffering runs after turn admission (which already checked
+    // `requireUnobserved`). Relax `requireUnobserved` here so background
+    // buffering does not self-conflict if the same turn's sync observation
+    // commits first, while still failing closed on retraction/deletion.
+    const bufferSourceWriteGuard = relaxRequireUnobservedSourceWriteGuard(capturedSourceWriteGuard);
     // Re-fetch record to get latest state after waiting
-    const freshRecord = capturedSourceWriteGuard
+    const freshRecord = bufferSourceWriteGuard
       ? await this.storage.getObservationalMemoryForSourceWrite({
           threadId,
-          resourceId: capturedSourceWriteGuard.resourceId,
-          sourceWriteGuard: capturedSourceWriteGuard,
+          resourceId: bufferSourceWriteGuard.resourceId,
+          sourceWriteGuard: bufferSourceWriteGuard,
         })
       : await this.storage.getObservationalMemory(record.threadId, record.resourceId);
     if (!freshRecord) {
@@ -2990,11 +3009,13 @@ ${formattedMessages}
           requestContext,
           observabilityContext,
           trigger: 'async-buffer',
-          sourceWriteGuard: capturedSourceWriteGuard,
+          sourceWriteGuard: bufferSourceWriteGuard,
           onBufferedChunkPersisted: async () => {
-            // Update the buffer cursor so the next buffer only sees messages newer than this one.
-            const maxTs = this.getMaxMessageTimestamp(messagesToBuffer);
-            BufferingCoordinator.lastBufferedAtTime.set(bufferKey, new Date(maxTs.getTime() + 1));
+            // Update the buffer cursor only if the thread OM cursor was not reset while buffering.
+            if (BufferingCoordinator.getResetGeneration(bufferKey) === startResetGen) {
+              const maxTs = this.getMaxMessageTimestamp(messagesToBuffer);
+              BufferingCoordinator.lastBufferedAtTime.set(bufferKey, new Date(maxTs.getTime() + 1));
+            }
             releaseChunkWrite();
           },
         }).run(),
@@ -3766,7 +3787,8 @@ ${formattedMessages}
     reflected: boolean;
     record: ObservationalMemoryRecord;
   }> {
-    const { threadId, resourceId, messages, sourceWriteGuard } = opts;
+    const { threadId, resourceId, messages } = opts;
+    let sourceWriteGuard = opts.sourceWriteGuard;
     this.assertSourceWriteReady(sourceWriteGuard);
     let activated = false;
     let observed = false;
@@ -3780,6 +3802,9 @@ ${formattedMessages}
     if (preStatus.canActivate) {
       const actResult = await this.activate({ threadId, resourceId, messages, sourceWriteGuard });
       activated = actResult.activated;
+      if (activated) {
+        sourceWriteGuard = relaxRequireUnobservedSourceWriteGuard(sourceWriteGuard);
+      }
     }
 
     // Observe if threshold is crossed (advances the cursor)
@@ -3787,6 +3812,9 @@ ${formattedMessages}
     if (postStatus.shouldObserve) {
       const obsResult = await this.observe({ threadId, resourceId, messages, sourceWriteGuard });
       observed = obsResult.observed;
+      if (observed) {
+        sourceWriteGuard = relaxRequireUnobservedSourceWriteGuard(sourceWriteGuard);
+      }
     }
 
     // Reflect if observation tokens exceed reflection threshold
@@ -3982,6 +4010,7 @@ ${formattedMessages}
       }
     };
 
+    const startResetGen = BufferingCoordinator.getResetGeneration(bufferKey);
     let flagCleared = false;
 
     try {
@@ -4093,9 +4122,11 @@ ${formattedMessages}
           ownsBoundary && BufferingCoordinator.ownsObservationBoundary(bufferKey, boundaryOwner);
         setBufferingState(false, stillOwnsBoundary ? newTokens : undefined);
 
-        // Update lastBufferedAtTime in-memory cache so subsequent buffer() calls filter correctly
-        const maxTimestamp = this.getMaxMessageTimestamp(candidateMessages);
-        BufferingCoordinator.lastBufferedAtTime.set(bufferKey, new Date(maxTimestamp.getTime() + 1));
+        // Update lastBufferedAtTime in-memory cache unless the thread OM cursor was reset mid-buffer.
+        if (BufferingCoordinator.getResetGeneration(bufferKey) === startResetGen) {
+          const maxTimestamp = this.getMaxMessageTimestamp(candidateMessages);
+          BufferingCoordinator.lastBufferedAtTime.set(bufferKey, new Date(maxTimestamp.getTime() + 1));
+        }
         releaseChunkWrite();
       };
 
@@ -4218,6 +4249,8 @@ ${formattedMessages}
     writer?: ProcessorStreamWriter;
     /** MessageList for persisting activation markers on the last assistant message. */
     messageList?: MessageList;
+    /** RequestContext for keeping turn source-write guard state aligned after activation. */
+    requestContext?: RequestContext;
     /** Captured OM record fence for activation marker writes. */
     sourceWriteGuard?: ObservationalMemorySourceWriteGuard;
   }): Promise<{
@@ -4226,7 +4259,7 @@ ${formattedMessages}
     activatedMessageIds?: string[];
   }> {
     const { threadId, resourceId } = opts;
-    const sourceWriteGuard = opts.sourceWriteGuard;
+    let sourceWriteGuard = opts.sourceWriteGuard;
     this.assertSourceWriteReady(sourceWriteGuard);
 
     const record = sourceWriteGuard
@@ -4411,6 +4444,9 @@ ${formattedMessages}
     }
     if (!freshRecord || !activationResult || activationResult.retired) {
       return { activated: false, record: (await this.getRecord(threadId, resourceId)) ?? record };
+    }
+    if (activationResult.messagesActivated > 0 || activationResult.activatedCycleIds.length > 0) {
+      sourceWriteGuard = relaxTurnSourceWriteGuard(sourceWriteGuard, opts.messageList, opts.requestContext);
     }
 
     // Clear buffering flag

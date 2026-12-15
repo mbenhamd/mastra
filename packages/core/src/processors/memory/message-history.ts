@@ -210,6 +210,11 @@ export class MessageHistory implements Processor {
   }
 
   private assertSourceWriteReady(guard: ObservationalMemorySourceWriteGuard | undefined): void {
+    if (guard?.requireUnobserved === true && this.storage.supportsObservationalMemoryThreadCursorReset !== true) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'An unobserved observational memory source write guard was supplied but the storage adapter does not support it.',
+      );
+    }
     if (!this.requireObservationalMemorySourceWriteGuard) return;
     if (!this.storage.supportsObservationalMemorySourceWriteGuards) {
       throw new ObservationalMemorySourceWriteConflictError(

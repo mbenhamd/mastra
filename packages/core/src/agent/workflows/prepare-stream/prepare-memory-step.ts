@@ -193,7 +193,10 @@ export function createPrepareMemoryStep<OUTPUT = undefined>({
         }
       }
       if (observationalMemorySourceWriteGuard && memory) {
-        assertObservationalMemorySourceWriteGuardSupported(await memory.storage.getStore('memory'));
+        assertObservationalMemorySourceWriteGuardSupported(
+          await memory.storage.getStore('memory'),
+          observationalMemorySourceWriteGuard,
+        );
       }
       const messageList = new MessageList({
         threadId: thread?.id,
