@@ -2887,18 +2887,16 @@ ${formattedMessages}
     if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
       return;
     }
-    // Async buffering runs after turn admission (which already checked
-    // `requireUnobserved`). Relax `requireUnobserved` here so background
-    // buffering does not self-conflict if the same turn's sync observation
-    // commits first, while still failing closed on retraction/deletion.
-    const bufferSourceWriteGuard = relaxRequireUnobservedSourceWriteGuard(capturedSourceWriteGuard);
-    // Re-fetch record to get latest state after waiting; when unguarded, stay
-    // within `record`'s lineage so a queued buffer op never crosses a reset/clear.
-    const freshRecord = bufferSourceWriteGuard
+    // Re-fetch record to get latest state after waiting; preserve
+    // `capturedSourceWriteGuard` (including `requireUnobserved`) so a
+    // concurrent observation still rejects sealed-message persistence. When
+    // unguarded, stay within `record`'s lineage so a queued buffer op never
+    // crosses a reset/clear.
+    const freshRecord = capturedSourceWriteGuard
       ? await this.storage.getObservationalMemoryForSourceWrite({
           threadId,
-          resourceId: bufferSourceWriteGuard.resourceId,
-          sourceWriteGuard: bufferSourceWriteGuard,
+          resourceId: capturedSourceWriteGuard.resourceId,
+          sourceWriteGuard: capturedSourceWriteGuard,
         })
       : await getLineageHead(this.storage, record);
     if (!freshRecord) {
@@ -2961,7 +2959,7 @@ ${formattedMessages}
         messages: messagesToBuffer,
         threadId,
         resourceId: freshRecord.resourceId ?? undefined,
-        observationalMemorySourceWriteGuard: bufferSourceWriteGuard,
+        observationalMemorySourceWriteGuard: capturedSourceWriteGuard,
       });
     } catch (err) {
       omError('[OM] Failed to persist sealed messages before buffering — skipping observation cycle', err);
@@ -3019,7 +3017,7 @@ ${formattedMessages}
           requestContext,
           observabilityContext,
           trigger: 'async-buffer',
-          sourceWriteGuard: bufferSourceWriteGuard,
+          sourceWriteGuard: capturedSourceWriteGuard,
           onBufferedChunkPersisted: async () => {
             // Update the buffer cursor only if the thread OM cursor was not reset while buffering.
             if (BufferingCoordinator.getResetGeneration(bufferKey) === startResetGen) {
@@ -3942,6 +3940,9 @@ ${formattedMessages}
     const { threadId, resourceId, requestContext, observabilityContext } = opts;
     const sourceWriteGuard = opts.sourceWriteGuard;
     this.assertSourceWriteReady(sourceWriteGuard);
+    const lockKey = this.buffering.getLockKey(threadId, resourceId);
+    const bufferKey = this.buffering.getObservationBufferKey(lockKey);
+    const startResetGen = BufferingCoordinator.getResetGeneration(bufferKey);
 
     let record = sourceWriteGuard
       ? await this.getOrCreateRecord(threadId, resourceId, sourceWriteGuard)
@@ -3962,8 +3963,6 @@ ${formattedMessages}
     // Use the caller-provided pendingTokens if available (processor passes the freshly-counted
     // value from in-memory messages), otherwise fall back to the DB-stored value.
     const currentTokens = opts.pendingTokens ?? record.pendingMessageTokens ?? 0;
-    const lockKey = this.buffering.getLockKey(threadId, resourceId);
-    const bufferKey = this.buffering.getObservationBufferKey(lockKey);
 
     // Set lastBufferedBoundary IMMEDIATELY (before ANY async work) to prevent
     // shouldTriggerAsyncObservation from triggering again on the next step.
@@ -4020,20 +4019,26 @@ ${formattedMessages}
       }
     };
 
-    const startResetGen = BufferingCoordinator.getResetGeneration(bufferKey);
     let flagCleared = false;
 
     try {
+      if (BufferingCoordinator.getResetGeneration(bufferKey) !== startResetGen) {
+        return { buffered: false, record };
+      }
       // Keep the caller's turn-scoped record current while using a fresh storage snapshot
-      // for the asynchronous write path (read under the source-write fence when guarded).
+      // for the asynchronous write path (read under the source-write fence when guarded,
+      // or stay within `record`'s lineage when unguarded so a queued op never crosses a reset).
       const refreshedRecord = sourceWriteGuard
         ? await this.storage.getObservationalMemoryForSourceWrite({
             threadId,
             resourceId: sourceWriteGuard.resourceId,
             sourceWriteGuard,
           })
-        : await this.storage.getObservationalMemory(record.threadId, record.resourceId);
-      if (refreshedRecord) record = { ...refreshedRecord };
+        : await getLineageHead(this.storage, record);
+      if (!refreshedRecord) {
+        return { buffered: false, record };
+      }
+      record = { ...refreshedRecord };
 
       // Load messages: use provided or load from storage
       let candidateMessages: MastraDBMessage[];

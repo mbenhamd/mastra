@@ -1122,5 +1122,60 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
         decide: () => ({ action: 'noop' }),
       }),
     ).rejects.toThrow(/Rejected eraseThreadConditionally/);
+
+    // Stored object with custom toJSON side effects cannot mutate fences during final revalidation.
+    const toJsonThread = 'thr-tojson-reval';
+    const toJsonRunId = 'run-tojson';
+    const toJsonFence1: RunFence = { runId: toJsonRunId, generation: 1, ownerId: 'owner-1' };
+    const toJsonFence2: RunFence = { runId: toJsonRunId, generation: 2, ownerId: 'owner-2' };
+    await memory.raiseRunFence(toJsonFence1);
+    let toJsonInvoked = false;
+    await memory.saveThread({
+      thread: {
+        id: toJsonThread,
+        resourceId,
+        title: 'toJSON',
+        metadata: {
+          tricky: {
+            toJSON() {
+              toJsonInvoked = true;
+              void memory.raiseRunFence(toJsonFence2);
+              return {};
+            },
+          },
+        },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      fence: toJsonFence1,
+    });
+    await memory.eraseThreadConditionally({
+      threadId: toJsonThread,
+      resourceId,
+      fence: toJsonFence1,
+      decide: () => ({ action: 'noop' }),
+    });
+    expect(toJsonInvoked).toBe(false);
+
+    // initializeObservationalMemory evaluates input.fence getter only once.
+    const singleReadThread = 'thr-single-fence-read';
+    const staleResetFence: RunFence = { runId: toJsonRunId, generation: 1, ownerId: 'owner-1' };
+    const liveResetFence: RunFence = { runId: toJsonRunId, generation: 2, ownerId: 'owner-2' };
+    await memory.raiseRunFence(liveResetFence);
+    let fenceReads = 0;
+    await expect(
+      memory.initializeObservationalMemory({
+        threadId: singleReadThread,
+        resourceId,
+        scope: 'thread',
+        config: {},
+        resetObservedThreadCursor: true,
+        get fence() {
+          fenceReads += 1;
+          return fenceReads === 1 ? staleResetFence : liveResetFence;
+        },
+      }),
+    ).rejects.toThrow(/Rejected initializeObservationalMemory/);
+    expect(fenceReads).toBe(1);
   });
 });

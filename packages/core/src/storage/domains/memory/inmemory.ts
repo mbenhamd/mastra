@@ -376,6 +376,84 @@ function serializeTimestampKey(value: Date | string | undefined | null): string 
   return String(value);
 }
 
+function snapshotRunFence(fence: RunFence | undefined): RunFence | undefined {
+  return fence ? { runId: fence.runId, generation: fence.generation, ownerId: fence.ownerId } : undefined;
+}
+
+function snapshotFenceCeiling(
+  ceiling: { runId: string; maxGeneration: number } | undefined,
+): { runId: string; maxGeneration: number } | undefined {
+  return ceiling ? { runId: ceiling.runId, maxGeneration: ceiling.maxGeneration } : undefined;
+}
+
+/**
+ * Pure structural snapshot of own enumerable data properties without ever
+ * invoking `toJSON()` or prototype getters. Used for reentrancy verification.
+ */
+function snapshotOwnData(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  const cached = seen.get(value);
+  if (cached !== undefined) return cached;
+  if (value instanceof Date) return new Date(value.getTime());
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    for (let i = 0; i < value.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(value, i);
+      copy.push(desc && 'value' in desc ? snapshotOwnData(desc.value, seen) : undefined);
+    }
+    return copy;
+  }
+  const copy: Record<string, unknown> = Object.create(null);
+  seen.set(value, copy);
+  for (const key of Object.keys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && 'value' in desc) {
+      copy[key] = snapshotOwnData(desc.value, seen);
+    } else if (desc) {
+      copy[key] = desc.get;
+    }
+  }
+  return copy;
+}
+
+function ownDataEquals(left: unknown, right: unknown, seen = new WeakMap<object, WeakSet<object>>()): boolean {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  if (left instanceof Date || right instanceof Date) {
+    return left instanceof Date && right instanceof Date && Object.is(left.getTime(), right.getTime());
+  }
+  const seenRight = seen.get(left);
+  if (seenRight?.has(right)) return true;
+  if (seenRight) seenRight.add(right);
+  else seen.set(left, new WeakSet([right]));
+
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+      const lDesc = Object.getOwnPropertyDescriptor(left, i);
+      const rDesc = Object.getOwnPropertyDescriptor(right, i);
+      const lVal = lDesc && 'value' in lDesc ? lDesc.value : undefined;
+      const rVal = rDesc && 'value' in rDesc ? rDesc.value : undefined;
+      if (!ownDataEquals(lVal, rVal, seen)) return false;
+    }
+    return true;
+  }
+
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+    const lDesc = Object.getOwnPropertyDescriptor(left, key);
+    const rDesc = Object.getOwnPropertyDescriptor(right, key);
+    const lVal = lDesc && 'value' in lDesc ? lDesc.value : lDesc?.get;
+    const rVal = rDesc && 'value' in rDesc ? rDesc.value : rDesc?.get;
+    if (!ownDataEquals(lVal, rVal, seen)) return false;
+  }
+  return true;
+}
+
 export class InMemoryMemory extends MemoryStorage {
   override readonly supportsPartialThreadUpdate: boolean = true;
   readonly supportsObservationalMemory = true;
@@ -648,8 +726,8 @@ export class InMemoryMemory extends MemoryStorage {
     // cannot swap targets mid-operation.
     const threadId = input.threadId;
     const resourceId = input.resourceId;
-    const explicitFence = input.fence ? { ...input.fence } : undefined;
-    const fenceCeiling = input.fenceCeiling ? { ...input.fenceCeiling } : undefined;
+    const explicitFence = snapshotRunFence(input.fence);
+    const fenceCeiling = snapshotFenceCeiling(input.fenceCeiling);
     const decide = input.decide;
 
     if (!threadId || threadId.trim().length === 0) {
@@ -658,10 +736,9 @@ export class InMemoryMemory extends MemoryStorage {
     if (!resourceId || resourceId.trim().length === 0) {
       throw new Error('Conditional thread erasure requires a non-empty resourceId.');
     }
-    const rawResolvedFence = resolveRunFence(this, explicitFence);
     // Snapshot the resolved fence by value so a reentrant `decide` callback
     // cannot mutate an ambient RunFence object to defeat post-callback validation.
-    const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
     if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
       throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
     }
@@ -686,10 +763,10 @@ export class InMemoryMemory extends MemoryStorage {
       }
       const rawResource = this.db.resources.get(resourceId);
       const initialThreadGeneration = this.db.memoryThreadGenerations.get(threadId);
-      const initialThreadSerialized = rawThread ? JSON.stringify(rawThread) : null;
-      const initialResourceSerialized = rawResource ? JSON.stringify(rawResource) : null;
+      const initialThreadData = rawThread ? snapshotOwnData(rawThread) : null;
+      const initialResourceData = rawResource ? snapshotOwnData(rawResource) : null;
       const snapshotOmList = (records: readonly ObservationalMemoryRecord[]) => ({
-        serialized: JSON.stringify(records),
+        data: snapshotOwnData(records),
         entries: records.map(record => ({
           ref: record,
           id: record.id,
@@ -711,7 +788,7 @@ export class InMemoryMemory extends MemoryStorage {
         role: message.role,
         type: message.type,
         createdAt: serializeTimestampKey(message.createdAt),
-        content: typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
+        content: snapshotOwnData(message.content),
       }));
 
       const snapshotMessages = lockedMessages.map(message => {
@@ -774,13 +851,9 @@ export class InMemoryMemory extends MemoryStorage {
       }
       const deleteMessageIds = [...new Set(decisionDeleteMessageIds ?? [])];
 
-      // Revalidate the captured resolved fence (not re-resolved from ambient
-      // scope), ceiling, and locked snapshot state after `decide` and decision
-      // materialization complete.
-      if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
-        throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
-      }
-      this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
+      // Revalidate locked state (using pure own-data equality with zero `toJSON`
+      // invocations), then verify the captured resolved fence and ceiling LAST
+      // before any mutation executes.
       const currentOmRecords = this.db.observationalMemory.get(threadKey) ?? [];
       const currentResourceOmRecords = this.db.observationalMemory.get(resourceKey) ?? [];
       const currentThread = this.db.threads.get(threadId);
@@ -801,16 +874,15 @@ export class InMemoryMemory extends MemoryStorage {
             this.db.memoryObservationalGenerations.get(record.id) === entry.generation
           );
         }) &&
-        JSON.stringify(current) === snap.serialized;
+        ownDataEquals(current, snap.data);
       const omUnchanged = omListUnchanged(currentOmRecords, initialOmSnapshot);
       const resourceOmUnchanged = omListUnchanged(currentResourceOmRecords, initialResourceOmSnapshot);
       const threadUnchanged =
         currentThread === rawThread &&
         this.db.memoryThreadGenerations.get(threadId) === initialThreadGeneration &&
-        (currentThread ? JSON.stringify(currentThread) : null) === initialThreadSerialized;
+        ownDataEquals(currentThread ?? null, initialThreadData);
       const resourceUnchanged =
-        currentResource === rawResource &&
-        (currentResource ? JSON.stringify(currentResource) : null) === initialResourceSerialized;
+        currentResource === rawResource && ownDataEquals(currentResource ?? null, initialResourceData);
       const messagesUnchanged =
         currentMessages.length === initialMessageSnapshots.length &&
         currentMessages.every((message, idx) => {
@@ -823,9 +895,13 @@ export class InMemoryMemory extends MemoryStorage {
             message.role === snap.role &&
             message.type === snap.type &&
             serializeTimestampKey(message.createdAt) === snap.createdAt &&
-            (typeof message.content === 'string' ? message.content : JSON.stringify(message.content)) === snap.content
+            ownDataEquals(message.content, snap.content)
           );
         });
+      if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+        throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+      }
+      this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
       if (!threadUnchanged || !resourceUnchanged || !omUnchanged || !resourceOmUnchanged || !messagesUnchanged) {
         throw new ObservationalMemorySourceWriteConflictError(
           'Thread state changed reentrantly during conditional thread erasure.',
@@ -2437,10 +2513,12 @@ export class InMemoryMemory extends MemoryStorage {
     const threadId = input.threadId;
     const resourceId = input.resourceId;
     const scope = input.scope;
-    const config = input.config;
+    // Clone config before fence validation so getters evaluate once up front and
+    // cannot mutate the fence or alter the record after validation.
+    const config = cloneMemoryBoundaryValue(input.config);
     const observedTimezone = input.observedTimezone;
     const resetObservedThreadCursor = input.resetObservedThreadCursor === true;
-    const explicitFence = input.fence ? { ...input.fence } : undefined;
+    const explicitFence = snapshotRunFence(input.fence);
     this.assertFence(explicitFence, 'initializeObservationalMemory');
     if (
       resetObservedThreadCursor &&
@@ -3257,7 +3335,8 @@ export class InMemoryMemory extends MemoryStorage {
   }
 
   async retractObservationalMemory(input: RetractObservationalMemoryInput): Promise<RetractObservationalMemoryResult> {
-    this.assertFence(input.fence, 'retractObservationalMemory');
+    const explicitFence = snapshotRunFence(input.fence);
+    this.assertFence(explicitFence, 'retractObservationalMemory');
     return this.withMemoryStateRollback(true, () => this.retractObservationalMemoryState(input));
   }
 

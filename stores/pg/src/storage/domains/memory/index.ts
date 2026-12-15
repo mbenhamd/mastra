@@ -499,6 +499,16 @@ function hasSameMessageCoordinates(
   });
 }
 
+function snapshotRunFence(fence: RunFence | undefined): RunFence | undefined {
+  return fence ? { runId: fence.runId, generation: fence.generation, ownerId: fence.ownerId } : undefined;
+}
+
+function snapshotFenceCeiling(
+  ceiling: { runId: string; maxGeneration: number } | undefined,
+): { runId: string; maxGeneration: number } | undefined {
+  return ceiling ? { runId: ceiling.runId, maxGeneration: ceiling.maxGeneration } : undefined;
+}
+
 export class MemoryPG extends MemoryStorage {
   override readonly supportsPartialThreadUpdate = true;
   readonly supportsObservationalMemory = true;
@@ -813,7 +823,13 @@ export class MemoryPG extends MemoryStorage {
 
   /** Runs `write` behind the run's fence check when it carries a fence. */
   #fenced<T>(fence: RunFence | undefined, operation: string, write: (q: Queryable) => Promise<T>): Promise<T> {
-    return withRunFence(this.#db.client, this.#runFencesTable(), resolveRunFence(this, fence), operation, write);
+    return withRunFence(
+      this.#db.client,
+      this.#runFencesTable(),
+      snapshotRunFence(resolveRunFence(this, snapshotRunFence(fence))),
+      operation,
+      write,
+    );
   }
 
   private async lockMemoryRunFence(t: TxClient, runId: string): Promise<void> {
@@ -821,11 +837,12 @@ export class MemoryPG extends MemoryStorage {
   }
 
   async raiseRunFence(fence: RunFence): Promise<boolean> {
+    const frozenFence = snapshotRunFence(fence)!;
     try {
       // Serialize with `fenceCeiling` checks even when no row exists yet so a
       // ceiling read on a missing row cannot race fence creation.
       return await this.#db.client.tx(async t => {
-        await this.lockMemoryRunFence(t, fence.runId);
+        await this.lockMemoryRunFence(t, frozenFence.runId);
         // One statement: inserts the first fence, raises an older one, and
         // re-affirms an identical one; any other existing fence is left alone
         // and no row comes back. Every write un-retires the fence.
@@ -837,7 +854,7 @@ export class MemoryPG extends MemoryStorage {
            WHERE f.generation < EXCLUDED.generation
               OR (f.generation = EXCLUDED.generation AND f."ownerId" = EXCLUDED."ownerId")
            RETURNING "runId"`,
-          [fence.runId, fence.generation, fence.ownerId],
+          [frozenFence.runId, frozenFence.generation, frozenFence.ownerId],
         );
         return current !== null;
       });
@@ -847,7 +864,7 @@ export class MemoryPG extends MemoryStorage {
           id: createStorageErrorId('PG', 'RAISE_RUN_FENCE', 'FAILED'),
           domain: ErrorDomain.STORAGE,
           category: ErrorCategory.THIRD_PARTY,
-          details: { runId: fence.runId },
+          details: { runId: frozenFence.runId },
         },
         error,
       );
@@ -855,13 +872,14 @@ export class MemoryPG extends MemoryStorage {
   }
 
   async retireRunFence(fence: RunFence): Promise<boolean> {
+    const frozenFence = snapshotRunFence(fence)!;
     try {
       const retired = await this.#db.client.oneOrNone(
         `UPDATE ${this.#runFencesTable()}
          SET "retiredAt" = ${DB_NOW_MS}
          WHERE "runId" = $1 AND generation = $2 AND "ownerId" = $3
          RETURNING "runId"`,
-        [fence.runId, fence.generation, fence.ownerId],
+        [frozenFence.runId, frozenFence.generation, frozenFence.ownerId],
       );
       return retired !== null;
     } catch (error) {
@@ -870,7 +888,7 @@ export class MemoryPG extends MemoryStorage {
           id: createStorageErrorId('PG', 'RETIRE_RUN_FENCE', 'FAILED'),
           domain: ErrorDomain.STORAGE,
           category: ErrorCategory.THIRD_PARTY,
-          details: { runId: fence.runId },
+          details: { runId: frozenFence.runId },
         },
         error,
       );
@@ -1448,8 +1466,7 @@ export class MemoryPG extends MemoryStorage {
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     fence?: RunFence;
   }): Promise<void> {
-    const rawResolvedFence = resolveRunFence(this, fence ? { ...fence } : undefined);
-    const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(fence)));
     try {
       const tableName = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
       const threadTableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
@@ -1559,8 +1576,8 @@ export class MemoryPG extends MemoryStorage {
     // mutating the input object cannot redirect deletion to another thread.
     const threadId = input.threadId;
     const resourceId = input.resourceId;
-    const explicitFence = input.fence ? { ...input.fence } : undefined;
-    const fenceCeiling = input.fenceCeiling ? { ...input.fenceCeiling } : undefined;
+    const explicitFence = snapshotRunFence(input.fence);
+    const fenceCeiling = snapshotFenceCeiling(input.fenceCeiling);
     const decide = input.decide;
 
     if (!threadId || threadId.trim().length === 0) {
@@ -1569,8 +1586,7 @@ export class MemoryPG extends MemoryStorage {
     if (!resourceId || resourceId.trim().length === 0) {
       throw new Error('Conditional thread erasure requires a non-empty resourceId.');
     }
-    const rawResolvedFence = resolveRunFence(this, explicitFence);
-    const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
     if (fenceCeiling !== undefined) {
       if (
         typeof fenceCeiling.runId !== 'string' ||
@@ -2773,7 +2789,7 @@ export class MemoryPG extends MemoryStorage {
     fence?: RunFence;
   }): Promise<{ messages: MastraDBMessage[] }> {
     if (messages.length === 0) return { messages: [] };
-    const fence = resolveRunFence(this, explicitFence);
+    const fence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(explicitFence)));
 
     const threadId = messages[0]?.threadId;
     if (!threadId) {
@@ -2987,7 +3003,7 @@ export class MemoryPG extends MemoryStorage {
     if (messages.length === 0) {
       return [];
     }
-    const fence = resolveRunFence(this, explicitFence);
+    const fence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(explicitFence)));
 
     const updatesById = new Map(messages.map(message => [message.id, message]));
     const messageIds = [...updatesById.keys()];
@@ -3204,7 +3220,7 @@ export class MemoryPG extends MemoryStorage {
     if (!messageIds || messageIds.length === 0) {
       return;
     }
-    const fence = resolveRunFence(this, options?.fence);
+    const fence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(options?.fence)));
 
     try {
       const messageTableName = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
@@ -3407,7 +3423,7 @@ export class MemoryPG extends MemoryStorage {
     merge: (existing: string | undefined) => string;
   }): Promise<StorageResourceType> {
     const tableName = getTableName({ indexName: TABLE_RESOURCES, schemaName: getSchemaName(this.#schema) });
-    const fence = resolveRunFence(this, undefined);
+    const fence = snapshotRunFence(resolveRunFence(this, undefined));
 
     const callbackError: { error?: unknown } = {};
     try {
@@ -3466,8 +3482,7 @@ export class MemoryPG extends MemoryStorage {
     fence?: RunFence;
   }): Promise<StorageResourceType> {
     const tableName = getTableName({ indexName: TABLE_RESOURCES, schemaName: getSchemaName(this.#schema) });
-    const rawResolvedFence = resolveRunFence(this, fence ? { ...fence } : undefined);
-    const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(fence)));
     const write = this.#db.client.tx(async t => {
       if (resolvedFence) await assertRunFence(t, this.#runFencesTable(), resolvedFence, 'updateResource');
       await this.lockWorkingMemoryTarget(t, 'resource', resourceId);
@@ -3858,7 +3873,7 @@ export class MemoryPG extends MemoryStorage {
   ): Promise<StorageMutateThreadWithWorkingMemoryOutput> {
     const threadId = input.mutation.type === 'save' ? input.mutation.thread.id : input.mutation.id;
     const threadTableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
-    const resolvedFence = resolveRunFence(this, undefined);
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, undefined));
 
     try {
       return await this.#db.client.tx(async t => {
@@ -4104,7 +4119,7 @@ export class MemoryPG extends MemoryStorage {
     }
     const threadTableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
     const resourceTableName = getTableName({ indexName: TABLE_RESOURCES, schemaName: getSchemaName(this.#schema) });
-    const resolvedFence = resolveRunFence(this, undefined);
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, undefined));
 
     try {
       return await this.#db.client.tx(async t => {
@@ -5252,15 +5267,17 @@ export class MemoryPG extends MemoryStorage {
   }
 
   async initializeObservationalMemory(input: CreateObservationalMemoryInput): Promise<ObservationalMemoryRecord> {
-    // Capture immutable coordinates up front so mutable input properties or
-    // getters cannot diverge between validation and transactional execution.
+    // Capture immutable coordinates and serialized config up front so mutable
+    // input properties or getters cannot diverge between validation and
+    // transactional execution or alias the returned record.
     const scope = input.scope;
     const threadId = input.threadId;
     const resourceId = input.resourceId;
-    const config = input.config;
+    const configJson = toPgJson(input.config ?? {});
+    const config = JSON.parse(configJson) as Record<string, unknown>;
     const observedTimezone = input.observedTimezone;
     const resetObservedThreadCursor = input.resetObservedThreadCursor === true;
-    const explicitFence = input.fence ? { ...input.fence } : undefined;
+    const explicitFence = snapshotRunFence(input.fence);
     if (
       resetObservedThreadCursor &&
       (scope !== 'thread' || !threadId || threadId.trim().length === 0 || !resourceId || resourceId.trim().length === 0)
@@ -5269,8 +5286,7 @@ export class MemoryPG extends MemoryStorage {
         'resetObservedThreadCursor requires a thread-scoped observational memory record.',
       );
     }
-    const rawResolvedFence = resolveRunFence(this, explicitFence);
-    const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
     try {
       const lookupKey = this.getOMKey(threadId, resourceId);
       // Never reused: a write addressed to a cleared record must not land on its successor.
@@ -5418,7 +5434,7 @@ export class MemoryPG extends MemoryStorage {
             '',
             null,
             'initial',
-            toPgJson(config),
+            configJson,
             0,
             null, // lastObservedAt
             null, // lastObservedAtZ
@@ -5559,7 +5575,7 @@ export class MemoryPG extends MemoryStorage {
       const nowStr = new Date().toISOString();
       const observedMessageIdsJson = input.observedMessageIds ? toPgJson(input.observedMessageIds) : null;
 
-      const fence = resolveRunFence(this, undefined);
+      const fence = snapshotRunFence(resolveRunFence(this, undefined));
       return await this.#db.client.tx(async t => {
         if (fence) await assertRunFence(t, this.#runFencesTable(), fence, 'commitActiveObservations');
         const writeGuard = input.observationalMemoryWriteGuard;
@@ -5659,7 +5675,7 @@ export class MemoryPG extends MemoryStorage {
       const { currentRecord } = input;
       const lookupKey = this.getOMKey(currentRecord.threadId, currentRecord.resourceId);
       const tableName = this.#omTableName();
-      const fence = resolveRunFence(this, undefined);
+      const fence = snapshotRunFence(resolveRunFence(this, undefined));
       // Fork contract: reflection creation runs under the observational-memory
       // resource lock and fails loudly when the guarded generation was removed
       // (retraction/clear) or is no longer current. Upstream's lossless
@@ -6301,9 +6317,8 @@ export class MemoryPG extends MemoryStorage {
   }
 
   async retractObservationalMemory(input: RetractObservationalMemoryInput): Promise<RetractObservationalMemoryResult> {
-    const explicitFence = input.fence ? { ...input.fence } : undefined;
-    const rawResolvedFence = resolveRunFence(this, explicitFence);
-    const resolvedFence = rawResolvedFence ? { ...rawResolvedFence } : undefined;
+    const explicitFence = snapshotRunFence(input.fence);
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
     const retractionInput: RetractObservationalMemoryInput = {
       resourceId: input.resourceId,
       threadId: input.threadId,
@@ -6452,7 +6467,7 @@ export class MemoryPG extends MemoryStorage {
         extractionFailures: input.chunk.extractionFailures,
       };
 
-      const fence = resolveRunFence(this, undefined);
+      const fence = snapshotRunFence(resolveRunFence(this, undefined));
       return await this.#db.client.tx(async t => {
         if (fence) await assertRunFence(t, this.#runFencesTable(), fence, 'appendBufferedObservations');
         const row = await this.#lockOMRow(t, tableName, input.id);
@@ -6517,7 +6532,7 @@ export class MemoryPG extends MemoryStorage {
       });
       const nowStr = new Date().toISOString();
 
-      const fence = resolveRunFence(this, undefined);
+      const fence = snapshotRunFence(resolveRunFence(this, undefined));
       return await this.#db.client.tx(async t => {
         if (fence) await assertRunFence(t, this.#runFencesTable(), fence, 'swapBufferedToActive');
         // Lock the record: activation is computed from (and written back to) the stored state.
@@ -6798,8 +6813,7 @@ export class MemoryPG extends MemoryStorage {
     try {
       const { currentRecord } = input;
       const tableName = this.#omTableName();
-      const rawFence = resolveRunFence(this, undefined);
-      const fence = rawFence ? { ...rawFence } : undefined;
+      const fence = snapshotRunFence(resolveRunFence(this, undefined));
 
       // Serialize buffered reflection rollovers under the same OM-resource
       // advisory lock used by `createReflectionGeneration`, cursor reset,

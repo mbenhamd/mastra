@@ -349,4 +349,65 @@ describe('a cycle that spans a clear', () => {
     expect(head.bufferedObservationChunks ?? []).toHaveLength(0);
     expect(BufferingCoordinator.lastBufferedAtTime.has(obsBufKey)).toBe(false);
   });
+
+  it('queued unguarded om.buffer() aborts across resetObservedThreadCursor without writing to the replacement record', async () => {
+    const storage = new InMemoryMemory({ db: new InMemoryDB() });
+    const threadId = randomUUID();
+    const resourceId = randomUUID();
+    const t0 = new Date('2026-10-01T00:00:00Z');
+    await storage.saveThread({
+      thread: { id: threadId, resourceId, title: 'queued-om-buffer', createdAt: t0, updatedAt: t0 },
+    });
+    const om = new ObservationalMemory({
+      storage,
+      scope: 'thread',
+      observation: { model: 'openai/gpt-4o-mini', messageTokens: 1000, bufferTokens: 20 },
+      reflection: { model: 'openai/gpt-4o-mini', observationTokens: 2000 },
+    });
+
+    const initial = await om.getOrCreateRecord(threadId, resourceId);
+    await storage.updateActiveObservations({
+      id: initial.id,
+      observations: 'PRE_RESET',
+      tokenCount: 5,
+      lastObservedAt: t0,
+    });
+
+    const lockKey = om.buffering.getLockKey(threadId, resourceId);
+    const obsBufKey = om.buffering.getObservationBufferKey(lockKey);
+    const gate = deferred();
+    BufferingCoordinator.asyncBufferingOps.set(obsBufKey, gate.promise);
+
+    const observerSpy = vi.spyOn(om.observer, 'call').mockResolvedValue({ observations: 'STALE_BUFFER_CALL' } as any);
+    const preResetMessages: MastraDBMessage[] = [
+      {
+        id: `pre-reset-${randomUUID()}`,
+        role: 'user',
+        type: 'text',
+        threadId,
+        resourceId,
+        createdAt: new Date(t0.getTime() + 5_000),
+        content: { format: 2, parts: [{ type: 'text', text: `STALE_BUFFER_CALL ${'word '.repeat(60)}` }] },
+      },
+    ];
+    const bufferPromise = om.buffer({
+      threadId,
+      resourceId,
+      record: initial,
+      messages: preResetMessages,
+      skipMinimumTokenCheck: true,
+    });
+
+    const reset = await om.getOrCreateRecord(threadId, resourceId, undefined, { resetObservedThreadCursor: true });
+    expect(reset.id).not.toBe(initial.id);
+
+    gate.resolve();
+    const res = await bufferPromise;
+    expect(res.buffered).toBe(false);
+    expect(observerSpy).not.toHaveBeenCalled();
+
+    const head = (await storage.getObservationalMemory(threadId, resourceId))!;
+    expect(head.id).toBe(reset.id);
+    expect(head.bufferedObservationChunks ?? []).toHaveLength(0);
+  });
 });
