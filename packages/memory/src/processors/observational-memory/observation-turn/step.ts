@@ -698,6 +698,9 @@ export class ObservationStep {
         messageToSeal = undefined;
       }
       const messagesToSeal = messageToSeal ? [messageToSeal] : [];
+      const isMemoryMessageToSeal = messageToSeal
+        ? messageList.makeMessageSourceChecker().memory.has(messageToSeal.id)
+        : false;
       om.sealMessagesForBuffering(messagesToSeal);
 
       // Suppress the response-id rotation when this step seeded the response message:
@@ -717,7 +720,9 @@ export class ObservationStep {
       }
 
       if (messagesToSeal.length > 0) {
-        await om.persistMessages(messagesToSeal, threadId, resourceId, this.turn.sourceWriteGuard);
+        await om.persistMessages(messagesToSeal, threadId, resourceId, this.turn.sourceWriteGuard, {
+          updateExistingOnly: isMemoryMessageToSeal,
+        });
       }
     }
 

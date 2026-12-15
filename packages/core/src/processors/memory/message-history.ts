@@ -774,8 +774,14 @@ export class MessageHistory implements Processor {
      * erased thread or resurrect a selectively deleted message.
      */
     updateExistingOnly?: boolean;
+    /**
+     * @internal Invoked with the set of message IDs that actually existed and
+     * were updated when `updateExistingOnly` routes through `storage.updateMessages`.
+     */
+    onUpdatedIds?: (updatedIds: ReadonlySet<string>) => void;
   }): Promise<void> {
-    const { messages, threadId, resourceId, observationalMemorySourceWriteGuard, updateExistingOnly } = args;
+    const { messages, threadId, resourceId, observationalMemorySourceWriteGuard, updateExistingOnly, onUpdatedIds } =
+      args;
 
     if (messages.length === 0) {
       return;
@@ -791,16 +797,18 @@ export class MessageHistory implements Processor {
 
     if (
       updateExistingOnly === true &&
-      this.storage.supportsObservationalMemorySourceWriteGuards &&
+      this.storage.supportsObservationalMemorySourceWriteGuards === true &&
       typeof this.storage.updateMessages === 'function'
     ) {
-      await this.storage.updateMessages({
+      const updated = await this.storage.updateMessages({
         messages: filtered.map(message => ({
           id: message.id,
           content: message.content,
         })),
+        replaceContent: true,
         ...(observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
       });
+      onUpdatedIds?.(new Set((updated ?? []).map(message => message.id)));
       return;
     }
 

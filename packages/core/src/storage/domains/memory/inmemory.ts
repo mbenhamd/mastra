@@ -1541,6 +1541,7 @@ export class InMemoryMemory extends MemoryStorage {
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    replaceContent?: boolean;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]> {
     // Snapshot options, fence, guard, and update payloads (including JSON
@@ -1552,6 +1553,7 @@ export class InMemoryMemory extends MemoryStorage {
       ? { recordId: rawGuard.recordId, threadId: rawGuard.threadId, resourceId: rawGuard.resourceId }
       : undefined;
     const retractOm = args.retractObservationalMemory === true;
+    const replaceContent = args.replaceContent === true;
     const managedWorkingMemoryScope = args.managedWorkingMemoryScope;
     if (sourceWriteGuard && retractOm) {
       throw new ObservationalMemorySourceWriteConflictError(
@@ -1568,7 +1570,6 @@ export class InMemoryMemory extends MemoryStorage {
       createdAt?: Date;
       hasContent: boolean;
       content?: unknown;
-      replaceContent: boolean;
     };
     const updatesById = new Map<string, PreparedUpdate>();
     for (const message of Array.from(args.messages)) {
@@ -1581,16 +1582,9 @@ export class InMemoryMemory extends MemoryStorage {
       const rawContent = message.content;
       const hasContent = rawContent !== undefined;
       let content: unknown;
-      let replaceContent = false;
       if (hasContent) {
         const serialized = JSON.stringify(rawContent);
         content = serialized === undefined ? undefined : JSON.parse(serialized);
-        replaceContent =
-          typeof content === 'object' &&
-          content !== null &&
-          !Array.isArray(content) &&
-          (content as { format?: unknown }).format === 2 &&
-          Array.isArray((content as { parts?: unknown }).parts);
       }
       updatesById.set(id, {
         id,
@@ -1601,7 +1595,6 @@ export class InMemoryMemory extends MemoryStorage {
         ...(createdAt !== undefined ? { createdAt } : {}),
         hasContent,
         content,
-        replaceContent,
       });
     }
     const canonicalUpdates = [...updatesById.values()];
@@ -1621,9 +1614,14 @@ export class InMemoryMemory extends MemoryStorage {
         if (!storageMsg) continue;
         // Validate BOTH original row ownership and destination scope against the guard.
         const origThread = storageMsg.thread_id ? this.db.threads.get(storageMsg.thread_id) : undefined;
+        const threadlessSameThreadInPlace =
+          !origThread &&
+          sourceWriteGuard.threadId !== null &&
+          storageMsg.thread_id === sourceWriteGuard.threadId &&
+          (update.threadId === undefined || update.threadId === storageMsg.thread_id);
         if (
-          !origThread ||
-          origThread.resourceId !== sourceWriteGuard.resourceId ||
+          (!origThread && !threadlessSameThreadInPlace) ||
+          (origThread && origThread.resourceId !== sourceWriteGuard.resourceId) ||
           (sourceWriteGuard.threadId !== null && storageMsg.thread_id !== sourceWriteGuard.threadId) ||
           (storageMsg.resourceId !== undefined &&
             storageMsg.resourceId !== null &&
@@ -1635,8 +1633,8 @@ export class InMemoryMemory extends MemoryStorage {
         const targetResourceId = update.resourceId ?? storageMsg.resourceId;
         const targetThread = targetThreadId ? this.db.threads.get(targetThreadId) : undefined;
         if (
-          !targetThread ||
-          targetThread.resourceId !== sourceWriteGuard.resourceId ||
+          (!targetThread && !threadlessSameThreadInPlace) ||
+          (targetThread && targetThread.resourceId !== sourceWriteGuard.resourceId) ||
           (sourceWriteGuard.threadId !== null && targetThreadId !== sourceWriteGuard.threadId) ||
           (targetResourceId !== undefined &&
             targetResourceId !== null &&
@@ -1701,11 +1699,11 @@ export class InMemoryMemory extends MemoryStorage {
         if (update.type !== undefined) storageMsg.type = update.type;
         if (update.createdAt !== undefined) storageMsg.createdAt = new Date(update.createdAt);
         if (update.resourceId !== undefined) storageMsg.resourceId = update.resourceId;
-        // Replace full v2 content payloads wholesale (preserving persistence
-        // filtering such as stripped providerMetadata/tool payloads); otherwise
-        // deep-merge partial metadata/content patches.
+        // Replace content wholesale only when explicitly requested (e.g.
+        // MessageHistory persistence-filtered updates); ordinary edits merge
+        // into existing content so stored metadata like `mastra.sealed` survives.
         if (update.hasContent) {
-          if (update.replaceContent) {
+          if (replaceContent) {
             storageMsg.content = JSON.stringify(update.content);
           } else {
             const oldContent = safelyParseJSON(storageMsg.content);
@@ -3282,8 +3280,14 @@ export class InMemoryMemory extends MemoryStorage {
       lastBufferedAtTime: stored.lastBufferedAtTime ?? null,
       // Timezone used for observation date formatting
       observedTimezone: stored.observedTimezone,
-      // Extensible metadata (optional)
-      metadata: stored.metadata ?? {},
+      // Extensible metadata (optional): drop per-record observer ownership
+      // leases because reflection starts a fresh generation with isObserving=false.
+      metadata: (() => {
+        if (!isRecord(stored.metadata)) return {};
+        const copied = { ...stored.metadata };
+        delete copied._observingOwners;
+        return copied;
+      })(),
     };
 
     // Retire the stored record: chunks moved, liveness marker set (never cleared).

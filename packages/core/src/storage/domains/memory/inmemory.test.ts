@@ -1470,5 +1470,58 @@ describe('InMemoryMemory PF-4802 fenced OM initialization, retraction, deleteThr
     });
     const clearedMetaThread = await memory.getThreadById({ threadId: clearedOmThread });
     expect((clearedMetaThread?.metadata as any)?.mastra?.om).toBeUndefined();
+
+    // Ordinary typed updateMessages preserves stored content.metadata (such as
+    // mastra.sealed); wholesale replacement happens only when replaceContent=true.
+    const metaMsgId = 'msg-preserve-meta';
+    await memory.saveMessages({
+      messages: [
+        {
+          id: metaMsgId,
+          threadId,
+          resourceId,
+          role: 'assistant',
+          type: 'v2',
+          createdAt: now,
+          content: {
+            format: 2,
+            parts: [{ type: 'text', text: 'original' }],
+            metadata: { mastra: { sealed: true }, providerMetadata: { secret: 'strip-me' } },
+          },
+        },
+      ],
+    });
+    await memory.updateMessages({
+      messages: [{ id: metaMsgId, content: { format: 2, parts: [{ type: 'text', text: 'edited' }] } }],
+    });
+    const afterNormalEdit = (await memory.listMessagesById({ messageIds: [metaMsgId] })).messages[0];
+    expect((afterNormalEdit?.content.metadata as any)?.mastra?.sealed).toBe(true);
+    expect((afterNormalEdit?.content.metadata as any)?.providerMetadata).toEqual({ secret: 'strip-me' });
+
+    await memory.updateMessages({
+      messages: [{ id: metaMsgId, content: { format: 2, parts: [{ type: 'text', text: 'filtered' }] } }],
+      replaceContent: true,
+    });
+    const afterReplace = (await memory.listMessagesById({ messageIds: [metaMsgId] })).messages[0];
+    expect(afterReplace?.content.metadata).toBeUndefined();
+
+    // Reflection rollover strips transient _observingOwners from the new generation's metadata.
+    const reflOm = await memory.initializeObservationalMemory({
+      threadId: clearedOmThread,
+      resourceId,
+      scope: 'thread',
+      config: {},
+    });
+    await memory.setObservingFlag(reflOm.id, true, 'active-observer-1');
+    const reflGen = await memory.createReflectionGeneration({
+      currentRecord: reflOm,
+      reflection: 'reflected obs',
+      tokenCount: 10,
+    });
+    expect(reflGen.isObserving).toBe(false);
+    expect((reflGen.metadata as any)?._observingOwners).toBeUndefined();
+    await memory.setObservingFlag(reflGen.id, true, 'next-observer-2');
+    await memory.setObservingFlag(reflGen.id, false, 'next-observer-2');
+    expect((await memory.getObservationalMemory(clearedOmThread, resourceId))?.isObserving).toBe(false);
   });
 });

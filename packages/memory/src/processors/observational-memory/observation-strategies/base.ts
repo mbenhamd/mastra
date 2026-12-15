@@ -241,6 +241,9 @@ export abstract class ObservationStrategy {
 
       return { observed: true, usage: output.usage, providerMetadata: output.providerMetadata };
     } catch (error) {
+      if (error instanceof ObservationalMemorySourceWriteConflictError) {
+        throw error;
+      }
       await this.emitFailedMarkers(cycleId, error);
 
       if (!this.rethrowOnFailure) {
@@ -764,14 +767,22 @@ export abstract class ObservationStrategy {
     const messageToPersist =
       !updateOnly && guard && !message.resourceId ? { ...message, resourceId: guard.resourceId } : message;
     try {
+      let updatedInStorage: boolean | undefined;
       await this.messageHistory.persistMessages({
         messages: [messageToPersist],
         threadId,
         resourceId,
         observationalMemorySourceWriteGuard: guard,
-        ...(updateOnly ? { updateExistingOnly: true } : {}),
+        ...(updateOnly
+          ? {
+              updateExistingOnly: true,
+              onUpdatedIds: ids => {
+                updatedInStorage = ids.has(msg.id);
+              },
+            }
+          : {}),
       });
-      if (!alreadyPresent) parts.splice(index, 0, marker as any);
+      if (!alreadyPresent && updatedInStorage !== false) parts.splice(index, 0, marker as any);
     } catch (e) {
       if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
       if (!alreadyPresent) parts.splice(index, 0, marker as any);
@@ -889,14 +900,22 @@ export abstract class ObservationStrategy {
         const messageToPersist =
           !isMemoryMessage && guard && !message.resourceId ? { ...message, resourceId: guard.resourceId } : message;
         try {
+          let updatedInStorage: boolean | undefined;
           await this.messageHistory.persistMessages({
             messages: [messageToPersist],
             threadId,
             resourceId,
             observationalMemorySourceWriteGuard: guard,
-            ...(isMemoryMessage ? { updateExistingOnly: true } : {}),
+            ...(isMemoryMessage
+              ? {
+                  updateExistingOnly: true,
+                  onUpdatedIds: ids => {
+                    updatedInStorage = ids.has(msg.id);
+                  },
+                }
+              : {}),
           });
-          if (!alreadyPresent) msg.content.parts.push(marker as any);
+          if (!alreadyPresent && updatedInStorage !== false) msg.content.parts.push(marker as any);
         } catch (e) {
           if (e instanceof ObservationalMemorySourceWriteConflictError) throw e;
           if (!alreadyPresent) msg.content.parts.push(marker as any);

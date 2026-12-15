@@ -479,6 +479,13 @@ export abstract class MemoryStorage extends StorageDomain {
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     /** @internal Captured OM record fence for in-place message updates (such as OM markers). */
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /**
+     * @internal Replace `content` wholesale instead of shallow-merging with
+     * existing stored content. Used by `MessageHistory.persistMessages({ updateExistingOnly: true })`
+     * so persistence-filtered fields stay stripped while ordinary `updateMessages`
+     * edits preserve stored metadata such as `metadata.mastra.sealed`.
+     */
+    replaceContent?: boolean;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]>;
 

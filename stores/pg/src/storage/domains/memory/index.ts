@@ -1585,8 +1585,13 @@ export class MemoryPG extends MemoryStorage {
           throw new Error(`Thread ${threadId} changed resources while it was being deleted.`);
         }
 
-        await t.none(`SELECT id FROM ${tableName} WHERE thread_id = $1 ORDER BY id COLLATE "C" FOR UPDATE`, [threadId]);
-        await t.none(`DELETE FROM ${tableName} WHERE thread_id = $1`, [threadId]);
+        await t.none(
+          `DELETE FROM ${tableName}
+           WHERE id IN (
+             SELECT id FROM ${tableName} WHERE thread_id = $1 ORDER BY id COLLATE "C" FOR UPDATE
+           )`,
+          [threadId],
+        );
 
         const vectorTables = await t.manyOrNone<{ tablename: string }>(
           `
@@ -2993,16 +2998,21 @@ export class MemoryPG extends MemoryStorage {
         }
       }
 
-      // Preserve the first occurrence's timestamp on duplicate message IDs,
-      // matching `dedupeMessagesForSave`.
+      // Preserve the first occurrence's timestamp when duplicate message IDs
+      // appear in a single save batch.
       const dedupedById = new Map<string, PreparedSaveMessage>();
       for (const message of preparedMessages) {
         const existing = dedupedById.get(message.id);
         if (existing) {
+          const preservedCreatedAt = new Date(existing.createdAt.getTime());
           dedupedById.set(message.id, {
             ...message,
-            createdAt: existing.createdAt,
+            createdAt: preservedCreatedAt,
             createdAtIso: existing.createdAtIso,
+            returnMessage: {
+              ...message.returnMessage,
+              createdAt: new Date(preservedCreatedAt.getTime()),
+            },
           });
         } else {
           dedupedById.set(message.id, message);
@@ -3103,7 +3113,7 @@ export class MemoryPG extends MemoryStorage {
       });
 
       const list = new MessageList().add(
-        preparedMessages.map(message => message.returnMessage) as (MastraMessageV1 | MastraDBMessage)[],
+        messagesToSave.map(message => message.returnMessage) as (MastraMessageV1 | MastraDBMessage)[],
         'memory',
       );
       return { messages: list.get.all.db() };
@@ -3135,6 +3145,7 @@ export class MemoryPG extends MemoryStorage {
     managedWorkingMemoryScope,
     observationalMemoryRetractions,
     observationalMemorySourceWriteGuard: rawSourceWriteGuard,
+    replaceContent: rawReplaceContent,
     fence: explicitFence,
   }: {
     messages: (Partial<Omit<MastraDBMessage, 'createdAt'>> & {
@@ -3149,6 +3160,7 @@ export class MemoryPG extends MemoryStorage {
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    replaceContent?: boolean;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]> {
     const observationalMemorySourceWriteGuard = rawSourceWriteGuard
@@ -3158,17 +3170,71 @@ export class MemoryPG extends MemoryStorage {
           resourceId: rawSourceWriteGuard.resourceId,
         }
       : undefined;
-    if (observationalMemorySourceWriteGuard && retractObservationalMemory) {
+    const retractOm = retractObservationalMemory === true;
+    const replaceContent = rawReplaceContent === true;
+    if (observationalMemorySourceWriteGuard && retractOm) {
       throw new ObservationalMemorySourceWriteConflictError(
         'updateMessages cannot combine observationalMemorySourceWriteGuard with retractObservationalMemory.',
       );
     }
-    if (messages.length === 0) {
+    const rawMessages = Array.from(messages);
+    if (rawMessages.length === 0) {
       return [];
     }
     const fence = snapshotRunFence(resolveRunFence(this, snapshotRunFence(explicitFence)));
 
-    const updatesById = new Map(messages.map(message => [message.id, message]));
+    // Snapshot every update payload up front (including JSON serialization of
+    // `content`) so getters or concurrent caller mutations cannot alter
+    // destination coordinates or column values between validation and SQL writes.
+    type PreparedPgMessageUpdate = {
+      id: string;
+      threadId?: string;
+      resourceId?: string | null;
+      role?: MastraDBMessage['role'];
+      type?: string;
+      content?: MastraMessageContentV2 | Record<string, unknown>;
+      extraFields: Record<string, unknown>;
+    };
+    const updatesById = new Map<string, PreparedPgMessageUpdate>();
+    for (const message of rawMessages) {
+      const id = message.id;
+      const threadId = message.threadId;
+      const resourceId = message.resourceId;
+      const role = message.role;
+      const type = message.type;
+      const rawContent = message.content;
+      let content: MastraMessageContentV2 | Record<string, unknown> | undefined;
+      if (rawContent) {
+        const serialized = JSON.stringify(rawContent);
+        content = serialized === undefined ? undefined : JSON.parse(serialized);
+      }
+      const extraFields: Record<string, unknown> = {};
+      for (const key of Object.keys(message)) {
+        if (
+          key === 'id' ||
+          key === 'threadId' ||
+          key === 'resourceId' ||
+          key === 'role' ||
+          key === 'type' ||
+          key === 'content'
+        ) {
+          continue;
+        }
+        const value = (message as Record<string, unknown>)[key];
+        if (value !== undefined) {
+          extraFields[key] = typeof value === 'object' && value !== null ? JSON.parse(JSON.stringify(value)) : value;
+        }
+      }
+      updatesById.set(id, {
+        id,
+        ...(threadId !== undefined ? { threadId } : {}),
+        ...(resourceId !== undefined ? { resourceId } : {}),
+        ...(role !== undefined ? { role } : {}),
+        ...(type !== undefined ? { type } : {}),
+        ...(content !== undefined ? { content } : {}),
+        extraFields,
+      });
+    }
     const messageIds = [...updatesById.keys()];
     const messageTableName = getTableName({
       indexName: TABLE_MESSAGES,
@@ -3331,8 +3397,9 @@ export class MemoryPG extends MemoryStorage {
         const updatePayload = updatesById.get(existingMessage.id);
         if (!updatePayload) continue;
 
-        const { id, ...fieldsToUpdate } = updatePayload;
-        if (Object.keys(fieldsToUpdate).length === 0) continue;
+        const { id, content: updateContent, extraFields, ...knownFields } = updatePayload;
+        const updatableFields: Record<string, unknown> = { ...extraFields, ...knownFields };
+        if (updateContent === undefined && Object.keys(updatableFields).length === 0) continue;
 
         threadIdsToUpdate.add(existingMessage.threadId!);
         if (updatePayload.threadId && updatePayload.threadId !== existingMessage.threadId) {
@@ -3343,36 +3410,30 @@ export class MemoryPG extends MemoryStorage {
         const values: any[] = [];
         let paramIndex = 1;
 
-        const updatableFields = { ...fieldsToUpdate };
-
-        if (updatableFields.content) {
-          const isFullV2Content =
-            (updatableFields.content as { format?: unknown }).format === 2 &&
-            Array.isArray((updatableFields.content as { parts?: unknown }).parts);
-          const newContent = isFullV2Content
-            ? updatableFields.content
+        if (updateContent) {
+          const newContent = replaceContent
+            ? updateContent
             : {
                 ...existingMessage.content,
-                ...updatableFields.content,
-                ...(existingMessage.content?.metadata && updatableFields.content.metadata
+                ...updateContent,
+                ...(existingMessage.content?.metadata && (updateContent as { metadata?: unknown }).metadata
                   ? {
                       metadata: {
                         ...existingMessage.content.metadata,
-                        ...updatableFields.content.metadata,
+                        ...((updateContent as { metadata: Record<string, unknown> }).metadata ?? {}),
                       },
                     }
                   : {}),
               };
           setClauses.push(`content = $${paramIndex++}`);
           values.push(newContent);
-          delete updatableFields.content;
         }
 
         for (const key in updatableFields) {
           if (Object.prototype.hasOwnProperty.call(updatableFields, key)) {
             const dbColumn = columnMapping[key] || key;
             setClauses.push(`"${dbColumn}" = $${paramIndex++}`);
-            values.push(updatableFields[key as keyof typeof updatableFields]);
+            values.push(updatableFields[key]);
           }
         }
 
@@ -5257,7 +5318,13 @@ export class MemoryPG extends MemoryStorage {
         'reflection', config, "generationCount" + 1, "lastObservedAt", "lastObservedAtZ", $4, $5,
         "pendingMessageTokens", "totalTokensObserved", $3, "bufferedObservationChunks",
         false, false, "isBufferingObservation", false, "lastBufferedAtTokens", "lastBufferedAtTime",
-        "observedTimezone", metadata, NULL, $6, $7, $8, $9
+        "observedTimezone",
+        CASE
+          WHEN metadata IS NOT NULL AND jsonb_typeof(metadata::jsonb) = 'object'
+            THEN (metadata::jsonb - '_observingOwners')
+          ELSE metadata
+        END,
+        NULL, $6, $7, $8, $9
       FROM ${tableName} WHERE id = $10
       RETURNING *`,
       [id, observations, Math.round(tokenCount), nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, storedId],

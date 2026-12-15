@@ -771,5 +771,54 @@ describe('PostgreSQL MemoryPG PF-4802 fenced OM init/retraction/deleteThread and
     });
     const cleanedNoOmThread = await memoryA.getThreadById({ threadId: noOmThreadId });
     expect((cleanedNoOmThread?.metadata as any)?.mastra?.om).toBeUndefined();
+
+    // Ordinary typed updateMessages in PG preserves content.metadata (such as mastra.sealed);
+    // wholesale replacement happens only when replaceContent=true.
+    const metaMsgId = `msg-pg-meta-${randomUUID()}`;
+    await memoryA.saveMessages({
+      messages: [
+        {
+          id: metaMsgId,
+          threadId: actThreadId,
+          resourceId,
+          role: 'assistant',
+          type: 'v2',
+          createdAt: actNow,
+          content: {
+            format: 2,
+            parts: [{ type: 'text', text: 'original' }],
+            metadata: { mastra: { sealed: true }, providerMetadata: { drop: 'me' } },
+          },
+        },
+      ],
+    });
+    await memoryA.updateMessages({
+      messages: [{ id: metaMsgId, content: { format: 2, parts: [{ type: 'text', text: 'edited' }] } }],
+    });
+    const afterNormalPgEdit = (await memoryA.listMessagesById({ messageIds: [metaMsgId] })).messages[0];
+    expect((afterNormalPgEdit?.content.metadata as any)?.mastra?.sealed).toBe(true);
+    expect((afterNormalPgEdit?.content.metadata as any)?.providerMetadata).toEqual({ drop: 'me' });
+
+    await memoryA.updateMessages({
+      messages: [{ id: metaMsgId, content: { format: 2, parts: [{ type: 'text', text: 'filtered' }] } }],
+      replaceContent: true,
+    });
+    const afterReplacePg = (await memoryA.listMessagesById({ messageIds: [metaMsgId] })).messages[0];
+    expect(afterReplacePg?.content.metadata).toBeUndefined();
+
+    // Reflection rollover in PG drops _observingOwners so a subsequent observer release clears isObserving.
+    const pgReflOm = await memoryA.getObservationalMemory(noOmThreadId, resourceId);
+    expect(pgReflOm).not.toBeNull();
+    await memoryA.setObservingFlag(pgReflOm!.id, true, 'pg-obs-1');
+    const pgReflGen = await memoryA.createReflectionGeneration({
+      currentRecord: pgReflOm!,
+      reflection: 'pg reflection',
+      tokenCount: 12,
+    });
+    expect(pgReflGen.isObserving).toBe(false);
+    expect((pgReflGen.metadata as any)?._observingOwners).toBeUndefined();
+    await memoryA.setObservingFlag(pgReflGen.id, true, 'pg-obs-2');
+    await memoryA.setObservingFlag(pgReflGen.id, false, 'pg-obs-2');
+    expect((await memoryA.getObservationalMemory(noOmThreadId, resourceId))?.isObserving).toBe(false);
   });
 });

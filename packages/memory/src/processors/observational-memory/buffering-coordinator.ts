@@ -103,16 +103,37 @@ export class BufferingCoordinator {
    */
   static resetGenerations = new Map<string, number>();
 
-  /** Keys whose reset generation should be pruned once their active async op finishes. */
+  /** Keys whose reset generation should be pruned once their active/queued async ops finish. */
   static pendingResetGenerationCleanup = new Set<string>();
+
+  /** Count of active or queued buffer operations observing `resetGenerations` for each key. */
+  static activeResetTrackedOps = new Map<string, number>();
 
   static getResetGeneration(bufferKey: string): number {
     return BufferingCoordinator.resetGenerations.get(bufferKey) ?? 0;
   }
 
+  static beginResetTrackedOp(bufferKey: string): void {
+    BufferingCoordinator.activeResetTrackedOps.set(
+      bufferKey,
+      (BufferingCoordinator.activeResetTrackedOps.get(bufferKey) ?? 0) + 1,
+    );
+  }
+
+  static endResetTrackedOp(bufferKey: string): void {
+    const remaining = (BufferingCoordinator.activeResetTrackedOps.get(bufferKey) ?? 0) - 1;
+    if (remaining > 0) {
+      BufferingCoordinator.activeResetTrackedOps.set(bufferKey, remaining);
+      return;
+    }
+    BufferingCoordinator.activeResetTrackedOps.delete(bufferKey);
+    BufferingCoordinator.pruneResetGenerationIfDeferred(bufferKey);
+  }
+
   static pruneResetGenerationIfDeferred(bufferKey: string): void {
     if (
       !BufferingCoordinator.asyncBufferingOps.has(bufferKey) &&
+      (BufferingCoordinator.activeResetTrackedOps.get(bufferKey) ?? 0) === 0 &&
       BufferingCoordinator.pendingResetGenerationCleanup.delete(bufferKey)
     ) {
       BufferingCoordinator.resetGenerations.delete(bufferKey);
@@ -212,7 +233,9 @@ export class BufferingCoordinator {
       BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
     } else {
       // Full cleanup: remove all static state for this thread
-      const hadActiveOp = BufferingCoordinator.asyncBufferingOps.has(obsBufKey);
+      const hadActiveOp =
+        BufferingCoordinator.asyncBufferingOps.has(obsBufKey) ||
+        (BufferingCoordinator.activeResetTrackedOps.get(obsBufKey) ?? 0) > 0;
       BufferingCoordinator.lastBufferedAtTime.delete(obsBufKey);
       BufferingCoordinator.lastBufferedRecordIds.delete(obsBufKey);
       BufferingCoordinator.lastBufferedBoundary.delete(obsBufKey);
