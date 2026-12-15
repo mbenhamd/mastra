@@ -16,16 +16,20 @@ function applyMetaReasoningOptions(options: LanguageModelV3CallOptions): Languag
     openai.reasoningMode != null ||
     openai.reasoningContext != null;
   const wantsEncryptedReasoning = openai.store === false;
+  const callerForcedReasoning = openai.forceReasoning === true;
 
-  if (!hasReasoningOption && !wantsEncryptedReasoning) return options;
+  if (!hasReasoningOption && !wantsEncryptedReasoning && !callerForcedReasoning) return options;
 
   const nextOpenai: JSONObject = { ...openai };
   if (hasReasoningOption) {
     if (nextOpenai.forceReasoning == null) {
       nextOpenai.forceReasoning = true;
-      nextOpenai.systemMessageMode ??= 'system';
     }
-  } else if (wantsEncryptedReasoning) {
+  }
+  if (nextOpenai.forceReasoning === true) {
+    nextOpenai.systemMessageMode ??= 'system';
+  }
+  if (!hasReasoningOption && wantsEncryptedReasoning) {
     const existingInclude = Array.isArray(nextOpenai.include)
       ? nextOpenai.include.filter((value): value is string => typeof value === 'string')
       : [];

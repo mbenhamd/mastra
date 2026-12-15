@@ -137,4 +137,23 @@ describe('Meta Responses API', () => {
     expect(generated?.body).toMatchObject({ reasoning: { effort: 'low' } });
     expect(generated?.body).not.toHaveProperty('include');
   });
+
+  it('keeps systemMessageMode at system when caller explicitly passes forceReasoning: true', async () => {
+    const model = await resolveModel();
+    await model.doGenerate({
+      prompt: [{ role: 'system', content: 'Respond briefly' }, ...prompt],
+      providerOptions: { openai: { forceReasoning: true, reasoningEffort: 'low' } },
+    });
+    expect(requests[0]?.body.input).toContainEqual({ role: 'system', content: 'Respond briefly' });
+  });
+
+  it('keeps non-Ember Meta models on chat completions', async () => {
+    const gateway = new ModelsDevGateway();
+    const model = await gateway.resolveLanguageModel({
+      providerId: 'meta',
+      modelId: 'muse-spark-1.1',
+      apiKey: 'test-key',
+    });
+    expect(model.provider).toBe('openai.chat');
+  });
 });

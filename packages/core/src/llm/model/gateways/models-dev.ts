@@ -404,14 +404,18 @@ export class ModelsDevGateway extends MastraModelGateway {
     // than its provider default (e.g. the OpenAI Responses API while the provider
     // default is chat-completions). Honor `shape` for any provider.
     const override = this.providerConfigs[providerId]?.modelOverrides?.[modelId];
-    if (override?.shape === 'responses' && providerId !== 'meta') {
-      return createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId);
+    if (override?.shape === 'responses') {
+      const model = createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId);
+      return providerId === 'meta' ? withMetaReasoning(model) : model;
     }
 
     switch (providerId) {
       case 'meta':
         if (!baseURL) throw new Error(`No API URL found for ${providerId}/${modelId}`);
-        return withMetaReasoning(createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId));
+        if (modelId.startsWith('muse-ember')) {
+          return withMetaReasoning(createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId));
+        }
+        return createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).chat(modelId);
       case 'openai':
         return createOpenAI({ apiKey, baseURL, headers: mastraHeaders }).responses(modelId);
       case 'gemini':
