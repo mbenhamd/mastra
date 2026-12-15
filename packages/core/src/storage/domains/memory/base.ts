@@ -37,6 +37,8 @@ import type {
   ObservationalMemoryRetractionReceipt,
   RetractObservationalMemoryInput,
   RetractObservationalMemoryResult,
+  ConditionalThreadErasureInput,
+  ConditionalThreadErasureResult,
   UpdateObservationalMemoryConfigInput,
   ApplyWorkingMemoryUpdateInput,
   WorkingMemorySnapshot,
@@ -130,8 +132,27 @@ export abstract class MemoryStorage extends StorageDomain {
   /** Whether source transcript writes can be fenced to an existing OM record. */
   readonly supportsObservationalMemorySourceWriteGuards?: boolean = false;
 
+  /**
+   * Whether this adapter enforces atomic thread-only OM cursor reset
+   * (`initializeObservationalMemory({ resetObservedThreadCursor: true })`)
+   * and unobserved-cursor enforcement on `saveMessages`
+   * (`requireUnobservedObservationalMemory: true`).
+   */
+  readonly supportsObservationalMemoryThreadCursorReset?: boolean = false;
+
   /** Whether edit/delete retraction and guarded derived writes are atomic. */
   readonly supportsAtomicObservationalMemoryRetraction?: boolean = false;
+
+  /** Whether `eraseThreadConditionally` executes atomically under storage locks and run fences. */
+  readonly supportsConditionalThreadErasure?: boolean = false;
+
+  /**
+   * Whether this adapter also enforces run fencing on `deleteThread`,
+   * `initializeObservationalMemory`, `retractObservationalMemory`,
+   * `mutateThreadWithWorkingMemory`, `transitionThreadToResourceWorkingMemory`,
+   * and `eraseThreadConditionally`.
+   */
+  readonly supportsFencedThreadLifecycle?: boolean = false;
 
   /**
    * Whether `deleteMessages` honors `sessionLeaseFence` (PF-5373). An adapter
@@ -199,11 +220,15 @@ export abstract class MemoryStorage extends StorageDomain {
    * `deleteMessages` and `updateResource`. Observational memory writes that
    * change observations or reflections, and `mergeResourceWorkingMemory` on
    * adapters that set `supportsAtomicWorkingMemoryMerge`, are fenced through
-   * `resolveRunFence()` only.
+   * `resolveRunFence()` only. Adapters that also set
+   * `supportsFencedThreadLifecycle` additionally fence `deleteThread`,
+   * `initializeObservationalMemory`, `retractObservationalMemory`,
+   * `mutateThreadWithWorkingMemory`, `transitionThreadToResourceWorkingMemory`,
+   * and `eraseThreadConditionally`.
    *
-   * Not fenced: `deleteThread`, `copyThread`, `cloneThread`,
-   * `updateThreadResourceId`, `saveResource`, and observational memory flags,
-   * pending token counts and record initialization.
+   * Not fenced by `supportsRunFencing()` alone: `deleteThread`, `copyThread`,
+   * `cloneThread`, `updateThreadResourceId`, `saveResource`, and observational
+   * memory flags, pending token counts and record initialization.
    *
    * Memory fences are raised only for runs claimed in a workflows store that
    * supports run fencing, so supporting it here has no effect on its own.
@@ -359,13 +384,26 @@ export abstract class MemoryStorage extends StorageDomain {
   abstract deleteThread({
     threadId,
     observationalMemoryRetractions,
+    fence,
   }: {
     threadId: string;
     /** @internal See RetractObservationalMemoryInput.managedWorkingMemoryScope. */
     managedWorkingMemoryScope?: 'thread' | 'resource';
     /** @internal Receives retractions only after the deletion commits. */
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
+    fence?: RunFence;
   }): Promise<void>;
+
+  /**
+   * Atomically inspect a thread, its messages, and its thread-scoped OM cursor
+   * under storage locks and run fences, then erase either the whole thread or
+   * a validated subset of its messages according to `input.decide`.
+   */
+  async eraseThreadConditionally(_input: ConditionalThreadErasureInput): Promise<ConditionalThreadErasureResult> {
+    throw new Error(
+      `Conditional thread erasure is not implemented by this storage adapter (${this.constructor.name}).`,
+    );
+  }
 
   abstract listMessages(args: StorageListMessagesInput): Promise<StorageListMessagesOutput>;
 
@@ -408,13 +446,26 @@ export abstract class MemoryStorage extends StorageDomain {
     messages: MastraDBMessage[];
     /** @internal Captured OM record fence for source transcript writes. */
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /**
+     * @internal When `true` alongside `observationalMemorySourceWriteGuard`,
+     * atomically verifies the guarded OM record has no observation or buffering
+     * activity (`lastObservedAt == null`, not superseded, no buffered chunks or
+     * in-progress observation/buffering flags) before persisting messages.
+     * Requires `supportsObservationalMemoryThreadCursorReset === true`.
+     */
+    requireUnobservedObservationalMemory?: boolean;
     fence?: RunFence;
   }): Promise<{ messages: MastraDBMessage[] }>;
 
   abstract updateMessages(args: {
     messages: (Partial<Omit<MastraDBMessage, 'createdAt'>> & {
       id: string;
-      content?: { metadata?: MastraMessageContentV2['metadata']; content?: MastraMessageContentV2['content'] };
+      content?: {
+        metadata?: MastraMessageContentV2['metadata'];
+        content?: MastraMessageContentV2['content'];
+        /** @internal Honored by adapters with `supportsObservationalMemorySourceWriteGuards === true`. */
+        parts?: MastraMessageContentV2['parts'];
+      };
     })[];
     /**
      * Retract observer-derived state in the same storage mutation as the
@@ -426,6 +477,15 @@ export abstract class MemoryStorage extends StorageDomain {
     managedWorkingMemoryScope?: 'thread' | 'resource';
     /** @internal Receives retractions only after the edit commits. */
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
+    /** @internal Captured OM record fence for in-place message updates (such as OM markers). */
+    observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /**
+     * @internal Replace `content` wholesale instead of shallow-merging with
+     * existing stored content. Used by `MessageHistory.persistMessages({ updateExistingOnly: true })`
+     * so persistence-filtered fields stay stripped while ordinary `updateMessages`
+     * edits preserve stored metadata such as `metadata.mastra.sealed`.
+     */
+    replaceContent?: boolean;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]>;
 
@@ -1026,7 +1086,7 @@ export abstract class MemoryStorage extends StorageDomain {
   /**
    * Set the isObserving flag.
    */
-  async setObservingFlag(_id: string, _isObserving: boolean): Promise<void> {
+  async setObservingFlag(_id: string, _isObserving: boolean, _ownerId?: string): Promise<void> {
     throw new Error(`Observational memory is not implemented by this storage adapter (${this.constructor.name}).`);
   }
 

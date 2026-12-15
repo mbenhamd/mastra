@@ -40,6 +40,8 @@ import type {
   ObservationalMemoryRetractionReceipt,
   RetractObservationalMemoryInput,
   RetractObservationalMemoryResult,
+  ConditionalThreadErasureInput,
+  ConditionalThreadErasureResult,
   UpdateObservationalMemoryConfigInput,
   ApplyWorkingMemoryUpdateInput,
   WorkingMemorySnapshot,
@@ -149,6 +151,45 @@ function cloneMemoryBoundaryValue<T>(value: T, seen = new WeakMap<object, unknow
   const cached = seen.get(value);
   if (cached !== undefined) return cached as T;
   if (value instanceof Date) return new Date(value.getTime()) as T;
+  if (value instanceof RegExp) {
+    const clone = new RegExp(value.source, value.flags);
+    clone.lastIndex = value.lastIndex;
+    seen.set(value, clone);
+    return clone as T;
+  }
+  if (value instanceof Map) {
+    const clone = new Map();
+    seen.set(value, clone);
+    for (const [k, v] of value.entries()) {
+      clone.set(cloneMemoryBoundaryValue(k, seen), cloneMemoryBoundaryValue(v, seen));
+    }
+    return clone as T;
+  }
+  if (value instanceof Set) {
+    const clone = new Set();
+    seen.set(value, clone);
+    for (const item of value.values()) {
+      clone.add(cloneMemoryBoundaryValue(item, seen));
+    }
+    return clone as T;
+  }
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+    const clone = Buffer.from(value);
+    seen.set(value, clone);
+    return clone as T;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const copy = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    const Ctor = value.constructor as new (buf: ArrayBufferLike) => unknown;
+    const clone = new Ctor(copy);
+    seen.set(value, clone);
+    return clone as T;
+  }
+  if (value instanceof ArrayBuffer) {
+    const clone = value.slice(0);
+    seen.set(value, clone);
+    return clone as T;
+  }
   if (Array.isArray(value)) {
     const clone: unknown[] = [];
     seen.set(value, clone);
@@ -242,6 +283,56 @@ function mergeObservationalThreadMetadata(
   const updateMastra = isRecord(update.mastra) ? update.mastra : {};
   if (!Object.prototype.hasOwnProperty.call(updateMastra, 'om')) return existing;
   return { ...existing, mastra: { ...existingMastra, om: updateMastra.om } };
+}
+
+function isObservationalMemoryMarkerPart(part: unknown): boolean {
+  if (typeof part !== 'object' || part === null) return false;
+  const type = (part as { type?: unknown }).type;
+  if (typeof type !== 'string') return false;
+  return (
+    type === 'data-om-activation' || type.startsWith('data-om-observation-') || type.startsWith('data-om-buffering-')
+  );
+}
+
+function stripObservationalMemoryMarkersFromContent(rawContent: string): { changed: boolean; content: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return { changed: false, content: rawContent };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { changed: false, content: rawContent };
+  }
+  const parts = (parsed as { parts?: unknown }).parts;
+  if (!Array.isArray(parts)) {
+    return { changed: false, content: rawContent };
+  }
+  const filtered = parts.filter(part => !isObservationalMemoryMarkerPart(part));
+  if (filtered.length === parts.length) {
+    return { changed: false, content: rawContent };
+  }
+  return {
+    changed: true,
+    content: JSON.stringify({ ...(parsed as Record<string, unknown>), parts: filtered }),
+  };
+}
+
+function hasObservationalMemoryActivity(record: ObservationalMemoryRecord): boolean {
+  return (
+    record.lastObservedAt !== undefined ||
+    record.supersededBy != null ||
+    record.generationCount > 0 ||
+    record.isObserving === true ||
+    record.isReflecting === true ||
+    record.isBufferingObservation === true ||
+    record.isBufferingReflection === true ||
+    record.lastBufferedAtTime != null ||
+    (record.lastBufferedAtTokens ?? 0) > 0 ||
+    (Array.isArray(record.bufferedObservationChunks) && record.bufferedObservationChunks.length > 0) ||
+    (typeof record.bufferedReflection === 'string' && record.bufferedReflection.length > 0) ||
+    record.activeObservations.length > 0
+  );
 }
 
 /**
@@ -355,11 +446,121 @@ function matchesSourceWriteSuccessor(
   );
 }
 
+const utf8Encoder = new TextEncoder();
+
+function compareUtf8Bytes(left: string, right: string): number {
+  if (left === right) return 0;
+  const a = utf8Encoder.encode(left);
+  const b = utf8Encoder.encode(right);
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i]! !== b[i]!) return a[i]! - b[i]!;
+  }
+  return a.length - b.length;
+}
+
+function serializeTimestampKey(value: Date | string | undefined | null): string | null {
+  if (value === undefined || value === null) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? 'Invalid Date' : String(value.getTime());
+  return String(value);
+}
+
+function snapshotRunFence(fence: RunFence | undefined): RunFence | undefined {
+  return fence ? { runId: fence.runId, generation: fence.generation, ownerId: fence.ownerId } : undefined;
+}
+
+function snapshotFenceCeiling(
+  ceiling: { runId: string; maxGeneration: number } | undefined,
+): { runId: string; maxGeneration: number } | undefined {
+  return ceiling ? { runId: ceiling.runId, maxGeneration: ceiling.maxGeneration } : undefined;
+}
+
+/**
+ * Pure structural snapshot of own enumerable data properties without ever
+ * invoking `toJSON()` or prototype getters. Used for reentrancy verification.
+ */
+function snapshotOwnData(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  const cached = seen.get(value);
+  if (cached !== undefined) return cached;
+  if (value instanceof Date) return new Date(value.getTime());
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    for (let i = 0; i < value.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(value, i);
+      copy.push(desc && 'value' in desc ? snapshotOwnData(desc.value, seen) : undefined);
+    }
+    return copy;
+  }
+  const copy: Record<string, unknown> = Object.create(null);
+  seen.set(value, copy);
+  for (const key of Object.keys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && 'value' in desc) {
+      copy[key] = snapshotOwnData(desc.value, seen);
+    } else if (desc) {
+      copy[key] = desc.get;
+    }
+  }
+  return copy;
+}
+
+function ownDataEquals(left: unknown, right: unknown, seen = new WeakMap<object, WeakSet<object>>()): boolean {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  if (left instanceof Date || right instanceof Date) {
+    return left instanceof Date && right instanceof Date && Object.is(left.getTime(), right.getTime());
+  }
+  const seenRight = seen.get(left);
+  if (seenRight?.has(right)) return true;
+  if (seenRight) seenRight.add(right);
+  else seen.set(left, new WeakSet([right]));
+
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+      const lDesc = Object.getOwnPropertyDescriptor(left, i);
+      const rDesc = Object.getOwnPropertyDescriptor(right, i);
+      const lVal = lDesc && 'value' in lDesc ? lDesc.value : undefined;
+      const rVal = rDesc && 'value' in rDesc ? rDesc.value : undefined;
+      if (!ownDataEquals(lVal, rVal, seen)) return false;
+    }
+    return true;
+  }
+
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+    const lDesc = Object.getOwnPropertyDescriptor(left, key);
+    const rDesc = Object.getOwnPropertyDescriptor(right, key);
+    const lVal = lDesc && 'value' in lDesc ? lDesc.value : lDesc?.get;
+    const rVal = rDesc && 'value' in rDesc ? rDesc.value : rDesc?.get;
+    if (!ownDataEquals(lVal, rVal, seen)) return false;
+  }
+  return true;
+}
+
+function cloneOmConfigBoundary(config: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (config === null || typeof config !== 'object') return config as unknown as Record<string, unknown>;
+  if (Array.isArray(config)) return cloneMemoryBoundaryValue(config);
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(config)) {
+    copy[key] = cloneMemoryBoundaryValue(config[key]);
+  }
+  return copy;
+}
+
 export class InMemoryMemory extends MemoryStorage {
   override readonly supportsPartialThreadUpdate: boolean = true;
   readonly supportsObservationalMemory = true;
   readonly supportsObservationalMemorySourceWriteGuards = true;
+  readonly supportsObservationalMemoryThreadCursorReset = true;
   readonly supportsAtomicObservationalMemoryRetraction = true;
+  readonly supportsConditionalThreadErasure = true;
+  readonly supportsFencedThreadLifecycle = true;
   readonly supportsSessionLeaseFencedMessageDeletion = true;
   readonly supportsRevisionedWorkingMemory = true;
   readonly supportsThreadUpdatedBeforeFilter = true;
@@ -377,9 +578,14 @@ export class InMemoryMemory extends MemoryStorage {
     if (!enabled) return operation();
 
     const threads = new Map([...this.db.threads].map(([key, value]) => [key, cloneThreadBoundary(value, true)]));
-    const messages = new Map([...this.db.messages].map(([key, value]) => [key, { ...value }]));
+    const messages = new Map([...this.db.messages].map(([key, value]) => [key, cloneMemoryBoundaryValue(value)]));
     const resources = new Map([...this.db.resources].map(([key, value]) => [key, cloneResourceBoundary(value, true)]));
-    const observationalMemory = new Map([...this.db.observationalMemory].map(([key, value]) => [key, [...value]]));
+    const observationalMemory = new Map(
+      [...this.db.observationalMemory].map(([key, value]) => [
+        key,
+        value.map(record => cloneObservationalMemoryBoundary(record, false)),
+      ]),
+    );
     const threadGenerations = new Map(this.db.memoryThreadGenerations);
     const observationalGenerations = new Map(this.db.memoryObservationalGenerations);
     const restore = <K, V>(target: Map<K, V>, snapshot: Map<K, V>) => {
@@ -421,6 +627,35 @@ export class InMemoryMemory extends MemoryStorage {
     const fence = resolveRunFence(this, explicit);
     if (fence && !matchesRunFence(this.db.runFences.get(fence.runId), fence)) {
       throw new RunFenceConflictError(fence, operation);
+    }
+  }
+
+  private assertFenceCeiling(
+    ceiling: { runId: string; maxGeneration: number } | undefined,
+    resolvedFence: RunFence | undefined,
+    operation: string,
+  ): void {
+    if (!ceiling) return;
+    if (
+      typeof ceiling.runId !== 'string' ||
+      ceiling.runId.trim().length === 0 ||
+      !Number.isSafeInteger(ceiling.maxGeneration) ||
+      ceiling.maxGeneration < 1
+    ) {
+      throw new RunFenceConflictError(
+        { runId: ceiling.runId ?? '', generation: ceiling.maxGeneration, ownerId: '' },
+        operation,
+      );
+    }
+    if (resolvedFence && resolvedFence.runId === ceiling.runId && resolvedFence.generation > ceiling.maxGeneration) {
+      throw new RunFenceConflictError(resolvedFence, operation);
+    }
+    const current = this.db.runFences.get(ceiling.runId);
+    if (current && current.generation > ceiling.maxGeneration) {
+      throw new RunFenceConflictError(
+        { runId: ceiling.runId, generation: ceiling.maxGeneration, ownerId: '' },
+        operation,
+      );
     }
   }
 
@@ -547,11 +782,14 @@ export class InMemoryMemory extends MemoryStorage {
     threadId,
     managedWorkingMemoryScope,
     observationalMemoryRetractions,
+    fence,
   }: {
     threadId: string;
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
+    fence?: RunFence;
   }): Promise<void> {
+    this.assertFence(fence, 'deleteThread');
     const thread = this.db.threads.get(threadId);
     let committedRetraction: ObservationalMemoryRetractionReceipt | undefined;
 
@@ -578,6 +816,294 @@ export class InMemoryMemory extends MemoryStorage {
     });
 
     if (committedRetraction) observationalMemoryRetractions?.push(committedRetraction);
+  }
+
+  override async eraseThreadConditionally(
+    input: ConditionalThreadErasureInput,
+  ): Promise<ConditionalThreadErasureResult> {
+    // Capture immutable coordinates up front so a reentrant `decide` callback
+    // cannot swap targets mid-operation.
+    const threadId = input.threadId;
+    const resourceId = input.resourceId;
+    const explicitFence = snapshotRunFence(input.fence);
+    const fenceCeiling = snapshotFenceCeiling(input.fenceCeiling);
+    const decide = input.decide;
+
+    if (!threadId || threadId.trim().length === 0) {
+      throw new Error('Conditional thread erasure requires a non-empty threadId.');
+    }
+    if (!resourceId || resourceId.trim().length === 0) {
+      throw new Error('Conditional thread erasure requires a non-empty resourceId.');
+    }
+    // Snapshot the resolved fence by value so a reentrant `decide` callback
+    // cannot mutate an ambient RunFence object to defeat post-callback validation.
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
+    if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+      throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+    }
+    this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
+
+    return this.withMemoryStateRollback(true, () => {
+      const threadKey = this.getObservationalMemoryKey(threadId, resourceId);
+      const resourceKey = this.getObservationalMemoryKey(null, resourceId);
+      const omRecords = this.db.observationalMemory.get(threadKey) ?? [];
+      const resourceOmRecords = this.db.observationalMemory.get(resourceKey) ?? [];
+      for (const omRecord of omRecords) {
+        if (omRecord.resourceId !== resourceId) {
+          throw new ObservationalMemorySourceWriteConflictError(
+            'Observational memory thread owner does not match resourceId.',
+          );
+        }
+      }
+
+      const rawThread = this.db.threads.get(threadId);
+      if (rawThread && rawThread.resourceId !== resourceId) {
+        throw new ObservationalMemorySourceWriteConflictError('Thread owner does not match resourceId.');
+      }
+      const rawResource = this.db.resources.get(resourceId);
+      const initialThreadGeneration = this.db.memoryThreadGenerations.get(threadId);
+      const initialThreadData = rawThread ? snapshotOwnData(rawThread) : null;
+      const initialResourceData = rawResource ? snapshotOwnData(rawResource) : null;
+      const snapshotOmList = (records: readonly ObservationalMemoryRecord[]) => ({
+        data: snapshotOwnData(records),
+        entries: records.map(record => ({
+          ref: record,
+          id: record.id,
+          generation: this.db.memoryObservationalGenerations.get(record.id),
+        })),
+      });
+      const initialOmSnapshot = snapshotOmList(omRecords);
+      const initialResourceOmSnapshot = snapshotOmList(resourceOmRecords);
+
+      const lockedMessages = [...this.db.messages.values()]
+        .filter(message => message.thread_id === threadId)
+        .sort((left, right) => compareUtf8Bytes(left.id, right.id));
+      const lockedMessageIds = new Set(lockedMessages.map(message => message.id));
+      const initialMessageSnapshots = lockedMessages.map(message => ({
+        ref: message,
+        id: message.id,
+        threadId: message.thread_id,
+        resourceId: message.resourceId ?? null,
+        role: message.role,
+        type: message.type,
+        createdAt: serializeTimestampKey(message.createdAt),
+        content: snapshotOwnData(message.content),
+      }));
+
+      const snapshotMessages = lockedMessages.map(message => {
+        let parsed: unknown;
+        if (typeof message.content === 'string') {
+          try {
+            parsed = JSON.parse(message.content);
+          } catch {
+            parsed = undefined;
+          }
+        } else {
+          parsed = cloneMemoryBoundaryValue(message.content);
+        }
+        return {
+          id: message.id,
+          rawContent: cloneMemoryBoundaryValue(message.content),
+          content: parsed,
+          resourceId: message.resourceId ?? null,
+        };
+      });
+
+      const decision = decide({
+        thread: rawThread ? cloneThreadBoundary(rawThread) : null,
+        rawThreadMetadata: rawThread ? cloneMemoryBoundaryValue(rawThread.metadata) : undefined,
+        messages: snapshotMessages,
+        observationalMemory: {
+          exists: omRecords.length > 0,
+          hasObservedCursor: omRecords.some(record => record.lastObservedAt !== undefined),
+        },
+      });
+      if (
+        decision === null ||
+        typeof decision !== 'object' ||
+        Array.isArray(decision) ||
+        typeof (decision as { then?: unknown }).then === 'function'
+      ) {
+        if (
+          decision !== null &&
+          typeof decision === 'object' &&
+          typeof (decision as { then?: unknown }).then === 'function'
+        ) {
+          void Promise.resolve(decision).catch(() => {});
+        }
+        throw new Error('Conditional thread erasure decide callback must synchronously return a decision object.');
+      }
+      // Materialize all decision fields once before final revalidation so
+      // property getters on `decision` cannot mutate state or fences afterwards.
+      const decisionAction = decision.action;
+      const decisionDeleteMessageIds = decision.deleteMessageIds;
+      const decisionRetractOm = decision.retractObservationalMemory === true;
+      const decisionManagedWmScope = decision.managedWorkingMemoryScope;
+      if (decisionAction !== 'noop' && decisionAction !== 'delete-messages' && decisionAction !== 'erase-thread') {
+        throw new Error(`Conditional thread erasure received invalid action "${String(decisionAction)}".`);
+      }
+      if (
+        decisionDeleteMessageIds !== undefined &&
+        (!Array.isArray(decisionDeleteMessageIds) || decisionDeleteMessageIds.some(id => typeof id !== 'string'))
+      ) {
+        throw new Error('Conditional thread erasure deleteMessageIds must be an array of strings.');
+      }
+      const deleteMessageIds = [...new Set(decisionDeleteMessageIds ?? [])];
+
+      // Revalidate locked state (using pure own-data equality with zero `toJSON`
+      // invocations), then verify the captured resolved fence and ceiling LAST
+      // before any mutation executes.
+      const currentOmRecords = this.db.observationalMemory.get(threadKey) ?? [];
+      const currentResourceOmRecords = this.db.observationalMemory.get(resourceKey) ?? [];
+      const currentThread = this.db.threads.get(threadId);
+      const currentResource = this.db.resources.get(resourceId);
+      const currentMessages = [...this.db.messages.values()]
+        .filter(message => message.thread_id === threadId)
+        .sort((left, right) => compareUtf8Bytes(left.id, right.id));
+      const omListUnchanged = (
+        current: readonly ObservationalMemoryRecord[],
+        snap: ReturnType<typeof snapshotOmList>,
+      ) =>
+        current.length === snap.entries.length &&
+        current.every((record, idx) => {
+          const entry = snap.entries[idx]!;
+          return (
+            record === entry.ref &&
+            record.id === entry.id &&
+            this.db.memoryObservationalGenerations.get(record.id) === entry.generation
+          );
+        }) &&
+        ownDataEquals(current, snap.data);
+      const omUnchanged = omListUnchanged(currentOmRecords, initialOmSnapshot);
+      const resourceOmUnchanged = omListUnchanged(currentResourceOmRecords, initialResourceOmSnapshot);
+      const threadUnchanged =
+        currentThread === rawThread &&
+        this.db.memoryThreadGenerations.get(threadId) === initialThreadGeneration &&
+        ownDataEquals(currentThread ?? null, initialThreadData);
+      const resourceUnchanged =
+        currentResource === rawResource && ownDataEquals(currentResource ?? null, initialResourceData);
+      const messagesUnchanged =
+        currentMessages.length === initialMessageSnapshots.length &&
+        currentMessages.every((message, idx) => {
+          const snap = initialMessageSnapshots[idx]!;
+          return (
+            message === snap.ref &&
+            message.id === snap.id &&
+            message.thread_id === snap.threadId &&
+            (message.resourceId ?? null) === snap.resourceId &&
+            message.role === snap.role &&
+            message.type === snap.type &&
+            serializeTimestampKey(message.createdAt) === snap.createdAt &&
+            ownDataEquals(message.content, snap.content)
+          );
+        });
+      if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+        throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+      }
+      this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
+      if (!threadUnchanged || !resourceUnchanged || !omUnchanged || !resourceOmUnchanged || !messagesUnchanged) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Thread state changed reentrantly during conditional thread erasure.',
+        );
+      }
+
+      for (const messageId of deleteMessageIds) {
+        if (!lockedMessageIds.has(messageId)) {
+          throw new Error(`Conditional thread erasure requested deletion of unknown message "${messageId}".`);
+        }
+      }
+
+      if (decisionAction === 'noop') {
+        return {
+          deletedThread: false,
+          deletedMessageIds: [],
+          clearedScopes: [],
+          clearedResourceWorkingMemory: false,
+          clearedThreadMetadata: false,
+        };
+      }
+
+      if (decisionAction === 'delete-messages') {
+        let clearedScopes: Array<'resource' | 'thread'> = [];
+        let clearedResourceWorkingMemory = false;
+        let clearedThreadMetadata = false;
+        if (decisionRetractOm) {
+          const retraction = this.retractObservationalMemoryState({
+            resourceId,
+            threadId,
+            ...(decisionManagedWmScope ? { managedWorkingMemoryScope: decisionManagedWmScope } : {}),
+          });
+          clearedScopes = retraction.clearedScopes;
+          clearedResourceWorkingMemory = retraction.clearedResourceWorkingMemory;
+          clearedThreadMetadata = retraction.clearedThreadMetadata;
+          // Re-verify fences after retraction inside the rollback scope so
+          // metadata getters invoked during retraction cannot advance fences.
+          if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+            throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+          }
+          this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
+        }
+        for (const messageId of deleteMessageIds) {
+          this.db.messages.delete(messageId);
+        }
+        if (deleteMessageIds.length > 0 && rawThread) {
+          this.rotateThreadGeneration(threadId);
+        }
+        return {
+          deletedThread: false,
+          deletedMessageIds: deleteMessageIds,
+          clearedScopes,
+          clearedResourceWorkingMemory,
+          clearedThreadMetadata,
+        };
+      }
+
+      if (decisionAction !== 'erase-thread') {
+        throw new Error('Conditional thread erasure decision action was not handled.');
+      }
+
+      if (lockedMessages.length > 0 && deleteMessageIds.length !== lockedMessages.length) {
+        throw new Error('Cannot erase thread while non-deleted messages remain.');
+      }
+
+      let clearedScopes: Array<'resource' | 'thread'> = [];
+      let clearedResourceWorkingMemory = false;
+      let clearedThreadMetadata = false;
+      if (decisionRetractOm) {
+        const retraction = this.retractObservationalMemoryState({
+          resourceId,
+          threadId,
+          ...(decisionManagedWmScope ? { managedWorkingMemoryScope: decisionManagedWmScope } : {}),
+        });
+        clearedScopes = retraction.clearedScopes;
+        clearedResourceWorkingMemory = retraction.clearedResourceWorkingMemory;
+        clearedThreadMetadata = retraction.clearedThreadMetadata;
+        if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+          throw new RunFenceConflictError(resolvedFence, 'eraseThreadConditionally');
+        }
+        this.assertFenceCeiling(fenceCeiling, resolvedFence, 'eraseThreadConditionally');
+      } else if (omRecords.length > 0) {
+        this.forgetObservationalMemoryGenerations(omRecords);
+        this.db.observationalMemory.delete(threadKey);
+        clearedScopes = ['thread'];
+      }
+
+      for (const messageId of deleteMessageIds) {
+        this.db.messages.delete(messageId);
+      }
+      const deletedThread = rawThread !== undefined;
+      if (deletedThread) {
+        this.db.threads.delete(threadId);
+        this.db.memoryThreadGenerations.delete(threadId);
+      }
+      return {
+        deletedThread,
+        deletedMessageIds: deleteMessageIds,
+        clearedScopes,
+        clearedResourceWorkingMemory,
+        clearedThreadMetadata,
+      };
+    });
   }
 
   async listMessages({
@@ -895,11 +1421,73 @@ export class InMemoryMemory extends MemoryStorage {
   async saveMessages(args: {
     messages: MastraDBMessage[];
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    requireUnobservedObservationalMemory?: boolean;
     fence?: RunFence;
   }): Promise<{ messages: MastraDBMessage[] }> {
-    const { messages } = args;
-    this.assertFence(args.fence, 'saveMessages');
-    const sourceWriteGuard = args.observationalMemorySourceWriteGuard;
+    // Snapshot options, fence, guard, and serialized message payloads up front
+    // so getters or content `toJSON()` hooks cannot mutate state, advance the
+    // run fence, or trigger observation between validation and persistence, and
+    // so serialization failures never leave partial writes behind.
+    const rawMessages = Array.from(args.messages);
+    const explicitFence = snapshotRunFence(args.fence);
+    const rawGuard = args.observationalMemorySourceWriteGuard;
+    const sourceWriteGuard = rawGuard
+      ? { recordId: rawGuard.recordId, threadId: rawGuard.threadId, resourceId: rawGuard.resourceId }
+      : undefined;
+    const requireUnobserved = args.requireUnobservedObservationalMemory === true;
+    if (requireUnobserved && !sourceWriteGuard) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'requireUnobservedObservationalMemory requires an observationalMemorySourceWriteGuard.',
+      );
+    }
+
+    const prepared: Array<{
+      storageMessage: StorageMessageType;
+      returnMessage: MastraDBMessage;
+      threadId: string | undefined;
+      resourceId: string | null | undefined;
+    }> = [];
+    for (const message of rawMessages) {
+      const id = message.id;
+      const threadId = message.threadId;
+      const resourceId = message.resourceId;
+      const role = message.role;
+      const type = message.type;
+      const createdAt = new Date(message.createdAt);
+      // Simulate error handling for testing - check before saving
+      if (id === 'error-message' || resourceId === null) {
+        throw new Error('Simulated error for testing');
+      }
+      const serializedContent = JSON.stringify(message.content);
+      const parsedContent = serializedContent === undefined ? undefined : JSON.parse(serializedContent);
+      prepared.push({
+        storageMessage: {
+          id,
+          thread_id: threadId || '',
+          content: serializedContent,
+          role: role || 'user',
+          type: type || 'text',
+          createdAt,
+          resourceId: resourceId || null,
+        },
+        returnMessage: {
+          ...message,
+          id,
+          threadId,
+          ...(resourceId !== undefined ? { resourceId } : {}),
+          role,
+          type,
+          createdAt: new Date(createdAt.getTime()),
+          content: parsedContent,
+        },
+        threadId,
+        resourceId,
+      });
+    }
+
+    // Validate fence and guard synchronously right before mutating state so
+    // nothing in message serialization or option getters can invalidate them.
+    this.assertFence(explicitFence, 'saveMessages');
 
     // Keep this validation synchronous with the mutation below. The source
     // fence authorizes an existing record, including archived generations;
@@ -910,26 +1498,25 @@ export class InMemoryMemory extends MemoryStorage {
         !record ||
         record.threadId !== sourceWriteGuard.threadId ||
         record.resourceId !== sourceWriteGuard.resourceId ||
-        messages.some(message => message.resourceId !== sourceWriteGuard.resourceId) ||
-        (sourceWriteGuard.threadId !== null &&
-          messages.some(message => message.threadId !== sourceWriteGuard.threadId)) ||
-        messages.some(message => {
-          if (!message.threadId) return true;
-          const thread = this.db.threads.get(message.threadId);
+        prepared.some(item => item.resourceId !== sourceWriteGuard.resourceId) ||
+        (sourceWriteGuard.threadId !== null && prepared.some(item => item.threadId !== sourceWriteGuard.threadId)) ||
+        prepared.some(item => {
+          if (!item.threadId) return true;
+          const thread = this.db.threads.get(item.threadId);
           return !thread || thread.resourceId !== sourceWriteGuard.resourceId;
         })
       ) {
         throw new ObservationalMemorySourceWriteConflictError();
       }
-    }
-
-    // Simulate error handling for testing - check before saving
-    if (messages.some(msg => msg.id === 'error-message' || msg.resourceId === null)) {
-      throw new Error('Simulated error for testing');
+      if (requireUnobserved && hasObservationalMemoryActivity(record)) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory record has already observed or buffered messages.',
+        );
+      }
     }
 
     // Update thread timestamps for each unique threadId
-    const threadIds = new Set(messages.map(msg => msg.threadId).filter((id): id is string => Boolean(id)));
+    const threadIds = new Set(prepared.map(item => item.threadId).filter((id): id is string => Boolean(id)));
     for (const threadId of threadIds) {
       const thread = this.db.threads.get(threadId);
       if (thread) {
@@ -938,22 +1525,14 @@ export class InMemoryMemory extends MemoryStorage {
       }
     }
 
-    for (const message of messages) {
-      const key = message.id;
-      // Convert MastraDBMessage to StorageMessageType
-      const storageMessage: StorageMessageType = {
-        id: message.id,
-        thread_id: message.threadId || '',
-        content: JSON.stringify(message.content),
-        role: message.role || 'user',
-        type: message.type || 'text',
-        createdAt: new Date(message.createdAt),
-        resourceId: message.resourceId || null,
-      };
-      this.db.messages.set(key, storageMessage);
+    for (const item of prepared) {
+      this.db.messages.set(item.storageMessage.id, item.storageMessage);
     }
 
-    const list = new MessageList().add(messages, 'memory');
+    const list = new MessageList().add(
+      prepared.map(item => item.returnMessage),
+      'memory',
+    );
     return { messages: list.get.all.db() };
   }
 
@@ -962,21 +1541,121 @@ export class InMemoryMemory extends MemoryStorage {
     retractObservationalMemory?: boolean;
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
+    observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    replaceContent?: boolean;
     fence?: RunFence;
   }): Promise<MastraDBMessage[]> {
-    this.assertFence(args.fence, 'updateMessages');
-    const canonicalUpdates = [...new Map(args.messages.map(message => [message.id, message])).values()];
+    // Snapshot options, fence, guard, and update payloads (including JSON
+    // serialization of `content`) up front so getters or `toJSON()` hooks
+    // cannot mutate or delete stored rows between validation and write.
+    const explicitFence = snapshotRunFence(args.fence);
+    const rawGuard = args.observationalMemorySourceWriteGuard;
+    const sourceWriteGuard = rawGuard
+      ? { recordId: rawGuard.recordId, threadId: rawGuard.threadId, resourceId: rawGuard.resourceId }
+      : undefined;
+    const retractOm = args.retractObservationalMemory === true;
+    const replaceContent = args.replaceContent === true;
+    const managedWorkingMemoryScope = args.managedWorkingMemoryScope;
+    if (sourceWriteGuard && retractOm) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'updateMessages cannot combine observationalMemorySourceWriteGuard with retractObservationalMemory.',
+      );
+    }
+
+    type PreparedUpdate = {
+      id: string;
+      threadId?: string;
+      resourceId?: string | null;
+      role?: MastraDBMessage['role'];
+      type?: string;
+      createdAt?: Date;
+      hasContent: boolean;
+      content?: unknown;
+    };
+    const updatesById = new Map<string, PreparedUpdate>();
+    for (const message of Array.from(args.messages)) {
+      const id = message.id;
+      const threadId = message.threadId;
+      const resourceId = message.resourceId;
+      const role = message.role;
+      const type = message.type;
+      const createdAt = message.createdAt !== undefined ? new Date(message.createdAt) : undefined;
+      const rawContent = message.content;
+      const hasContent = rawContent !== undefined;
+      let content: unknown;
+      if (hasContent) {
+        const serialized = JSON.stringify(rawContent);
+        content = serialized === undefined ? undefined : JSON.parse(serialized);
+      }
+      updatesById.set(id, {
+        id,
+        ...(threadId !== undefined ? { threadId } : {}),
+        ...(resourceId !== undefined ? { resourceId } : {}),
+        ...(role !== undefined ? { role } : {}),
+        ...(type !== undefined ? { type } : {}),
+        ...(createdAt !== undefined ? { createdAt } : {}),
+        hasContent,
+        content,
+      });
+    }
+    const canonicalUpdates = [...updatesById.values()];
+
+    this.assertFence(explicitFence, 'updateMessages');
+    if (sourceWriteGuard) {
+      const record = this.findObservationalMemoryRecordById(sourceWriteGuard.recordId);
+      if (
+        !record ||
+        record.threadId !== sourceWriteGuard.threadId ||
+        record.resourceId !== sourceWriteGuard.resourceId
+      ) {
+        throw new ObservationalMemorySourceWriteConflictError();
+      }
+      for (const update of canonicalUpdates) {
+        const storageMsg = this.db.messages.get(update.id);
+        if (!storageMsg) continue;
+        // Validate BOTH original row ownership and destination scope against the guard.
+        const origThread = storageMsg.thread_id ? this.db.threads.get(storageMsg.thread_id) : undefined;
+        const threadlessSameThreadInPlace =
+          !origThread &&
+          sourceWriteGuard.threadId !== null &&
+          storageMsg.thread_id === sourceWriteGuard.threadId &&
+          (update.threadId === undefined || update.threadId === storageMsg.thread_id);
+        if (
+          (!origThread && !threadlessSameThreadInPlace) ||
+          (origThread && origThread.resourceId !== sourceWriteGuard.resourceId) ||
+          (sourceWriteGuard.threadId !== null && storageMsg.thread_id !== sourceWriteGuard.threadId) ||
+          (storageMsg.resourceId !== undefined &&
+            storageMsg.resourceId !== null &&
+            storageMsg.resourceId !== sourceWriteGuard.resourceId)
+        ) {
+          throw new ObservationalMemorySourceWriteConflictError();
+        }
+        const targetThreadId = update.threadId ?? storageMsg.thread_id;
+        const targetResourceId = update.resourceId ?? storageMsg.resourceId;
+        const targetThread = targetThreadId ? this.db.threads.get(targetThreadId) : undefined;
+        if (
+          (!targetThread && !threadlessSameThreadInPlace) ||
+          (targetThread && targetThread.resourceId !== sourceWriteGuard.resourceId) ||
+          (sourceWriteGuard.threadId !== null && targetThreadId !== sourceWriteGuard.threadId) ||
+          (targetResourceId !== undefined &&
+            targetResourceId !== null &&
+            targetResourceId !== sourceWriteGuard.resourceId)
+        ) {
+          throw new ObservationalMemorySourceWriteConflictError();
+        }
+      }
+    }
     const committedRetractions: ObservationalMemoryRetractionReceipt[] = [];
-    const updatedMessages = this.withMemoryStateRollback(args.retractObservationalMemory === true, () => {
+    const updatedMessages = this.withMemoryStateRollback(retractOm, () => {
       const retractionCoordinates: RetractObservationalMemoryInput[] = [];
-      if (args.retractObservationalMemory) {
+      if (retractOm) {
         const coordinates = new Map<string, RetractObservationalMemoryInput>();
         const addCoordinate = (resourceId: string | undefined, threadId: string | undefined) => {
           if (!resourceId || !threadId) return;
           coordinates.set(`${resourceId}\u0000${threadId}`, {
             resourceId,
             threadId,
-            ...(args.managedWorkingMemoryScope ? { managedWorkingMemoryScope: args.managedWorkingMemoryScope } : {}),
+            ...(managedWorkingMemoryScope ? { managedWorkingMemoryScope } : {}),
           });
         };
         for (const update of canonicalUpdates) {
@@ -1021,18 +1700,35 @@ export class InMemoryMemory extends MemoryStorage {
         if (update.type !== undefined) storageMsg.type = update.type;
         if (update.createdAt !== undefined) storageMsg.createdAt = new Date(update.createdAt);
         if (update.resourceId !== undefined) storageMsg.resourceId = update.resourceId;
-        // Deep merge content if present
-        if (update.content !== undefined) {
-          let oldContent = safelyParseJSON(storageMsg.content);
-          let newContent = update.content;
-          if (typeof newContent === 'object' && typeof oldContent === 'object') {
-            // Deep merge for metadata/content fields
-            newContent = { ...oldContent, ...newContent };
-            if (oldContent.metadata && newContent.metadata) {
-              newContent.metadata = { ...oldContent.metadata, ...newContent.metadata };
+        // Replace content wholesale only when explicitly requested (e.g.
+        // MessageHistory persistence-filtered updates); ordinary edits merge
+        // into existing content so stored metadata like `mastra.sealed` survives.
+        if (update.hasContent) {
+          if (replaceContent) {
+            storageMsg.content = JSON.stringify(update.content);
+          } else {
+            const oldContent = safelyParseJSON(storageMsg.content);
+            let newContent = update.content;
+            if (
+              typeof newContent === 'object' &&
+              newContent !== null &&
+              typeof oldContent === 'object' &&
+              oldContent !== null
+            ) {
+              const merged: Record<string, unknown> = {
+                ...(oldContent as Record<string, unknown>),
+                ...(newContent as Record<string, unknown>),
+              };
+              if ((oldContent as { metadata?: unknown }).metadata && (newContent as { metadata?: unknown }).metadata) {
+                merged.metadata = {
+                  ...((oldContent as { metadata: Record<string, unknown> }).metadata ?? {}),
+                  ...((newContent as { metadata: Record<string, unknown> }).metadata ?? {}),
+                };
+              }
+              newContent = merged;
             }
+            storageMsg.content = JSON.stringify(newContent);
           }
-          storageMsg.content = JSON.stringify(newContent);
         }
         // Handle threadId change
         if (threadIdChanged) {
@@ -1546,6 +2242,7 @@ export class InMemoryMemory extends MemoryStorage {
   async mutateThreadWithWorkingMemory(
     input: StorageMutateThreadWithWorkingMemoryInput,
   ): Promise<StorageMutateThreadWithWorkingMemoryOutput> {
+    this.assertFence(undefined, 'mutateThreadWithWorkingMemory');
     return this.withMemoryStateRollback(true, () => {
       const threadId = input.mutation.type === 'save' ? input.mutation.thread.id : input.mutation.id;
       const currentThread = this.db.threads.get(threadId);
@@ -1641,6 +2338,7 @@ export class InMemoryMemory extends MemoryStorage {
   async transitionThreadToResourceWorkingMemory(
     input: StorageTransitionThreadToResourceWorkingMemoryInput,
   ): Promise<StorageTransitionThreadToResourceWorkingMemoryOutput> {
+    this.assertFence(undefined, 'transitionThreadToResourceWorkingMemory');
     return this.withMemoryStateRollback(true, () => {
       const threadId = input.mutation.type === 'save' ? input.mutation.thread.id : input.mutation.id;
       const resourceId = input.mutation.type === 'save' ? input.mutation.thread.resourceId : input.mutation.resourceId;
@@ -2075,68 +2773,145 @@ export class InMemoryMemory extends MemoryStorage {
   }
 
   async initializeObservationalMemory(input: CreateObservationalMemoryInput): Promise<ObservationalMemoryRecord> {
-    const { threadId, resourceId, scope, config, observedTimezone } = input;
-    if (scope === 'thread' && threadId) {
-      const thread = this.db.threads.get(threadId);
-      if (thread?.resourceId && thread.resourceId !== resourceId) {
-        throw new ObservationalMemorySourceWriteConflictError(
-          'Observational memory source-write initialization resource does not own the thread.',
-        );
-      }
+    const threadId = input.threadId;
+    const resourceId = input.resourceId;
+    const scope = input.scope;
+    // Clone config into a plain object before fence validation so getters and
+    // non-plain class instances cannot mutate the fence or alias stored config.
+    const config = cloneOmConfigBoundary(input.config);
+    const observedTimezone = input.observedTimezone;
+    const resetObservedThreadCursor = input.resetObservedThreadCursor === true;
+    const explicitFence = snapshotRunFence(input.fence);
+    this.assertFence(explicitFence, 'initializeObservationalMemory');
+    if (
+      resetObservedThreadCursor &&
+      (scope !== 'thread' || !threadId || threadId.trim().length === 0 || !resourceId || resourceId.trim().length === 0)
+    ) {
+      throw new ObservationalMemorySourceWriteConflictError(
+        'resetObservedThreadCursor requires a thread-scoped observational memory record.',
+      );
     }
-    const key = this.getObservationalMemoryKey(threadId, resourceId);
-    const existingHead = this.getObservationalMemoryHead(key);
-    if (existingHead) return existingHead;
-    const now = new Date();
+    return this.withMemoryStateRollback(resetObservedThreadCursor, () => {
+      if (scope === 'thread' && threadId) {
+        const thread = this.db.threads.get(threadId);
+        if (thread?.resourceId && thread.resourceId !== resourceId) {
+          throw new ObservationalMemorySourceWriteConflictError(
+            'Observational memory source-write initialization resource does not own the thread.',
+          );
+        }
+      }
+      const key = this.getObservationalMemoryKey(threadId, resourceId);
+      const existingRecords = this.db.observationalMemory.get(key) ?? [];
+      if (resetObservedThreadCursor === true) {
+        for (const existingRecord of existingRecords) {
+          if (existingRecord.resourceId !== resourceId) {
+            throw new ObservationalMemorySourceWriteConflictError(
+              'Observational memory record does not belong to the requested resource.',
+            );
+          }
+        }
+      }
+      const existingHead = this.getObservationalMemoryHead(key);
+      if (existingHead) {
+        if (existingHead.resourceId !== resourceId) {
+          throw new ObservationalMemorySourceWriteConflictError(
+            'Observational memory record does not belong to the requested resource.',
+          );
+        }
+        if (!resetObservedThreadCursor) {
+          return existingHead;
+        }
+        // Thread-only OM cursor reset: always rotate away from any existing
+        // lineage so in-flight sync observers/bufferers targeting the prior
+        // record ID cannot commit a stale cursor after backfill. Delete only
+        // this thread's OM rows, leaving resource OM and all working memory intact.
+        this.forgetObservationalMemoryGenerations(existingRecords);
+        this.db.observationalMemory.delete(key);
+      }
+      if (resetObservedThreadCursor && threadId) {
+        // Clear `metadata.mastra.om` (including any stale
+        // `lastObservedMessageCursor` left after `om.clear()`) even when no OM
+        // row currently exists, while leaving thread working memory untouched.
+        const thread = this.db.threads.get(threadId);
+        if (thread) {
+          const isTitlePinned =
+            isRecord(thread.metadata) &&
+            isRecord(thread.metadata.mastra) &&
+            isRecord(thread.metadata.mastra.om) &&
+            thread.metadata.mastra.om.titlePinned === true;
+          const cleaned = removeObservationalMemoryMetadata(thread.metadata, false);
+          if (cleaned.removed) {
+            this.db.threads.set(threadId, {
+              ...thread,
+              title: !isTitlePinned && cleaned.derivedTitle === thread.title ? '' : thread.title,
+              metadata: cleaned.metadata,
+              updatedAt: new Date(),
+            });
+            this.rotateThreadGeneration(threadId);
+          }
+        }
+        // Strip observation/buffering/activation markers from stored messages
+        // on this thread so step-zero boundary pruning cannot discard older
+        // backfilled messages after the prior OM lineage was deleted.
+        for (const msg of this.db.messages.values()) {
+          if (msg.thread_id !== threadId) continue;
+          const stripped = stripObservationalMemoryMarkersFromContent(msg.content);
+          if (stripped.changed) {
+            msg.content = stripped.content;
+          }
+        }
+      }
+      const now = new Date();
 
-    const record: ObservationalMemoryRecord = {
-      // Never reused: a write addressed to a cleared record must not land on its successor.
-      id: crypto.randomUUID(),
-      scope,
-      threadId,
-      resourceId,
-      // Timestamps at top level
-      createdAt: now,
-      updatedAt: now,
-      // lastObservedAt starts undefined - all messages are "unobserved" initially
-      // This ensures historical data (like LongMemEval fixtures) works correctly
-      lastObservedAt: undefined,
-      originType: 'initial',
-      generationCount: 0,
-      supersededBy: null,
-      activeObservations: '',
-      // Buffering (for async observation/reflection)
-      bufferedObservations: undefined,
-      bufferedReflection: undefined,
-      // Message tracking
-      // Note: Message ID tracking removed in favor of cursor-based lastObservedAt
-      // Token tracking
-      totalTokensObserved: 0,
-      observationTokenCount: 0,
-      pendingMessageTokens: 0,
-      // State flags
-      isReflecting: false,
-      isObserving: false,
-      isBufferingObservation: false,
-      isBufferingReflection: false,
-      lastBufferedAtTokens: 0,
-      lastBufferedAtTime: null,
-      // Configuration
-      config,
-      // Timezone used for observation date formatting
-      observedTimezone,
-      // Extensible metadata (optional)
-      metadata: {},
-    };
+      const record: ObservationalMemoryRecord = {
+        // Never reused: a write addressed to a cleared record must not land on its successor.
+        id: crypto.randomUUID(),
+        scope,
+        threadId,
+        resourceId,
+        // Timestamps at top level
+        createdAt: now,
+        updatedAt: now,
+        // lastObservedAt starts undefined - all messages are "unobserved" initially
+        // This ensures historical data (like LongMemEval fixtures) works correctly
+        lastObservedAt: undefined,
+        originType: 'initial',
+        generationCount: 0,
+        supersededBy: null,
+        activeObservations: '',
+        // Buffering (for async observation/reflection)
+        bufferedObservations: undefined,
+        bufferedReflection: undefined,
+        // Message tracking
+        // Note: Message ID tracking removed in favor of cursor-based lastObservedAt
+        // Token tracking
+        totalTokensObserved: 0,
+        observationTokenCount: 0,
+        pendingMessageTokens: 0,
+        // State flags
+        isReflecting: false,
+        isObserving: false,
+        isBufferingObservation: false,
+        isBufferingReflection: false,
+        lastBufferedAtTokens: 0,
+        lastBufferedAtTime: null,
+        // Configuration
+        config,
+        // Timezone used for observation date formatting
+        observedTimezone,
+        // Extensible metadata (optional)
+        metadata: {},
+      };
 
-    const stored = cloneObservationalMemoryBoundary(record, false);
+      const stored = cloneObservationalMemoryBoundary(record, false);
 
-    // Add as first record (most recent)
-    const existing = this.db.observationalMemory.get(key) ?? [];
-    this.db.observationalMemory.set(key, [stored, ...existing]);
-    this.rotateObservationalMemoryGeneration(stored.id);
+      // Add as first record (most recent)
+      const existing = this.db.observationalMemory.get(key) ?? [];
+      this.db.observationalMemory.set(key, [stored, ...existing]);
+      this.rotateObservationalMemoryGeneration(stored.id);
 
-    return cloneObservationalMemoryBoundary(stored);
+      return cloneObservationalMemoryBoundary(stored);
+    });
   }
 
   async insertObservationalMemoryRecord(
@@ -2204,6 +2979,14 @@ export class InMemoryMemory extends MemoryStorage {
     if (record.supersededBy) {
       return { applied: false, reason: 'retired' };
     }
+    if (record.threadId !== null) {
+      const owningThread = this.db.threads.get(record.threadId);
+      if (owningThread && owningThread.resourceId !== record.resourceId) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Thread ownership no longer matches the observational memory record.',
+        );
+      }
+    }
     if (
       input.expectedActiveObservations !== undefined &&
       input.expectedActiveObservations !== record.activeObservations
@@ -2241,6 +3024,14 @@ export class InMemoryMemory extends MemoryStorage {
     }
     // A superseded id is redirected to the head generation.
     const record = this.resolveLiveObservationalMemoryRecord(id)!;
+    if (record.threadId !== null) {
+      const owningThread = this.db.threads.get(record.threadId);
+      if (owningThread && owningThread.resourceId !== record.resourceId) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Thread ownership no longer matches the observational memory record.',
+        );
+      }
+    }
 
     const existingChunks = Array.isArray(record.bufferedObservationChunks) ? record.bufferedObservationChunks : [];
     if (
@@ -2511,8 +3302,14 @@ export class InMemoryMemory extends MemoryStorage {
       lastBufferedAtTime: stored.lastBufferedAtTime ?? null,
       // Timezone used for observation date formatting
       observedTimezone: stored.observedTimezone,
-      // Extensible metadata (optional)
-      metadata: stored.metadata ?? {},
+      // Extensible metadata (optional): drop per-record observer ownership
+      // leases because reflection starts a fresh generation with isObserving=false.
+      metadata: (() => {
+        if (!isRecord(stored.metadata)) return {};
+        const copied = { ...stored.metadata };
+        delete copied._observingOwners;
+        return copied;
+      })(),
     };
 
     // Retire the stored record: chunks moved, liveness marker set (never cleared).
@@ -2607,13 +3404,39 @@ export class InMemoryMemory extends MemoryStorage {
     this.rotateObservationalMemoryGeneration(record.id);
   }
 
-  async setObservingFlag(id: string, isObserving: boolean): Promise<void> {
+  async setObservingFlag(id: string, isObserving: boolean, ownerId?: string): Promise<void> {
     const record = this.findObservationalMemoryRecordById(id);
     if (!record) {
       throw new Error(`Observational memory record not found: ${id}`);
     }
 
-    record.isObserving = isObserving;
+    if (ownerId) {
+      const meta = isRecord(record.metadata) ? { ...record.metadata } : {};
+      const existingOwners = Array.isArray(meta._observingOwners)
+        ? meta._observingOwners.filter((entry): entry is string => typeof entry === 'string')
+        : [];
+      const nextOwners = isObserving
+        ? existingOwners.includes(ownerId)
+          ? existingOwners
+          : [...existingOwners, ownerId]
+        : existingOwners.filter(entry => entry !== ownerId);
+      if (nextOwners.length > 0) {
+        meta._observingOwners = nextOwners;
+        record.metadata = meta;
+        record.isObserving = true;
+      } else {
+        delete meta._observingOwners;
+        record.metadata = Object.keys(meta).length > 0 ? meta : undefined;
+        record.isObserving = false;
+      }
+    } else {
+      if (!isObserving && isRecord(record.metadata) && '_observingOwners' in record.metadata) {
+        const meta = { ...record.metadata };
+        delete meta._observingOwners;
+        record.metadata = Object.keys(meta).length > 0 ? meta : undefined;
+      }
+      record.isObserving = isObserving;
+    }
     record.updatedAt = new Date();
     this.rotateObservationalMemoryGeneration(record.id);
   }
@@ -2840,7 +3663,64 @@ export class InMemoryMemory extends MemoryStorage {
   }
 
   async retractObservationalMemory(input: RetractObservationalMemoryInput): Promise<RetractObservationalMemoryResult> {
-    return this.withMemoryStateRollback(true, () => this.retractObservationalMemoryState(input));
+    const resourceId = input.resourceId;
+    const threadId = input.threadId;
+    const managedWorkingMemoryScope = input.managedWorkingMemoryScope;
+    const rawSuccessor = input.sourceWriteSuccessor;
+    let sourceWriteSuccessor: ObservationalMemorySourceWriteSuccessor | undefined;
+    if (rawSuccessor !== undefined) {
+      if (rawSuccessor === null || typeof rawSuccessor !== 'object') {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      const rawPredecessor = rawSuccessor.predecessor;
+      if (rawPredecessor === null || rawPredecessor === undefined || typeof rawPredecessor !== 'object') {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      const successorRecordId = rawSuccessor.successorRecordId;
+      const predRecordId = rawPredecessor.recordId;
+      const predThreadId = rawPredecessor.threadId;
+      const predResourceId = rawPredecessor.resourceId;
+      if (
+        typeof successorRecordId !== 'string' ||
+        typeof predRecordId !== 'string' ||
+        typeof predResourceId !== 'string' ||
+        (predThreadId !== null && typeof predThreadId !== 'string')
+      ) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory source-write successor coordinates are invalid.',
+        );
+      }
+      sourceWriteSuccessor = {
+        successorRecordId,
+        predecessor: {
+          recordId: predRecordId,
+          threadId: predThreadId,
+          resourceId: predResourceId,
+        },
+      };
+    }
+    const explicitFence = snapshotRunFence(input.fence);
+    const resolvedFence = snapshotRunFence(resolveRunFence(this, explicitFence));
+    const assertCurrentFence = () => {
+      if (resolvedFence && !matchesRunFence(this.db.runFences.get(resolvedFence.runId), resolvedFence)) {
+        throw new RunFenceConflictError(resolvedFence, 'retractObservationalMemory');
+      }
+    };
+    assertCurrentFence();
+    return this.withMemoryStateRollback(true, () => {
+      const result = this.retractObservationalMemoryState({
+        resourceId,
+        threadId,
+        ...(managedWorkingMemoryScope ? { managedWorkingMemoryScope } : {}),
+        ...(sourceWriteSuccessor ? { sourceWriteSuccessor } : {}),
+      });
+      assertCurrentFence();
+      return result;
+    });
   }
 
   async setPendingMessageTokens(id: string, tokenCount: number): Promise<void> {

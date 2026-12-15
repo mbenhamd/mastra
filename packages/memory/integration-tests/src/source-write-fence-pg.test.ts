@@ -139,4 +139,330 @@ describe('source-write fence with managed working memory on PostgreSQL', () => {
     ).rejects.toThrow();
     await expect(memory.getThreadById({ threadId })).resolves.toMatchObject({ title: '' });
   });
+
+  it('atomically resets an observed thread OM cursor without clearing resource working memory and rejects concurrent observation', async () => {
+    const memory = createMemory('resource');
+    const memoryStore = (await store.getStore('memory'))!;
+    const threadId = `thread-${randomUUID()}`;
+    const resourceId = `resource-${randomUUID()}`;
+
+    await memoryStore.saveResource({
+      resource: {
+        id: resourceId,
+        workingMemory: '# Global Notes\n- Preserve across thread cursor reset',
+        metadata: {},
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    const firstGuard = (await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId))!;
+    await memory.saveThread({
+      thread: { id: threadId, resourceId, title: '', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+      observationalMemorySourceWriteGuard: firstGuard,
+    });
+    await memoryStore.updateActiveObservations({
+      id: firstGuard.recordId,
+      observations: 'Observed native turn',
+      tokenCount: 10,
+      lastObservedAt: new Date('2026-10-01T12:00:00Z'),
+    });
+
+    const resetGuard = (await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
+      resetObservedThreadCursor: true,
+    }))!;
+    expect(resetGuard.recordId).not.toBe(firstGuard.recordId);
+    expect(resetGuard).toEqual({ recordId: resetGuard.recordId, threadId, resourceId });
+    await expect(memoryStore.getObservationalMemory(threadId, resourceId)).resolves.toMatchObject({
+      id: resetGuard.recordId,
+      lastObservedAt: undefined,
+    });
+    await expect(memoryStore.getResourceById({ resourceId })).resolves.toMatchObject({
+      workingMemory: '# Global Notes\n- Preserve across thread cursor reset',
+    });
+
+    // If an observer advances the fresh record before saveMessages, requireUnobservedObservationalMemory rejects the write.
+    await memoryStore.updateActiveObservations({
+      id: resetGuard.recordId,
+      observations: 'Concurrent observation',
+      tokenCount: 5,
+      lastObservedAt: new Date('2026-10-01T13:00:00Z'),
+    });
+    await expect(
+      memory.saveMessages({
+        messages: [
+          {
+            id: `msg-${randomUUID()}`,
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date('2026-09-01T00:00:00Z'),
+            content: { format: 2, parts: [{ type: 'text', text: 'backfilled message' }] },
+          },
+        ],
+        memoryConfig: { semanticRecall: false },
+        observationalMemorySourceWriteGuard: resetGuard,
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('allows reusing a reset guard across backfill and an observation-triggering turn, clears in-process buffer cursors, and rejects unsupported adapters', async () => {
+    const { Agent } = await import('@mastra/core/agent');
+    const { RequestContext } = await import('@mastra/core/request-context');
+    const { ObservationalMemorySourceWriteConflictError } = await import('@mastra/core/storage');
+
+    let observerCalls = 0;
+    const observerObservationText =
+      '<observations>Date: 2026-10-01\n* User backfilled prior context about alpha protocol.</observations>';
+    const observerModel = new MockLanguageModelV2({
+      doGenerate: async () => {
+        observerCalls += 1;
+        return {
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          finishReason: 'stop',
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          content: [{ type: 'text', text: observerObservationText }],
+          warnings: [],
+        };
+      },
+      doStream: async () => {
+        observerCalls += 1;
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'stream-start', warnings: [] });
+              controller.enqueue({ type: 'text-start', id: 'obs-1' });
+              controller.enqueue({ type: 'text-delta', id: 'obs-1', delta: observerObservationText });
+              controller.enqueue({ type: 'text-end', id: 'obs-1' });
+              controller.enqueue({
+                type: 'finish',
+                finishReason: 'stop',
+                usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+              });
+              controller.close();
+            },
+          }),
+          rawCall: { rawPrompt: null, rawSettings: {} },
+        };
+      },
+    });
+    const actorModel = new MockLanguageModelV2({
+      doGenerate: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        finishReason: 'stop',
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        content: [{ type: 'text', text: 'Acknowledged alpha protocol.' }],
+        warnings: [],
+      }),
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: 'stream-start', warnings: [] });
+            controller.enqueue({ type: 'text-start', id: 'text-1' });
+            controller.enqueue({ type: 'text-delta', id: 'text-1', delta: 'Acknowledged alpha protocol.' });
+            controller.enqueue({ type: 'text-end', id: 'text-1' });
+            controller.enqueue({
+              type: 'finish',
+              finishReason: 'stop',
+              usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            });
+            controller.close();
+          },
+        }),
+        rawCall: { rawPrompt: null, rawSettings: {} },
+      }),
+    });
+
+    const memory = new Memory({
+      storage: store,
+      options: {
+        lastMessages: false,
+        workingMemory: { enabled: true, scope: 'resource' },
+        observationalMemory: {
+          scope: 'thread',
+          sourceWriteFencing: 'required',
+          model: observerModel as never,
+          observation: {
+            messageTokens: 15,
+            bufferTokens: false,
+          },
+          reflection: {
+            observationTokens: 10_000,
+          },
+        },
+      },
+    });
+    const memoryStore = (await store.getStore('memory'))!;
+    const threadId = `thread-reuse-turn-${randomUUID()}`;
+    const resourceId = `resource-reuse-turn-${randomUUID()}`;
+
+    const initialGuard = (await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId))!;
+    await memory.saveThread({
+      thread: { id: threadId, resourceId, title: '', metadata: {}, createdAt: new Date(), updatedAt: new Date() },
+      observationalMemorySourceWriteGuard: initialGuard,
+    });
+    await memoryStore.updateActiveObservations({
+      id: initialGuard.recordId,
+      observations: 'Old observed state',
+      tokenCount: 5,
+      lastObservedAt: new Date('2026-10-01T12:00:00Z'),
+    });
+
+    const resetGuard = (await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
+      resetObservedThreadCursor: true,
+    }))!;
+    expect(resetGuard).toEqual({ recordId: resetGuard.recordId, threadId, resourceId });
+
+    // Backfill messages that exceed the observation threshold (15 tokens) under requireUnobservedObservationalMemory.
+    await memory.saveMessages({
+      messages: [
+        {
+          id: `backfill-1-${randomUUID()}`,
+          threadId,
+          resourceId,
+          role: 'user',
+          type: 'v2',
+          createdAt: new Date('2026-09-01T00:00:00Z'),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'text',
+                text: 'Backfilled historical turn discussing the alpha protocol architecture, milestones, and verification steps in full detail.',
+              },
+            ],
+          },
+        },
+      ],
+      memoryConfig: { semanticRecall: false },
+      observationalMemorySourceWriteGuard: resetGuard,
+      requireUnobservedObservationalMemory: true,
+    });
+
+    // Reuse the SAME resetGuard directly on an agent turn whose own observer sets lastObservedAt.
+    const agent = new Agent({
+      id: 'reuse-reset-guard-agent',
+      name: 'Reuse Reset Guard Agent',
+      instructions: 'Respond concisely.',
+      model: actorModel as never,
+      memory,
+    });
+    const requestContext = new RequestContext();
+    const result = await agent.generate('Continue from the alpha protocol history.', {
+      memory: { thread: threadId, resource: resourceId },
+      observationalMemorySourceWriteGuard: resetGuard,
+      requestContext,
+    });
+    expect(result.text).toContain('Acknowledged alpha protocol.');
+    expect(observerCalls).toBeGreaterThanOrEqual(1);
+
+    const storedAfterTurn = await memoryStore.listMessages({ threadId, resourceId, perPage: false });
+    expect(storedAfterTurn.messages.some(m => m.role === 'assistant')).toBe(true);
+    const omAfterTurn = await memoryStore.getObservationalMemory(threadId, resourceId);
+    expect(omAfterTurn?.lastObservedAt).toBeInstanceOf(Date);
+
+    // Storage adapter without supportsObservationalMemoryThreadCursorReset rejects both reset and requireUnobserved.
+    const unsupportedMemoryStore = Object.assign(Object.create(memoryStore), {
+      supportsObservationalMemorySourceWriteGuards: true,
+      supportsObservationalMemoryThreadCursorReset: false,
+    });
+    const unsupportedStorage = Object.assign(Object.create(store), {
+      getStore: async (domain: string) =>
+        domain === 'memory' ? unsupportedMemoryStore : store.getStore(domain as any),
+    });
+    const unsupportedMemory = new Memory({
+      storage: unsupportedStorage,
+      options: {
+        lastMessages: false,
+        observationalMemory: {
+          scope: 'thread',
+          sourceWriteFencing: 'required',
+          model: observerModel as never,
+        },
+      },
+    });
+    await expect(
+      unsupportedMemory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
+        resetObservedThreadCursor: true,
+      }),
+    ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
+    await expect(
+      unsupportedMemory.saveMessages({
+        messages: [
+          {
+            id: `unsupported-msg-${randomUUID()}`,
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date(),
+            content: { format: 2, parts: [{ type: 'text', text: 'should reject' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: resetGuard,
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
+
+    // Requesting resetObservedThreadCursor when sourceWriteFencing is not 'required' fails closed instead of silently returning undefined.
+    const defaultFencingMemory = new Memory({
+      storage: store,
+      options: {
+        lastMessages: false,
+        observationalMemory: {
+          scope: 'thread',
+          model: observerModel as never,
+        },
+      },
+    });
+    await expect(
+      defaultFencingMemory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
+        resetObservedThreadCursor: true,
+      }),
+    ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
+
+    // Memory.saveMessages snapshots observationalMemorySourceWriteGuard before awaiting getMemoryStore().
+    const mutableGuard = { ...resetGuard };
+    const swappedGuard = await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId, {
+      resetObservedThreadCursor: true,
+    });
+    expect(swappedGuard?.recordId).not.toBe(mutableGuard.recordId);
+    const originalGetStore = store.getStore.bind(store);
+    const delayedStore = Object.assign(Object.create(store), {
+      getStore: async (domain: string) => {
+        if (domain === 'memory') {
+          mutableGuard.recordId = swappedGuard!.recordId;
+        }
+        return originalGetStore(domain as any);
+      },
+    });
+    const delayedMemory = new Memory({
+      storage: delayedStore,
+      options: {
+        lastMessages: false,
+        observationalMemory: {
+          scope: 'thread',
+          sourceWriteFencing: 'required',
+          model: observerModel as never,
+        },
+      },
+    });
+    await expect(
+      delayedMemory.saveMessages({
+        messages: [
+          {
+            id: `mutated-guard-${randomUUID()}`,
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt: new Date(),
+            content: { format: 2, parts: [{ type: 'text', text: 'must use original snapshotted recordId' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: mutableGuard,
+      }),
+    ).rejects.toThrow(ObservationalMemorySourceWriteConflictError);
+  });
 });

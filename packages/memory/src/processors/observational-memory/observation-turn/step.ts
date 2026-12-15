@@ -1,5 +1,7 @@
 import type { MastraDBMessage, MessageList } from '@mastra/core/agent';
 import { getThreadOMMetadata } from '@mastra/core/memory';
+import { ObservationalMemorySourceWriteConflictError } from '@mastra/core/storage';
+import type { ObservationalMemorySourceWriteGuard } from '@mastra/core/storage';
 
 import { omDebug } from '../debug';
 import { isOmModelExecutionError } from '../error';
@@ -187,6 +189,7 @@ export class ObservationStep {
     // A pending tool call on the newest message doesn't block the whole batch:
     // admit only the safe prefix before it — the same policy idle buffering
     // applies at turn end (see selectSafeBufferPrefix).
+    let bufferPersistGuard: ObservationalMemorySourceWriteGuard | undefined = this.turn.sourceWriteGuard;
     if (statusSnapshot.shouldBuffer && !activateBeforeBuffering) {
       const allMessages = getObservableMessages(messageList);
       const unobservedMessages = om.getUnobservedMessages(allMessages, statusSnapshot.record);
@@ -206,7 +209,27 @@ export class ObservationStep {
       // When there simply are no candidates, still call buffer() (as before) so it
       // records the boundary and this interval doesn't re-trigger every step.
       const deferred = candidates.length > 0 && safeCandidates.length === 0;
+      let candidatesForBuffer = safeCandidates;
       if (safeCandidates.length > 0) {
+        const guardCheck = await om.resolveLiveObservationGuard(
+          threadId,
+          statusSnapshot.record,
+          this.turn.sourceWriteGuard,
+          resourceId,
+        );
+        if (!guardCheck.ok) {
+          throw new ObservationalMemorySourceWriteConflictError(
+            'Thread ownership or observational memory lineage changed before buffering.',
+          );
+        }
+        bufferPersistGuard = guardCheck.guard;
+        const memoryCandidateIds = messageList.makeMessageSourceChecker().memory;
+        const existingCandidates = safeCandidates.filter(msg => memoryCandidateIds.has(msg.id));
+        const newCandidates = safeCandidates.filter(msg => !memoryCandidateIds.has(msg.id));
+        const rollbackExistingById = new Map(
+          existingCandidates.map(msg => [msg.id, om.snapshotMessageSealState([msg])] as const),
+        );
+        const rollbackNew = newCandidates.length > 0 ? om.snapshotMessageSealState(newCandidates) : undefined;
         om.sealMessagesForBuffering(safeCandidates);
 
         try {
@@ -217,13 +240,68 @@ export class ObservationStep {
           );
         }
 
+        let updatedExistingIds: ReadonlySet<string> | undefined;
         if (this.turn.memory) {
-          if (om.toolCallFilter === undefined) {
-            // Preserve the pre-filter OM buffering path when no policy is configured.
-            await this.turn.memory.persistMessages(safeCandidates, this.turn.sourceWriteGuard);
-          } else {
-            await om.persistMessagesForBuffering(safeCandidates, threadId, resourceId, this.turn.sourceWriteGuard);
+          const normalizedNewCandidates =
+            bufferPersistGuard && newCandidates.length > 0
+              ? newCandidates.map(msg =>
+                  msg.resourceId ? msg : { ...msg, resourceId: bufferPersistGuard!.resourceId },
+                )
+              : newCandidates;
+          let persistedExisting = false;
+          try {
+            if (om.toolCallFilter === undefined) {
+              // Preserve the pre-filter OM buffering path when no policy is configured,
+              // keeping already-stored memory messages update-only so selectively deleted
+              // history cannot be resurrected, and binding writes to the live OM guard so
+              // moved threads cannot be overwritten under new ownership.
+              if (existingCandidates.length > 0) {
+                await this.turn.memory.persistMessages(existingCandidates, bufferPersistGuard, {
+                  updateExistingOnly: true,
+                  onUpdatedIds: ids => {
+                    updatedExistingIds = ids;
+                  },
+                });
+                persistedExisting = true;
+              }
+              if (normalizedNewCandidates.length > 0) {
+                await this.turn.memory.persistMessages(normalizedNewCandidates, bufferPersistGuard);
+              }
+            } else {
+              if (existingCandidates.length > 0) {
+                await om.persistMessagesForBuffering(existingCandidates, threadId, resourceId, bufferPersistGuard, {
+                  updateExistingOnly: true,
+                  onUpdatedIds: ids => {
+                    updatedExistingIds = ids;
+                  },
+                });
+                persistedExisting = true;
+              }
+              if (normalizedNewCandidates.length > 0) {
+                await om.persistMessagesForBuffering(normalizedNewCandidates, threadId, resourceId, bufferPersistGuard);
+              }
+            }
+          } catch (error) {
+            if (!persistedExisting) {
+              for (const rollback of rollbackExistingById.values()) rollback();
+            }
+            rollbackNew?.();
+            throw error;
           }
+        }
+
+        const skippedExistingIds = new Set<string>();
+        if (updatedExistingIds !== undefined) {
+          for (const msg of existingCandidates) {
+            if (!updatedExistingIds.has(msg.id)) {
+              skippedExistingIds.add(msg.id);
+              rollbackExistingById.get(msg.id)?.();
+            }
+          }
+        }
+        if (skippedExistingIds.size > 0) {
+          messageList.removeByIds([...skippedExistingIds]);
+          candidatesForBuffer = safeCandidates.filter(msg => !skippedExistingIds.has(msg.id));
         }
 
         // Once a buffered chunk has been sealed and persisted, it should no longer
@@ -232,20 +310,20 @@ export class ObservationStep {
         // again under the old response id. Input messages stay put: they don't grow,
         // and semantic recall embeds the turn's new user messages from the input bucket.
         const inputIds = new Set(messageList.get.input.db().map(msg => msg.id));
-        const sealedOutput = safeCandidates.filter(msg => !inputIds.has(msg.id));
+        const sealedOutput = candidatesForBuffer.filter(msg => !inputIds.has(msg.id));
         messageList.removeByIds(sealedOutput.map(msg => msg.id));
         for (const msg of sealedOutput) {
           messageList.add(msg, 'memory');
         }
       }
 
-      if (!deferred) {
+      if (!deferred && (safeCandidates.length === 0 || candidatesForBuffer.length > 0)) {
         void om.trackBackgroundWork(
           om
             .buffer({
               threadId,
               resourceId,
-              messages: safeCandidates,
+              messages: candidatesForBuffer,
               pendingTokens: statusSnapshot.pendingTokens,
               record: statusSnapshot.record,
               writer: this.turn.writer,
@@ -313,8 +391,12 @@ export class ObservationStep {
           for (const msg of messagesToSave) {
             messageList.add(msg, 'memory');
           }
+          const stepDrainGuard = this.turn.sourceWriteGuard ?? bufferPersistGuard;
+          const drainPayload = stepDrainGuard
+            ? messagesToSave.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: stepDrainGuard.resourceId }))
+            : messagesToSave;
           try {
-            await om.persistMessages(messagesToSave, threadId, resourceId, this.turn.sourceWriteGuard);
+            await om.persistMessages(drainPayload, threadId, resourceId, stepDrainGuard);
           } catch (error) {
             restoreDrainedMessages(messageList, newInput, 'input');
             restoreDrainedMessages(messageList, newOutput, 'response');
@@ -336,7 +418,11 @@ export class ObservationStep {
         // these messages later is harmless.
         const pending = [...messageList.get.input.db(), ...messageList.get.response.db()];
         if (pending.length > 0) {
-          await om.persistMessages(pending, threadId, resourceId, this.turn.sourceWriteGuard);
+          const stepPendingGuard = this.turn.sourceWriteGuard ?? bufferPersistGuard;
+          const pendingPayload = stepPendingGuard
+            ? pending.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: stepPendingGuard.resourceId }))
+            : pending;
+          await om.persistMessages(pendingPayload, threadId, resourceId, stepPendingGuard);
         }
         // The in-flight prompt was just observed, but the model still needs it to answer —
         // protect it (and everything else pending) from cleanup by identity rather than
@@ -717,7 +803,18 @@ export class ObservationStep {
       }
 
       if (messagesToSeal.length > 0) {
-        await om.persistMessages(messagesToSeal, threadId, resourceId, this.turn.sourceWriteGuard);
+        const sealGuard = this.turn.sourceWriteGuard ?? obsResult.sourceWriteGuard;
+        try {
+          await om.persistMessages(messagesToSeal, threadId, resourceId, sealGuard, {
+            updateExistingOnly: true,
+          });
+        } catch (error) {
+          if (!this.turn.sourceWriteGuard && error instanceof ObservationalMemorySourceWriteConflictError) {
+            omDebug('[OM:observe] skipped final seal persistence after concurrent OM cursor reset');
+          } else {
+            throw error;
+          }
+        }
       }
     }
 

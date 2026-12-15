@@ -64,6 +64,7 @@ import type {
   ObservationalMemoryRetractionReceipt,
   ObservationalMemoryWriteGuard,
   ObservationalMemorySourceWriteGuard,
+  PrepareObservationalMemorySourceWriteGuardOptions,
   BufferedObservationChunk,
   WorkingMemorySnapshotInput,
   KnowledgeStorage,
@@ -2637,13 +2638,25 @@ ${workingMemory}`;
     messages,
     memoryConfig,
     observabilityContext,
-    observationalMemorySourceWriteGuard,
+    observationalMemorySourceWriteGuard: rawSourceWriteGuard,
+    requireUnobservedObservationalMemory,
   }: {
     messages: MastraDBMessage[];
     memoryConfig?: MemoryConfig | undefined;
     observabilityContext?: Partial<ObservabilityContext>;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    requireUnobservedObservationalMemory?: boolean;
   }): Promise<{ messages: MastraDBMessage[]; usage?: { tokens: number } }> {
+    const requireUnobserved = requireUnobservedObservationalMemory === true;
+    // Snapshot the guard fields once up front before any await so caller-owned
+    // guard mutation cannot redirect an in-flight save to a newer generation.
+    const observationalMemorySourceWriteGuard = rawSourceWriteGuard
+      ? {
+          recordId: rawSourceWriteGuard.recordId,
+          threadId: rawSourceWriteGuard.threadId,
+          resourceId: rawSourceWriteGuard.resourceId,
+        }
+      : undefined;
     const span = this.createMemorySpan('save', observabilityContext, undefined, {
       messageCount: messages.length,
     });
@@ -2661,6 +2674,11 @@ ${workingMemory}`;
           'Observational memory source write fencing is required but no captured record guard was provided.',
         );
       }
+      if (requireUnobserved && !observationalMemorySourceWriteGuard) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'requireUnobservedObservationalMemory requires an observationalMemorySourceWriteGuard.',
+        );
+      }
 
       // Convert messages to MastraDBMessage format if needed
       const dbMessages = new MessageList({
@@ -2673,6 +2691,11 @@ ${workingMemory}`;
       if (observationalMemorySourceWriteGuard) {
         assertObservationalMemorySourceWriteGuardSupported(memoryStore);
       }
+      if (requireUnobserved && memoryStore.supportsObservationalMemoryThreadCursorReset !== true) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'requireUnobservedObservationalMemory is not supported by this storage adapter.',
+        );
+      }
       if (omConfig?.sourceWriteFencing === 'required' && !memoryStore.supportsObservationalMemorySourceWriteGuards) {
         throw new ObservationalMemorySourceWriteConflictError(
           'Observational memory source write fencing is required but the storage adapter does not support it.',
@@ -2681,6 +2704,7 @@ ${workingMemory}`;
       const result = await memoryStore.saveMessages({
         messages: dbMessages,
         ...(observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
+        ...(requireUnobserved ? { requireUnobservedObservationalMemory: true } : {}),
       });
 
       let totalTokens = 0;
@@ -3341,6 +3365,7 @@ ${workingMemory}`;
   async persistMessages(
     messages: MastraDBMessage[],
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard,
+    opts?: { updateExistingOnly?: boolean; onUpdatedIds?: (updatedIds: ReadonlySet<string>) => void },
   ): Promise<void> {
     if (messages.length === 0) return;
 
@@ -3363,6 +3388,42 @@ ${workingMemory}`;
         );
       }
     }
+    if (opts?.updateExistingOnly === true) {
+      if (typeof memoryStore.updateMessages === 'function') {
+        const supportsGuards = memoryStore.supportsObservationalMemorySourceWriteGuards === true;
+        const updated = await memoryStore.updateMessages({
+          messages: persistableMessages.map(message => ({
+            id: message.id,
+            content: message.content,
+          })),
+          ...(supportsGuards ? { replaceContent: true } : {}),
+          ...(supportsGuards && observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
+        });
+        opts.onUpdatedIds?.(new Set((updated ?? []).map(message => message.id)));
+        return;
+      }
+      if (observationalMemorySourceWriteGuard || memoryStore.supportsObservationalMemorySourceWriteGuards === true) {
+        opts.onUpdatedIds?.(new Set());
+        return;
+      }
+      let existingOnly = persistableMessages;
+      if (typeof memoryStore.listMessagesById === 'function') {
+        const existing = await memoryStore.listMessagesById({
+          messageIds: persistableMessages.map(message => message.id),
+        });
+        const existingIds = new Set(existing.messages.map(message => message.id));
+        existingOnly = persistableMessages.filter(message => existingIds.has(message.id));
+        if (existingOnly.length === 0) {
+          opts.onUpdatedIds?.(new Set());
+          return;
+        }
+      }
+      await memoryStore.saveMessages({
+        messages: existingOnly,
+      });
+      opts.onUpdatedIds?.(new Set(existingOnly.map(message => message.id)));
+      return;
+    }
     await memoryStore.saveMessages({
       messages: persistableMessages,
       observationalMemorySourceWriteGuard,
@@ -3377,16 +3438,35 @@ ${workingMemory}`;
   override async prepareObservationalMemorySourceWriteGuard(
     threadId: string,
     resourceId?: string,
+    options?: PrepareObservationalMemorySourceWriteGuardOptions,
   ): Promise<ObservationalMemorySourceWriteGuard | undefined> {
+    const resetObservedThreadCursor = options?.resetObservedThreadCursor === true;
     const omConfig = normalizeObservationalMemoryConfig(this.threadConfig.observationalMemory);
-    if (omConfig?.sourceWriteFencing !== 'required') return undefined;
+    if (omConfig?.sourceWriteFencing !== 'required') {
+      if (resetObservedThreadCursor) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'resetObservedThreadCursor requires observational memory with sourceWriteFencing set to "required".',
+        );
+      }
+      return undefined;
+    }
     const om = await this.omEngine;
     if (!om || om.sourceWriteFencing !== 'required') {
       throw new ObservationalMemorySourceWriteConflictError(
         'Observational memory source write fencing is required but the native OM engine is unavailable.',
       );
     }
-    const record = await om.getOrCreateRecord(threadId, resourceId);
+    if (resetObservedThreadCursor) {
+      const memoryStore = await this.getMemoryStore();
+      if (memoryStore.supportsObservationalMemoryThreadCursorReset !== true) {
+        throw new ObservationalMemorySourceWriteConflictError(
+          'Observational memory thread cursor reset is not supported by this storage adapter.',
+        );
+      }
+    }
+    const record = resetObservedThreadCursor
+      ? await om.getOrCreateRecord(threadId, resourceId, undefined, { resetObservedThreadCursor: true })
+      : await om.getOrCreateRecord(threadId, resourceId);
     return om.getObservationalMemorySourceWriteGuard(record);
   }
 

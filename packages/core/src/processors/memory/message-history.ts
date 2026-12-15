@@ -767,8 +767,21 @@ export class MessageHistory implements Processor {
     threadId: string;
     resourceId?: string;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /**
+     * When `true` on adapters supporting source-write guards, update only
+     * already-stored message rows in place via `storage.updateMessages` (after
+     * applying persistence filters) so delayed marker writes cannot recreate an
+     * erased thread or resurrect a selectively deleted message.
+     */
+    updateExistingOnly?: boolean;
+    /**
+     * @internal Invoked with the set of message IDs that actually existed and
+     * were updated when `updateExistingOnly` routes through `storage.updateMessages`.
+     */
+    onUpdatedIds?: (updatedIds: ReadonlySet<string>) => void;
   }): Promise<void> {
-    const { messages, threadId, resourceId, observationalMemorySourceWriteGuard } = args;
+    const { messages, threadId, resourceId, observationalMemorySourceWriteGuard, updateExistingOnly, onUpdatedIds } =
+      args;
 
     if (messages.length === 0) {
       return;
@@ -781,6 +794,48 @@ export class MessageHistory implements Processor {
     }
 
     this.assertSourceWriteReady(observationalMemorySourceWriteGuard);
+
+    if (updateExistingOnly === true) {
+      if (typeof this.storage.updateMessages === 'function') {
+        const supportsGuards = this.storage.supportsObservationalMemorySourceWriteGuards === true;
+        const updated = await this.storage.updateMessages({
+          messages: filtered.map(message => ({
+            id: message.id,
+            content: message.content,
+          })),
+          ...(supportsGuards ? { replaceContent: true } : {}),
+          ...(supportsGuards && observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {}),
+        });
+        onUpdatedIds?.(new Set((updated ?? []).map(message => message.id)));
+        return;
+      }
+      if (observationalMemorySourceWriteGuard || this.storage.supportsObservationalMemorySourceWriteGuards === true) {
+        onUpdatedIds?.(new Set());
+        return;
+      }
+      const thread = await this.storage.getThreadById({ threadId });
+      if (!thread) {
+        onUpdatedIds?.(new Set());
+        return;
+      }
+      let existingOnly = filtered;
+      if (typeof this.storage.listMessagesById === 'function') {
+        const existing = await this.storage.listMessagesById({
+          messageIds: filtered.map(message => message.id),
+        });
+        const existingIds = new Set(existing.messages.map(message => message.id));
+        existingOnly = filtered.filter(message => existingIds.has(message.id));
+        if (existingOnly.length === 0) {
+          onUpdatedIds?.(new Set());
+          return;
+        }
+      }
+      await this.storage.saveMessages({
+        messages: existingOnly,
+      });
+      onUpdatedIds?.(new Set(existingOnly.map(message => message.id)));
+      return;
+    }
 
     // Ensure the thread exists before saving messages. Guarded adapters bind
     // this upsert to the captured OM record under their lifecycle/resource

@@ -1707,6 +1707,60 @@ describe('MemoryStorage atomic observational-memory retraction', () => {
       ],
     });
   });
+
+  it('preserves a titlePinned thread title on resetObservedThreadCursor and treats bufferedReflection as observed activity', async () => {
+    const storage = new InMemoryStore({ id: 'memory-om-pinned-and-buffered-refl' });
+    const memory = await storage.getStore('memory');
+    if (!memory) throw new Error('Expected in-memory storage domain.');
+    const createdAt = new Date('2026-01-01T00:00:00.000Z');
+    const resourceId = 'res-pinned';
+    const threadId = 'thr-pinned';
+    await memory.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: 'User Pinned Title',
+        metadata: { mastra: { om: { threadTitle: 'User Pinned Title', titlePinned: true } } },
+        createdAt,
+        updatedAt: createdAt,
+      },
+    });
+    const om = await memory.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: 'thread',
+      config: {},
+      resetObservedThreadCursor: true,
+    });
+    const afterReset = await memory.getThreadById({ threadId });
+    expect(afterReset?.title).toBe('User Pinned Title');
+    expect((afterReset?.metadata as any)?.mastra?.om).toBeUndefined();
+
+    await memory.updateBufferedReflection({
+      id: om.id,
+      reflection: 'Buffered reflection',
+      tokenCount: 4,
+      inputTokenCount: 8,
+      reflectedObservationLineCount: 1,
+    });
+    await expect(
+      memory.saveMessages({
+        messages: [
+          {
+            id: 'msg-blocked-by-buf-refl',
+            threadId,
+            resourceId,
+            role: 'user',
+            type: 'v2',
+            createdAt,
+            content: { format: 2, parts: [{ type: 'text', text: 'blocked' }] },
+          },
+        ],
+        observationalMemorySourceWriteGuard: { recordId: om.id, threadId, resourceId },
+        requireUnobservedObservationalMemory: true,
+      }),
+    ).rejects.toThrow(/observed/i);
+  });
 });
 
 function sessionRecord(id: string, resourceId: string, threadId: string): SessionRecord {
