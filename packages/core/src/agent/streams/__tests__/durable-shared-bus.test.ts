@@ -199,7 +199,8 @@ describe('DurableAgent default engine on the shared Mastra bus', () => {
         subscription.unsubscribe();
         await reading;
       }
-      expect(await run.output.finishReason).toBe('aborted');
+      // PF-2246 (fork): a Stop that lands while the tool runs wins at the step boundary and ends the run 'abort'.
+      expect(await run.output.finishReason).toBe('abort');
       await vi.waitFor(async () =>
         expect(await custom.getLeaseOwner(`${resourceId}\u0000${threadId}`)).toBeUndefined(),
       );
@@ -224,8 +225,12 @@ describe('DurableAgent default engine on the shared Mastra bus', () => {
       for (const source of ['owned', 'injected', 'mastra'] as const) {
         const inner = makeAgent(source === 'owned' ? owned : undefined);
         const agent = kind === 'durable' ? createDurableAgent({ agent: inner, pubsub: transport }) : inner;
-        expect(agent.getPubSub()).toBe(source === 'owned' ? owned : undefined);
-        expect(agent.__fork().getPubSub()).toBe(source === 'owned' ? owned : undefined);
+        // Fork PF-558: a standalone DurableAgent with no coordination bus of its own uses its durable transport.
+        const standalone = (candidate: any) =>
+          source === 'owned' ? owned : kind === 'durable' ? candidate.pubsub : undefined;
+        expect(agent.getPubSub()).toBe(standalone(agent));
+        const forked = agent.__fork();
+        expect(forked.getPubSub()).toBe(standalone(forked));
         const mastra = new Mastra({ agents: { agent }, logger: false });
         if (source !== 'mastra') agent.__setPubSub(injected);
         const expected = source === 'owned' ? owned : source === 'injected' ? injected : mastra.pubsub;
@@ -558,7 +563,8 @@ describe('DurableAgent default engine on the shared Mastra bus', () => {
       await consuming;
       await observing;
     }
-    expect(await observer.output.finishReason).toBe('aborted');
+    // PF-2246 (PF-11637 sync): the fork ends a run stopped at a step boundary with 'abort', upstream with 'aborted'.
+    expect(['aborted', 'abort']).toContain(await observer.output.finishReason);
   });
 
   it.each(['pubsub', 'cache', 'cleanupTimeoutMs', 'shouldCache'] as const)(

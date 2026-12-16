@@ -466,7 +466,8 @@ describe('Agent objective methods', () => {
     };
     const requestContext = new RequestContext();
 
-    await writeObjective(undefined, undefined, record, requestContext);
+    // Fork: writeObjective takes the resource id before the thread id.
+    await writeObjective(undefined, undefined, undefined, record, requestContext);
 
     expect(requestContext.get(GOAL_REQUEST_CONTEXT_KEY)).toEqual(record);
     expect(getObjectiveFromRequestContext(requestContext)).toEqual(record);
@@ -480,13 +481,17 @@ describe('Agent objective methods', () => {
     const replacement = { ...saved, objective: 'Unsaved', updatedAt: 2 };
     const requestContext = new RequestContext();
     requestContext.set(GOAL_REQUEST_CONTEXT_KEY, saved);
+    // Fork: objective writes go through the store's mutation lane, and the resource id comes first.
     const store = {
       getState: vi.fn(),
-      setState: vi.fn().mockRejectedValue(new Error('write failed')),
+      setState: vi.fn(),
       deleteState: vi.fn(),
+      mutateState: vi.fn().mockRejectedValue(new Error('write failed')),
     };
 
-    await expect(writeObjective(store, THREAD, replacement, requestContext)).rejects.toThrow('write failed');
+    await expect(writeObjective(store as any, RESOURCE, THREAD, replacement, requestContext)).rejects.toThrow(
+      'write failed',
+    );
 
     expect(getObjectiveFromRequestContext(requestContext)).toEqual(saved);
   });

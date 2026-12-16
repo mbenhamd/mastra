@@ -122,7 +122,8 @@ it.each([
 
       // Its own tool done, the run stops without asking the model again, whatever the other runtime is running.
       expect(lost.calls()).toBe(1);
-      expect(await outputs[0]!.finishReason).toBe('aborted');
+      // PF-2246: the fork ends a run stopped at a step boundary with 'abort' instead of upstream's 'aborted'.
+      expect(['aborted', 'abort']).toContain(await outputs[0]!.finishReason);
       expect(other.toolAborted()).toBe(false);
     } finally {
       for (const run of runs) run.release();

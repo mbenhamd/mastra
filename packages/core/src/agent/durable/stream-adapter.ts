@@ -432,6 +432,7 @@ export interface DurableStreamAdapterOptions<OUTPUT = undefined> {
     | {
         outputProcessors?: OutputProcessorOrWorkflow[];
         pipelineToken?: unknown;
+        processorStates?: Map<string, ProcessorState>;
         requestContext?: RequestContext;
       }
     | undefined;
@@ -598,6 +599,7 @@ export function createDurableAgentStream<OUTPUT = undefined>(
     closeOnSuspend = false,
     structuredOutput,
     outputProcessors,
+    processorStates,
     resolveOutputProcessors,
     agent,
     returnScorerData,
@@ -1746,9 +1748,9 @@ export function createDurableAgentStream<OUTPUT = undefined>(
         isLLMExecutionStep: true,
         resolveFinalPromises: true,
         outputProcessors,
-        // Each durable stream reader runs its own TransformStream and must isolate its
-        // processor state from the producer and from concurrent readers of the same run.
-        processorStates: undefined,
+        // Shared with the producer, as both parents pass it: finish-time processors must see the
+        // parts the producer already processed.
+        processorStates,
         resolveOutputProcessors,
         agent,
         returnScorerData,

@@ -11,7 +11,7 @@ import type { Processor } from '../../../../processors';
 import { FGADeniedError } from '../../../../auth/ee/fga-check';
 import type { IFGAProvider } from '../../../../auth/ee/interfaces/fga';
 import { MessageHistory } from '../../../../processors/memory/message-history';
-import { RequestContext } from '../../../../request-context';
+import { MASTRA_RESOURCE_ID_KEY, MASTRA_THREAD_ID_KEY, RequestContext } from '../../../../request-context';
 import { InMemoryStore } from '../../../../storage';
 import { createTool } from '../../../../tools';
 import { TOOL_ABORT_NOTICE } from '../../../shared/tool-abort-grace';
@@ -1258,6 +1258,9 @@ describeForAllEngines('memory saves the turn when a run ends without finishing',
       };
       const requestContext = new RequestContext();
       requestContext.set('user', { id: 'reader' });
+      // Fork PF-1875: with FGA, durable runs require a verified request-context thread and resource.
+      requestContext.set(MASTRA_THREAD_ID_KEY, threadId);
+      requestContext.set(MASTRA_RESOURCE_ID_KEY, RESOURCE);
       const hang = Promise.withResolvers<unknown>();
       try {
         const result = await runLoopScenario({
@@ -1332,6 +1335,9 @@ describeForAllEngines('memory saves the turn when a run ends without finishing',
       };
       const requestContext = new RequestContext();
       requestContext.set('user', { id: 'reader' });
+      // Fork PF-1875: with FGA, durable runs require a verified request-context thread and resource.
+      requestContext.set(MASTRA_THREAD_ID_KEY, threadId);
+      requestContext.set(MASTRA_RESOURCE_ID_KEY, RESOURCE);
       const hang = Promise.withResolvers<unknown>();
       try {
         const result = await runLoopScenario({

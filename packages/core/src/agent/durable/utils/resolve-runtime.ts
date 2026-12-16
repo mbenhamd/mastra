@@ -38,7 +38,7 @@ import type { SerializedMessageListState } from '../../message-list/state';
 import { liveRequestEntries, restoreRequestContext } from '../../request-context-snapshot';
 import { SaveQueueManager } from '../../save-queue';
 import { restoreRunAgentScopes, readDurableRunScopeGrant } from '../../scopes';
-import { formatToolName, rawToolNamesOf } from '../../tool-name';
+import { formatToolName, rawToolNamesOf, recordRawToolNames } from '../../tool-name';
 import { createToolSurfaceFence } from '../../tool-surface-fence';
 import type { ToolsInput, ToolsetsInput } from '../../types';
 import { isDurableAgentLike } from '../../types';
@@ -112,6 +112,22 @@ function assertRuntimeToolBinding(
     text: `DurableAgent "${context.agentId}" cannot continue run "${context.runId}" because its resolved tools changed.`,
     details: context,
   });
+}
+
+/** The rebuilt tools plus the call-time toolset tools they lack that a hydrated entry still holds. */
+function withLocalToolsetTools<T extends Record<string, unknown>>(
+  tools: T,
+  entry: RunRegistryEntry | undefined,
+  toolsetToolNames: string[] | undefined,
+): T {
+  const local = (entry?.baseTools ?? entry?.tools) as Record<string, unknown> | undefined;
+  if (!local || !toolsetToolNames?.length) return tools;
+  const missing = toolsetToolNames.map(formatToolName).filter(name => !(name in tools) && name in local);
+  if (missing.length === 0) return tools;
+  const merged = { ...tools, ...Object.fromEntries(missing.map(name => [name, local[name]])) };
+  const rawNames = rawToolNamesOf(tools);
+  if (rawNames) recordRawToolNames(merged, [...rawNames, ...toolsetToolNames]);
+  return merged as T;
 }
 
 function isRuntimeToolBindingMismatch(error: unknown): boolean {
@@ -206,7 +222,7 @@ async function openRestoreSpan(
   let ended = false;
   return {
     span,
-    phase: async <T,>(name: string, work: () => Promise<T>): Promise<T> => {
+    phase: async <T>(name: string, work: () => Promise<T>): Promise<T> => {
       const startedAt = Date.now();
       // The work runs exactly once, whatever the context bridge does with it, and only the work's own
       // result or error surfaces. If the bridge never ran it, it runs without the span's context.
@@ -616,7 +632,7 @@ async function rebuildProcessorPipeline(options: {
 }) {
   const { agent, agentId, requestContext, emptyErrorProcessorOverride, processorStates, skipOutputProcessors, logger } =
     options;
-  const phase = options.phase ?? (<T,>(_name: string, work: () => Promise<T>) => work());
+  const phase = options.phase ?? (<T>(_name: string, work: () => Promise<T>) => work());
 
   try {
     const inputProcessors: InputProcessorOrWorkflow[] | undefined = await phase('inputProcessors', () =>
@@ -1365,7 +1381,7 @@ async function buildRunTools(
     const toolsets = await restore.phase('toolsets', () =>
       restoreWorkerToolsets(mastra, resolveRequestContext, execOptions?.toolsetToolNames),
     );
-    const tools = await restore.phase('tools', () =>
+    let tools = await restore.phase('tools', () =>
       agent.getToolsForExecution({
         runId,
         toolsets,
@@ -1384,11 +1400,17 @@ async function buildRunTools(
 
     // A hydrated entry means the caller's process still holds the toolset tools
     // (e.g. a memoryless run rebuilding only for a save queue), so nothing was lost.
-    const toolsetsLocal = isHydratedRegistryEntry(getBoundRunRegistryEntry(runId, options.runtimeBindingId, mastra));
+    const boundEntry = getBoundRunRegistryEntry(runId, options.runtimeBindingId, mastra);
+    const toolsetsLocal = isHydratedRegistryEntry(boundEntry);
     if (!toolsetsLocal) {
       await restore.phase('tools', async () =>
         assertToolsetToolsAvailable(tools, execOptions?.toolsetToolNames, agentId, runId),
       );
+    } else {
+      // Fork: a live controller context (not a restored worker's) hands the rebuild no toolsets, so take the
+      // call-time toolset tools from the hydrated entry. The binding check below then sees the surface the
+      // run was bound with, as it does on a cold worker that restores them.
+      tools = withLocalToolsetTools(tools, boundEntry, execOptions?.toolsetToolNames);
     }
     assertRuntimeToolBinding(tools, toolsMetadata, { agentId, runId }, execOptions?.clientTools);
 

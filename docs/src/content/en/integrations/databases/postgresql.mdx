@@ -547,7 +547,7 @@ const thread = await memoryStore?.getThreadById({ threadId: '...' })
 
 #### Externally managed schemas
 
-Use `disableInit: true` when schema changes run separately from the runtime process. `PostgresStore.init()` returns without connecting to PostgreSQL, and lazy Harness and retention helpers read PostgreSQL's catalog to validate their required tables and indexes without issuing `CREATE`, `ALTER`, or `DROP` statements. Missing structure fails with a typed storage error so the runtime does not report a successful operation against an incomplete schema.
+Use `disableInit: true` when you manage schema changes separately from the runtime. `PostgresStore.init()` returns without connecting to PostgreSQL. On first use, the Harness and retention helpers check PostgreSQL's catalog for the tables and indexes they need without issuing `CREATE`, `ALTER`, or `DROP` statements. If a table or index is missing, the operation fails with a typed storage error.
 
 Read-only catalog results are reused by each domain instance, so complete an external migration before constructing runtime stores. After an external schema change, reconstruct the affected storage instance so it validates the new schema.
 
@@ -571,7 +571,7 @@ const runtime = new PostgresStore({
 await runtime.init() // no startup connection or schema DDL
 ```
 
-Retention anchor indexes are created lazily when a retention policy first runs and are not included in `exportSchemas()`. If a runtime retention policy is enabled, create its anchor indexes with the privileged migration role before switching to the restricted runtime role; external-schema mode validates those indexes and reports a typed error before pruning when one is missing.
+A retention policy creates its anchor indexes on the first run, so `exportSchemas()` doesn't include them. If you enable retention, create the anchor indexes with the privileged migration role before switching to the restricted runtime role. In external-schema mode, the runtime checks these indexes before pruning and returns a typed error if any are missing.
 
 `MASTRA_DISABLE_STORAGE_INIT=true` provides the same no-initialization and no-lazy-DDL behavior for processes configured through environment variables.
 
@@ -588,11 +588,13 @@ Treat this as a quiesced, forward-only migration boundary:
 1. Start one upgraded process and let `init()` finish.
 1. Verify that initialization succeeds before starting the remaining upgraded processes.
 
-Do not run a rolling mixture of pre-migration and upgraded workflow writers. Older initializers don't participate in the new migration contract and can recreate revision rows that the upgraded runtime must treat as missing durable evidence.
+Keep older workflow writers stopped while upgraded writers run. Older initializers can recreate revision rows that the upgraded runtime must treat as missing because the old code doesn't follow the new migration contract.
 
-The migration marker row, private epoch relation and row, parent-revision rows, snapshots, and terminalization records form one recovery unit. Back up and restore that complete unit atomically from the same recovery point. Losing only the marker or only the epoch is detected as incomplete provenance and fails initialization; `PostgresStore` doesn't reconstruct the missing record because doing so could make a reused run ID look like its earlier generation. Losing both provenance records is indistinguishable from a schema that has never completed this migration, so provenance tables are not a substitute for a complete database backup.
+The migration marker row, private epoch relation and row, parent-revision rows, snapshots, and terminalization records form one recovery unit. Back up and restore that complete unit atomically from the same recovery point.
 
-After this migration commits, don't roll back by starting a pre-migration binary against the migrated database. Roll forward with a corrected binary, or restore the complete pre-upgrade database backup before starting the older version. Applying an exported schema creates neither the migration marker row nor the private epoch relation or row; populated workflow storage must first complete a privileged `init()`.
+If only the marker or only the epoch is missing, initialization fails. `PostgresStore` can't safely reconstruct the missing record because a reused run ID could then look like its earlier generation. If both records are missing, the store can't tell whether the migration ever ran. Keep a complete database backup for recovery.
+
+Once the migration commits, never start a pre-migration binary against the migrated database. Roll forward with a corrected binary, or restore the complete pre-upgrade database backup before starting the older version. Applying an exported schema creates neither the migration marker row nor the private epoch relation or row. If workflow storage already contains data, run `init()` with the privileged migration role before starting the runtime.
 
 ### Limit initialization to selected domains
 

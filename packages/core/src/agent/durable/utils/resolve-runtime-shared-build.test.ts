@@ -76,7 +76,8 @@ function createProcess(storage: InMemoryStore, memory: MockMemory) {
       return {
         lookup: createTool({
           id: 'lookup',
-          description: `build ${build}`,
+          // Fork: the run binds its exact tool surface, so every build keeps one description; `buildOf` reads the build.
+          description: 'Look up',
           inputSchema: z.object({ q: z.string() }),
           execute: async ({ q }, context) => {
             // Lets a test abort one call's signal while the others run.
@@ -187,6 +188,12 @@ function recordingTrace() {
   return { trace, ended, opened };
 }
 
+/** The build that made a registered `lookup` tool: its `execute` answers with the build's number. */
+async function buildOf(tool: { execute?: (...args: any[]) => unknown } | undefined): Promise<number> {
+  const result = await tool!.execute!({ q: 'which-build' }, { toolCallId: 'which-build', messages: [] });
+  return (result as { build: number }).build;
+}
+
 function toolStepRebuild(run: Run, options: ToolStepOptions = {}) {
   const { segment = 'segment-1', scopes, rehydrateProcessors = true, restoresSnapshot = true } = options;
   const worker = options.worker ?? run.worker;
@@ -196,6 +203,8 @@ function toolStepRebuild(run: Run, options: ToolStepOptions = {}) {
     agentId: AGENT_ID,
     state: { ...run.workflowInput.state, ...(scopes ? { scopeGrant: { version: 1, scopes } } : {}) },
     options: run.workflowInput.options,
+    toolsMetadata: run.workflowInput.toolsMetadata,
+    runtimeBindingId: run.workflowInput.runtimeBindingId,
     requestContextEntries: restoresSnapshot ? snapshotOf(run) : undefined,
     requestContext: segmentContext(segment),
     rehydrateProcessors,
@@ -304,7 +313,7 @@ describe('tool steps that reach a process new to the run together', () => {
     for (const worker of [run.worker, other]) {
       expect(worker.calls.tools).toBe(1);
       const entry = getRunRegistryEntry(run.runId, worker.mastra)!;
-      expect(entry.tools.lookup!.description).toBe('build 1');
+      expect(await buildOf(entry.tools.lookup)).toBe(1);
       expect(entry.toolsRequestContext).toBe(worker.buildContexts[0]);
     }
   });
@@ -332,7 +341,7 @@ describe('tool steps that reach a process new to the run together', () => {
     await Promise.all(steps);
 
     const entry = getRunRegistryEntry(run.runId, run.worker.mastra)!;
-    const build = Number(/build (\d+)/.exec(entry.tools.lookup!.description ?? '')![1]);
+    const build = await buildOf(entry.tools.lookup);
     expect(entry.toolsRequestContext).toBe(run.worker.buildContexts[build - 1]);
   });
 
@@ -643,7 +652,9 @@ describe('a model step after tool steps rebuilt the run on this process', () => 
       mastra: worker.mastra,
       runId,
       agentId: AGENT_ID,
-      input: { ...workflowInput, requestContextEntries: snapshotOf(run) },
+      // Fork: a run DurableAgent prepared is 'registry-required' and never resolves cold; these cases cover the
+      // cold path a run without that mark still takes.
+      input: { ...workflowInput, runtimeResolution: undefined, requestContextEntries: snapshotOf(run) },
       requestContext: segmentContext(segment),
       stepSegment: segment,
       restoreTrace,
@@ -660,7 +671,7 @@ describe('a model step after tool steps rebuilt the run on this process', () => 
     const runtime = await modelStep(run);
 
     expect(run.worker.calls.tools).toBe(2);
-    expect(runtime.tools.lookup!.description).toBe('build 2');
+    expect(await buildOf(runtime.tools.lookup)).toBe(2);
     const entry = getRunRegistryEntry(run.runId, run.worker.mastra)!;
     expect(entry.tools.lookup).toBe(runtime.tools.lookup);
     expect(entry.toolsRequestContext).toBe(run.worker.buildContexts[1]);
@@ -672,7 +683,12 @@ describe('a model step after tool steps rebuilt the run on this process', () => 
   // model step must read that entry as one the build created: it has tools but no model yet.
   it('reports the entry a tool step filled as lacking a model, not as a placeholder', async () => {
     const run = await prepareRun();
-    await ensureRemoteAbortListener(new EventEmitterPubSub(), run.runId, run.worker.mastra);
+    await ensureRemoteAbortListener(
+      new EventEmitterPubSub(),
+      run.runId,
+      run.workflowInput.runtimeBindingId,
+      run.worker.mastra,
+    );
     expect(getRunRegistryEntry(run.runId, run.worker.mastra)!.isPlaceholder).toBe(true);
     await toolStepRebuild(run);
     const { trace, opened } = recordingTrace();

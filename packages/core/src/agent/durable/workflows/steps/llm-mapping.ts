@@ -272,6 +272,9 @@ export function createDurableLLMMappingStep() {
         registryEntry.isPlaceholder === true ||
         !registryModel ||
         registryModel.__metadataOnly === true;
+      // Fork (PF-11637): only tool results need the run's tools here (toModelOutput, terminal delivery).
+      // A step without them hydrates nothing, so a worker that cannot list the input processors still
+      // finishes, and the goal step rebuilds the output processors itself (upstream).
       if (toolResults.length > 0 && needsRuntimeHydration && mastra) {
         await resolveRuntimeDependencies({
           mastra: mastra as Mastra,

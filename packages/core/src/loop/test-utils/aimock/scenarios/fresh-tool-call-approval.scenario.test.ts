@@ -406,6 +406,10 @@ describeForAllEngines('AIMock loop scenario: approval of a tool call started aft
   // Suspensions stored before @mastra/core 1.50.0 did not name their tool call. The evented
   // engine hands such a payload to the call that starts next as well; read as that call's own,
   // it would let `delete_all` skip its approval.
+  // Fork (PF-2246, PF-11637): the durable engines check a resume against the stored suspension, which
+  // must name its tool call, so they fail `ask` and tell the model why. The plain loop's resume also
+  // names the call elsewhere, so `ask` resumes there with its own payload. Every engine asks before
+  // `delete_all` runs.
   it('asks for approval of a call started after resuming a suspension stored without its tool call id', async () => {
     let stripped = 0;
     const { log, askSuspendPayloads, text } = await drive({
@@ -427,9 +431,25 @@ describeForAllEngines('AIMock loop scenario: approval of a tool call started aft
     });
 
     expect(stripped).toBeGreaterThan(0);
-    expect(log).toEqual(['suspended:call_ask', 'ran:ask', 'approval:call_delete_all', 'ran:delete_all']);
-    // `ask` resumes with its resume data but no longer receives the payload it suspended with.
-    expect(askSuspendPayloads).toEqual([undefined]);
+    // What the model was told about each call in its next request.
+    const toolResults = ((getMock().getRequests().at(-1)?.body as ChatCompletionRequest | null)?.messages ?? [])
+      .filter(message => message.role === 'tool')
+      .map(message => [message.tool_call_id, message.content]);
+    if (isPlainLoop) {
+      expect(log).toEqual(['suspended:call_ask', 'ran:ask', 'approval:call_delete_all', 'ran:delete_all']);
+      expect(askSuspendPayloads).toEqual([{ question: 'Which files?' }]);
+      expect(toolResults).toEqual([
+        ['call_ask', JSON.stringify({ answer: 'all of them' })],
+        ['call_delete_all', JSON.stringify({ count: 5 })],
+      ]);
+    } else {
+      expect(log).toEqual(['suspended:call_ask', 'approval:call_delete_all', 'ran:delete_all']);
+      expect(askSuspendPayloads).toEqual([]);
+      expect(toolResults).toEqual([
+        ['call_ask', 'Durable tool resume evidence did not match the suspended tool call'],
+        ['call_delete_all', JSON.stringify({ count: 5 })],
+      ]);
+    }
     expect(text).toBe('done');
   });
 

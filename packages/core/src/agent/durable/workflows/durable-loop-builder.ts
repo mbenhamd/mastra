@@ -1608,11 +1608,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
             // one wins. MessageMerger de-duplicates this canonical data part if
             // the durable final map is replayed.
             const terminalEnvelope = state.terminalToolResult
-              ? createTerminalToolResultEnvelope(
-                  state.runId,
-                  (state.accumulatedSteps ?? []).length,
-                  state.terminalToolResult,
-                )
+              ? createTerminalToolResultEnvelope(state.runId, storedSteps.length, state.terminalToolResult)
               : undefined;
             if (terminalEnvelope) {
               state.terminalToolResult = terminalEnvelope.data;

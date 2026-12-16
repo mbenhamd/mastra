@@ -1012,14 +1012,11 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
     const initialResolvedOutputProcessors = options.resolveOutputProcessors?.();
     const initialOutputProcessors = options.outputProcessors ?? initialResolvedOutputProcessors?.outputProcessors;
     let activePipelineToken: unknown = initialResolvedOutputProcessors?.pipelineToken;
-    // Readers with a dynamic output-processor resolver keep their own private ProcessorState
-    // map so concurrent readers (e.g. an open original stream and a resumed stream reading
-    // unmarked remote-worker chunks) never mutate each other's buffered state.
-    const initialProcessorStates = (
-      options.resolveOutputProcessors
-        ? new Map<string, ProcessorState>()
-        : (options.processorStates ?? new Map<string, ProcessorState>())
-    ) as Map<string, ProcessorState<OUTPUT>>;
+    // A durable reader shares the producer's processor state, so finish-time processors see the parts
+    // the producer already processed. Only a reader with no producer state (an observer) gets its own.
+    const initialProcessorStates = (options.processorStates ??
+      initialResolvedOutputProcessors?.processorStates ??
+      new Map<string, ProcessorState>()) as Map<string, ProcessorState<OUTPUT>>;
 
     // Create processor runner if outputProcessors are provided
     if (
@@ -1139,6 +1136,8 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
         }
         activeOutputProcessors = next.outputProcessors;
         activePipelineToken = next.pipelineToken;
+        // A reader that switches to a later call's pipeline keeps its own state for it: that call's
+        // reader shares the run's map, and two continuing readers must not mutate each other's buffers.
         activeProcessorStates = new Map<string, ProcessorState<OUTPUT>>();
         self.#options.outputProcessors = activeOutputProcessors;
         self.#options.processorStates = activeProcessorStates;

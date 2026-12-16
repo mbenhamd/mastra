@@ -21,6 +21,7 @@ import {
 } from '../../run-scope-keys';
 import { evaluateStopWhen, stopConditionCause } from '../../shared/continuation-core';
 import type { ContinuationStopCause } from '../../shared/continuation-core';
+import { isMastraTimeoutError } from '../../timeout';
 import type { LoopRun } from '../../types';
 import { createAgenticExecutionWorkflow } from '../agentic-execution';
 import { pruneAgentLoopSnapshot } from '../prune-snapshot';
@@ -594,7 +595,13 @@ export function createAgenticLoopWorkflow<Tools extends ToolSet = ToolSet, OUTPU
         // replayed when publishing that transition fails; publishing either the
         // terminal answer or its step-finish here would duplicate caller-visible
         // output before the workflow has actually reached its terminal state.
-        if (shouldEmitStepFinish && !typedInputData.terminalToolResult) {
+        // A step cut by the total deadline did not finish: it gets no step-finish (the timeout error ends the run, as
+        // upstream #29036 does), so the deadline output pass still sees its streamed text. Caller aborts keep their
+        // step-finish (PF-2246).
+        const abortReason = rest.options?.abortSignal?.reason;
+        const cutByTotalDeadline = aborted && isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
+        if (shouldEmitStepFinish && !typedInputData.terminalToolResult && !cutByTotalDeadline) {
+          if (typedInputData.stepResult?.reason !== 'retry') messageList.markStepCompleted();
           // The recovery tool ceiling is loop-internal state (PF-5349), not step output.
           const { recoveryToolCeiling: _recoveryToolCeiling, ...stepFinishPayload } = typedInputData;
           await outputWriter({

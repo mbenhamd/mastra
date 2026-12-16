@@ -81,6 +81,7 @@ describe('durable response recovery admission', () => {
       mastra: undefined,
       tracingContext: undefined,
       requestContext: new RequestContext(),
+      getState: async () => ({}),
       abortSignal: undefined,
     });
 
@@ -164,6 +165,7 @@ describe('durable response recovery admission', () => {
       mastra: undefined,
       tracingContext: undefined,
       requestContext: new RequestContext(),
+      getState: async () => ({}),
       abortSignal: undefined,
     });
 
@@ -215,6 +217,7 @@ describe('durable response recovery admission', () => {
       mastra: { getLogger: () => ({ error: loggerError, debug: vi.fn() }) },
       tracingContext: undefined,
       requestContext: new RequestContext(),
+      getState: async () => ({}),
       abortSignal: undefined,
     });
 

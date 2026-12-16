@@ -1,4 +1,6 @@
 import type { ProcessInputStepArgs, Processor } from '../processors';
+import { RECONSTRUCTIBLE_PROCESSOR_TOOLS } from '../processors/reconstructible-tools';
+import type { ReconstructibleProcessorToolsArgs } from '../processors/reconstructible-tools';
 import type { RequestContext } from '../request-context';
 import type { MemoryStorage } from '../storage/domains/memory/base';
 import type { ChatChannelRenderContext } from './output-processor';
@@ -162,6 +164,21 @@ export class ChannelReplyModeProcessor implements Processor {
         ? [...args.activeTools, REPLY_TOOL_NAME]
         : undefined;
     return { tools, messageList: args.messageList, ...(activeTools ? { activeTools } : {}) };
+  }
+
+  /**
+   * Fork (PF-2586): the reply tool for runs that post through it, offered to durable runs through the
+   * reconstructible tool lane. Their fenced tool surface refuses a tool added in `processInputStep`, and a tool
+   * step on another worker rebuilds this one from here. `processInputStep` then finds it and keeps it.
+   */
+  async [RECONSTRUCTIBLE_PROCESSOR_TOOLS]({ requestContext, state }: ReconstructibleProcessorToolsArgs) {
+    const render = await this.#deps.resolveRender(requestContext, state);
+    const adapter = render && this.#deps.adapter(render.platform);
+    if (!requestContext || !render || !adapter?.replyMode || render.textDisplay !== 'hidden') return undefined;
+    return createChannelReplyTool(requestContext, {
+      resolveRender: async () => render,
+      link: threadLinkOptions(adapter.threadLink),
+    });
   }
 }
 

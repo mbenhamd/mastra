@@ -61,6 +61,7 @@ import { extractUsageMetrics } from '../../../../observability/usage';
 import { executeWithContextSync, getRootExportSpan, getStepAvailableToolNames } from '../../../../observability/utils';
 import type { CachedLLMStepResponse } from '../../../../processors';
 import { PrepareStepProcessor } from '../../../../processors/processors/prepare-step';
+import { reconstructibleProcessorTools } from '../../../../processors/reconstructible-tools';
 import { resolveMaxProcessorRetries } from '../../../../processors/retry-budget';
 import type { ProcessorState } from '../../../../processors/runner';
 import { ProcessorRunner } from '../../../../processors/runner';
@@ -1628,6 +1629,41 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
               await emitChunkEvent(pubsub, runId, data as ChunkType, publishesFinal || undefined);
             };
 
+            /** A raw Mastra tool a processor offers, in the CoreTool form the agent's own tools have. */
+            const toProcessorCoreTool = (name: string, tool: unknown): CoreTool => {
+              const boundLogger = logger || new ConsoleLogger({ level: 'error' });
+              return makeProcessorCoreTool(
+                tool as unknown as ToolToConvert,
+                {
+                  name,
+                  runId,
+                  threadId: typedInput.state?.threadId,
+                  resourceId: typedInput.state?.resourceId,
+                  logger: boundLogger,
+                  mastra: mastra ? createMastraProxy({ mastra, logger: boundLogger }) : undefined,
+                  memory: registryEntry?.memory,
+                  agentName: typedInput.agentName ?? agentId,
+                  agentId,
+                  requestContext,
+                  workspace: registryEntry?.workspace,
+                  model: currentModel,
+                  requireApproval: (tool as any).requireApproval,
+                  backgroundConfig: (tool as any).background,
+                  agentBackgroundConfig: registryEntry?.backgroundTasksConfig,
+                  // Emit context.writer.write() / .custom() output through pubsub,
+                  // matching how the durable tool-call step builds its writer.
+                  outputWriter: pubsub
+                    ? async (chunk: any) => {
+                        await publishWrittenChunk(chunk as ChunkType);
+                      }
+                    : undefined,
+                },
+                undefined,
+                execOptions.autoResumeSuspendedTools,
+                Boolean(registryEntry?.backgroundTaskManager),
+              );
+            };
+
             // Match the plain loop: per-step system-message overrides are scoped
             // to one model attempt, while tagged processor-owned buckets remain.
             messageList.replaceAllSystemMessages(
@@ -1640,6 +1676,19 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
               // registered Agent/workspace surface. Give processors an
               // isolated name map, then reject executable mutations before the
               // provider can observe a tool the executor cannot reproduce.
+              if (!toolSurfaceFence) {
+                // Fork (PF-2586): tools an input processor offers through its factory join the surface before
+                // the fence, so a tool step on any worker can rebuild them. The agent's own tool of a name wins.
+                const processorTools = await reconstructibleProcessorTools(
+                  stepInputProcessors,
+                  requestContext,
+                  id => registryEntry?.processorStates?.get(id)?.customState,
+                );
+                const offered = Object.entries(processorTools)
+                  .filter(([name]) => !(name in currentTools))
+                  .map(([name, tool]) => [name, isMastraTool(tool) ? toProcessorCoreTool(name, tool) : tool]);
+                if (offered.length > 0) currentTools = { ...currentTools, ...Object.fromEntries(offered) } as ToolSet;
+              }
               reconstructibleToolSurface = createToolSurfaceFence(currentTools as unknown as Record<string, unknown>);
               processorToolSurfaceView = createProcessorToolSurfaceView(reconstructibleToolSurface);
               currentTools = processorToolSurfaceView.tools as ToolSet;
@@ -1790,43 +1839,9 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
                 // (mirroring the non-durable llm-execution-step) and merge them into the
                 // run registry so the durable tool-call step can resolve and execute them.
                 if (processInputStepResult.tools) {
-                  const boundLogger = logger || new ConsoleLogger({ level: 'error' });
                   const convertedTools: Record<string, CoreTool> = {};
                   for (const [name, tool] of Object.entries(currentTools as Record<string, unknown>)) {
-                    if (isMastraTool(tool)) {
-                      convertedTools[name] = makeProcessorCoreTool(
-                        tool as unknown as ToolToConvert,
-                        {
-                          name,
-                          runId,
-                          threadId: typedInput.state?.threadId,
-                          resourceId: typedInput.state?.resourceId,
-                          logger: boundLogger,
-                          mastra: mastra ? createMastraProxy({ mastra, logger: boundLogger }) : undefined,
-                          memory: registryEntry?.memory,
-                          agentName: typedInput.agentName ?? agentId,
-                          agentId,
-                          requestContext,
-                          workspace: registryEntry?.workspace,
-                          model: currentModel,
-                          requireApproval: (tool as any).requireApproval,
-                          backgroundConfig: (tool as any).background,
-                          agentBackgroundConfig: registryEntry?.backgroundTasksConfig,
-                          // Emit context.writer.write() / .custom() output through pubsub,
-                          // matching how the durable tool-call step builds its writer.
-                          outputWriter: pubsub
-                            ? async (chunk: any) => {
-                                await publishWrittenChunk(chunk as ChunkType);
-                              }
-                            : undefined,
-                        },
-                        undefined,
-                        execOptions.autoResumeSuspendedTools,
-                        Boolean(registryEntry?.backgroundTaskManager),
-                      );
-                    } else {
-                      convertedTools[name] = tool as CoreTool;
-                    }
+                    convertedTools[name] = isMastraTool(tool) ? toProcessorCoreTool(name, tool) : (tool as CoreTool);
                   }
                   currentTools = convertedTools as unknown as ToolSet;
                   if (registryEntry) {

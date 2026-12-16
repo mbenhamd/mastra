@@ -3807,7 +3807,10 @@ export class Workflow<
       status: 'running',
       value: {},
       context: { input } as WorkflowRunState['context'],
-      requestContext: getPersistedRequestContext((requestContext ?? new RequestContext()).toJSON()),
+      requestContext: getPersistedRequestContext(
+        (requestContext ?? new RequestContext()).toJSON(),
+        this.executionEngine,
+      ),
       activePaths: [],
       activeStepsPath: {},
       serializedStepGraph: this.serializedStepGraph,
@@ -6672,7 +6675,10 @@ export class Run<
               parentWorkflow: this.parentWorkflow,
               value: initialStateToUse as Record<string, any>,
               context: inputDataToUse !== undefined ? ({ input: inputDataToUse } as any) : ({} as any),
-              requestContext: getPersistedRequestContext((requestContext ?? new RequestContext()).toJSON()),
+              requestContext: getPersistedRequestContext(
+                (requestContext ?? new RequestContext()).toJSON(),
+                this.executionEngine,
+              ),
               activePaths: [0],
               activeStepsPath: {},
               serializedStepGraph: this.serializedStepGraph,

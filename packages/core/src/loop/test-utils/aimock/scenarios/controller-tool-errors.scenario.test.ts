@@ -129,7 +129,10 @@ describeForAllEngines('Controller tool status matches the tool outcome', engine 
       session.subscribe(event => {
         events.push(event);
         if (event.type === 'tool_approval_required') {
-          queueMicrotask(() => session.respondToToolApproval({ decision: 'approve', toolCallId: event.toolCallId }));
+          // Fork rule: an approval answer names both the call and the run (session.ts respondToToolApproval).
+          queueMicrotask(() =>
+            session.respondToToolApproval({ decision: 'approve', toolCallId: event.toolCallId, runId: event.runId }),
+          );
         }
       });
       await session.permissions.setForTool({ toolName: 'lookup', policy: 'allow' });

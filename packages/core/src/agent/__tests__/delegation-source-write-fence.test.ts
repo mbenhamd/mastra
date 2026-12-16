@@ -33,6 +33,8 @@ describe('rejected delegation source-write fence', () => {
       methodType: 'generate',
       delegation: { onDelegationStart: () => ({ proceed: false, rejectionReason: 'blocked' }) },
       getModel: async () => parentModel,
+      // Upstream (PF-11637 sync): the parent resolves its memory lazily; these parents have none.
+      getMemory: async () => undefined,
     });
     const tool = tools['agent-child'];
 
@@ -103,6 +105,8 @@ describe('delegation projection source-write fence', () => {
       requestContext: new RequestContext(),
       methodType: 'generate',
       getModel: async () => parentModel,
+      // Upstream (PF-11637 sync): the parent resolves its memory lazily; these parents have none.
+      getMemory: async () => undefined,
     });
 
     const result = await tools['agent-child'].execute(
@@ -160,6 +164,8 @@ describe('delegation child execution source-write fence', () => {
       requestContext: new RequestContext(),
       methodType: 'generate',
       getModel: async () => parentModel,
+      // Upstream (PF-11637 sync): the parent resolves its memory lazily; these parents have none.
+      getMemory: async () => undefined,
       delegation: {
         // Authoritative erasure of the delegation coordinates lands after the
         // fence was captured but before the child run starts.
@@ -230,6 +236,8 @@ describe('custom sub-agent projection source-write fence', () => {
       requestContext: new RequestContext(),
       methodType: 'generate',
       getModel: async () => parentModel,
+      // Upstream (PF-11637 sync): the parent resolves its memory lazily; these parents have none.
+      getMemory: async () => undefined,
     });
 
     await tools['agent-customChild']

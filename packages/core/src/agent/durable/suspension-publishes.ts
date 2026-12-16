@@ -79,9 +79,13 @@ export function publishesToReplay(
       }
     }
     const iterations = (record.__workflow_meta as { foreachOutput?: unknown } | undefined)?.foreachOutput;
-    if (Array.isArray(iterations)) {
-      for (const iteration of iterations) visitPayload((iteration as { suspendPayload?: unknown })?.suspendPayload);
-    }
+    // Fork PF-2010: the evented foreach keeps its suspensions in an object keyed by index.
+    const list = Array.isArray(iterations)
+      ? iterations
+      : iterations && typeof iterations === 'object'
+        ? Object.values(iterations)
+        : [];
+    for (const iteration of list) visitPayload((iteration as { suspendPayload?: unknown })?.suspendPayload);
   };
   visitPayload((result as { suspendPayload?: unknown } | undefined)?.suspendPayload);
   return { publishes, agentId };

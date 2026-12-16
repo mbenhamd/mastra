@@ -278,15 +278,16 @@ describe('evented run whose tool steps run on another process', () => {
     expect(slack.messages).toEqual(texts.map(text => ({ host: 'A', text, streamed: true, deleted: false, edits: 0 })));
   }, 30_000);
 
-  // The beta case: B can't run the call (COR-1688), so A's streamed post must not stay as if it went out.
-  it('deletes the streamed post of every call that fails on the other process', async () => {
+  // Fork (PF-2586): upstream's beta case has B unable to run the call (COR-1688). Here B rebuilds the
+  // reply tool from the processor's reconstructible factory, so it runs every call and adopts A's
+  // streamed post, as when the agent registers the tool itself.
+  it('runs every call on the other process from the processor tool factory', async () => {
     const slack = slackThread();
 
     const results = await run(replyMode(slack), REPLY_TOOL_NAME, { handOff: true });
 
-    expect(Object.keys(results).sort()).toEqual(texts);
-    for (const text of texts) expect(results[text]).toHaveProperty('error', expect.stringContaining('not found'));
-    expect(slack.messages).toEqual(texts.map(text => ({ host: 'A', text, streamed: true, deleted: true, edits: 0 })));
+    expect(results).toEqual(posted);
+    expect(slack.messages).toEqual(texts.map(text => ({ host: 'A', text, streamed: true, deleted: false, edits: 0 })));
   }, 30_000);
 
   // COR-1738: B's tool can't reach A's live streamed post, so it used to post every reply again. A
@@ -315,12 +316,16 @@ describe('evented run whose tool steps run on another process', () => {
   }, 30_000);
 
   // The answer step runs on B and the run finishes on A; the answer is read from the run's steps.
-  it("posts the run's answer when every reply call failed on the other process", async () => {
+  // Fork (PF-2586): the reply calls run on B (see above), so their posts stay beside the answer.
+  it("posts the run's answer after the reply calls the other process ran", async () => {
     const slack = slackThread();
 
     await run(replyMode(slack, { postsUnsentAnswer: true }), REPLY_TOOL_NAME, { handOff: true, answer: 'All done.' });
 
-    expect(slack.messages.filter(message => !message.deleted).map(message => message.text)).toEqual(['All done.']);
+    expect(slack.messages.filter(message => !message.deleted).map(message => message.text)).toEqual([
+      ...texts,
+      'All done.',
+    ]);
   }, 30_000);
 
   // COR-1739: the reply reminder kept its clock in processor state, so B started a clock of its own at

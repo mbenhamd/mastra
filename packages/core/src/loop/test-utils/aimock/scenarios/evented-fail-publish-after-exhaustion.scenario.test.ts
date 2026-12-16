@@ -171,15 +171,14 @@ describeForAllEngines(
         return;
       }
       expect(flaky.rejected['workflow.fail']).toBe(1);
-      // Two workflow.fail publishes happen without rejections; the rejected one is retried once.
-      expect(flaky.attempts['workflow.fail']).toBe(3);
-      // PF-1758 (PF-6640 sync): with the fork's stateless, transport-owned budget the redelivery
-      // after the rejected terminal publish is only the event's second delivery, so it dispatches
-      // the step again and the throwing stopWhen runs once more (the tool and model are not rerun);
-      // upstream skips the handler through its process-local pending-failure map (#28215).
-      // PF-6865 (open): do not re-run stopWhen on redelivery after a failed publish.
-      expect(stopWhenCalls).toBe(2);
-      expect(flaky.attemptWorkflowIds['workflow.fail']).toContain(DurableStepIds.AGENTIC_LOOP);
+      // The rejected publish is retried once, and both attempts fail the agent loop's run,
+      // not the iteration run whose end evaluated stopWhen.
+      expect(flaky.attempts['workflow.fail']).toBe(2);
+      expect(flaky.attemptWorkflowIds['workflow.fail']).toEqual([
+        DurableStepIds.AGENTIC_LOOP,
+        DurableStepIds.AGENTIC_LOOP,
+      ]);
+      expect(stopWhenCalls).toBe(1);
       expect(toolCalls).toBe(1);
       expect(requests).toHaveLength(1);
       expect(streamError).toMatchObject({ message: 'stopWhen exploded' });

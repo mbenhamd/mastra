@@ -579,7 +579,11 @@ export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: Pers
     tracingContext,
     lifecycleEvents,
   } = params;
-  const requestContextObj = engine.serializeRequestContext(requestContext);
+  // Fork (PF-6182): the stored copy keeps only what the workflow's bound allows. Storage v2 writes this
+  // snapshot without `pruneSnapshot` (which bounds it on v1) until the run finished.
+  const bound = engine.options?.persistedRequestContext;
+  const serializedRequestContext = engine.serializeRequestContext(requestContext);
+  const requestContextObj = bound ? bound(serializedRequestContext) : serializedRequestContext;
 
   const snapshot: WorkflowRunState = {
     runId,

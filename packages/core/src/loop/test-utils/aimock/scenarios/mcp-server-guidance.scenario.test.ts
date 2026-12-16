@@ -131,18 +131,10 @@ describeForAllEngines('AIMock loop scenario: MCP server guidance', engine => {
       },
     });
 
-    const result: any = await agent.stream('hi');
-    const output = result.output ?? result;
-    for await (const _ of result.fullStream) {
-      // drain
-    }
-    expect(await output.text).toBe('ok');
-
-    const body = llm.getRequests()[0]!.body as any;
-    const sendsTool = (body.tools ?? []).some((tool: any) => tool.function.name === 'lookupTicket');
-    const system = (body.messages as Array<{ role: string; content: unknown }>)
-      .filter(m => m.role === 'system' || m.role === 'developer')
-      .map(m => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)));
-    expect(system.includes(`## Guidance from MCP server "tickets"\n\n${GUIDANCE}`)).toBe(sendsTool);
+    // Fork: a durable run whose tool surface cannot resolve fails closed before any model request
+    // (durable-agent-default-options.test.ts), where upstream continues without tools (PF-11637 sync).
+    await expect(agent.stream('hi')).rejects.toMatchObject({ id: 'AGENT_TOOL_RESOLUTION_ERROR' });
+    expect(resolverCalls).toBe(1);
+    expect(llm.getRequests()).toHaveLength(0);
   });
 });

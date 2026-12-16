@@ -18,6 +18,7 @@ import { MessageList } from '../../message-list';
 import { createEventedAgent } from '../create-evented-agent';
 import { getRunRegistryEntry, globalRunRegistry } from '../run-registry';
 import { rebuildRunToolsFromMastra, resolveRuntimeDependencies } from './resolve-runtime';
+import { serializeToolsMetadata } from './serialize-state';
 
 const RUN_ID = 'run-background-xproc';
 
@@ -42,8 +43,26 @@ function setup() {
   return new Mastra({ agents: { brewer: agent }, logger: false, backgroundTasks: { enabled: true } });
 }
 
+/**
+ * Fork: a rebuild must match the tool surface the run recorded when it was prepared. Background dispatch
+ * adds the `_background` argument, so the surface depends on whether the run's options allow dispatch.
+ */
+async function preparedMetadata(runOptions: Record<string, unknown> | undefined) {
+  const policy = runOptions?.backgroundTaskPolicy as { allowToolDispatch?: boolean } | undefined;
+  const backgroundTaskEnabled =
+    runOptions !== undefined && !runOptions.disableBackgroundTasks && policy?.allowToolDispatch !== false;
+  const producer = setup();
+  return serializeToolsMetadata(
+    await (producer.getAgentById('brewer') as unknown as Agent).getToolsForExecution({
+      runId: RUN_ID,
+      backgroundTaskEnabled,
+      backgroundTaskPolicy: policy as any,
+    }),
+  );
+}
+
 const rebuilds = {
-  'the LLM step': (mastra: Mastra, options: Record<string, unknown>) =>
+  'the LLM step': async (mastra: Mastra, options: Record<string, unknown>) =>
     resolveRuntimeDependencies({
       mastra,
       runId: RUN_ID,
@@ -53,15 +72,17 @@ const rebuilds = {
         state: { threadId: undefined, resourceId: undefined },
         options,
         modelConfig: { provider: 'mock', modelId: 'mock' },
+        toolsMetadata: await preparedMetadata(options),
       } as any,
     }),
-  'the tool-call step': (mastra: Mastra, options: Record<string, unknown>) =>
+  'the tool-call step': async (mastra: Mastra, options: Record<string, unknown>) =>
     rebuildRunToolsFromMastra({
       mastra,
       runId: RUN_ID,
       agentId: 'brewer',
       state: { threadId: undefined, resourceId: undefined } as any,
       options: options as any,
+      toolsMetadata: await preparedMetadata(options),
     }),
 };
 
@@ -112,6 +133,7 @@ describe('a persistence-only rebuild before the tool-call rebuild', () => {
       agentId: 'brewer',
       state: { threadId: undefined, resourceId: undefined } as any,
       options: saveStepOptions as any,
+      toolsMetadata: await preparedMetadata({ disableBackgroundTasks: true }),
     });
     await rebuilds['the tool-call step'](mastra, { disableBackgroundTasks: true });
 
@@ -122,11 +144,15 @@ describe('a persistence-only rebuild before the tool-call rebuild', () => {
 
   it('still lets the tool-call rebuild restore dispatch for a run that allows it', async () => {
     const mastra = setup();
+    // Fork: the save step passes the run's options (llm-mapping.ts). Without them its tools would lack the
+    // `_background` argument the run recorded and the rebuild would be refused.
     await rebuildRunToolsFromMastra({
       mastra,
       runId: RUN_ID,
       agentId: 'brewer',
       state: { threadId: undefined, resourceId: undefined } as any,
+      options: {} as any,
+      toolsMetadata: await preparedMetadata({}),
     });
     await rebuilds['the tool-call step'](mastra, {});
 

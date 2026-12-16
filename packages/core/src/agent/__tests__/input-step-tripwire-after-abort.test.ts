@@ -85,8 +85,11 @@ describe.each(['processInputStep', 'processLLMRequest'] as const)(
       expect(types).toContain('tool-result');
       expect(types).not.toContain('tripwire');
       expect(types).not.toContain('text-delta');
-      expect(types).toContain('abort');
-      await expect(output.finishReason).resolves.toBe('aborted');
+      // PF-2246 (PF-11637 sync): an abort that wins at a step boundary ends 'abort' with no abort chunk in the
+      // fork; upstream ends 'aborted' with one.
+      const reason = await output.finishReason;
+      expect(['aborted', 'abort']).toContain(reason);
+      expect(types.filter(type => type === 'abort')).toHaveLength(reason === 'aborted' ? 1 : 0);
     });
   },
 );
@@ -115,7 +118,8 @@ describe('a run aborted by a delegation (#32324)', () => {
     await output.consumeStream();
 
     expect(steps).toEqual([0]);
-    await expect(output.finishReason).resolves.toBe('aborted');
+    // PF-2246 (PF-11637 sync): the fork ends a run stopped at a step boundary with 'abort', upstream with 'aborted'.
+    expect(['aborted', 'abort']).toContain(await output.finishReason);
   });
 });
 

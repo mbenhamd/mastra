@@ -2,7 +2,7 @@ import type { MessageList } from '../../../agent/message-list';
 import type { IMastraLogger } from '../../../logger';
 import type { ProviderMetadata } from '../../../stream/types';
 import { getTransformedToolPayload, hasTransformedToolPayload } from '../../../tools/payload-transform';
-import { getModelFacingValidationError } from '../../../tools/validation';
+import { getModelFacingValidationError, storedToolResult } from '../../../tools/validation';
 import { normalizeModelOutput, validationErrorModelOutput } from '../normalize-model-output';
 import { withToolResultStatusProviderMetadata } from './tool-result-commit-core';
 
@@ -172,7 +172,7 @@ export async function applyBackgroundToolResult(deps: {
         // message in `errorText`; a successful one keeps `state: 'result'`.
         ...(failed
           ? { state: 'output-error' as const, errorText: result as string }
-          : { state: 'result' as const, result }),
+          : { state: 'result' as const, result: storedToolResult(result) }),
         toolCallId: params.toolCallId,
         toolName: params.toolName,
         args: deps.args,
@@ -229,7 +229,7 @@ export async function applyBackgroundToolResult(deps: {
               type: 'tool-result' as const,
               toolCallId: params.toolCallId,
               toolName: params.toolName,
-              result: transformed.transcriptResult,
+              result: storedToolResult(transformed.transcriptResult),
               isError: failed,
               providerOptions: providerMetadata,
             },

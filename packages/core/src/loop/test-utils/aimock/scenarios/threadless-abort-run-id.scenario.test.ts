@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 import { createTool } from '../../../../tools';
 import { createSharedAgent, describeForAllEngines, useLoopScenarioAimock } from '../aimock-scenario';
+import { expectStopped } from '../fork-abort-shape';
 
 // #26188: a Stop button addresses a run, even when the caller has no memory thread.
 describeForAllEngines(
@@ -69,7 +70,8 @@ describeForAllEngines(
           await drain;
           expect(cancelled).toBe(true);
           expect(toolFinished).toBe(cooperative);
-          expect(chunks.filter(chunk => chunk.type === 'abort')).toHaveLength(1);
+          const output = 'output' in stream ? (stream as { output: { finishReason: unknown } }).output : stream;
+          await expectStopped(output as { finishReason: unknown }, chunks);
           if (!cooperative) {
             expect(chunks.filter(chunk => chunk.type === 'tool-result')).toHaveLength(1);
             expect(chunks.filter(chunk => chunk.type === 'tool-error')).toHaveLength(0);

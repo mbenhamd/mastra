@@ -10,7 +10,14 @@ import { validateModelTimeoutSettings } from '../../llm/model/model-settings';
 import type { MastraLanguageModel, MastraModelConfig } from '../../llm/model/shared.types';
 import type { IMastraLogger } from '../../logger';
 import { getRunStreamSlot, getScopeStreamSlot } from '../../loop/shared/stream-until-idle-helpers';
-import { createTimeoutAbortSignal, isMastraTimeoutError } from '../../loop/timeout';
+import { TOOL_ABORT_GRACE_MS, TOOL_SETTLE_MARGIN_MS } from '../../loop/shared/tool-abort-grace';
+import {
+  createTimeoutAbortSignal,
+  DEADLINE_SAVE_CLAIM_HOLD_MS,
+  DEADLINE_SAVE_WAIT_MS,
+  isMastraTimeoutError,
+  settledOrElapsed,
+} from '../../loop/timeout';
 import type { Mastra } from '../../mastra';
 import { DEFAULT_RESTART_CONCURRENCY, runWithConcurrency } from '../../mastra/run-with-concurrency';
 import { createObservabilityContext, getOrCreateSpan, SpanType, EntityType } from '../../observability';
@@ -60,6 +67,7 @@ import { MessageList } from '../message-list';
 import type { MessageListInput } from '../message-list';
 import { stableStringify } from '../message-list/cache/stable-stringify';
 import { modelSpanAttributes } from '../model-span-attributes';
+import { whenRunStepsSettle } from '../run-lease-fence';
 import { SaveQueueManager } from '../save-queue';
 import type { AgentScopesSnapshot } from '../scopes';
 import {
@@ -187,6 +195,8 @@ import {
 import { assertDurableToolHookPolicyAvailable } from './utils/tool-hook-policy';
 import { createDurableAgenticWorkflow } from './workflows';
 import { MAP_FINAL_OUTPUT_STEP_ID } from './workflows/durable-loop-builder';
+import { deadlineMessageListState, runDurableDeadlineOutputPass } from './workflows/finalize-run';
+import { readAccumulatedSteps } from './workflows/shared/accumulated-steps';
 import { hydrateMessageListState, loadMessageListStateForResume } from './workflows/shared/message-list-state';
 
 /** Exact recovery execution owned by a returned handle; never resolved again through a reusable run ID. */
@@ -759,6 +769,11 @@ export class DurableAgent<
   /** The stream segment (stream() or resume()) that currently owns each run id's shared state. */
   #segmentOwner = new Map<string, symbol>();
   #timedOutExecutions = new WeakSet<ExecutionFence>();
+  /**
+   * Upstream #31013: the accepted input and registry entry of each execution, so a run settled at its total
+   * deadline can still save what completed in time (the run never reaches its finish step).
+   */
+  #deadlineSaveInputs = new WeakMap<ExecutionFence, { input: DurableAgenticWorkflowInput; entry: RunRegistryEntry }>();
   /** Runs whose pre-start restartable row this instance wrote and may still discard on failure (#30791). */
   #restartableStarts = new Set<string>();
 
@@ -1111,10 +1126,11 @@ export class DurableAgent<
         : persisted.snapshot;
     const llmStep = snapshot.context?.[DurableStepIds.LLM_EXECUTION];
     if (llmStep?.status !== 'success') return { toolCalls: [] };
-    // The nested input holds completed iterations; the LLM output holds the
+    // The step records hold completed iterations (in workflow state, or in the
+    // nested input on runs that never seeded them); the LLM output holds the
     // current iteration, which has not reached the accumulator yet.
     const accumulatedSteps: Array<{ text?: string; toolCalls?: DurableToolCallInput[]; finishReason?: string }> =
-      snapshot.context.input?.accumulatedSteps ?? [];
+      readAccumulatedSteps(snapshot.value, snapshot.context.input);
     const toolCalls: DurableToolCallInput[] = [
       ...accumulatedSteps.flatMap(step => step.toolCalls ?? []),
       ...(llmStep.output.toolCalls ?? []),
@@ -1743,6 +1759,9 @@ export class DurableAgent<
           name: `llm: '${model?.modelId ?? ''}'`,
           attributes: { model: model?.modelId, provider: model?.provider, streaming: true },
           metadata: { runId, recovered: true },
+          // A child span does not inherit the policy; without it a hidden model span stays visible and its
+          // usage never rolls up to the AGENT_RUN (upstream #30932, as the native path passes it).
+          tracingPolicy: agentTracingPolicy,
           requestContext,
         });
       } catch (error) {
@@ -2036,6 +2055,10 @@ export class DurableAgent<
     return this.#wrappedAgent.__hasFixedMemory();
   }
 
+  override getKnowledge() {
+    return this.#wrappedAgent.getKnowledge();
+  }
+
   override __setKnowledge(knowledge: Parameters<Agent<TAgentId, TTools, TOutput>['__setKnowledge']>[0]) {
     this.#wrappedAgent.__setKnowledge(knowledge);
   }
@@ -2047,6 +2070,26 @@ export class DurableAgent<
 
   override __getModelAndModelList(options?: Parameters<Agent<TAgentId, TTools, TOutput>['__getModelAndModelList']>[0]) {
     return this.#wrappedAgent.__getModelAndModelList(options);
+  }
+
+  override reorderModels(modelIds: string[]) {
+    return this.#wrappedAgent.reorderModels(modelIds);
+  }
+
+  override updateModelInModelList(update: Parameters<Agent<TAgentId, TTools, TOutput>['updateModelInModelList']>[0]) {
+    return this.#wrappedAgent.updateModelInModelList(update);
+  }
+
+  override __resetToOriginalModel() {
+    this.#wrappedAgent.__resetToOriginalModel();
+  }
+
+  override __getMaxRetriesConfigured() {
+    return this.#wrappedAgent.__getMaxRetriesConfigured();
+  }
+
+  override __getMaxProcessorRetries() {
+    return this.#wrappedAgent.__getMaxProcessorRetries();
   }
 
   override getLLM(options?: any) {
@@ -2334,10 +2377,11 @@ export class DurableAgent<
 
   // --- PubSub (base Agent fields — DurableAgent has its own pubsub) ---
   override getPubSub() {
-    // AgentController registration supplies a shared inherited transport. Standalone
-    // DurableAgents still need the thread runtime and inherited Agent APIs to use the
-    // durable stream's actual transport instead of the process-global fallback.
-    return super.getPubSub() ?? this.pubsub;
+    // Upstream #30215: thread coordination (leases, thread runs, Stop) follows the wrapped agent's bus.
+    // AgentController registration supplies a shared inherited transport. Fork PF-558: standalone
+    // DurableAgents with no bus of their own still need the thread runtime and inherited Agent APIs to
+    // use the durable stream's actual transport instead of the process-global fallback.
+    return this.#wrappedAgent.getPubSub() ?? super.getPubSub() ?? this.pubsub;
   }
 
   override hasOwnPubSub() {
@@ -2588,7 +2632,7 @@ export class DurableAgent<
 
   /** The workflow owns the run's restartable start row from here, so a later failure must not delete it. */
   protected releaseRestartableStart(runId: string): void {
-    this.#restartableStarts.delete(runId);
+    if (!this.#restartableStarts.delete(runId)) return;
     this.getWorkflow().__forgetRestartableStart(runId);
   }
 
@@ -2723,7 +2767,7 @@ export class DurableAgent<
    * this a crash between publishing the question and saving the snapshot
    * leaves a run that `resume()` rejects (#26435).
    */
-  private async withSuspensionAfterPersist<T>(runId: string, execute: () => Promise<T>): Promise<T> {
+  protected async withSuspensionAfterPersist<T>(runId: string, execute: () => Promise<T>): Promise<T> {
     const entry = this.suspendPersistedOnReturn ? getRunRegistryEntry(runId, this.#mastra) : undefined;
     if (!entry) return execute();
     const pending: Array<() => Promise<void>> = [];
@@ -3066,10 +3110,44 @@ export class DurableAgent<
     const finished =
       totalTimeout ||
       (status !== undefined && !['running', 'suspended', 'waiting', 'pending', 'paused'].includes(status));
+    const deadlineRun = totalTimeout && fence ? this.#deadlineSaveInputs.get(fence) : undefined;
     let wrote = false;
+    let deadlineSave: Promise<unknown> | undefined;
     const writeTerminalState = async () => {
       wrote = true;
       if (totalTimeout && fence) fence.deadlineError = error;
+      if (deadlineRun && !deadlineRun.entry.tripwire) {
+        // Upstream #31013: the run never reaches its finish step, so the output processors get their pass here,
+        // over the steps that completed in time (or just the accepted request). Saves made under the claim the
+        // deadline replaced are rejected; this one writes under the replacement. Saves upsert by ID. Like the
+        // finish step, memory is saved before the caller sees the run end. Fork: stored signals are not wired
+        // for this agent, so there is no stored-signal close here.
+        this.#deadlineSaveInputs.delete(fence!);
+        const { input: runInput, entry: runInputEntry } = deadlineRun;
+        deadlineSave = (async () => {
+          // A tool the deadline aborted still gets its grace window to return; wait (bounded) so its step can be saved.
+          await settledOrElapsed(
+            new Promise<void>(resolve => whenRunStepsSettle(runInputEntry, resolve)),
+            TOOL_ABORT_GRACE_MS + TOOL_SETTLE_MARGIN_MS,
+          );
+          const deadlineSpan = runInputEntry.resumeAgentSpan ?? runInputEntry.agentSpan;
+          const saved = deadlineMessageListState(runInputEntry, runInput.messageListState);
+          await runDurableDeadlineOutputPass({
+            runId,
+            initData: runInput,
+            ...saved,
+            entry: runInputEntry,
+            executionId: fence!.executionId,
+            mastra: this.#mastra,
+            tracingContext: deadlineSpan ? { currentSpan: deadlineSpan } : undefined,
+            logger: this.logger,
+          });
+        })().catch(saveError => {
+          this.logger.warn(`Failed to save run ${runId} at its total deadline`, { runId, error: saveError });
+        });
+        // Saved before the caller sees the run end, unless the store hangs: the deadline must still surface.
+        await settledOrElapsed(deadlineSave, DEADLINE_SAVE_WAIT_MS);
+      }
       // The observable deadline must not wait for snapshot I/O.
       if (error) await reportError(error);
       if (!finished) return;
@@ -3085,6 +3163,8 @@ export class DurableAgent<
           error: deleteError,
         });
       }
+      // The claim is held until the save lands (bounded), so it is not rejected as a stale write.
+      if (deadlineSave) await settledOrElapsed(deadlineSave, DEADLINE_SAVE_CLAIM_HOLD_MS);
     };
 
     if (!fence) return writeTerminalState();
@@ -4928,6 +5008,7 @@ export class DurableAgent<
     // Set after preparation so request-context schema validation never sees it.
     setExecutionClaim(registryEntry.requestContext ?? claimRequestContext, runId, executionFence.claim);
     registryEntry.executionFence = executionFence;
+    this.#deadlineSaveInputs.set(executionFence, { input: workflowInput, entry: registryEntry });
 
     // 1b. Install the abort controller for this run. The controller is owned
     // by this DurableAgent instance; the result's abort() method flips it,
@@ -5297,6 +5378,8 @@ export class DurableAgent<
         runId,
         threadId,
         resourceId,
+        traceId: output.traceId,
+        spanId: output.spanId,
         cleanup,
         abort,
       };
@@ -5955,6 +6038,7 @@ export class DurableAgent<
           if (options?.delegation) reg.delegation = resolvedOptions.delegation;
         }
       }
+      if (persistedInput) this.#deadlineSaveInputs.set(executionFence, { input: persistedInput, entry });
       for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
         if (!reg) continue;
         reg.executionFence = executionFence;
@@ -6095,6 +6179,8 @@ export class DurableAgent<
             name: `llm: '${resumeModel?.modelId ?? ''}'`,
             attributes: { model: resumeModel?.modelId, provider: resumeModel?.provider, streaming: true },
             metadata: { runId, resumed: true },
+            // A child span does not inherit the policy (see the recover span above).
+            tracingPolicy: agentTracingPolicy,
             requestContext: resolvedOptions.requestContext,
           });
           ownResumeSpans.push(resumeModelSpan, resumeAgentSpan);
@@ -6430,6 +6516,8 @@ export class DurableAgent<
         runId,
         threadId: memoryInfo?.threadId,
         resourceId: memoryInfo?.resourceId,
+        traceId: output.traceId,
+        spanId: output.spanId,
         cleanup,
         abort,
       };
@@ -6656,6 +6744,7 @@ export class DurableAgent<
       }
       setExecutionClaim(requestContext, runId, executionFence.claim);
       registryEntry.executionFence = executionFence;
+      this.#deadlineSaveInputs.set(executionFence, { input: workflowInput, entry: registryEntry });
 
       // 3. Cleanup plumbing (mirrors stream()/resume()).
       let cleanedUp = false;
@@ -6826,11 +6915,16 @@ export class DurableAgent<
             if (finishPublishedBeforeCrash && result?.status === 'success') {
               // The run's result is map-final-output's saved output, passed through
               // execute-scorers unchanged: the same payload the lost FINISH carried.
-              const { output: finalOutput, stepResult } = result.result;
-              // map-final-output, which ends the recovered spans, did not re-run.
-              recoverModelSpan?.end();
-              recoverAgentSpan?.end({ output: { text: finalOutput?.text } });
-              await emitFinishEvent(recoveryPubsub, runId, { output: finalOutput, stepResult });
+              const { output: finalOutput, stepResult, tracingTermination, stopCause } = result.result;
+              // map-final-output, which ends the recovered spans, did not re-run. It saved the outcome
+              // it ended the run's spans with, so the recovered pair ends the same way (upstream).
+              recoverModelSpan?.end({ ...tracingTermination });
+              recoverAgentSpan?.end({ ...tracingTermination, output: { text: finalOutput?.text } });
+              await emitFinishEvent(recoveryPubsub, runId, {
+                output: finalOutput,
+                stepResult,
+                ...(stopCause && { stopCause }),
+              });
             }
             if (result?.status === 'suspended' && options?.closeOnSuspend) {
               // Same contract as resume(): close on the persisted suspension,
@@ -6925,6 +7019,8 @@ export class DurableAgent<
         runId,
         threadId,
         resourceId,
+        traceId: output.traceId,
+        spanId: output.spanId,
         cleanup,
         abort,
         [RECOVERY_WORKFLOW_EXECUTION]: workflowExecution,
@@ -7109,6 +7205,7 @@ export class DurableAgent<
     // Set after preparation so request-context schema validation never sees it.
     setExecutionClaim(registryEntry.requestContext ?? claimRequestContext, runId, executionFence.claim);
     registryEntry.executionFence = executionFence;
+    this.#deadlineSaveInputs.set(executionFence, { input: workflowInput, entry: registryEntry });
 
     // 1b. Install the abort controller for this run. The controller is owned
     // by this DurableAgent instance; the result's abort() method flips it,
@@ -8461,6 +8558,8 @@ export class DurableAgent<
       runId,
       threadId: memoryInfo?.threadId,
       resourceId: memoryInfo?.resourceId,
+      traceId: output.traceId,
+      spanId: output.spanId,
       cleanup,
       detach,
       abort,

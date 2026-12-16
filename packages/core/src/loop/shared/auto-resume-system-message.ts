@@ -117,9 +117,10 @@ export function buildAutoResumeSystemMessageSuffix(
   // explicit approval APIs, never reconstructed by the model from a message.
   const resumableTools = suspendedTools.filter(tool => tool.type !== 'approval');
   if (resumableTools.length === 0) return null;
-  // parentRunId is internal bookkeeping for channel resume routing; the model
-  // only needs runId (as suspendedToolRunId). Omitting it keeps the prompt
-  // byte-identical to existing LLM recordings.
+  // parentRunId is internal bookkeeping for channel resume routing. The model
+  // uses the original toolCallId to identify the suspension; runId remains
+  // visible only for compatibility and diagnostics. Fork: approved input and its
+  // digest are private execution metadata and never reach the prompt.
   const toolsForPrompt = resumableTools.map(
     ({ parentRunId: _parentRunId, approvedArgs: _approvedArgs, approvalInputIdentityDigest: _inputDigest, ...rest }) =>
       rest,
@@ -127,11 +128,11 @@ export function buildAutoResumeSystemMessageSuffix(
   return `\n\nAnalyse the suspended tools: ${JSON.stringify(toolsForPrompt)}, using the messages available to you and the resumeSchema of each suspended tool, find the tool whose resumeData you can construct properly.
                       resumeData can not be an empty object nor null/undefined.
                       When you find that and call that tool, add the resumeData to the tool call arguments/input.
-                      Also, add the runId of the suspended tool as suspendedToolRunId to the tool call arguments/input.
-                      Add the suspended tool's original toolCallId as suspendedToolCallId; this exact ID binds the response to the pending call even when the provider creates a new tool-call ID.
+                      Also, add the toolCallId of the suspended tool as suspendedToolCallId to the tool call arguments/input. This identifies the exact framework-persisted suspension to resume.
+                      You may also add the runId as suspendedToolRunId for compatibility, but it does not select the suspension and must match the runId associated with suspendedToolCallId.
                       If the suspendedTool.type is 'approval', resumeData will be an object that contains 'approved' which can either be true or false depending on the user's message. If you can't construct resumeData from the message for approval type, set approved to true and add resumeData: { approved: true } to the tool call arguments/input.
 
-                      IMPORTANT: If you're able to construct resumeData and get suspendedToolRunId, get the previous arguments/input of the tool call from args in the suspended tool, and spread it in the new arguments/input created, do not add duplicate data.
+                      IMPORTANT: If you're able to construct resumeData and get suspendedToolCallId, get the previous arguments/input of the tool call from args in the suspended tool, and spread it in the new arguments/input created, do not add duplicate data.
                       `;
 }
 

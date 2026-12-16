@@ -1873,6 +1873,10 @@ describe('Agent signals: pending cancellation', () => {
 
     const isIdleBForward = (data: any) =>
       data?.type === 'signal-enqueued' && JSON.stringify(data.signal).includes('idle B');
+    // Fork (PF-11637 sync): a remote run holds the lease under a process-attempt owner token, and its events carry
+    // that token: the fork's observer authenticates them before it tracks the run.
+    const remoteOwner = (runId: string, attempt = 'attempt') =>
+      `mastra-thread-owner:${JSON.stringify([runId, 'remote-source', attempt])}`;
 
     it('drains the message again when the run it was forwarded to ends without admitting it', async () => {
       const scope = { resourceId: 'ended-owner-user', threadId: 'ended-owner-after-forward' };
@@ -1912,15 +1916,25 @@ describe('Agent signals: pending cancellation', () => {
       };
       const agent = new Agent({ id: 'ended-owner', name: 'Ended owner', instructions: 'Test', model, memory, pubsub });
       const subscription = await agent.subscribeToThread(scope);
-      const follower = new AgentThreadStreamRuntime();
-      const remoteSubscription = await follower.subscribeToThread(agent, scope, pubsub);
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const followerAgent = new FollowerAgent({
+        id: 'ended-owner-follower',
+        name: 'Ended owner follower',
+        instructions: 'Test',
+        model,
+        memory,
+        pubsub,
+      });
+      const remoteSubscription = await follower.subscribeToThread(followerAgent, scope, pubsub);
       const stream = await agent.stream('first', { memory: { resource: scope.resourceId, thread: scope.threadId } });
       firstRunId = stream.runId;
       try {
         await vi.waitFor(() => expect(getStreamCount()).toBe(1));
         await agent.sendSignal({ type: 'user-message', contents: 'pending A' }, scope).accepted;
         await vi.waitFor(() => expect(remoteSubscription.activeRunId()).toBe(stream.runId));
-        await follower.queueMessage(agent, 'idle B', scope, pubsub).accepted;
+        await follower.queueMessage(followerAgent, 'idle B', scope, pubsub).accepted;
         // Cancelling the first run hands "pending A" to a follow-up run that holds the lease when the
         // follower forwards "idle B".
         expect(subscription.abort()).toBe(true);
@@ -1999,11 +2013,21 @@ describe('Agent signals: pending cancellation', () => {
       };
       const agent = new Agent({ id: name, name, instructions: 'Test', model, memory, pubsub });
       const subscription = await agent.subscribeToThread(scope);
-      const follower = new AgentThreadStreamRuntime();
-      const remoteSubscription = await follower.subscribeToThread(agent, scope, pubsub);
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const followerAgent = new FollowerAgent({
+        id: `${name}-follower`,
+        name: `${name} follower`,
+        instructions: 'Test',
+        model,
+        memory,
+        pubsub,
+      });
+      const remoteSubscription = await follower.subscribeToThread(followerAgent, scope, pubsub);
       const stopListening = counts
         ? follower.subscribeThreadEvents(
-            agent,
+            followerAgent,
             { ...scope, queueOwnerId },
             event => {
               if (event.type === 'queue-count-changed') counts.push(event.count);
@@ -2025,7 +2049,7 @@ describe('Agent signals: pending cancellation', () => {
         await vi.waitFor(() => expect(getStreamCount()).toBe(1));
         await agent.sendSignal({ type: 'user-message', contents: 'pending A' }, scope).accepted;
         await vi.waitFor(() => expect(remoteSubscription.activeRunId()).toBe(stream.runId));
-        await follower.queueMessage(agent, 'idle B', { ...scope, queueOwnerId }, pubsub).accepted;
+        await follower.queueMessage(followerAgent, 'idle B', { ...scope, queueOwnerId }, pubsub).accepted;
         expect(subscription.abort()).toBe(true);
         releaseFirst();
         await stream.text;
@@ -2037,7 +2061,7 @@ describe('Agent signals: pending cancellation', () => {
       return {
         scope,
         pubsub,
-        agent,
+        followerAgent,
         model,
         stream,
         subscription,
@@ -2125,11 +2149,11 @@ describe('Agent signals: pending cancellation', () => {
     });
 
     it('does not run a forwarded message cancelled from its queue before the owner admitted it', async () => {
-      const { scope, agent, model, follower, pubsub, getStreamCount, deliver, releaseFollowUp, cleanup } =
+      const { scope, followerAgent, model, follower, pubsub, getStreamCount, deliver, releaseFollowUp, cleanup } =
         await forwardToFollowUpRun('cancelled-forward', { queueOwnerId: 'group' });
       const counts: number[] = [];
       const stopListening = follower.subscribeThreadEvents(
-        agent,
+        followerAgent,
         { ...scope, queueOwnerId: 'group' },
         event => {
           if (event.type === 'queue-count-changed') counts.push(event.count);
@@ -2139,15 +2163,16 @@ describe('Agent signals: pending cancellation', () => {
       try {
         expect(counts.at(-1)).toBe(1);
         const { cancelledSignalIds } = await follower.cancelQueuedMessages(
-          agent,
+          followerAgent,
           { ...scope, queueOwnerId: 'group' },
           pubsub,
         );
         expect(cancelledSignalIds).toHaveLength(1);
         expect(counts.at(-1)).toBe(0);
         releaseFollowUp();
+        // Fork: the stopped first run ends with `run-aborted` and publishes no completion; only the follow-up completes.
         await vi.waitFor(() =>
-          expect(pubsub.publishedData.filter(data => data.type === 'run-completed')).toHaveLength(2),
+          expect(pubsub.publishedData.filter(data => data.type === 'run-completed')).toHaveLength(1),
         );
         deliver();
         await vi.waitFor(() => expect(pubsub.owners.get(`${scope.resourceId}\u0000${scope.threadId}`)).toBeUndefined());
@@ -2199,7 +2224,10 @@ describe('Agent signals: pending cancellation', () => {
       const key = `${scope.resourceId}\u0000${scope.threadId}`;
       const runId = 'vanished-remote-run';
       const model = createTextStreamModel('recovered');
-      const agent = new Agent({
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const agent = new FollowerAgent({
         id: 'vanished-remote',
         name: 'Vanished remote',
         instructions: 'Test',
@@ -2207,10 +2235,9 @@ describe('Agent signals: pending cancellation', () => {
         memory: new MockMemory(),
         pubsub,
       });
-      const follower = new AgentThreadStreamRuntime();
       const observer = await follower.subscribeToThread(agent, scope, pubsub);
       try {
-        pubsub.owners.set(key, 'old-remote-run');
+        pubsub.owners.set(key, remoteOwner('old-remote-run'));
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId: 'old-remote-run',
@@ -2220,15 +2247,21 @@ describe('Agent signals: pending cancellation', () => {
             streamId: 'old-stream',
             streamSeq: 1,
             agentId: agent.id,
+            leaseOwner: remoteOwner('old-remote-run'),
           },
         });
         await vi.waitFor(() => expect(observer.activeRunId()).toBe('old-remote-run'));
         await follower.queueMessage(agent, 'recover me', scope, pubsub).accepted;
-        pubsub.owners.set(key, runId);
+        pubsub.owners.set(key, remoteOwner(runId));
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId: 'old-remote-run',
-          data: { type: 'run-completed', runId: 'old-remote-run', streamId: 'old-stream' },
+          data: {
+            type: 'run-completed',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
         });
         await vi.waitFor(() =>
           expect(pubsub.publishedData.some(data => data.type === 'signal-enqueued' && data.runId === runId)).toBe(true),
@@ -2236,7 +2269,14 @@ describe('Agent signals: pending cancellation', () => {
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId,
-          data: { type: 'run-registered', runId, streamId: 'remote-stream', streamSeq: 1, agentId: agent.id },
+          data: {
+            type: 'run-registered',
+            runId,
+            streamId: 'remote-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner(runId),
+          },
         });
         await vi.waitFor(() => expect(observer.activeRunId()).toBe(runId));
         observer.unsubscribe();
@@ -2260,7 +2300,10 @@ describe('Agent signals: pending cancellation', () => {
       const key = `${scope.resourceId}\u0000${scope.threadId}`;
       const runId = 'retaken-remote-run';
       const model = createTextStreamModel('too early');
-      const agent = new Agent({
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const agent = new FollowerAgent({
         id: 'retaken-remote',
         name: 'Retaken remote',
         instructions: 'Test',
@@ -2268,7 +2311,6 @@ describe('Agent signals: pending cancellation', () => {
         memory: new MockMemory(),
         pubsub,
       });
-      const follower = new AgentThreadStreamRuntime();
       const observer = await follower.subscribeToThread(agent, scope, pubsub);
       let resumed: Awaited<ReturnType<typeof follower.subscribeToThread>> | undefined;
       const tick = async () => {
@@ -2277,7 +2319,7 @@ describe('Agent signals: pending cancellation', () => {
         await nextTick();
       };
       try {
-        pubsub.owners.set(key, 'old-remote-run');
+        pubsub.owners.set(key, remoteOwner('old-remote-run'));
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId: 'old-remote-run',
@@ -2287,15 +2329,21 @@ describe('Agent signals: pending cancellation', () => {
             streamId: 'old-stream',
             streamSeq: 1,
             agentId: agent.id,
+            leaseOwner: remoteOwner('old-remote-run'),
           },
         });
         await vi.waitFor(() => expect(observer.activeRunId()).toBe('old-remote-run'));
         await follower.queueMessage(agent, 'wait for me', scope, pubsub).accepted;
-        pubsub.owners.set(key, runId);
+        pubsub.owners.set(key, remoteOwner(runId));
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId: 'old-remote-run',
-          data: { type: 'run-completed', runId: 'old-remote-run', streamId: 'old-stream' },
+          data: {
+            type: 'run-completed',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
         });
         await vi.waitFor(() =>
           expect(pubsub.publishedData.some(data => data.type === 'signal-enqueued' && data.runId === runId)).toBe(true),
@@ -2303,7 +2351,14 @@ describe('Agent signals: pending cancellation', () => {
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId,
-          data: { type: 'run-registered', runId, streamId: 'remote-stream', streamSeq: 1, agentId: agent.id },
+          data: {
+            type: 'run-registered',
+            runId,
+            streamId: 'remote-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner(runId),
+          },
         });
         await vi.waitFor(() => expect(observer.activeRunId()).toBe(runId));
         observer.unsubscribe();
@@ -2334,11 +2389,20 @@ describe('Agent signals: pending cancellation', () => {
         };
         await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
         await started;
-        pubsub.owners.set(key, runId);
+        // Fork: taking the thread again is a new execution attempt, under its own owner token; the fork's observer
+        // ignores a second stream registered under the token of the stream it already tracks.
+        pubsub.owners.set(key, remoteOwner(runId, 'resumed-attempt'));
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId,
-          data: { type: 'run-registered', runId, streamId: 'resumed-stream', streamSeq: 1, agentId: agent.id },
+          data: {
+            type: 'run-registered',
+            runId,
+            streamId: 'resumed-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner(runId, 'resumed-attempt'),
+          },
         });
         await pubsub.flush();
         await new Promise(resolve => setTimeout(resolve, 20));
@@ -2364,7 +2428,10 @@ describe('Agent signals: pending cancellation', () => {
       const key = `${scope.resourceId}\u0000${scope.threadId}`;
       const runId = 'passing-remote-run';
       const model = createTextStreamModel('answer');
-      const agent = new Agent({
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const agent = new FollowerAgent({
         id: 'passing-remote',
         name: 'Passing remote',
         instructions: 'Test',
@@ -2372,7 +2439,6 @@ describe('Agent signals: pending cancellation', () => {
         memory: new MockMemory(),
         pubsub,
       });
-      const follower = new AgentThreadStreamRuntime();
       const observer = await follower.subscribeToThread(agent, scope, pubsub);
       let resumed: Awaited<ReturnType<typeof follower.subscribeToThread>> | undefined;
       const tick = async () => {
@@ -2381,7 +2447,7 @@ describe('Agent signals: pending cancellation', () => {
         await nextTick();
       };
       try {
-        pubsub.owners.set(key, 'old-remote-run');
+        pubsub.owners.set(key, remoteOwner('old-remote-run'));
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId: 'old-remote-run',
@@ -2391,15 +2457,21 @@ describe('Agent signals: pending cancellation', () => {
             streamId: 'old-stream',
             streamSeq: 1,
             agentId: agent.id,
+            leaseOwner: remoteOwner('old-remote-run'),
           },
         });
         await vi.waitFor(() => expect(observer.activeRunId()).toBe('old-remote-run'));
         await follower.queueMessage(agent, 'wait for me', scope, pubsub).accepted;
-        pubsub.owners.set(key, runId);
+        pubsub.owners.set(key, remoteOwner(runId));
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId: 'old-remote-run',
-          data: { type: 'run-completed', runId: 'old-remote-run', streamId: 'old-stream' },
+          data: {
+            type: 'run-completed',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
         });
         await vi.waitFor(() =>
           expect(pubsub.publishedData.some(data => data.type === 'signal-enqueued' && data.runId === runId)).toBe(true),
@@ -2407,7 +2479,14 @@ describe('Agent signals: pending cancellation', () => {
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId,
-          data: { type: 'run-registered', runId, streamId: 'remote-stream', streamSeq: 1, agentId: agent.id },
+          data: {
+            type: 'run-registered',
+            runId,
+            streamId: 'remote-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner(runId),
+          },
         });
         await vi.waitFor(() => expect(observer.activeRunId()).toBe(runId));
         observer.unsubscribe();
@@ -2439,7 +2518,7 @@ describe('Agent signals: pending cancellation', () => {
         await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
         await started;
         // Another remote run takes the thread and finishes while the read is held, so the stream slot is now empty.
-        pubsub.owners.set(key, 'passing-run');
+        pubsub.owners.set(key, remoteOwner('passing-run'));
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId: 'passing-run',
@@ -2449,6 +2528,7 @@ describe('Agent signals: pending cancellation', () => {
             streamId: 'passing-stream',
             streamSeq: 1,
             agentId: agent.id,
+            leaseOwner: remoteOwner('passing-run'),
           },
         });
         await pubsub.flush();
@@ -2457,7 +2537,12 @@ describe('Agent signals: pending cancellation', () => {
         await pubsub.publish(agentThreadStreamTopicForKey(key), {
           type: 'agent.thread-stream',
           runId: 'passing-run',
-          data: { type: 'run-completed', runId: 'passing-run', streamId: 'passing-stream' },
+          data: {
+            type: 'run-completed',
+            runId: 'passing-run',
+            streamId: 'passing-stream',
+            leaseOwner: remoteOwner('passing-run'),
+          },
         });
         pubsub.owners.delete(key);
         await pubsub.flush();
@@ -2759,11 +2844,15 @@ describe('Agent signals: pending cancellation', () => {
       releaseFirst();
       const output = await winning;
       await output.text;
+      // Upstream (#32093), PF-11637 sync: pending input joins the winner's turn; queued input waits for that run
+      // to end and then gets its own turn.
+      await vi.waitFor(() => expect(model.doStreamCalls).toHaveLength(3));
       await vi.waitFor(() => expect(agentThreadStreamRuntime.getActiveThreadRunId(scope, pubsub)).toBeUndefined());
-      expect(model.doStreamCalls).toHaveLength(2);
+      expect(model.doStreamCalls).toHaveLength(3);
       const prompt = JSON.stringify(model.doStreamCalls[1]?.prompt);
       expect(prompt.match(/pending A/g)).toHaveLength(1);
-      expect(prompt.match(/idle B/g)).toHaveLength(1);
+      expect(prompt).not.toContain('idle B');
+      expect(JSON.stringify(model.doStreamCalls[2]?.prompt).match(/idle B/g)).toHaveLength(1);
       const { messages } = await memory.recall(scope);
       const delivered = messages.flatMap(message =>
         message.content.parts.flatMap(part =>
@@ -2771,13 +2860,13 @@ describe('Agent signals: pending cancellation', () => {
         ),
       );
       expect(delivered).toEqual(['pending A', 'idle B']);
-      expect(messages.filter(message => message.role === 'assistant')).toHaveLength(2);
+      expect(messages.filter(message => message.role === 'assistant')).toHaveLength(3);
       await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
       const next = await agent.stream('after handoff', {
         memory: { resource: scope.resourceId, thread: scope.threadId },
       });
       await next.text;
-      expect(model.doStreamCalls).toHaveLength(3);
+      expect(model.doStreamCalls).toHaveLength(4);
       await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
     } finally {
       finishOwner();
@@ -2810,8 +2899,19 @@ describe('Agent signals: pending cancellation', () => {
         pubsub,
       });
       const subscription = await agent.subscribeToThread(scope);
-      const winner = new AgentThreadStreamRuntime();
-      const winnerSubscription = await winner.subscribeToThread(agent, scope, pubsub);
+      // Fork (PF-11637 sync): the winner runs the queued input's own turn (#32093), so it gets an isolated Agent +
+      // runtime pair (see loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the winner
+      // holds.
+      const { Agent: WinnerAgent, runtime: winner } = await loadIsolatedFollowerGraph();
+      const winnerAgent = new WinnerAgent({
+        id: 'abort-handoff-winner',
+        name: 'Abort handoff winner',
+        instructions: 'Test',
+        model,
+        memory,
+        pubsub,
+      });
+      const winnerSubscription = await winner.subscribeToThread(winnerAgent, scope, pubsub);
       const stream = await agent.stream('first', { memory: { resource: scope.resourceId, thread: scope.threadId } });
       let releaseTransfer!: () => void;
       const transferGate = new Promise<void>(resolve => {
@@ -2853,7 +2953,7 @@ describe('Agent signals: pending cancellation', () => {
           // genuine attempt token instead of a seeded raw run id.
           pubsub.owners.delete(key);
           const winnerRegistration = winner.registerRun(
-            agent,
+            winnerAgent,
             {
               runId: winnerRunId,
               status: 'running',

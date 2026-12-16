@@ -7,12 +7,8 @@ import { z } from 'zod/v4';
 import { EventEmitterPubSub } from '../../../../events/event-emitter';
 import type { Processor } from '../../../../processors';
 import { createTool } from '../../../../tools';
-import {
-  runLoopScenario,
-  useLoopScenarioAimock,
-  describeForAllEngines,
-  isDurableEngineVariant,
-} from '../aimock-scenario';
+import { runLoopScenario, useLoopScenarioAimock, describeForAllEngines } from '../aimock-scenario';
+import { expectStopped } from '../fork-abort-shape';
 
 /**
  * Regression class: structured output schema validation failures.
@@ -195,13 +191,9 @@ describeForAllEngines('AIMock loop scenario: structured output validation failur
     expect(executed()).toBe(0);
   });
 
-  // On plain, the structured-output error reaches the step's stream before its finish, so the
-  // stream drops the pending tool input instead of turning it into a call. A durable step validates
-  // after its model stream ended, and that stream has already turned the input into a `tool-call`
-  // with the arguments that arrived, which the step publishes. The reader's registration of the
-  // structured-output error cannot undo a call that is no longer pending. Tracked in COR-1706.
-  const itFailsOnDurableEngines = isDurableEngineVariant(engine) ? it.fails : it;
-  itFailsOnDurableEngines('records no tool call from a step that failed structured output validation', async () => {
+  // Upstream marks this row as failing on durable engines (COR-1706); in the fork no engine records a
+  // tool call from a step that failed structured output validation (PF-11637 sync).
+  it('records no tool call from a step that failed structured output validation', async () => {
     const { output, chunks } = await runTruncatedStepWithToolInput();
 
     expect(chunks.filter(chunk => chunk.type === 'tool-call')).toEqual([]);
@@ -212,7 +204,7 @@ describeForAllEngines('AIMock loop scenario: structured output validation failur
   // ends the run as cancelled, as on plain: no retry, and no validation error for the cancelled run.
   it('ends a run cancelled while error processors handle a validation failure as an abort', async () => {
     const controller = new AbortController();
-    const { chunks, requests } = await runLoopScenario({
+    const { output, chunks, requests } = await runLoopScenario({
       engine,
       llm: getMock(),
       errorProcessors: [
@@ -234,7 +226,7 @@ describeForAllEngines('AIMock loop scenario: structured output validation failur
     });
 
     expect(requests).toHaveLength(1);
-    expect(chunks.map(chunk => chunk.type)).toContain('abort');
+    await expectStopped(output, chunks);
     expect(chunks.filter(chunk => chunk.type === 'error')).toEqual([]);
   });
 
@@ -248,7 +240,7 @@ describeForAllEngines('AIMock loop scenario: structured output validation failur
       return false;
     }, 'Name rejected');
 
-    const { chunks, requests } = await runLoopScenario({
+    const { output, chunks, requests } = await runLoopScenario({
       engine,
       llm: getMock(),
       errorProcessors: [],
@@ -264,7 +256,7 @@ describeForAllEngines('AIMock loop scenario: structured output validation failur
 
     const types = chunks.map(chunk => chunk.type);
     expect(requests).toHaveLength(1);
-    expect(types.slice(-2)).toEqual(['abort', 'finish']);
+    await expectStopped(output, chunks);
     expect(types).not.toContain('error');
     expect(types).not.toContain('object-result');
   });

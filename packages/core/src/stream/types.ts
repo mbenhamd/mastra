@@ -1419,13 +1419,14 @@ export type MastraModelOutputOptions<OUTPUT = undefined> = {
   /**
    * @internal Resolves the latest output-processor pipeline for a continuing durable stream
    * reader when a warm resume replaces the run's call-time output processors.
-   * `pipelineToken` identifies the pipeline instance so readers reset their own private
-   * processor state without sharing mutable state across concurrent readers.
+   * `pipelineToken` identifies the pipeline instance; `processorStates` is the state that
+   * pipeline shares with the run's producer, which the reader switches to with it.
    */
   resolveOutputProcessors?: () =>
     | {
         outputProcessors?: OutputProcessorOrWorkflow[];
         pipelineToken?: unknown;
+        processorStates?: Map<string, any>;
         requestContext?: RequestContext;
       }
     | undefined;

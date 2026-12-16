@@ -97,7 +97,10 @@ async function runMapping(staleSnapshot: unknown, { modelOutputComputed }: { mod
       },
     },
     getState: async () => ({}),
-    mastra: { getLogger: () => undefined },
+    // Fork (PF-4163): the step reads its init data eagerly, and with no Mastra it does not hydrate the
+    // seeded registry entry, which carries only the live message list.
+    getInitData: () => ({}),
+    mastra: undefined,
     requestContext: new Map(),
   });
 }

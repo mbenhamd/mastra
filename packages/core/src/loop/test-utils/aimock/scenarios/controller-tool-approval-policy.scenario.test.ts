@@ -150,7 +150,9 @@ describeForAllEngines('Controller runs tools by the session permission rules', e
     if (yolo) await env.session.state.set({ yolo: true } as never);
     env.session.subscribe(event => {
       if (event.type === 'tool_approval_required') {
-        queueMicrotask(() => env.session.respondToToolApproval({ decision: 'approve', toolCallId: event.toolCallId }));
+        queueMicrotask(() =>
+          env.session.respondToToolApproval({ decision: 'approve', toolCallId: event.toolCallId, runId: event.runId }),
+        );
       }
     });
     env.script([
@@ -201,7 +203,11 @@ describeForAllEngines('Controller runs tools by the session permission rules', e
       env.session.subscribe(event => {
         if (event.type === 'tool_approval_required') {
           queueMicrotask(() =>
-            env.session.respondToToolApproval({ decision: 'decline', toolCallId: event.toolCallId }),
+            env.session.respondToToolApproval({
+              decision: 'decline',
+              toolCallId: event.toolCallId,
+              runId: event.runId,
+            }),
           );
         }
       });
@@ -243,7 +249,11 @@ describeForAllEngines('Controller runs tools by the session permission rules', e
       env.session.subscribe(event => {
         if (event.type === 'tool_approval_required') {
           queueMicrotask(() =>
-            env.session.respondToToolApproval({ decision: 'decline', toolCallId: event.toolCallId }),
+            env.session.respondToToolApproval({
+              decision: 'decline',
+              toolCallId: event.toolCallId,
+              runId: event.runId,
+            }),
           );
         }
       });
@@ -282,7 +292,9 @@ describeForAllEngines('Controller runs tools by the session permission rules', e
     });
     env.session.subscribe(event => {
       if (event.type === 'tool_approval_required') {
-        queueMicrotask(() => env.session.respondToToolApproval({ decision: 'decline', toolCallId: event.toolCallId }));
+        queueMicrotask(() =>
+          env.session.respondToToolApproval({ decision: 'decline', toolCallId: event.toolCallId, runId: event.runId }),
+        );
       }
     });
     env.script([
@@ -342,7 +354,9 @@ describeForAllEngines('Controller runs tools by the session permission rules', e
         queueMicrotask(() => env.session.respondToToolSuspension({ resumeData: 'the blue one' }));
       }
       if (event.type === 'tool_approval_required') {
-        queueMicrotask(() => env.session.respondToToolApproval({ decision: 'decline', toolCallId: event.toolCallId }));
+        queueMicrotask(() =>
+          env.session.respondToToolApproval({ decision: 'decline', toolCallId: event.toolCallId, runId: event.runId }),
+        );
       }
     });
     env.script([
@@ -391,11 +405,26 @@ describeForAllEngines('Controller runs tools by the session permission rules', e
         void sent.catch(() => {});
         await vi.waitFor(() => expect(env.approvalCards()).toEqual(['call-write']), { timeout: 15_000 });
         await env.session.permissions.setForTool({ toolName: 'read_value', policy: 'ask' });
-        env.session.respondToToolApproval({ decision: 'approve', toolCallId: 'call-write' });
+        // Fork rule: an approval answer names both the call and the run, taken from the call's card.
+        const cardRunId = (toolCallId: string) =>
+          (
+            env.events.find(e => e.type === 'tool_approval_required' && e.toolCallId === toolCallId) as {
+              runId: string;
+            }
+          ).runId;
+        env.session.respondToToolApproval({
+          decision: 'approve',
+          toolCallId: 'call-write',
+          runId: cardRunId('call-write'),
+        });
         await vi.waitFor(() => expect(env.approvalCards()).toEqual(['call-write', 'call-read']), { timeout: 15_000 });
 
         expect(calls).toEqual(['write_value:a']);
-        env.session.respondToToolApproval({ decision: 'decline', toolCallId: 'call-read' });
+        env.session.respondToToolApproval({
+          decision: 'decline',
+          toolCallId: 'call-read',
+          runId: cardRunId('call-read'),
+        });
         await sent;
       } finally {
         await env.controller.destroy();

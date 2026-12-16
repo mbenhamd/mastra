@@ -19,6 +19,7 @@ import { z } from 'zod/v4';
 import { MockMemory } from '../../../../memory/mock';
 import { createTool } from '../../../../tools';
 import { runLoopScenario, useLoopScenarioAimock, describeForAllEngines } from '../aimock-scenario';
+import { expectStopped } from '../fork-abort-shape';
 
 describeForAllEngines(
   'AIMock loop scenario: abort during tool execution',
@@ -117,8 +118,7 @@ describeForAllEngines(
           const { output, requests, chunks, mastra, agent } = await scenario;
           expect(toolFinished).toBe(false);
           expect(requests).toHaveLength(1);
-          expect(await output.finishReason).toBe('aborted');
-          expect(chunks?.filter(chunk => chunk.type === 'abort')).toHaveLength(1);
+          await expectStopped(output, chunks);
           const results = chunks?.filter(chunk => chunk.type === 'tool-result');
           expect(results).toHaveLength(1);
           expect(results?.[0]?.payload).toMatchObject({ toolCallId: 'call_uncooperative', result: notice });
@@ -215,8 +215,7 @@ describeForAllEngines(
         },
       });
       expect(requests).toHaveLength(1);
-      expect(await output.finishReason).toBe('aborted');
-      expect(chunks?.filter(chunk => chunk.type === 'abort')).toHaveLength(1);
+      await expectStopped(output, chunks);
       expect(chunks?.filter(chunk => chunk.type === 'tool-result')).toEqual([
         expect.objectContaining({
           payload: expect.objectContaining({
@@ -266,12 +265,12 @@ describeForAllEngines(
             llm.on({ endpoint: 'chat', hasToolResult: true }, { content: 'Should not reach here' });
           },
         });
-        expect(await output.finishReason).toBe('aborted');
+        const stopped = await expectStopped(output, chunks);
         expect(requests).toHaveLength(1);
-        expect(chunks?.filter(chunk => chunk.type === 'abort')).toHaveLength(1);
         expect(chunks?.filter(chunk => chunk.type === 'tool-result')).toHaveLength(1);
+        // The result lands before the run's stop: the abort chunk, or the fork's 'abort' finish.
         expect(chunks!.findIndex(chunk => chunk.type === 'tool-result')).toBeLessThan(
-          chunks!.findIndex(chunk => chunk.type === 'abort'),
+          chunks!.findIndex(chunk => chunk.type === (stopped === 'aborted' ? 'abort' : 'finish')),
         );
         expect(JSON.stringify((await memory.recall({ threadId, resourceId })).messages)).toContain('PAID_1488');
       },
@@ -334,9 +333,8 @@ describeForAllEngines(
           },
         });
         expect(payments).toBe(1);
-        expect(await output.finishReason).toBe('aborted');
+        await expectStopped(output, chunks);
         expect(requests).toHaveLength(1);
-        expect(chunks?.filter(chunk => chunk.type === 'abort')).toHaveLength(1);
         expect(JSON.stringify((await memory.recall({ threadId, resourceId })).messages)).toContain('QUEUED_PAID_1488');
         expect(
           chunks?.filter(chunk => chunk.type === 'tool-result' && chunk.payload.toolCallId === 'call_payment'),
@@ -486,8 +484,9 @@ describeForAllEngines(
       });
 
       expect(requests).toHaveLength(1);
-      if (engine === 'durable' || engine === 'evented') {
-        // PF-2246 (PF-6640 sync): durable engines end an aborted run with one step-finish
+      if (engine === 'durable' || engine === 'evented' || engine === 'native-default' || engine === 'native-evented') {
+        // PF-2246 (PF-6640 sync): durable engines (and the native engines, which run the same durable
+        // loop, PF-11637 sync) end an aborted run with one step-finish
         // (reason 'abort', not continued) and a FINISH whose finishReason is 'abort' (fork shape,
         // see durable-loop-builder), instead of upstream's separate abort chunk + 'aborted'.
         expect(await output.finishReason).toBe('abort');

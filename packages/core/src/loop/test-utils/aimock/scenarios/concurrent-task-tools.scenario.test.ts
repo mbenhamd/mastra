@@ -20,7 +20,7 @@ class PausedTaskStore extends InMemoryThreadStateStorage {
   readonly release = Promise.withResolvers<void>();
   pause = false;
 
-  override async setState<T>(args: { threadId: string; type: string; value: T }): Promise<void> {
+  override async setState<T>(args: { resourceId: string; threadId: string; type: string; value: T }): Promise<void> {
     if (this.pause && args.threadId === 'tasks') {
       this.pause = false;
       this.entered.resolve();
@@ -96,7 +96,8 @@ describeForAllEngines('concurrent task tools', engine => {
         { id: 'a', content: 'Task A', activeForm: 'Doing A', status: 'in_progress' },
         { id: 'b', content: 'Task B', activeForm: 'Doing B', status: 'pending' },
       ];
-      await store.setState({ threadId: 'tasks', type: TASK_STATE_TYPE, value: initial });
+      // Fork PF-2026: thread state is scoped by resource.
+      await store.setState({ resourceId: 'resource', threadId: 'tasks', type: TASK_STATE_TYPE, value: initial });
       store.pause = true;
       const running = runLoopScenario({
         engine,
@@ -151,7 +152,11 @@ describeForAllEngines('concurrent task tools', engine => {
       }
       const { output, requests } = await running;
       expect(await output.text).toContain('Done.');
-      const tasks = await store.getState<TaskItemSnapshot[]>({ threadId: 'tasks', type: TASK_STATE_TYPE });
+      const tasks = await store.getState<TaskItemSnapshot[]>({
+        resourceId: 'resource',
+        threadId: 'tasks',
+        type: TASK_STATE_TYPE,
+      });
       expect(tasks?.map(task => [task.id, task.status])).toEqual([
         ['a', 'completed'],
         ['b', 'in_progress'],

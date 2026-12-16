@@ -32,7 +32,7 @@ describe('createDurableSignalDrainStep', () => {
       });
 
       expect(result).toBe(input);
-      expect(globalRunRegistry.get(RUN_ID)?.remoteAbortListenerInstalled).toBe(true);
+      expect(globalRunRegistry.get(RUN_ID)?.remoteAbortListener).toBeDefined();
     } finally {
       globalRunRegistry.delete(RUN_ID);
       await pubsub.close();
@@ -99,7 +99,7 @@ describe('createDurableSignalDrainStep', () => {
           [PUBSUB_SYMBOL]: pubsub,
         }),
       ).rejects.toThrow(/no longer matches its registered runtime dependencies/);
-      expect(globalRunRegistry.get(RUN_ID)?.remoteAbortListenerInstalled).not.toBe(true);
+      expect(globalRunRegistry.get(RUN_ID)?.remoteAbortListener).toBeUndefined();
     } finally {
       globalRunRegistry.delete(RUN_ID);
       await pubsub.close();

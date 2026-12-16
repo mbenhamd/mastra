@@ -115,7 +115,7 @@ describe('createDurableBackgroundTaskCheckStep', () => {
         [PUBSUB_SYMBOL]: pubsub,
       });
 
-      expect(globalRunRegistry.get(runId)?.remoteAbortListenerInstalled).toBe(true);
+      expect(globalRunRegistry.get(runId)?.remoteAbortListener).toBeDefined();
     } finally {
       globalRunRegistry.delete(runId);
       await pubsub.close();

@@ -2013,6 +2013,28 @@ export class AgentThreadStreamRuntime {
     return (await this.#readLeaseOwnerInTime(provider, key).catch(() => undefined)) === expectedOwner;
   }
 
+  /**
+   * The lease owner naming `runId`, to authenticate a stop for it with (fork contract: owner-side handlers accept
+   * only the live owner). A live run takes a lost lease back (upstream #32741), so a lease that is briefly empty or
+   * held by this run's handover token is waited out, for at most one lease TTL. `undefined` when another run holds
+   * the thread, or when the run never takes it back: it lost the thread, and its own lease fence stops it.
+   */
+  async #leaseOwnerNamingRun(provider: LeaseProvider, key: string, runId: string): Promise<string | undefined> {
+    const deadline = Date.now() + AGENT_THREAD_LEASE_TTL_MS;
+    let owner = await this.#readLeaseOwnerInTime(provider, key);
+    for (;;) {
+      if (owner && forwardedSignalRunId(owner) !== runId) return undefined;
+      if (owner && !isHandoverLeaseOwner(owner)) return owner;
+      if (owner) {
+        owner = (await this.#waitForRetakeOwner(provider, key, { acquired: false, owner })).owner;
+        if (owner && !isHandoverLeaseOwner(owner)) continue;
+      }
+      if (Date.now() >= deadline) return undefined;
+      await new Promise(resolve => setTimeout(resolve, 25));
+      owner = await this.#readLeaseOwnerInTime(provider, key);
+    }
+  }
+
   /** The lease owner of `key`, rejecting when the backend doesn't answer within one renewal interval. */
   async #readLeaseOwnerInTime(provider: LeaseProvider, key: string): Promise<string | undefined> {
     let giveUp: ReturnType<typeof setTimeout> | undefined;
@@ -3577,15 +3599,17 @@ export class AgentThreadStreamRuntime {
         // A superseding run that parks and is then aborted, or whose
         // registration is rolled back, never publishes a completion.
         this.#releaseRunSupersededBy(state, resolvedPubSub, key, subscription, data.runId);
-        // A discarded run never starts, so it admits nothing. A stopped run still admits until its stream ends and
-        // then completes; one stopped while parked never completes, and the lease check covers it.
+        // A discarded run never starts, so it admits nothing. Upstream: a stopped run still admits until its stream
+        // ends and then completes. Fork (PF-11637 sync): a stopped run publishes no completion; its `run-aborted`
+        // comes once its stream has ended (see the observer), so it admits nothing after it.
         // A discard can roll back an older registration of a run that still lives under a newer one, which may have
         // admitted the forward already; while the lease still names the run (or can't be read), keep holding.
         if (
-          data.type === 'run-discarded' &&
-          !(
-            state.forwardedIdleLeaseChecks.has(key) && (await this.#leaseMayStillName(resolvedPubSub, key, data.runId))
-          ) &&
+          (data.type === 'run-aborted' ||
+            !(
+              state.forwardedIdleLeaseChecks.has(key) &&
+              (await this.#leaseMayStillName(resolvedPubSub, key, data.runId))
+            )) &&
           this.#requeueUnadmittedForwards(state, key, data.runId)
         ) {
           await this.#drainPendingIdleSignals(state, resolvedPubSub, key, data.runId);
@@ -3659,7 +3683,7 @@ export class AgentThreadStreamRuntime {
             this.#localActiveRunId(state, key) !== undefined)
         ) &&
         !((type === 'run-aborted' || type === 'run-discarded') && this.#localActiveRunId(state, key) !== undefined) &&
-        !(type === 'run-discarded' && awaitingForwards)
+        !((type === 'run-aborted' || type === 'run-discarded') && awaitingForwards)
       )
         return ack?.();
       // Finish acknowledging the delivery before an empty queue can release its listener.
@@ -6619,9 +6643,13 @@ export class AgentThreadStreamRuntime {
       state.abortedRunIds.add(runId);
       if (this.#isParkedRun(state, runId)) state.parkedAbortRunIds.add(runId);
       if (fenceResume) this.#fenceResume(state, runId);
-      if (registeredRecord?.produced && !registeredRecord.finalizeAbort && !this.#isParkedRun(state, runId)) {
-        // This host only reads the worker's stream. Record the fence, but don't
-        // report a local stop: the agent still has to abort the remote executor.
+      if (
+        (registeredRecord?.produced || registeredRecord?.storedWatcher) &&
+        !registeredRecord.finalizeAbort &&
+        !this.#isParkedRun(state, runId)
+      ) {
+        // This host only reads the worker's stream, or the stored watcher owns the record's end. Record the fence,
+        // but don't report a local stop: the agent still has to abort the executor, which may be remote.
         return false;
       }
       // A run parked on a tool suspension (a question to the user, a pending
@@ -6791,6 +6819,9 @@ export class AgentThreadStreamRuntime {
 
   #isParkedRun(state: AgentThreadRuntimeState, runId: string): boolean {
     const record = state.threadRunsById.get(runId);
+    // Fork (PF-11637): a partly resumed run is executing while its sibling suspensions stay pending (the resume set it
+    // running), so a stop must reach its executor, not release it as parked.
+    if (record?.lifecycle === 'running') return false;
     return state.suspendedRunIds.has(runId) || record?.lifecycle === 'suspended' || record?.lifecycle === 'suspending';
   }
 
@@ -7554,10 +7585,9 @@ export class AgentThreadStreamRuntime {
       if (options.localOnly) return false;
       // Publish authenticated with the provider's current owner (fork contract):
       // every owner-side handler rejects an unauthenticated or forged request.
-      void this.#getLeaseProvider(resolvedPubSub)
-        .getLeaseOwner(key)
+      void this.#leaseOwnerNamingRun(this.#getLeaseProvider(resolvedPubSub), key, runId)
         .then(leaseOwner => {
-          if (leaseOwner && this.#runIdFromLeaseOwner(leaseOwner) === runId) {
+          if (leaseOwner) {
             this.#publish(resolvedPubSub, key, {
               type: 'run-abort-requested',
               runId,
@@ -12338,6 +12368,8 @@ export class AgentThreadStreamRuntime {
           runId: winner.runId,
           signal: this.#serializeSignal(pendingIdle.signal),
           sourceId: this.#getSourceId(),
+          // Upstream (#32093), PF-11637 sync: queued input waits for the winner's run to end instead of joining it.
+          ...(pendingIdle.queued === true ? { queued: true } : {}),
         }).catch(error => {
           forwardingError = error;
         });
@@ -12776,6 +12808,10 @@ export class AgentThreadStreamRuntime {
       state.pendingContinuationsByThread.set(key, queue);
       if (activeRecord) {
         void this.#watchThreadRunCompletion(state, pubsub, key, activeRecord);
+        // A run parked on a tool's suspend() never ends on its own; with auto-resume the continuation is its answer.
+        void this.#startQueuedTurnAfterParkedRun(state, pubsub, key, activeRecord).catch(error =>
+          this.#logParkedRunReleaseFailure(activeRecord, error),
+        );
       }
       return { accepted: true, runId };
     }
@@ -13204,7 +13240,12 @@ export class AgentThreadStreamRuntime {
       }
       state.drainingIdleSignalsByThread.delete(key);
       state.threadKeysByRunId.delete(pendingIdle.runId);
-      this.#notifyThreadEvents(state);
+      // Upstream (#29142): a held forward is tracked before listeners hear of the move, so the count never dips.
+      const holdsForward =
+        !isHandoverLeaseOwner(owns.ownerToken ?? owns.owner) &&
+        !!owns.owner &&
+        !!this.#pendingUserMessageChunk(owns.owner, pendingIdle.signal, 'pending');
+      if (!holdsForward) this.#notifyThreadEvents(state);
       if (isHandoverLeaseOwner(owns.ownerToken ?? owns.owner)) {
         // Keep the accepted input for the next natural drain trigger, rather
         // than forwarding to a token that no run can consume.
@@ -13219,11 +13260,33 @@ export class AgentThreadStreamRuntime {
       if (owns.owner) {
         const winnerRunId = owns.owner;
         this.#readdressLocallyQueuedSignal(state, key, pendingIdle.signal.id, winnerRunId);
+        // Upstream (#29142), PF-11637 sync: a forwarded user message is held here until the winner admits it. If
+        // the winner's run ends without admitting it, that end or the lease check queues it again. Only user
+        // messages have an admission the owner announces, so only they are held.
+        if (holdsForward) {
+          // The rollback above rejected this reservation's run id, so a copy queued again runs as a new turn under
+          // a new run id, as upstream's held copies do; a retry of the message is pointed at that run.
+          const heldIdle: PendingIdleSignal<any> = { ...pendingIdle, runId: globalThis.crypto.randomUUID() };
+          if (drainedIdentity) {
+            const accepted = state.acceptedIdleMessagesByIdentity.get(drainedIdentity);
+            if (accepted?.runId === pendingIdle.runId && accepted.terminalReason === undefined) {
+              state.acceptedIdleMessagesByIdentity.set(drainedIdentity, { ...accepted, runId: heldIdle.runId });
+            }
+          }
+          const forwarded = state.forwardedIdleSignalsByThread.get(key) ?? new Map();
+          forwarded.set(pendingIdle.signal.id, { pendingIdle: heldIdle, runId: forwardedSignalRunId(winnerRunId) });
+          state.forwardedIdleSignalsByThread.set(key, forwarded);
+          this.#ensureThreadControlSubscription(state, pubsub, key);
+          this.#watchForwardedIdleLease(state, pubsub, key);
+          this.#notifyThreadEvents(state);
+        }
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
           runId: winnerRunId,
           signal: this.#serializeSignal(pendingIdle.signal),
           sourceId: this.#getSourceId(),
+          // Upstream (#32093): a queued message waits for the winner's run to end instead of joining it.
+          ...(pendingIdle.queued === true ? { queued: true } : {}),
         }).then(
           // PF-6944: a failed forward requeues the undelivered input for the next local run.
           () =>
@@ -15310,6 +15373,8 @@ export class AgentThreadStreamRuntime {
         // admission independently; clearing this set is therefore unnecessary
         // and would reopen older suspended segments during finalization races.
         const localLive = this.#isLiveLocalProducedStream(state, eventStreamId);
+        // Read before the stream's local mark is cleared below: a run this runtime registered drains its own queues.
+        const ranHere = localStreamIds.has(eventStreamId);
         stopRemoteRunLeaseWatch(eventStreamId);
         remoteRunSuspensionPrompts.delete(eventStreamId);
         const deferredRecord = deferredRunsByStreamId.get(eventStreamId);
@@ -15455,9 +15520,12 @@ export class AgentThreadStreamRuntime {
           }
         }
         if (data.type !== 'run-suspended') parkedPromptRunIds.delete(data.runId);
-        // An abort is not completion: the owner still needs to finish and drain
-        // pending signals before idle messages can start.
-        if (data.type === 'run-completed' && !localLive) {
+        // An abort is not completion upstream: an aborted run publishes `run-completed` once its stream ends,
+        // just before its owner drains pending signals. Fork (PF-11637 sync): an aborted run publishes no
+        // `run-completed`. Its `run-aborted` is published at that point instead (after its abort broadcast
+        // settled, before the owner's drain), so it ends a run another runtime ran here. The runtime that ran it
+        // drains after its own pending-signal follow-up, which this drain would otherwise overtake.
+        if ((data.type === 'run-completed' || (data.type === 'run-aborted' && !ranHere)) && !localLive) {
           await this.#drainPendingIdleSignals(state, resolvedPubSub, key, data.runId);
         }
         if (data.type !== 'run-suspended' || !suspendedRunEnded) {

@@ -5016,14 +5016,13 @@ export class Mastra<
       this.#acquireInternalWorkflowRunOwnership(workflow.id, runId, generation);
       return generation;
     }
-      this.#internalMastraWorkflows.set(workflow.id, workflow);
-      if (options?.distributed) {
-        this.#distributedInternalWorkflowIds.add(workflow.id);
-      } else {
-        this.#distributedInternalWorkflowIds.delete(workflow.id);
-      }
-      return undefined;
-
+    this.#internalMastraWorkflows.set(workflow.id, workflow);
+    if (options?.distributed) {
+      this.#distributedInternalWorkflowIds.add(workflow.id);
+    } else {
+      this.#distributedInternalWorkflowIds.delete(workflow.id);
+    }
+    return undefined;
   }
 
   /**
@@ -5816,7 +5815,19 @@ export class Mastra<
       try {
         const parentStatus = await parentStatusOf(parent);
         const recovery = nestedRunRecoveryAction(parentStatus);
-        if (recovery === 'restart') {
+        if (
+          recovery === 'restart' ||
+          // PF-7806: a default-engine nested run under its parent's run id shares the parent's run
+          // lease, so the recovery rule already leaves it alone while a process drives the parent.
+          // When this instance does not restart the parent, nothing here would drive it, so
+          // `restart()` decides: it defers to a parent whose lease is live, and otherwise continues
+          // the nested run with the resume it accepted.
+          (recovery === 'skip' &&
+            usesRunLease(candidate.workflow) &&
+            parent.runId === run.runId &&
+            (parentStatus === 'running' || parentStatus === 'waiting') &&
+            !this.__sweepRestartsWorkflow(parent.workflowName))
+        ) {
           candidates.push(candidate);
         } else if (recovery === 'cancel') {
           await cancelNestedRun({
@@ -8432,7 +8443,9 @@ export class Mastra<
       });
     }
 
-    Object.values(this.#agentControllers ?? {}).forEach(controller => controller.getChannels()?.__setLogger(this.#logger));
+    Object.values(this.#agentControllers ?? {}).forEach(controller =>
+      controller.getChannels()?.__setLogger(this.#logger),
+    );
 
     if (this.#deployer) {
       this.#deployer.__setLogger(this.#logger);
@@ -10119,7 +10132,11 @@ export class Mastra<
     const pendingWorkerStartsAtShutdown = [...this.#pendingWorkerStarts];
     await this.#releaseRecoveryLeader();
     if (this.#schedulingWorkersStartPromise) {
-      await this.#awaitBounded(this.#schedulingWorkersStartPromise.catch(() => {}), remaining(), 'scheduler startup');
+      await this.#awaitBounded(
+        this.#schedulingWorkersStartPromise.catch(() => {}),
+        remaining(),
+        'scheduler startup',
+      );
     }
     const timedOutWorkerStarts = new Set<PendingWorkerStart>();
     const waitForPendingWorkerStart = async (start: PendingWorkerStart) => {

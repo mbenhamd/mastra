@@ -456,6 +456,16 @@ export async function runRealWinnerFollowUp(retry: boolean) {
         ),
       ).toHaveLength(2);
     }
+    // PF-11637 sync: this pubsub delivers on a timer, and upstream (#29148) dropped the 10 ms pause after saving
+    // messages that used to let the forwards land while the winner's run was in flight. This cell covers that case,
+    // so wait until the winner admitted both before its run ends.
+    await vi.waitFor(() =>
+      expect(
+        pubsub.publishedData
+          .filter(data => data.type === 'user-message-admitted' && data.admittedRunId === winnerRunId)
+          .map(data => data.signalId),
+      ).toEqual(expect.arrayContaining([wake.signal.id, followUpSignal.id])),
+    );
     blocking.releaseFirst();
     const output = await winning;
     await output.text;

@@ -5,6 +5,7 @@ import { sanitizeToolArguments } from '../../../../background-tasks/resolve-conf
 import type { ToolBackgroundConfig } from '../../../../background-tasks/types';
 import { ErrorCategory, ErrorDomain, MastraError } from '../../../../error';
 import type { PubSub } from '../../../../events/pubsub';
+import { ConsoleLogger } from '../../../../logger';
 import { STEP_MODEL_MESSAGES_KEY } from '../../../../loop/run-scope-keys';
 import { approvalResumeSchema } from '../../../../loop/shared/approval-schema';
 import { takeDelegationFailure } from '../../../../loop/shared/delegation-outcome';
@@ -56,6 +57,7 @@ import { extractUsageMetrics, isUsageIncomplete, subtractReportedUsage } from '.
 import type { ProcessorState, ProcessorStreamWriter } from '../../../../processors';
 import { BACKGROUND_WORK_CONTEXT } from '../../../../processors/background-work-signals';
 import { isProcessorWorkflow } from '../../../../processors/is-processor-workflow';
+import { reconstructibleProcessorTools } from '../../../../processors/reconstructible-tools';
 import { ProcessorRunner, outputProcessorsSupportStream } from '../../../../processors/runner';
 import { RequestContext } from '../../../../request-context';
 import { jsonSchemaValidatorLoading, jsonSchemaValidatorReady } from '../../../../schema';
@@ -69,15 +71,19 @@ import {
 } from '../../../../tools/payload-transform';
 import { findProviderToolByName } from '../../../../tools/provider-tool-utils';
 import { ToolStream } from '../../../../tools/stream';
+import type { ToolToConvert } from '../../../../tools/tool-builder/builder';
 import { getToolTitle } from '../../../../tools/tool-title';
+import { isMastraTool } from '../../../../tools/toolchecks';
 import type { CoreTool } from '../../../../tools/types';
 import {
   getModelFacingValidationError,
+  storedToolResult,
   resolveToolOutputValidationSchema,
   validateToolOutput,
 } from '../../../../tools/validation';
 import type { ModelFacingValidationError } from '../../../../tools/validation';
-import { ensureSerializable } from '../../../../utils';
+import { createMastraProxy, makeProcessorCoreTool } from '../../../../utils';
+import type { ToolOptions } from '../../../../utils';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import type { SuspendOptions } from '../../../../workflows/step';
 import { defineLazyWriter } from '../../../../workflows/utils';
@@ -820,8 +826,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       const effectiveScopeGrant = () => narrowDurableRunScopeGrant(scopeGrant, toolRequestContext);
 
       // Extract the model-facing resume controls before validating or executing the tool.
-      // A fresh provider call gets a new toolCallId, so the original call and run IDs are
-      // required to bind its resumeData to the exact persisted suspension.
+      // A fresh provider call gets a new toolCallId, so the original call ID is required to bind
+      // its resumeData to the exact persisted suspension; a supplied run ID must also match it.
       let resumeDataFromArgs: any = undefined;
       let suspendedToolCallId: string | undefined;
       let suppliedSuspendedToolRunId: string | undefined;
@@ -1315,6 +1321,45 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       // catalog when prepareStep or an input processor omitted a tool.
       // Fork: replacement (fenced) runs and registry-required runs never fall
       // back to the Mastra-wide catalog either.
+      // Fork (PF-2586): a tool an input processor offers through its factory (reply_in_thread) is not among the
+      // agent's rebuilt tools. A cold worker rebuilds it from the same factory; a hydrated registry's per-step
+      // snapshot stays authoritative, and replacement runs never rebuild.
+      if (!tool && !hasAuthoritativeToolSnapshot && replacementToolNames === undefined) {
+        const processorTools = await reconstructibleProcessorTools(
+          registryEntry?.inputProcessors,
+          rebuiltRequestContext ?? requestContext,
+          id => registryEntry?.processorStates?.get(id)?.customState,
+        );
+        const offered = processorTools[toolName];
+        if (isMastraTool(offered)) {
+          // Built like the model step builds it (llm-execution), so the tool gets the call's agent context.
+          const boundLogger = logger || new ConsoleLogger({ level: 'error' });
+          tool = makeProcessorCoreTool(
+            offered as unknown as ToolToConvert,
+            {
+              name: toolName,
+              runId,
+              threadId: initData.state?.threadId,
+              resourceId: initData.state?.resourceId,
+              logger: boundLogger,
+              mastra: mastra ? createMastraProxy({ mastra: mastra as Mastra, logger: boundLogger }) : undefined,
+              memory: registryEntry?.memory,
+              agentName: initData.agentId,
+              agentId: initData.agentId,
+              requestContext: rebuiltRequestContext ?? requestContext,
+              workspace: registryEntry?.workspace,
+              requireApproval: (offered as { requireApproval?: ToolOptions['requireApproval'] }).requireApproval,
+              backgroundConfig: (offered as { background?: ToolOptions['backgroundConfig'] }).background,
+              agentBackgroundConfig: registryEntry?.backgroundTasksConfig,
+            },
+            undefined,
+            registryEntry?.autoResumeSuspendedTools,
+            Boolean(registryEntry?.backgroundTaskManager),
+          ) as unknown as CoreTool;
+        } else if (offered) {
+          tool = offered as CoreTool;
+        }
+      }
       const mayUseMastraCatalog =
         !hasAuthoritativeToolSnapshot &&
         replacementToolNames === undefined &&
@@ -1750,13 +1795,22 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         suspendRecord.stepId === DurableStepIds.TOOL_CALL &&
         suspendRecord.toolCallId === metadataToolCallId &&
         suspendRecord.toolName === toolName;
+      // Owner decision 2026-12-18 (PF-11637): the model's run id is optional evidence, as upstream and
+      // the plain loop step treat it. Supplied, it must match the stored suspension. Absent, only a
+      // `suspension` record whose own run ids agree qualifies, never an approval: consent stays boundary-only.
+      const hasMatchingFreshTurnRunId =
+        suppliedSuspendedToolRunId !== undefined
+          ? suspendRecord?.originRunId === suppliedSuspendedToolRunId &&
+            suspendRecord.runId === suppliedSuspendedToolRunId
+          : suspensionType === 'suspension' &&
+            typeof suspendRecord?.runId === 'string' &&
+            suspendRecord.runId.length > 0 &&
+            suspendRecord.originRunId === suspendRecord.runId;
       const hasMatchingFreshTurnIdentity =
         isFreshTurnResume &&
         suspendedToolCallId !== undefined &&
-        suppliedSuspendedToolRunId !== undefined &&
         hasCommonSuspendIdentity &&
-        suspendRecord?.originRunId === suppliedSuspendedToolRunId &&
-        suspendRecord.runId === suppliedSuspendedToolRunId &&
+        hasMatchingFreshTurnRunId &&
         typeof suspendRecord.iterationCount === 'number' &&
         Number.isInteger(suspendRecord.iterationCount) &&
         suspendRecord.iterationCount >= 0 &&
@@ -2279,26 +2333,6 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       if (policyAsk) approvalReasons.push('policy');
       const requiresApproval = approvalRequirement.required || policyAsk;
 
-      // Durable execution owns a distinct approval path from the standard
-      // agent loop. Keep both paths on the same invariant: schema-invalid
-      // provider input is returned to the model for repair before a human is
-      // asked to approve it. execute() still performs authoritative validation
-      // immediately before side effects; transformed preflight data is not
-      // reused because schema transforms need not be idempotent.
-      if (requiresApproval && !isAuthenticatedResume && typeof tool.validateInput === 'function') {
-        const preflightValidation = await tool.validateInput(args, { backgroundRemoval: 'present' });
-        if (preflightValidation.error !== undefined) {
-          return {
-            ...typedInput,
-            args,
-            result:
-              preflightValidation.error instanceof Error
-                ? serializeError(preflightValidation.error)
-                : ensureSerializable(preflightValidation.error),
-          };
-        }
-      }
-
       if (requiresApproval && !isAuthenticatedResume) {
         // Per-tool beforeApproval hook (#26927): it may reject a fresh call
         // before the approval gate. Runs only after the live permission checks
@@ -2311,10 +2345,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           logger: logger as any,
         });
         if (rejection) {
-          const result = rejection.output;
+          const result = storedToolResult(rejection.output);
           // A failed input check here is Mastra's own validation error. Map it now, in this
           // process: llm-mapping only sees the serialized copy, which lost the marker.
-          const validationError = getModelFacingValidationError(result);
+          const validationError = getModelFacingValidationError(rejection.output);
           const mappingTool = getRunRegistryEntry(runId, mastra as Mastra | undefined)?.tools?.[toolName] ?? tool;
           const validationErrorOutput =
             validationError && mappingTool.toModelOutput
@@ -2872,13 +2906,18 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 runId,
                 from: ChunkFrom.AGENT,
                 payload: {
-                  toolCallId,
-                  toolName: approvalToolName,
-                  args: approvalArgs,
                   version: 1 as const,
                   originRunId: runId,
                   stepId: DurableStepIds.TOOL_CALL,
+                  type: 'approval' as const,
+                  approvalSource: 'tool-execution' as const,
                   identityDigest,
+                  toolCallId,
+                  toolName: approvalToolName,
+                  args: approvalArgs,
+                  parentToolName: toolName,
+                  parentArgs: args,
+                  ...(delegatedRunId ? { delegatedRunId } : {}),
                   ...(approvalPayload.display !== undefined ? { suspendPayload: approvalPayload.display } : {}),
                   ...(delegatedToolCallId ? { delegatedToolCallId } : {}),
                   ...(delegatedToolName ? { delegatedToolName } : {}),
@@ -3749,7 +3788,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             ...typedInput,
             args: cleanedArgs,
             // Upstream #27482: normalize a void result to null like executeToolCall does, so the loop continues.
-            result: completedTask.result === undefined ? null : completedTask.result,
+            result: completedTask.result === undefined ? null : storedToolResult(completedTask.result),
             providerMetadata: withToolResultStatusProviderMetadata({
               tool: tool as { resultStatus?: (output: unknown) => unknown },
               result: completedTask.result === undefined ? null : completedTask.result,
@@ -3914,7 +3953,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                     }
                   : {
                       kind: 'result',
-                      result: settled.status === 'aborted' || resultProcessed ? TOOL_ABORT_NOTICE : settled.result,
+                      result:
+                        settled.status === 'aborted' || resultProcessed
+                          ? TOOL_ABORT_NOTICE
+                          : storedToolResult(settled.result),
                     };
               // The transform metadata makes transcript transforms apply to the saved result on recall.
               // When it cannot be computed, save only the abort notice so the raw value never reaches memory.
@@ -4006,7 +4048,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           throw outcome.error;
         }
 
-        let result = outcome.status === 'aborted' ? TOOL_ABORT_NOTICE : outcome.result;
+        let result = outcome.status === 'aborted' ? TOOL_ABORT_NOTICE : storedToolResult(outcome.result);
 
         // Compute model-facing output while invocation-scoped execution metadata is still available.
         // Durable step outputs are serialized before the LLM mapping step, which strips symbols and

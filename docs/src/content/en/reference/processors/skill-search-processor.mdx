@@ -190,7 +190,7 @@ With `search.autoLoad: true`, the agent workflow is:
 
 ## Single-step discovery with `autoLoad`
 
-Set `search.autoLoad` to `true` to remove the separate `load_skill` call. `search_skills` activates every returned match and emits a durable activation receipt. The instructions become available on the next model turn. `load_skill` isn't exposed in this mode, so the model can't spend turns repeatedly loading the same skill.
+Set `search.autoLoad` to `true` to remove the separate `load_skill` call. `search_skills` activates every returned match and emits a durable activation receipt. The instructions become available on the next model turn. This mode hides `load_skill`, so the model can't use it to reload the same skill.
 
 ```typescript
 const skillSearch = new SkillSearchProcessor({

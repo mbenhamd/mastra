@@ -106,7 +106,8 @@ async function runMappingStep(
       messageId: 'msg-1',
       state: { threadId: THREAD_ID, resourceId: RESOURCE_ID, threadExists: true },
     },
-    mastra: tracing?.mastra ?? { getLogger: () => undefined },
+    // Fork (PF-4163): no Mastra means the mapping step does not hydrate runtime dependencies.
+    mastra: tracing?.mastra,
     abortSignal: tracing?.abortSignal,
     requestContext: new Map(),
     getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
@@ -191,6 +192,7 @@ describe('issue #23295 (durable engine): mapping step stops at a client-executed
     const calls: SeededCall[] = [{ toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS }];
     const toolCallStep = createDurableToolCallStep();
     const dispatcherOutput = await (toolCallStep as any).execute({
+      getState: async () => ({}),
       inputData: { toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS },
       mastra: undefined,
       suspend: vi.fn(),
@@ -292,6 +294,8 @@ describe('durable step outcomes at a cancellation boundary', () => {
     const step = instance.startSpan({ name: 'tools', type: SpanType.MODEL_STEP, outcome: null });
     const controller = new AbortController();
     controller.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 100 }));
+    // Fork: a real Mastra makes the mapping step hydrate a run it cannot find, so seed a hydrated entry.
+    globalRunRegistry.set(RUN_ID, { runtimeBindingId: RUNTIME_BINDING_ID, model: {} } as any, mastra);
     await runMappingStep(
       [
         {

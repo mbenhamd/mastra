@@ -173,14 +173,18 @@ export class EventedAgent<
    * @internal
    */
   // The evented engine may resolve before the suspended snapshot lands, so
-  // closeOnSuspend keeps closing on the SUSPENDED event.
+  // closeOnSuspend keeps closing on the SUSPENDED event. A run that fell back
+  // to the default engine returns only after it is saved (upstream).
   protected override get suspendPersistedOnReturn(): boolean {
-    return false;
+    return this.resolveWorkflowEngine() === 'default';
   }
 
   #warnedUnfencedSharedExecution = false;
 
-  protected override async executeWorkflow(runId: string, workflowInput: DurableAgenticWorkflowInput): Promise<void> {
+  protected override async executeWorkflow(
+    runId: string,
+    workflowInput: DurableAgenticWorkflowInput,
+  ): Promise<{ status?: string } | void> {
     // Pin the active segment's entry against TTL/capacity eviction (fork) and
     // capture its execution fence now: a later resume() replaces the registry's
     // fence before this segment's background promise settles (upstream).
@@ -283,12 +287,15 @@ export class EventedAgent<
       // Preserve the caller's request context and parent the workflow segment
       // under the AGENT_RUN span created during durable preparation.
       dispatched = true;
-      result = await run.start({
-        inputData: workflowInput,
-        requestContext: entry?.requestContext,
-        actor: workflowInput.options?.actor,
-        ...createObservabilityContext({ currentSpan: entry?.agentSpan }),
-      });
+      // On the default-engine fallback the suspension is announced only once it is saved (#26435).
+      result = await this.withSuspensionAfterPersist(runId, () =>
+        run.start({
+          inputData: workflowInput,
+          requestContext: entry?.requestContext,
+          actor: workflowInput.options?.actor,
+          ...createObservabilityContext({ currentSpan: entry?.agentSpan }),
+        }),
+      );
     } catch (error) {
       unpinGlobalRunRegistryEntry(runId, workflowInput.runtimeBindingId, entry);
       if (sharedExecution && dispatched && !isUndispatched(error)) {
@@ -348,6 +355,7 @@ export class EventedAgent<
       status: result?.status,
       error: this.terminalWorkflowError(result, 'Workflow execution failed'),
     });
+    return result;
   }
 
   protected override async onDurableWorkflowFinish(result: WorkflowFinishCallbackResult): Promise<void> {

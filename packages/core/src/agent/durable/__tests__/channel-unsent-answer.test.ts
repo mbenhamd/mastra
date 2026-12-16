@@ -24,7 +24,7 @@ import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
 import { MockMemory } from '../../../memory/mock';
 import type { ProcessInputStepArgs, ProcessOutputStreamArgs, ProcessToolResultArgs } from '../../../processors';
-import { RequestContext } from '../../../request-context';
+import { MASTRA_RESOURCE_ID_KEY, MASTRA_THREAD_ID_KEY, RequestContext } from '../../../request-context';
 import { InMemoryStore } from '../../../storage';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
@@ -428,7 +428,12 @@ describe('a channel run that answers in plain text', () => {
     if (!outsideThread) {
       requestContext.set('channel', { platform: 'slack', eventType: 'message', threadId: OWN_THREAD, userId: 'U1' });
     }
-    if (fga) requestContext.set('user', { id: 'U1' });
+    if (fga) {
+      requestContext.set('user', { id: 'U1' });
+      // Fork (PF-1875): with FGA on, the run needs the verified thread the server sets after auth.
+      requestContext.set(MASTRA_THREAD_ID_KEY, 'slack-thread');
+      requestContext.set(MASTRA_RESOURCE_ID_KEY, 'team');
+    }
     if (newThread) markNewChannelThread(requestContext);
     for (const prompt of nextRun.length
       ? ['Make a task list, then write it up.', 'And now?']
@@ -786,12 +791,8 @@ describe('a channel run that answers in plain text', () => {
   );
 
   // Approval runs in the tool step, after the reply streamed, as it does for every tool.
-  // Known limit, accepted: with two workers the tool step that holds the call runs on a worker that
-  // did not run the model step. The approval chunk reaches the output processors there with neither
-  // the run's memory thread nor its message list, so the saved preview can't be found and stays shown
-  // while the call is held. Once approved, the tool adopts it; once declined, the run's end deletes it.
-  const takenBackWhileHeld = (workers: readonly string[]) => workers.length < 2;
-
+  // Fork (PF-11637): the streamed preview is taken back while the call is held on every layout, two
+  // workers included.
   it.each(topologies)(
     'takes back a streamed reply held for approval, and posts it once approved, on %s',
     async (_name, engine, workers, reads) => {
@@ -807,13 +808,8 @@ describe('a channel run that answers in plain text', () => {
 
       expect(report.heldForApproval).toEqual([REPLY_TOOL_NAME]);
       expect(report.replies).toEqual([{ posted: true }]);
-      if (takenBackWhileHeld(workers)) {
-        expect(report.atHold).toEqual([streamed(NOTE, { deleted: true })]);
-        expect(thread).toEqual([streamed(NOTE, { deleted: true }), whole(NOTE)]);
-      } else {
-        expect(report.atHold).toEqual([streamed(NOTE)]);
-        expect(thread).toEqual([streamed(NOTE)]);
-      }
+      expect(report.atHold).toEqual([streamed(NOTE, { deleted: true })]);
+      expect(thread).toEqual([streamed(NOTE, { deleted: true }), whole(NOTE)]);
     },
   );
 
@@ -830,7 +826,7 @@ describe('a channel run that answers in plain text', () => {
         heldCall: 'decline',
       });
 
-      expect(report.atHold).toEqual([streamed(NOTE, { deleted: takenBackWhileHeld(workers) })]);
+      expect(report.atHold).toEqual([streamed(NOTE, { deleted: true })]);
       expect(report.denied).toEqual([REPLY_TOOL_NAME]);
       expect(thread).toEqual([streamed(NOTE, { deleted: true })]);
     },
@@ -939,10 +935,10 @@ describe('a channel run that answers in plain text', () => {
         slackHoldsStreams: true,
       });
 
-      // Slack never ends the streamed post here, so nothing can delete it. Known limit, accepted: with
-      // two workers the cancel stops only the model step's wait. The run goes on to the tool step on
-      // the other worker, which finds no saved message and posts the reply whole.
-      expect(thread).toEqual(workers.length >= 2 ? [streamed(ANSWER), whole(ANSWER)] : [streamed(ANSWER)]);
+      // Slack never ends the streamed post here, so nothing can delete it. Fork (PF-11637): the reader
+      // asks the run's executor to stop on every layout, so with two workers the run ends before the tool
+      // step and the reply is not posted a second time.
+      expect(thread).toEqual([streamed(ANSWER)]);
     },
     10_000,
   );

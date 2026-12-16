@@ -38,15 +38,16 @@ function deterministicUUID(): `${string}-${string}-${string}-${string}-${string}
   return `00000000-0000-4000-8000-${hex}`;
 }
 
-vi.mock('node:crypto', async importOriginal => {
-  const original: any = await importOriginal();
-  return { ...original, randomUUID: deterministicUUID };
-});
+// Read the builtin from Node, not importOriginal(): after vi.resetModules(), parallel imports can
+// hand importOriginal() a pending module with no exports, and every crypto export then throws.
+function deterministicCryptoModule() {
+  const original = process.getBuiltinModule('node:crypto');
+  return { ...original, default: original, randomUUID: deterministicUUID };
+}
 
-vi.mock('crypto', async importOriginal => {
-  const original: any = await importOriginal();
-  return { ...original, randomUUID: deterministicUUID };
-});
+vi.mock('node:crypto', deterministicCryptoModule);
+
+vi.mock('crypto', deterministicCryptoModule);
 
 // enterWith transitions the current async context into the store.
 // vitest runs beforeEach in the same async context as the test,

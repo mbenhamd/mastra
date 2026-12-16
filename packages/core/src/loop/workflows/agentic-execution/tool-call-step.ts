@@ -2323,11 +2323,14 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           } else if (
             (isAgentTool || isWorkflowTool) &&
             storedResumeMetadata?.identityMatches === true &&
-            storedResumeMetadata.runId !== undefined
+            storedResumeMetadata.runId !== undefined &&
+            storedResumeMetadata.runId !== storedResumeMetadata.originRunId
           ) {
             // Identity was authenticated before cleanup, so the verified stored run is re-applied
             // when the shared resolver has nothing left to authenticate (e.g. cleanup already
             // retired the entry). Only identity-verified stored runs qualify.
+            // Fork (PF-11637): only a delegate's own run. An approval of the agent or workflow
+            // call itself stored the outer run; the delegate has not started and starts its own.
             if (args && typeof args === 'object') {
               args.suspendedToolRunId = storedResumeMetadata.runId;
             }

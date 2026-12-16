@@ -232,6 +232,15 @@ export function getModelFacingValidationError(value: unknown): ModelFacingValida
 }
 
 /**
+ * Fork (PF-1782): the copy of a tool result to store. A validation error Mastra produced loses its marker, as
+ * serializing it would, because the evented engine can hand stored state to the strict terminal-recovery JSON,
+ * which refuses symbol keys. Read the marker first (`getModelFacingValidationError`). Other values are returned as is.
+ */
+export function storedToolResult(value: unknown): unknown {
+  return getModelFacingValidationError(value) === undefined ? value : { ...(value as object) };
+}
+
+/**
  * Issue kinds that may reach the model: Zod v3/v4 `code`s, Valibot schema and action `type`s and
  * ArkType `code`s. A fixed list, because issue metadata is not value-free: a custom check can set
  * `code`, `type` or `expected` to anything, including the rejected value.

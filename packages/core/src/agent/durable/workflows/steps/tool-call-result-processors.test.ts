@@ -404,8 +404,10 @@ describe('durable tool-call: processToolResult hook (Option B)', () => {
       },
       messageList,
     );
+    // Both steps run under one Mastra: the registry keeps a run's entry per instance.
+    const mastra = { getLogger: () => noopLogger };
 
-    const output = await runToolCallStep();
+    const output = await runToolCallStep(mastra);
 
     // No result crosses the boundary; the call is flagged blocked.
     expect(output.resultBlocked).toBe(true);
@@ -443,7 +445,7 @@ describe('durable tool-call: processToolResult hook (Option B)', () => {
         messageId: 'msg-1',
         state: { threadId: THREAD_ID, resourceId: RESOURCE_ID, threadExists: true },
       },
-      mastra: { getLogger: () => noopLogger },
+      mastra,
       requestContext: new Map(),
       getInitData: () => makeInitData(),
     });

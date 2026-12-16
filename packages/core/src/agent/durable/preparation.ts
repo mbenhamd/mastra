@@ -16,6 +16,7 @@ import { mergeProviderOptions } from '../../llm/model/provider-options';
 import type { MastraLanguageModel, MastraModelConfig } from '../../llm/model/shared.types';
 import type { IMastraLogger } from '../../logger';
 import { executionFailureTermination } from '../../loop/shared/execution-outcome';
+import { withDefaultToolCallConcurrencyLimit } from '../../loop/workflows/agentic-execution/tool-call-concurrency';
 import type { Mastra } from '../../mastra';
 import type { MastraMemory } from '../../memory/memory';
 import { isObservationalMemoryEnabled } from '../../memory/types';
@@ -683,7 +684,7 @@ async function prepareInScope<OUTPUT>(
   let execOptions: AgentExecutionOptions<OUTPUT> = optionsAreResolved
     ? (rawExecOptions ?? ({} as AgentExecutionOptions<OUTPUT>))
     : (mergeAgentExecutionOptions(
-        (defaultOptions ?? {}) as Record<string, any>,
+        withDefaultToolCallConcurrencyLimit(defaultOptions ?? {}, rawExecOptions) as Record<string, any>,
         (rawExecOptions ?? {}) as Record<string, any>,
       ) as AgentExecutionOptions<OUTPUT>);
   // Actor is a per-call trust signal: an explicit value replaces the default
@@ -896,18 +897,7 @@ async function prepareInScope<OUTPUT>(
 
   // Per-call `options.system` is appended as an additional system message after
   // context. Mirrors the non-durable Agent.stream() prepare-memory-step path.
-  if (execOptions?.system) {
-    const sys = execOptions.system;
-    if (typeof sys === 'string') {
-      messageList.addSystem(sys);
-    } else if (Array.isArray(sys)) {
-      for (const s of sys) {
-        messageList.addSystem(s);
-      }
-    } else {
-      messageList.addSystem(sys);
-    }
-  }
+  addSystemMessage(messageList, execOptions?.system, 'user-provided');
 
   // Add user messages
   messageList.add(messages, 'input');

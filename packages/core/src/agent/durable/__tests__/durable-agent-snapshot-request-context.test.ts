@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
+import { MockMemory } from '../../../memory/mock';
 import { RequestContext } from '../../../request-context';
 import { MockStore } from '../../../storage/mock';
 import { createTool } from '../../../tools';
@@ -73,11 +74,14 @@ describe('DurableAgent stored snapshot request context (PF-6182)', () => {
   });
 
   it.each([
-    { engine: 'default', evented: false },
-    { engine: 'evented', evented: true },
+    { engine: 'default', evented: false, autoRecovery: false },
+    { engine: 'evented', evented: true, autoRecovery: false },
+    // With auto recovery, a run that saves its input to memory first stores its start
+    // so a crash before the first step leaves a run recovery can restart.
+    { engine: 'default', evented: false, autoRecovery: true },
   ])(
-    'stores only the allowlisted request context on the $engine engine while tools keep the live context',
-    async ({ evented }) => {
+    'stores only the allowlisted request context on the $engine engine (auto recovery: $autoRecovery) while tools keep the live context',
+    async ({ evented, autoRecovery }) => {
       const seenCredentials: unknown[] = [];
       const approvalTool = createTool({
         id: 'approvalTool',
@@ -89,18 +93,24 @@ describe('DurableAgent stored snapshot request context (PF-6182)', () => {
           return 'ok';
         },
       });
+      const storage = new MockStore();
       const baseAgent = new Agent({
         id: 'snapshot-context-agent',
         name: 'Snapshot Context Agent',
         instructions: 'Use the approval tool.',
         model: toolCallThenText('approvalTool') as LanguageModelV2,
         tools: { approvalTool },
+        ...(autoRecovery ? { memory: new MockMemory({ storage }) } : {}),
       });
       const durableAgent = evented
         ? createEventedAgent({ agent: baseAgent, pubsub, durableRequestContextKeys: ['tenantId'] })
         : createDurableAgent({ agent: baseAgent, pubsub, durableRequestContextKeys: ['tenantId'] });
-      const storage = new MockStore();
-      new Mastra({ logger: false, storage, agents: { snapshotContextAgent: durableAgent } });
+      new Mastra({
+        logger: false,
+        storage,
+        agents: { snapshotContextAgent: durableAgent },
+        ...(autoRecovery ? { recovery: { durableAgents: 'auto' as const } } : {}),
+      });
 
       // Every storage write the run makes, not only the final snapshot: the
       // evented engine merges the context into storage on each step write.
@@ -111,6 +121,10 @@ describe('DurableAgent stored snapshot request context (PF-6182)', () => {
         'persistWorkflowStepUpdate',
         'updateWorkflowResults',
         'updateWorkflowState',
+        // Storage v2 stores a run as a header plus entries.
+        'writeWorkflowRunCheckpoint',
+        'appendWorkflowRunEntries',
+        'updateWorkflowRunHeader',
       ] as const) {
         const original = (workflows[name] as (...args: any[]) => Promise<any>).bind(workflows);
         vi.spyOn(workflows, name).mockImplementation(async (...args: any[]) => {
@@ -126,6 +140,7 @@ describe('DurableAgent stored snapshot request context (PF-6182)', () => {
       let suspended: unknown;
       const initial = await durableAgent.stream('Run the approval tool', {
         requestContext,
+        ...(autoRecovery ? { memory: { thread: 'snapshot-thread', resource: 'snapshot-resource' } } : {}),
         onSuspended: data => {
           suspended = data;
         },

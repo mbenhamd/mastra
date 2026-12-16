@@ -188,7 +188,7 @@ import type { ToolToConvert } from '../tools/tool-builder/builder';
 import { unwrapToolsFromHooks, wrapToolsWithHooks } from '../tools/tool-hooks';
 import { isMastraTool, isProviderTool, markAgentWorkflowTool, markApprovalExempt } from '../tools/toolchecks';
 import type { CoreTool, ToolHooks, ToolPayloadTransformPolicy } from '../tools/types';
-import { validateToolInput } from '../tools/validation';
+import { storedToolResult, validateToolInput } from '../tools/validation';
 import type { DynamicArgument } from '../types';
 import type { ToolOptions } from '../utils';
 import { makeCoreTool, createMastraProxy, ensureToolProperties, deepMerge, refreshStepToolsForCaller } from '../utils';
@@ -8323,10 +8323,11 @@ export class Agent<
                   generatedResponseMessages,
                   generateResult.text,
                 );
+                // Fork (PF-1782): stored copies, so a validation error's marker never reaches the delegation's output.
                 const subAgentToolResults = generateResult.toolResults?.map((toolResult: SubAgentToolResult) => ({
                   toolName: toolResult.payload.toolName,
                   toolCallId: toolResult.payload.toolCallId,
-                  result: toolResult.payload.result,
+                  result: storedToolResult(toolResult.payload.result),
                   args: toolResult.payload.args,
                   isError: toolResult.payload.isError,
                 }));
@@ -8537,10 +8538,11 @@ export class Agent<
 
                 const subAgentExecutionMemory = subAgentMemoryHandoff?.get();
                 const streamToolResults = await streamResult.toolResults;
+                // Fork (PF-1782): stored copies, so a validation error's marker never reaches the delegation's output.
                 const subAgentToolResults = streamToolResults?.map((toolResult: SubAgentToolResult) => ({
                   toolName: toolResult.payload.toolName,
                   toolCallId: toolResult.payload.toolCallId,
-                  result: toolResult.payload.result,
+                  result: storedToolResult(toolResult.payload.result),
                   args: toolResult.payload.args,
                   isError: toolResult.payload.isError,
                 }));
@@ -12804,7 +12806,7 @@ export class Agent<
       requestContext: requestContextToUse,
     });
     const mergedBaseOptions = deepMerge(
-      defaultOptions as Record<string, unknown>,
+      withDefaultToolCallConcurrencyLimit(defaultOptions, options) as Record<string, unknown>,
       (options ?? {}) as Record<string, unknown>,
     ) as AgentExecutionOptions<any> & { model?: DynamicArgument<MastraModelConfig> };
     if (mergedBaseOptions.toolsetsMode === 'replace') {
@@ -14690,7 +14692,7 @@ export class Agent<
         ) as Promise<MastraModelOutput<OUTPUT>>;
       }
       const mergedBaseOptions = mergeAgentExecutionOptions(
-        defaultOptions as Record<string, unknown>,
+        withDefaultToolCallConcurrencyLimit(defaultOptions, streamOptionsWithRunId) as Record<string, unknown>,
         streamOptionsWithRunId as Record<string, unknown>,
       ) as AgentExecutionOptions<OUTPUT> & { model?: DynamicArgument<MastraModelConfig> };
       if (mergedBaseOptions.toolsetsMode === 'replace') {
@@ -15258,6 +15260,15 @@ export class Agent<
     } & { model?: DynamicArgument<MastraModelConfig> },
     executionMemoryId?: string,
   ): Promise<MastraModelOutput<OUTPUT>> {
+    // A native execution engine writes no agentic-loop snapshot; its resume handles `untilIdle` itself,
+    // as `streamUntilIdle` routes a fresh run.
+    if (this.#resolveExecutionEngine()) {
+      const { maxIdleMs, ...opts } = streamOptions ?? {};
+      return (this.resumeStream as any)(resumeData, {
+        ...opts,
+        untilIdle: maxIdleMs === undefined ? true : { maxIdleMs },
+      });
+    }
     const pubsub =
       (streamOptions as { _pubsub?: PubSub } | undefined)?._pubsub ?? this.getPubSub() ?? defaultAgentThreadPubSub;
     let streamOptionsWithPubSub: AgentExecutionOptionsBase<any> & {
@@ -15643,7 +15654,7 @@ export class Agent<
 
     try {
       let mergedStreamOptions = mergeAgentExecutionOptions(
-        defaultOptions as Record<string, unknown>,
+        withDefaultToolCallConcurrencyLimit(defaultOptions, streamOptionsWithSnapshotTarget) as Record<string, unknown>,
         (streamOptionsWithSnapshotTarget ?? {}) as Record<string, unknown>,
       ) as typeof defaultOptions & { model?: DynamicArgument<MastraModelConfig> };
       // Upstream (#28030): resume validates timeouts like generation does.
@@ -16121,7 +16132,7 @@ export class Agent<
     })) as AgentExecutionOptions<TOutput>;
 
     const mergedBaseOptions = mergeAgentExecutionOptions(
-      defaultOptions as Record<string, unknown>,
+      withDefaultToolCallConcurrencyLimit(defaultOptions, options) as Record<string, unknown>,
       (options ?? {}) as Record<string, unknown>,
     ) as typeof defaultOptions & { model?: DynamicArgument<MastraModelConfig> };
     // Upstream (#28030): resume validates timeouts like generation does.
@@ -16780,7 +16791,9 @@ export class Agent<
         {
           resourceId,
           threadId,
-          runId: activeRunId,
+          // The continuation is a new turn queued behind the active run (upstream #30190), so it takes
+          // the caller's run id or a fresh one; reusing the parked run's id would collide with that run.
+          runId: executionOptions.runId,
           streamOptions: deepMerge(
             (streamOptions ?? {}) as Record<string, unknown>,
             executionOptions as Record<string, unknown>,
@@ -17332,6 +17345,7 @@ export class Agent<
         messageList,
         messageListFollowsStream: () => !this.executionEngine.executesStepsLocally,
         structuredOutput: registryEntry.structuredOutput,
+        processorStates: registryEntry.processorStates,
         resolveOutputProcessors: this.#createOutputProcessorResolver(runId, registryEntry.runtimeBindingId),
         requestContext: registryEntry.requestContext,
         tracingContext: registryEntry.agentSpan ? { currentSpan: registryEntry.agentSpan } : undefined,
@@ -19106,6 +19120,7 @@ export class Agent<
         ...(methodType === 'stream' ? { hideSignals: options?.hideSignals } : {}),
         structuredOutput: registryEntry.structuredOutput as any,
         outputProcessors: registryEntry.outputProcessors,
+        processorStates: registryEntry.processorStates,
         resolveOutputProcessors: this.#createOutputProcessorResolver(runId, registryEntry.runtimeBindingId),
         agent: registryEntry.agent,
         requestContext: registryEntry.requestContext,
@@ -20127,6 +20142,7 @@ export class Agent<
         closeOnSuspend: false,
         structuredOutput: entry.structuredOutput as any,
         outputProcessors: entry.outputProcessors,
+        processorStates: entry.processorStates,
         resolveOutputProcessors: this.#createOutputProcessorResolver(runId, entry.runtimeBindingId),
         agent: entry.agent,
         requestContext: resolvedOptions.requestContext,
@@ -21076,6 +21092,7 @@ export class Agent<
       structuredOutput: structuredOutput as any,
       agent: streamAgent,
       outputProcessors,
+      processorStates: observedEntry?.processorStates,
       resolveOutputProcessors: observedEntry
         ? this.#createOutputProcessorResolver(runId, observedEntry.runtimeBindingId)
         : undefined,
@@ -21255,6 +21272,7 @@ export class Agent<
       return {
         outputProcessors: current.outputProcessors,
         pipelineToken: current.processorStates,
+        processorStates: current.processorStates,
         requestContext: current.requestContext,
       };
     };

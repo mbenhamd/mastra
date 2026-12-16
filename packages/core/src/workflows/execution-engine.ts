@@ -67,6 +67,12 @@ export interface ExecutionEngineOptions {
    */
   pruneSnapshot?: (params: { snapshot: WorkflowRunState; workflowStatus: WorkflowRunStatus }) => WorkflowRunState;
 
+  /**
+   * Bounds the request context a stored snapshot keeps. See `WorkflowOptions.persistedRequestContext`.
+   * @internal
+   */
+  persistedRequestContext?: (requestContext: Record<string, any>) => Record<string, any>;
+
   /** The workflow's `storageVersion` option: storage v2 runs prune only when it is 2. */
   storageVersion?: 1 | 2;
 
