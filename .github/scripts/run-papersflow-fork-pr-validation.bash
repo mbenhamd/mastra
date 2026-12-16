@@ -2207,6 +2207,12 @@ classify_install_lane() (
   pf11637_config
   if [[ "${HEAD_REPOSITORY:-}" == "$PF11637_HEAD_REPOSITORY" && \
     "${HEAD_REF:-}" == "$PF11637_HEAD_REF" && "${BASE_REF:-}" == "$PF11637_BASE_REF" ]]; then
+    # A rerun can load today's protected policy from a workflow that predates
+    # both the restricted install and the PostgreSQL validation dispatch.
+    if [[ "${PF11637_WORKFLOW_CONTRACT:-}" != 'restricted-install-and-pg-validation-v1' ]]; then
+      echo 'PF-11637 requires a workflow supporting restricted install and PostgreSQL validation. Start a fresh run.' >&2
+      return 1
+    fi
     verify_pf11637_reviewed_merge
     echo 'PF-11637 exact two-parent upstream merge and reviewed tree accepted from trusted base policy.'
     emit_validation_lane pf11637-upstream-sync
@@ -4572,6 +4578,7 @@ run_pf11637_admission_self_tests() (
         HEAD_REPOSITORY=mbenhamd/mastra \
         HEAD_REF=sync/pf-11637-upstream-a8c2f95 \
         BASE_REF=main \
+        PF11637_WORKFLOW_CONTRACT=restricted-install-and-pg-validation-v1 \
         PAPERSFLOW_PF11637_MERGE_COMMIT="$reviewed_head" \
         PAPERSFLOW_PF11637_FORK_PARENT="$fork_parent" \
         PAPERSFLOW_PF11637_UPSTREAM_PARENT="$upstream_parent" \
@@ -4583,6 +4590,20 @@ run_pf11637_admission_self_tests() (
   output="$test_root/approved.log"
   run_fixture_admission "$reviewed_head" "$output"
   grep -Fxq 'lane=pf11637-upstream-sync' "$output"
+
+  local contract
+  for contract in '' restricted-install-only; do
+    output="$test_root/workflow-${contract:-legacy}.log"
+    if run_fixture_admission "$reviewed_head" "$output" PF11637_WORKFLOW_CONTRACT="$contract"; then
+      echo 'PF-11637 admitted a workflow without the full install and validation contract.' >&2
+      return 1
+    fi
+    grep -Fq 'requires a workflow supporting restricted install and PostgreSQL validation' "$output"
+    if grep -q '^lane=' "$output"; then
+      echo 'PF-11637 emitted a lane for an incompatible workflow.' >&2
+      return 1
+    fi
+  done
 
   output="$test_root/forged-tree.log"
   if run_fixture_admission "$forged_head" "$output" \

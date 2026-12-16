@@ -24,6 +24,8 @@ jobs:
     env:
       NODE_OPTIONS: --max-old-space-size=8192
       TURBO_CACHE: local:rw
+      # Required by the protected classifier on initial admission and again during validation.
+      PF11637_WORKFLOW_CONTRACT: restricted-install-and-pg-validation-v1
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -152,8 +154,11 @@ jobs:
             # lifecycle scripts; validation executes only the explicit commands
             # selected by the trusted-base script below.
             pnpm install --frozen-lockfile --ignore-pnpmfile --ignore-scripts
-          else
+          elif [[ "$VALIDATION_LANE" == 'standard' || "$VALIDATION_LANE" == 'pf3553-selected-route-exports' ]]; then
             pnpm install --frozen-lockfile
+          else
+            echo "Unsupported install lane: $VALIDATION_LANE" >&2
+            exit 1
           fi
 
       - name: Exercise upstream-sync admission policies
@@ -654,7 +659,11 @@ jobs:
               /bin/bash "${RUNNER_TEMP}/run-papersflow-fork-pr-validation.bash" \
                 --validate-pf4051-upstream-sync
               ;;
-            *)
+            standard|pf3553-selected-route-exports)
               /bin/bash "${RUNNER_TEMP}/run-papersflow-fork-pr-validation.bash"
+              ;;
+            *)
+              echo "Unsupported validation lane: $VALIDATION_LANE" >&2
+              exit 1
               ;;
           esac
