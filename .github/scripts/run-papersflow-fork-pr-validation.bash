@@ -342,6 +342,19 @@ pf6640_config() {
     PF6640_FORK_PARENT PF6640_UPSTREAM_PARENT PF6640_REVIEWED_TREE
 }
 
+pf11637_config() {
+  PF11637_HEAD_REPOSITORY="${PAPERSFLOW_PF11637_HEAD_REPOSITORY:-mbenhamd/mastra}"
+  PF11637_HEAD_REF="${PAPERSFLOW_PF11637_HEAD_REF:-sync/pf-11637-upstream-a8c2f95}"
+  PF11637_BASE_REF="${PAPERSFLOW_PF11637_BASE_REF:-main}"
+  PF11637_MERGE_COMMIT="${PAPERSFLOW_PF11637_MERGE_COMMIT:-977fc502e51ad75b762ba39a2a2c2c39cd821099}"
+  PF11637_FORK_PARENT="${PAPERSFLOW_PF11637_FORK_PARENT:-ce0c22c061a3528abb07c158b7eb4db799892eb8}"
+  PF11637_UPSTREAM_PARENT="${PAPERSFLOW_PF11637_UPSTREAM_PARENT:-a8c2f95baadc92c4d2832993ecd99a2c50a78278}"
+  PF11637_REVIEWED_TREE="${PAPERSFLOW_PF11637_REVIEWED_TREE:-553b908eef76b6ade805b98fc1eb99d9c3ecb313}"
+  readonly \
+    PF11637_HEAD_REPOSITORY PF11637_HEAD_REF PF11637_BASE_REF PF11637_MERGE_COMMIT \
+    PF11637_FORK_PARENT PF11637_UPSTREAM_PARENT PF11637_REVIEWED_TREE
+}
+
 pf5928_config() {
   PF5928_HEAD_REPOSITORY="${PAPERSFLOW_PF5928_HEAD_REPOSITORY:-mbenhamd/mastra}"
   PF5928_HEAD_REF="${PAPERSFLOW_PF5928_HEAD_REF:-feature/pf-5928-mastra-upstream-sync-b0f7f91e}"
@@ -853,6 +866,53 @@ verify_pf6640_reviewed_merge() (
   fi
   if ! git merge-base --is-ancestor "$PF6640_UPSTREAM_PARENT" "$HEAD_SHA"; then
     echo 'PF-6640 head does not contain the reviewed official upstream parent.' >&2
+    return 1
+  fi
+)
+
+verify_pf11637_reviewed_merge() (
+  : "${BASE_SHA:?BASE_SHA is required}"
+  : "${HEAD_SHA:?HEAD_SHA is required}"
+
+  local merge_topology actual_tree protected_merge_base
+
+  if [[ "$HEAD_SHA" != "$PF11637_MERGE_COMMIT" ]]; then
+    echo 'PF-11637 head is not the exact reviewed merge commit.' >&2
+    echo "expected: $PF11637_MERGE_COMMIT" >&2
+    echo "actual:   $HEAD_SHA" >&2
+    return 1
+  fi
+
+  merge_topology="$(git rev-list --parents -n 1 "$HEAD_SHA")"
+  if [[ "$merge_topology" != "$HEAD_SHA $PF11637_FORK_PARENT $PF11637_UPSTREAM_PARENT" ]]; then
+    echo 'PF-11637 head is not the exact reviewed two-parent upstream merge topology.' >&2
+    echo "expected: $HEAD_SHA $PF11637_FORK_PARENT $PF11637_UPSTREAM_PARENT" >&2
+    echo "actual:   $merge_topology" >&2
+    return 1
+  fi
+
+  actual_tree="$(git rev-parse "$HEAD_SHA^{tree}")"
+  if [[ "$actual_tree" != "$PF11637_REVIEWED_TREE" ]]; then
+    echo 'PF-11637 head tree does not match the reviewed merge tree.' >&2
+    echo "expected: $PF11637_REVIEWED_TREE" >&2
+    echo "actual:   $actual_tree" >&2
+    return 1
+  fi
+
+  if ! git merge-base --is-ancestor "$PF11637_FORK_PARENT" "$BASE_SHA"; then
+    echo 'PF-11637 protected base does not descend from the reviewed fork parent.' >&2
+    return 1
+  fi
+  # --all: the base and head must meet only at the reviewed fork parent.
+  protected_merge_base="$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")"
+  if [[ "$protected_merge_base" != "$PF11637_FORK_PARENT" ]]; then
+    echo 'PF-11637 protected base and reviewed head no longer meet at the reviewed fork parent.' >&2
+    echo "expected: $PF11637_FORK_PARENT" >&2
+    echo "actual:   $protected_merge_base" >&2
+    return 1
+  fi
+  if ! git merge-base --is-ancestor "$PF11637_UPSTREAM_PARENT" "$HEAD_SHA"; then
+    echo 'PF-11637 head does not contain the reviewed official upstream parent.' >&2
     return 1
   fi
 )
@@ -2137,6 +2197,19 @@ classify_install_lane() (
     verify_pf6640_reviewed_merge
     echo 'PF-6640 exact two-parent upstream merge and reviewed tree accepted from trusted base policy.'
     emit_validation_lane pf6640-upstream-sync
+    return
+  fi
+
+  # PF-11637 is frozen to one reviewed merge commit, tree, branch, repository,
+  # and parent pair. The policy PR advances protected main after that merge was
+  # constructed, so the checked PR base may descend from (but must meet the
+  # feature head exactly at) the reviewed fork parent.
+  pf11637_config
+  if [[ "${HEAD_REPOSITORY:-}" == "$PF11637_HEAD_REPOSITORY" && \
+    "${HEAD_REF:-}" == "$PF11637_HEAD_REF" && "${BASE_REF:-}" == "$PF11637_BASE_REF" ]]; then
+    verify_pf11637_reviewed_merge
+    echo 'PF-11637 exact two-parent upstream merge and reviewed tree accepted from trusted base policy.'
+    emit_validation_lane pf11637-upstream-sync
     return
   fi
 
@@ -4419,6 +4492,165 @@ run_pf6640_admission_self_tests() (
   echo 'PF-6640 exact-commit, topology, tree, ancestry, and metadata admission fixtures passed.'
 )
 
+run_pf11637_admission_self_tests() (
+  local script_path test_root fixture_repo common_sha fork_parent upstream_parent
+  local reviewed_head reviewed_tree protected_base forged_tree forged_head
+  local reversed_head extra_parent octopus_head non_merge_head output
+
+  script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  test_root="$(mktemp -d)"
+  fixture_repo="$test_root/repo"
+  pf11637_fixture_cleanup() {
+    local status=$?
+    trap - EXIT
+    if (( status != 0 )); then
+      echo 'PF-11637 admission fixture failed; captured classifier output follows:' >&2
+      find "$test_root" -maxdepth 1 -type f -name '*.log' -print -exec sed -n '1,240p' {} \; >&2 || true
+    fi
+    rm -rf -- "$test_root"
+    exit "$status"
+  }
+  trap pf11637_fixture_cleanup EXIT
+  mkdir -p "$fixture_repo"
+
+  git -C "$fixture_repo" init -q -b main
+  git -C "$fixture_repo" config user.email validator@example.invalid
+  git -C "$fixture_repo" config user.name 'PF-11637 admission fixture'
+  printf '{"name":"fixture","version":"1.0.0"}\n' > "$fixture_repo/package.json"
+  git -C "$fixture_repo" add package.json
+  git -C "$fixture_repo" commit -q -m common
+  common_sha="$(git -C "$fixture_repo" rev-parse HEAD)"
+
+  git -C "$fixture_repo" switch -q -c upstream
+  printf '{"name":"fixture","version":"2.0.0"}\n' > "$fixture_repo/package.json"
+  printf 'official upstream\n' > "$fixture_repo/upstream.txt"
+  git -C "$fixture_repo" add package.json upstream.txt
+  git -C "$fixture_repo" commit -q -m upstream
+  upstream_parent="$(git -C "$fixture_repo" rev-parse HEAD)"
+
+  git -C "$fixture_repo" switch -q main
+  printf 'fork work\n' > "$fixture_repo/fork.txt"
+  git -C "$fixture_repo" add fork.txt
+  git -C "$fixture_repo" commit -q -m fork
+  fork_parent="$(git -C "$fixture_repo" rev-parse HEAD)"
+  git -C "$fixture_repo" merge -q --no-ff upstream -m 'reviewed upstream merge'
+  reviewed_head="$(git -C "$fixture_repo" rev-parse HEAD)"
+  reviewed_tree="$(git -C "$fixture_repo" rev-parse "$reviewed_head^{tree}")"
+
+  git -C "$fixture_repo" switch -q -c protected-base "$fork_parent"
+  mkdir -p "$fixture_repo/.github"
+  printf 'trusted policy advance\n' > "$fixture_repo/.github/policy.txt"
+  git -C "$fixture_repo" add .github/policy.txt
+  git -C "$fixture_repo" commit -q -m 'advance protected policy'
+  protected_base="$(git -C "$fixture_repo" rev-parse HEAD)"
+
+  git -C "$fixture_repo" switch -q --detach "$reviewed_head"
+  printf 'not reviewed\n' > "$fixture_repo/forged.txt"
+  git -C "$fixture_repo" add forged.txt
+  forged_tree="$(git -C "$fixture_repo" write-tree)"
+  git -C "$fixture_repo" reset -q --hard "$reviewed_head"
+  forged_head="$(printf 'forged tree\n' | git -C "$fixture_repo" commit-tree \
+    "$forged_tree" -p "$fork_parent" -p "$upstream_parent")"
+  reversed_head="$(printf 'reversed parents\n' | git -C "$fixture_repo" commit-tree \
+    "$reviewed_tree" -p "$upstream_parent" -p "$fork_parent")"
+  extra_parent="$(printf 'extra parent\n' | git -C "$fixture_repo" commit-tree \
+    "$common_sha^{tree}" -p "$common_sha")"
+  octopus_head="$(printf 'octopus merge\n' | git -C "$fixture_repo" commit-tree \
+    "$reviewed_tree" -p "$fork_parent" -p "$upstream_parent" -p "$extra_parent")"
+  non_merge_head="$(printf 'not a merge\n' | git -C "$fixture_repo" commit-tree \
+    "$reviewed_tree" -p "$fork_parent")"
+
+  run_fixture_admission() {
+    local fixture_head="$1"
+    local fixture_output="$2"
+    shift 2
+    (
+      cd "$fixture_repo"
+      env \
+        GITHUB_OUTPUT= \
+        BASE_SHA="$protected_base" HEAD_SHA="$fixture_head" PR_NUMBER=999 \
+        HEAD_REPOSITORY=mbenhamd/mastra \
+        HEAD_REF=sync/pf-11637-upstream-a8c2f95 \
+        BASE_REF=main \
+        PAPERSFLOW_PF11637_MERGE_COMMIT="$reviewed_head" \
+        PAPERSFLOW_PF11637_FORK_PARENT="$fork_parent" \
+        PAPERSFLOW_PF11637_UPSTREAM_PARENT="$upstream_parent" \
+        PAPERSFLOW_PF11637_REVIEWED_TREE="$reviewed_tree" \
+        "$@" bash "$script_path" --classify-install
+    ) > "$fixture_output" 2>&1
+  }
+
+  output="$test_root/approved.log"
+  run_fixture_admission "$reviewed_head" "$output"
+  grep -Fxq 'lane=pf11637-upstream-sync' "$output"
+
+  output="$test_root/forged-tree.log"
+  if run_fixture_admission "$forged_head" "$output" \
+    PAPERSFLOW_PF11637_MERGE_COMMIT="$forged_head"; then
+    echo 'PF-11637 forged tree with the reviewed parents unexpectedly passed admission.' >&2
+    return 1
+  fi
+  grep -Fq 'head tree does not match the reviewed merge tree' "$output"
+
+  output="$test_root/reversed-parents.log"
+  if run_fixture_admission "$reversed_head" "$output" \
+    PAPERSFLOW_PF11637_MERGE_COMMIT="$reversed_head"; then
+    echo 'PF-11637 reversed parent order unexpectedly passed admission.' >&2
+    return 1
+  fi
+  grep -Fq 'not the exact reviewed two-parent upstream merge topology' "$output"
+
+  output="$test_root/octopus.log"
+  if run_fixture_admission "$octopus_head" "$output" \
+    PAPERSFLOW_PF11637_MERGE_COMMIT="$octopus_head"; then
+    echo 'PF-11637 octopus merge unexpectedly passed admission.' >&2
+    return 1
+  fi
+  grep -Fq 'not the exact reviewed two-parent upstream merge topology' "$output"
+
+  output="$test_root/non-merge.log"
+  if run_fixture_admission "$non_merge_head" "$output" \
+    PAPERSFLOW_PF11637_MERGE_COMMIT="$non_merge_head"; then
+    echo 'PF-11637 non-merge head unexpectedly passed admission.' >&2
+    return 1
+  fi
+  grep -Fq 'not the exact reviewed two-parent upstream merge topology' "$output"
+
+  output="$test_root/wrong-head.log"
+  if run_fixture_admission "$reviewed_head" "$output" \
+    PAPERSFLOW_PF11637_MERGE_COMMIT="$fork_parent"; then
+    echo 'PF-11637 head that differs from the reviewed commit unexpectedly passed admission.' >&2
+    return 1
+  fi
+  grep -Fq 'head is not the exact reviewed merge commit' "$output"
+
+  output="$test_root/untrusted-base.log"
+  if run_fixture_admission "$reviewed_head" "$output" BASE_SHA="$common_sha"; then
+    echo 'PF-11637 base outside the reviewed fork lineage unexpectedly passed admission.' >&2
+    return 1
+  fi
+  grep -Fq 'protected base does not descend from the reviewed fork parent' "$output"
+
+  output="$test_root/base-contained-in-head.log"
+  if run_fixture_admission "$reviewed_head" "$output" BASE_SHA="$reviewed_head"; then
+    echo 'PF-11637 base/head intersection beyond the reviewed fork parent unexpectedly passed admission.' >&2
+    return 1
+  fi
+  grep -Fq 'no longer meet at the reviewed fork parent' "$output"
+
+  local mismatch
+  for mismatch in HEAD_REF=feature/not-pf-11637 HEAD_REPOSITORY=other/mastra BASE_REF=other-main; do
+    output="$test_root/wrong-${mismatch%%=*}.log"
+    if run_fixture_admission "$reviewed_head" "$output" "$mismatch"; then
+      echo "Wrong PF-11637 metadata unexpectedly passed admission: $mismatch" >&2
+      return 1
+    fi
+    grep -Fq 'do not match a reviewed upstream-sync lane' "$output"
+  done
+
+  echo 'PF-11637 exact-commit, topology, tree, ancestry, and metadata admission fixtures passed.'
+)
+
 run_pf5928_admission_self_tests() (
   local script_path test_root fixture_repo common_sha fork_parent upstream_parent
   local reviewed_head reviewed_tree protected_base forged_tree forged_head
@@ -5711,6 +5943,10 @@ case "${1:-}" in
     ;;
   --self-test-pf6640-upstream-sync)
     run_pf6640_admission_self_tests
+    exit
+    ;;
+  --self-test-pf11637-upstream-sync)
+    run_pf11637_admission_self_tests
     exit
     ;;
   --self-test-pf5928-upstream-sync)
@@ -13406,6 +13642,10 @@ run_upstream_sync_validation() {
     # generated provider docs and a vendored font license. Check only what the
     # reviewed merge adds on top of its official upstream parent.
     merge_base_sha="$(git rev-parse "$HEAD_SHA^2")"
+  elif [[ "$expected_lane" == pf11637-upstream-sync ]]; then
+    # PF-11637's reviewed upstream parent is the clean source boundary. Check
+    # only the reviewed merge's fork-side reconciliation for whitespace.
+    merge_base_sha="$(git rev-parse "$HEAD_SHA^2")"
   else
     merge_base_sha="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
   fi
@@ -13463,7 +13703,7 @@ EOF
   run_with_validation_budget 600 pnpm --filter @mastra/vercel --fail-if-no-match lint
   if [[ "$expected_lane" == pf4051-upstream-sync ]]; then
     run_with_validation_budget 600 pnpm run check:core-imports packages/server
-  elif [[ "$expected_lane" == pf4163-upstream-sync || "$expected_lane" == pf4402-upstream-sync || "$expected_lane" == pf5928-upstream-sync || "$expected_lane" == pf6640-upstream-sync ]]; then
+  elif [[ "$expected_lane" == pf4163-upstream-sync || "$expected_lane" == pf4402-upstream-sync || "$expected_lane" == pf5928-upstream-sync || "$expected_lane" == pf6640-upstream-sync || "$expected_lane" == pf11637-upstream-sync ]]; then
     run_standard_server_core_imports_check 600 --filter @mastra/server --fail-if-no-match
   else
     run_with_validation_budget 600 pnpm --filter @mastra/server --fail-if-no-match check:core-imports
@@ -13702,10 +13942,10 @@ run_pf4051_upstream_sync_validation() {
   echo 'PF-4051 workspace build/lint and selected reconciliation validation passed.'
 }
 
-run_pf6640_upstream_sync_validation() {
-  run_upstream_sync_validation pf6640-upstream-sync PF-6640
+run_reconciled_core_memory_mcp_inngest_validation() {
+  local issue_key="${1:?issue key is required}"
 
-  echo 'Running PF-6640 reconciled Core (durable, evented workflows, classifier, tool output validation), Memory, MCP, Server, client-js, and Inngest suites.'
+  echo "Running ${issue_key} reconciled Core (durable, evented workflows, classifier, tool output validation), Memory, MCP, Server, client-js, and Inngest suites."
   run_with_validation_budget 900 pnpm --filter @mastra/server --fail-if-no-match lint
   run_with_validation_budget 900 \
     pnpm --dir packages/server exec vitest run --reporter=dot \
@@ -13755,7 +13995,83 @@ run_pf6640_upstream_sync_validation() {
   run_with_validation_budget 900 \
     pnpm --filter ./workflows/inngest --fail-if-no-match build
 
-  echo 'PF-6640 reconciled Core, Memory, MCP, Server, client-js, and Inngest validation passed.'
+  echo "${issue_key} reconciled Core, Memory, MCP, Server, client-js, and Inngest validation passed."
+}
+
+run_pf6640_upstream_sync_validation() {
+  run_upstream_sync_validation pf6640-upstream-sync PF-6640
+  run_reconciled_core_memory_mcp_inngest_validation PF-6640
+}
+
+run_pf11637_upstream_sync_validation() {
+  run_upstream_sync_validation pf11637-upstream-sync PF-11637
+  run_reconciled_core_memory_mcp_inngest_validation PF-11637
+
+  echo 'Running PF-11637 durable-agent, evented workflow, and PostgreSQL reconciliation suites.'
+  run_with_validation_budget 2400 \
+    pnpm --dir packages/core exec vitest run --reporter=dot \
+      src/agent/__tests__/thread-lease-loss-parked.test.ts \
+      src/agent/__tests__/auto-resume-parked-run-release.test.ts \
+      src/agent/__tests__/thread-stream-parked-abort.test.ts \
+      src/agent/__tests__/thread-stream-resume-claim.test.ts \
+      src/agent/__tests__/thread-stream-durable-continuation.test.ts \
+      src/agent/__tests__/thread-shutdown-lease-release.test.ts \
+      src/agent/durable/__tests__/durable-agent-execution-fence.test.ts \
+      src/agent/durable/__tests__/durable-agent-stream.test.ts \
+      src/agent/durable/__tests__/durable-agent-tool-hooks.test.ts \
+      src/agent/durable/__tests__/resume-caller-tools-matrix.test.ts \
+      src/agent/durable/__tests__/stream-generation.test.ts \
+      src/agent/durable/__tests__/suspended-run-discovery.test.ts \
+      src/agent/durable/evented-execution.test.ts \
+      src/agent/durable/execution-stream-publisher.test.ts \
+      src/agent/durable/workflows/steps/tool-call-permission-policy.test.ts \
+      src/llm/model/gateways/meta-responses.test.ts \
+      src/loop/workflows/agentic-execution/tool-call-step.test.ts \
+      src/storage/domains/memory/observational-retraction.test.ts \
+      src/storage/domains/workflows/inmemory-get-by-id.test.ts \
+      src/storage/domains/workflows/inmemory-journal.test.ts \
+      src/storage/domains/workflows/snapshot-handoff.test.ts \
+      src/storage/domains/workflows/snapshot-handoff-release.test.ts \
+      src/storage/domains/workflows/terminal-recovery.test.ts \
+      src/tools/tool-builder/schema-compat-validation.test.ts \
+      src/tools/validation.test.ts
+  run_with_validation_budget 600 pnpm --dir packages/memory exec vitest run --reporter=dot \
+    src/processors/observational-memory/__tests__/lineage-reset.test.ts
+  run_with_validation_budget 600 pnpm --dir packages/mcp exec vitest run --reporter=dot \
+    src/client/output-schema-no-codegen.test.ts src/server/server-no-codegen.test.ts
+  run_with_validation_budget 600 pnpm --dir packages/schema-compat exec vitest run --reporter=dot \
+    src/standard-schema/adapters/json-schema-no-codegen.test.ts
+  run_with_validation_budget 600 pnpm --dir stores/pg run lint
+  run_with_validation_budget 600 pnpm --dir stores/pg exec tsc --noEmit -p tsconfig.build.json
+  # Use the job's disposable pgvector service. The package's global setup
+  # recreates worker databases and also requires a second Timescale service.
+  (
+    : "${POSTGRES_PORT:?PF-11637 requires the disposable PostgreSQL service port}"
+    export POSTGRES_HOST=127.0.0.1 POSTGRES_DB=mastra POSTGRES_USER=postgres POSTGRES_PASSWORD=postgres
+    pg_config="$(mktemp "$VALIDATOR_REPOSITORY_ROOT/stores/pg/.pf11637-vitest.XXXXXX.ts")"
+    trap 'rm -f -- "$pg_config"' EXIT
+    printf '%s\n' \
+      "export default { test: { fileParallelism: false, testTimeout: 60000, hookTimeout: 60000 } };" \
+      > "$pg_config"
+    run_with_validation_budget 900 \
+      pnpm --dir stores/pg exec vitest run --reporter=dot --config "$pg_config" \
+        src/storage/db/constraint-utils.test.ts \
+        src/storage/db/constraint-names.integration.test.ts \
+        src/storage/db/external-schema.integration.test.ts \
+        src/storage/execution-closure.test.ts \
+        src/storage/domains/harness/terminal-provider-result-recovery.test.ts \
+        src/storage/domains/memory/fenced-thread-erasure.test.ts \
+        src/storage/domains/memory/observational-retraction.test.ts \
+        src/storage/domains/memory/working-memory-snapshot.test.ts \
+        src/storage/domains/workflows/compact-execution-state.test.ts \
+        src/storage/domains/workflows/list-workflow-runs-round-trips.test.ts \
+        src/storage/domains/workflows/resume-restart-intent.test.ts \
+        src/storage/domains/workflows/snapshot-handoff.test.ts \
+        src/storage/domains/workflows/snapshot-handoff-release.test.ts \
+        src/storage/domains/workflows/terminal-recovery.test.ts
+  )
+
+  echo 'PF-11637 durable-agent, evented workflow, and PostgreSQL reconciliation validation passed.'
 }
 
 run_pf5928_upstream_sync_validation() {
@@ -14357,6 +14673,10 @@ case "${1:-}" in
     ;;
   --validate-pf6640-upstream-sync)
     run_pf6640_upstream_sync_validation
+    exit
+    ;;
+  --validate-pf11637-upstream-sync)
+    run_pf11637_upstream_sync_validation
     exit
     ;;
   --validate-pf5928-upstream-sync)

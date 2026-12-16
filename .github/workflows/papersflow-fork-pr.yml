@@ -140,6 +140,7 @@ jobs:
             "$VALIDATION_LANE" == 'pf3020-upstream-sync' || \
             "$VALIDATION_LANE" == 'pf4051-upstream-sync' || \
             "$VALIDATION_LANE" == 'pf6640-upstream-sync' || \
+            "$VALIDATION_LANE" == 'pf11637-upstream-sync' || \
             "$VALIDATION_LANE" == 'pf5928-upstream-sync' || \
             "$VALIDATION_LANE" == 'pf4402-upstream-sync' || \
             "$VALIDATION_LANE" == 'pf3375-upstream-sync' || \
@@ -249,6 +250,20 @@ jobs:
             exit 1
           fi
           /bin/bash "$pf6640_policy_script" --self-test-pf6640-upstream-sync
+
+          pf11637_policy_script="${RUNNER_TEMP}/pf11637-policy-self-test.bash"
+          if grep -Fq -- '--self-test-pf11637-upstream-sync' "$policy_script"; then
+            cp "$policy_script" "$pf11637_policy_script"
+          elif [[ "$HEAD_REPOSITORY" == "$GITHUB_REPOSITORY" && \
+            "$HEAD_REF" == 'ci/pf-11637-upstream-sync-validation' && \
+            "$BASE_REF" == 'main' ]]; then
+            echo 'Bootstrapping the PF-11637 exact-merge fixtures from this same-repository policy PR.'
+            /usr/bin/git show "${HEAD_SHA}:${script_path}" > "$pf11637_policy_script"
+          else
+            echo 'The trusted base does not contain the PF-11637 admission fixtures.' >&2
+            exit 1
+          fi
+          /bin/bash "$pf11637_policy_script" --self-test-pf11637-upstream-sync
 
           pf5928_policy_script="${RUNNER_TEMP}/pf5928-policy-self-test.bash"
           if grep -Fq -- '--self-test-pf5928-upstream-sync' "$policy_script"; then
@@ -614,6 +629,10 @@ jobs:
             pf6640-upstream-sync)
               /bin/bash "${RUNNER_TEMP}/run-papersflow-fork-pr-validation.bash" \
                 --validate-pf6640-upstream-sync
+              ;;
+            pf11637-upstream-sync)
+              POSTGRES_PORT=5434 /bin/bash "${RUNNER_TEMP}/run-papersflow-fork-pr-validation.bash" \
+                --validate-pf11637-upstream-sync
               ;;
             pf5928-upstream-sync)
               /bin/bash "${RUNNER_TEMP}/run-papersflow-fork-pr-validation.bash" \
