@@ -1,6 +1,6 @@
 import { win32 } from 'node:path';
 import { Writable } from 'node:stream';
-import type { IMastraLogger } from '@mastra/core/logger';
+import type { IMastraLogger } from '@internal/core/logger';
 import { onExit } from 'signal-exit';
 
 const PACKAGE_MANAGER_TIMEOUT_MS = 15 * 60_000;

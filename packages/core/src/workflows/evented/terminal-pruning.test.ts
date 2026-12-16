@@ -3,7 +3,7 @@ import { z } from 'zod/v4';
 import { EventEmitterPubSub } from '../../events/event-emitter';
 import { Mastra } from '../../mastra';
 import { InMemoryStore } from '../../storage';
-import { createStep, createWorkflow } from '.';
+import { createStep, createWorkflow } from './index';
 
 describe('evented terminal snapshot pruning', () => {
   it('returns the successful result when best-effort terminal cleanup cannot be saved', async () => {
@@ -50,10 +50,9 @@ describe('evented terminal snapshot pruning', () => {
       const run = await workflow.createRun();
       const result = await run.start({ inputData: { n: 0 } });
       expect(result).toMatchObject({ status: 'success', result: { n: 1 } });
-      // PF-6996 (PF-6640 sync, split A): upstream #28054's terminal re-persist in
-      // `processWorkflowEnd` is deferred, so no full `success` snapshot is written at the end and
-      // the failing terminal write is never attempted. The run still succeeds.
-      expect(failedWrites).toBe(0);
+      // Upstream #28054: best-effort terminal re-persist in `processWorkflowEnd`
+      // is attempted once and its failure is swallowed so the run still succeeds.
+      expect(failedWrites).toBe(1);
       expect(calls).toEqual([0]);
       expect(await store.loadWorkflowSnapshot({ workflowName: workflow.id, runId: run.runId })).toMatchObject({
         status: 'success',

@@ -23,6 +23,8 @@ function createAgentMock(activeRunId: () => string | null) {
     }),
     __registerPrimitives: vi.fn(),
     getResolvedConfiguredProcessors: vi.fn(async () => ({ inputProcessors: [], outputProcessors: [] })),
+    __registerExecutionEnginePolicy: vi.fn(),
+    getConfiguredProcessorWorkflows: vi.fn(async () => []),
     listScorers: vi.fn(async () => []),
     getChannels: vi.fn(() => null),
     subscribeToThread: vi.fn(async () => createSubscription(activeRunId)),
@@ -40,7 +42,7 @@ function createAgentMock(activeRunId: () => string | null) {
       signal: message,
     })),
     queueMessage: vi.fn((message: any, _options?: any) => ({
-      accepted: Promise.resolve({ action: 'deliver' as const, runId: 'run-1' }),
+      accepted: Promise.resolve({ action: 'deliver' as 'deliver' | 'wake', runId: 'run-1' }),
       signal: message,
     })),
     queueSignal: vi.fn((signal: any, _options?: any) => ({
@@ -71,7 +73,12 @@ describe('AgentController signal messages', () => {
 
     session.run.ensureAbortController();
     session.run.setRunId({ runId: 'run-1' });
-    session.stream.attach({ subscription: subscription as any, key: `agent-1:resource-1:${threadId}` });
+    session.stream.attach({
+      subscription: subscription as any,
+      threadId,
+      resourceId: 'resource-1',
+      key: `agent-1:resource-1:${threadId}`,
+    });
     agent.subscribeToThread.mockClear();
 
     const result = session.sendSignal({
@@ -90,7 +97,10 @@ describe('AgentController signal messages', () => {
         resourceId: 'resource-1',
         threadId,
         ifActive: { attributes: { path: 'active' } },
-        ifIdle: { attributes: { path: 'idle' } },
+        // The active branch probes with an idle `discard` so a run that ended
+        // first falls back to the session's idle path instead of waking without
+        // stream options.
+        ifIdle: { attributes: { path: 'idle' }, behavior: 'discard' },
       }),
     );
   });
@@ -121,6 +131,8 @@ describe('AgentController signal messages', () => {
     session.run.setRunId({ runId: 'run-1' });
     session.stream.attach({
       subscription: createSubscription(() => activeRunId) as any,
+      threadId,
+      resourceId: 'resource-1',
       key: `agent-1:resource-1:${threadId}`,
     });
     const events: any[] = [];
@@ -170,7 +182,12 @@ describe('AgentController signal messages', () => {
 
     session.run.ensureAbortController();
     session.run.setRunId({ runId: 'run-1' });
-    session.stream.attach({ subscription: subscription as any, key: `agent-1:resource-1:${threadId}` });
+    session.stream.attach({
+      subscription: subscription as any,
+      threadId,
+      resourceId: 'resource-1',
+      key: `agent-1:resource-1:${threadId}`,
+    });
     const events: any[] = [];
     session.subscribe(event => {
       events.push(event);
@@ -375,6 +392,8 @@ describe('AgentController signal messages', () => {
     session.run.setRunId({ runId: 'run-1' });
     session.stream.attach({
       subscription: createSubscription(() => 'run-1') as any,
+      threadId,
+      resourceId: 'resource-1',
       key: `agent-1:resource-1:${threadId}`,
     });
     const events: any[] = [];
@@ -415,7 +434,12 @@ describe('AgentController signal messages', () => {
 
     session.run.ensureAbortController();
     session.run.setRunId({ runId: 'run-1' });
-    session.stream.attach({ subscription: subscription as any, key: `agent-1:resource-1:${threadId}` });
+    session.stream.attach({
+      subscription: subscription as any,
+      threadId,
+      resourceId: 'resource-1',
+      key: `agent-1:resource-1:${threadId}`,
+    });
     const approval = session.approval.arm({
       toolName: 'request_access',
       toolCallId: 'request-access-call-1',
@@ -452,7 +476,12 @@ describe('AgentController signal messages', () => {
 
     session.run.ensureAbortController();
     session.run.setRunId({ runId: 'run-1' });
-    session.stream.attach({ subscription: subscription as any, key: `agent-1:resource-1:${threadId}` });
+    session.stream.attach({
+      subscription: subscription as any,
+      threadId,
+      resourceId: 'resource-1',
+      key: `agent-1:resource-1:${threadId}`,
+    });
 
     const current = session.approval.arm({ toolName: 'request_access', toolCallId: 'call-current', threadId });
     let backgroundSettled = false;
@@ -489,7 +518,12 @@ describe('AgentController signal messages', () => {
 
     session.run.ensureAbortController();
     session.run.setRunId({ runId: 'run-1' });
-    session.stream.attach({ subscription: subscription as any, key: `agent-1:resource-1:${threadId}` });
+    session.stream.attach({
+      subscription: subscription as any,
+      threadId,
+      resourceId: 'resource-1',
+      key: `agent-1:resource-1:${threadId}`,
+    });
 
     const current = session.approval.arm({ toolName: 'request_access', toolCallId: 'call-current', threadId });
     void session.approval.arm({
@@ -521,7 +555,12 @@ describe('AgentController signal messages', () => {
 
     session.run.ensureAbortController();
     session.run.setRunId({ runId: 'run-1' });
-    session.stream.attach({ subscription: subscription as any, key: `agent-1:resource-1:${threadId}` });
+    session.stream.attach({
+      subscription: subscription as any,
+      threadId,
+      resourceId: 'resource-1',
+      key: `agent-1:resource-1:${threadId}`,
+    });
 
     void session.approval.arm({ toolName: 'request_access', toolCallId: 'call-current', threadId });
     const background = session.approval.arm({
@@ -608,7 +647,12 @@ describe('AgentController signal messages', () => {
 
     session.run.ensureAbortController();
     session.run.setRunId({ runId: 'run-1' });
-    session.stream.attach({ subscription: subscription as any, key: `agent-1:resource-1:${threadId}` });
+    session.stream.attach({
+      subscription: subscription as any,
+      threadId,
+      resourceId: 'resource-1',
+      key: `agent-1:resource-1:${threadId}`,
+    });
     void session.approval.arm({ toolName: 'request_access', toolCallId: 'call-1' });
 
     session.abort();
@@ -657,6 +701,8 @@ describe('AgentController signal messages', () => {
     session.run.setRunId({ runId: 'run-1' });
     session.stream.attach({
       subscription: createSubscription(() => activeRunId) as any,
+      threadId,
+      resourceId: 'resource-1',
       key: `agent-1:resource-1:${threadId}`,
     });
     agent.sendSignal.mockClear();
@@ -686,6 +732,8 @@ describe('AgentController signal messages', () => {
     session.run.setRunId({ runId: 'run-1' });
     session.stream.attach({
       subscription: createSubscription(() => activeRunId) as any,
+      threadId,
+      resourceId: 'resource-1',
       key: `agent-1:resource-1:${threadId}`,
     });
     const requestContext = new RequestContext();
@@ -738,6 +786,8 @@ describe('AgentController signal messages', () => {
     session.run.setRunId({ runId: 'run-1' });
     session.stream.attach({
       subscription: createSubscription(() => activeRunId) as any,
+      threadId,
+      resourceId: 'resource-1',
       key: `agent-1:resource-1:${threadId}`,
     });
     const requestContext = new RequestContext();
@@ -785,6 +835,8 @@ describe('AgentController signal messages', () => {
     session.run.setRunId({ runId: 'run-1' });
     session.stream.attach({
       subscription: createSubscription(() => activeRunId) as any,
+      threadId,
+      resourceId: 'resource-1',
       key: `agent-1:resource-1:${threadId}`,
     });
 
@@ -922,6 +974,8 @@ describe('AgentController signal messages', () => {
     session.run.setRunId({ runId: 'run-1' });
     session.stream.attach({
       subscription: createSubscription(() => activeRunId) as any,
+      threadId,
+      resourceId: 'resource-1',
       key: `agent-1:resource-1:${threadId}`,
     });
     await session.queueMessage({ content: 'first queued message' });

@@ -1238,12 +1238,15 @@ describe('workflow snapshot handoff in PostgreSQL', () => {
 
     // A zero-progress pass used to report done while B was still eligible;
     // the fix excludes the skipped candidate and drains B within the batch.
-    expect(results).toMatchObject([{ table: 'mastra_workflow_snapshot', done: true }]);
-    const remaining = await store.db.one<{ n: number }>(
-      `SELECT count(*)::int AS n FROM mastra_workflow_snapshot WHERE workflow_name IN ($1, $2)`,
+    expect(results).toMatchObject([
+      { table: 'mastra_workflow_snapshot', done: true },
+      { table: 'mastra_workflow_runs', done: true },
+    ]);
+    const remaining = await store.db.manyOrNone<{ run_id: string }>(
+      `SELECT run_id FROM mastra_workflow_snapshot WHERE workflow_name IN ($1, $2)`,
       [nameA, nameB],
     );
-    expect(remaining.n).toBe(1);
+    expect(remaining).toEqual([{ run_id: runA }]);
   }, 30_000);
 
   it('reports done:false when a sweep aborts mid-batch', async () => {

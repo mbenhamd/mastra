@@ -159,91 +159,96 @@ function buildWorkingMemoryInstructions(details: Awaited<ReturnType<typeof getWo
 
 export class WorkingMemoryExtractor extends Extractor<string | Record<string, unknown> | null> {
   constructor() {
-    super({
-      name: 'Working Memory',
-      includePreviousExtraction: false,
-      metadataKeyPath: false,
-      retryStructuredExtractionOnEmptyObject: true,
-      instructions: async context => buildWorkingMemoryInstructions(await getWorkingMemoryDetails(context)),
-      schema: async context => {
-        const details = await getWorkingMemoryDetails(context);
-        if (!details.usesSchema) {
-          return undefined;
-        }
-        // Prefer the CONFIGURED working-memory schema over a generic record:
-        // providers with schema-constrained decoding (Gemini structured
-        // output) only emit properties the schema declares, so a
-        // properties-less record schema decodes as {} and durable facts are
-        // silently dropped. Null stays the no-update sentinel.
-        // All structured extractors share one response object, so an invalid
-        // working-memory document must not fail the shared parse and drop
-        // sibling extractors: `catch` keeps the configured JSON Schema for
-        // decoding but passes the raw document through, and `onExtracted`
-        // enforces the configured schema before anything is stored.
-        if (isZodLikeSchema(details.configuredSchema)) {
-          // `ctx` is undefined only when zod probes the catch value for JSON Schema `default`;
-          // returning undefined there keeps the emitted decoding schema free of a default.
-          return details.configuredSchema
-            .nullable()
-            .catch(ctx => (ctx === undefined ? undefined : ctx.input) as Record<string, unknown> | null);
-        }
-        return z.union([z.record(z.string(), z.unknown()), z.null()]);
+    super(
+      {
+        name: 'Working Memory',
+        includePreviousExtraction: false,
+        metadataKeyPath: false,
+        retryStructuredExtractionOnEmptyObject: true,
+        instructions: async context => buildWorkingMemoryInstructions(await getWorkingMemoryDetails(context)),
+        schema: async context => {
+          const details = await getWorkingMemoryDetails(context);
+          if (!details.usesSchema) {
+            return undefined;
+          }
+          // Prefer the CONFIGURED working-memory schema over a generic record:
+          // providers with schema-constrained decoding (Gemini structured
+          // output) only emit properties the schema declares, so a
+          // properties-less record schema decodes as {} and durable facts are
+          // silently dropped. Null stays the no-update sentinel.
+          // All structured extractors share one response object, so an invalid
+          // working-memory document must not fail the shared parse and drop
+          // sibling extractors: `catch` keeps the configured JSON Schema for
+          // decoding but passes the raw document through, and `onExtracted`
+          // enforces the configured schema before anything is stored.
+          if (isZodLikeSchema(details.configuredSchema)) {
+            // `ctx` is undefined only when zod probes the catch value for JSON Schema `default`;
+            // returning undefined there keeps the emitted decoding schema free of a default.
+            return details.configuredSchema
+              .nullable()
+              .catch(ctx => (ctx === undefined ? undefined : ctx.input) as Record<string, unknown> | null);
+          }
+          return z.union([z.record(z.string(), z.unknown()), z.null()]);
+        },
+        onExtracted: async ({ current, memory, threadId, resourceId, requestContext, observationalMemoryRecordId }) => {
+          const memoryConfig = parseMemoryRequestContext(requestContext)?.memoryConfig;
+          const config = memory!.getMergedThreadConfig(memoryConfig ?? {});
+          const configuredSchema = config.workingMemory?.schema;
+
+          let document: unknown = current;
+          let configuredJsonSchema: Record<string, unknown> | undefined;
+          if (configuredSchema) {
+            // An empty object carries no update (some providers, e.g. Gemini, can only emit `{}` for the generic
+            // record schema), and storing it would wipe the existing working memory.
+            if (current === null || isEmptyPlainObject(current)) {
+              return undefined;
+            }
+            ({ value: document, jsonSchema: configuredJsonSchema } = await validateAgainstConfiguredSchema(
+              configuredSchema,
+              current,
+            ));
+            // Validation drops nulls in optional fields, so `{"name": null}` can become `{}`.
+            if (document === null || isEmptyPlainObject(document)) {
+              return undefined;
+            }
+          }
+
+          let workingMemory: string;
+          if (configuredJsonSchema && typeof document === 'object' && document !== null) {
+            // Required-but-nullable schema fields force constrained decoding to
+            // emit every key; persist only the keys that carry facts, and never
+            // overwrite the stored document with a factless one.
+            const pruned = pruneFactlessRequired(document, configuredJsonSchema);
+            if (
+              typeof pruned === 'object' &&
+              pruned !== null &&
+              !Array.isArray(pruned) &&
+              Object.keys(pruned).length === 0
+            ) {
+              return undefined;
+            }
+            workingMemory = JSON.stringify(pruned);
+          } else {
+            workingMemory = typeof document === 'string' ? document : (JSON.stringify(document) ?? '');
+          }
+          if (!workingMemory.trim()) {
+            return undefined;
+          }
+
+          await memory!.updateWorkingMemory({
+            threadId,
+            resourceId,
+            workingMemory,
+            memoryConfig,
+            observationalMemoryRecordId,
+          });
+
+          return document as Record<string, unknown> | string;
+        },
       },
-      onExtracted: async ({ current, memory, threadId, resourceId, requestContext, observationalMemoryRecordId }) => {
-        const memoryConfig = parseMemoryRequestContext(requestContext)?.memoryConfig;
-        const config = memory!.getMergedThreadConfig(memoryConfig ?? {});
-        const configuredSchema = config.workingMemory?.schema;
-
-        let document: unknown = current;
-        let configuredJsonSchema: Record<string, unknown> | undefined;
-        if (configuredSchema) {
-          // An empty object carries no update (some providers, e.g. Gemini, can only emit `{}` for the generic
-          // record schema), and storing it would wipe the existing working memory.
-          if (current === null || isEmptyPlainObject(current)) {
-            return undefined;
-          }
-          ({ value: document, jsonSchema: configuredJsonSchema } = await validateAgainstConfiguredSchema(
-            configuredSchema,
-            current,
-          ));
-          // Validation drops nulls in optional fields, so `{"name": null}` can become `{}`.
-          if (document === null || isEmptyPlainObject(document)) {
-            return undefined;
-          }
-        }
-
-        let workingMemory: string;
-        if (configuredJsonSchema && typeof document === 'object' && document !== null) {
-          // Required-but-nullable schema fields force constrained decoding to
-          // emit every key; persist only the keys that carry facts, and never
-          // overwrite the stored document with a factless one.
-          const pruned = pruneFactlessRequired(document, configuredJsonSchema);
-          if (
-            typeof pruned === 'object' &&
-            pruned !== null &&
-            !Array.isArray(pruned) &&
-            Object.keys(pruned).length === 0
-          ) {
-            return undefined;
-          }
-          workingMemory = JSON.stringify(pruned);
-        } else {
-          workingMemory = typeof document === 'string' ? document : (JSON.stringify(document) ?? '');
-        }
-        if (!workingMemory.trim()) {
-          return undefined;
-        }
-
-        await memory!.updateWorkingMemory({
-          threadId,
-          resourceId,
-          workingMemory,
-          memoryConfig,
-          observationalMemoryRecordId,
-        });
-
-        return document as Record<string, unknown> | string;
-      },
-    });
+      false,
+      // Markdown working memory must always be written back, or a change the Observer noticed is lost (#25350).
+      true,
+    );
   }
 }

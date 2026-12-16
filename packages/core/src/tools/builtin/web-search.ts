@@ -1,5 +1,6 @@
 import type { ProviderDefinedTool } from '@internal/external-types';
 import { ErrorCategory, ErrorDomain, MastraError } from '../../error';
+import { OPENROUTER_WEB_SEARCH_TOOL_ID, isMastraGatewayChatModel } from '../../llm/model/mastra-gateway-provider-tools';
 
 const WEB_SEARCH_TOOL_MARKER = Symbol.for('mastra.tools.webSearchTool');
 
@@ -27,6 +28,53 @@ export function isWebSearchTool(tool: unknown): tool is WebSearchToolPlaceholder
 
 export function normalizeWebSearchProvider(providerOrModel: unknown): WebSearchProvider {
   const provider = getProviderString(providerOrModel);
+  const supportedProvider = findSupportedProvider(provider);
+  if (supportedProvider) {
+    return supportedProvider;
+  }
+
+  throw new MastraError({
+    id: 'WEB_SEARCH_UNSUPPORTED_PROVIDER',
+    domain: ErrorDomain.AGENT,
+    category: ErrorCategory.USER,
+    details: {
+      provider,
+    },
+    text: `The built-in webSearchTool supports OpenAI, Anthropic, Google, and xAI models. Could not infer a supported provider from "${provider}".`,
+  });
+}
+
+/**
+ * The provider tool that webSearchTool stands for on the given model.
+ *
+ * A model with a native web search gets that tool. The Mastra gateway runs its own web search for
+ * every tool-calling model, so a gateway model from any other provider gets the gateway's tool
+ * instead of failing.
+ */
+export function resolveWebSearchProviderTool(model: unknown): ProviderDefinedTool {
+  if (isMastraGatewayModel(model) && !findSupportedProvider(getProviderString(model))) {
+    return {
+      type: 'provider-defined',
+      id: OPENROUTER_WEB_SEARCH_TOOL_ID,
+      name: 'web_search',
+      args: {},
+    } as ProviderDefinedTool;
+  }
+
+  return createWebSearchProviderTool(normalizeWebSearchProvider(model));
+}
+
+export function createWebSearchProviderTool(provider: WebSearchProvider): ProviderDefinedTool {
+  const tool = getWebSearchProviderTool(provider);
+  return {
+    type: 'provider-defined',
+    id: tool.id,
+    name: tool.name,
+    args: {},
+  } as ProviderDefinedTool;
+}
+
+function findSupportedProvider(provider: string): WebSearchProvider | undefined {
   const supportedProviders = new Set<WebSearchProvider>(['openai', 'anthropic', 'google', 'xai']);
 
   if (supportedProviders.has(provider as WebSearchProvider)) {
@@ -48,25 +96,20 @@ export function normalizeWebSearchProvider(providerOrModel: unknown): WebSearchP
     return namespaceProvider as WebSearchProvider;
   }
 
-  throw new MastraError({
-    id: 'WEB_SEARCH_UNSUPPORTED_PROVIDER',
-    domain: ErrorDomain.AGENT,
-    category: ErrorCategory.USER,
-    details: {
-      provider,
-    },
-    text: `The built-in webSearchTool supports OpenAI, Anthropic, Google, and xAI models. Could not infer a supported provider from "${provider}".`,
-  });
+  return undefined;
 }
 
-export function createWebSearchProviderTool(provider: WebSearchProvider): ProviderDefinedTool {
-  const tool = getWebSearchProviderTool(provider);
-  return {
-    type: 'provider-defined',
-    id: tool.id,
-    name: tool.name,
-    args: {},
-  } as ProviderDefinedTool;
+/**
+ * A router model reports the Mastra gateway as its gateway. Behind a host gateway that forwards
+ * `mastra/...` ids, the gateway is the model's provider instead. A model built by the Mastra
+ * gateway itself and passed in directly reports `openrouter` and carries the gateway's mark.
+ */
+function isMastraGatewayModel(model: unknown): boolean {
+  if (typeof model !== 'object' || model === null) {
+    return false;
+  }
+  const { gatewayId, provider } = model as { gatewayId?: unknown; provider?: unknown };
+  return gatewayId === 'mastra' || provider === 'mastra' || isMastraGatewayChatModel(model);
 }
 
 function getProviderString(providerOrModel: unknown): string {

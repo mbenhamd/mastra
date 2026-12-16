@@ -1,9 +1,17 @@
+import { Agent } from '@mastra/core/agent';
+import { AgentController } from '@mastra/core/agent-controller';
 import type { AgentControllerEvent } from '@mastra/core/agent-controller';
+import { Mastra } from '@mastra/core/mastra';
+import { MockMemory } from '@mastra/core/memory';
 import { InMemoryNotificationsStorage } from '@mastra/core/notifications';
+import { InMemoryStore } from '@mastra/core/storage';
+import { MastraLanguageModelV2Mock } from '@mastra/core/test-utils/llm-mock';
+import { Workspace } from '@mastra/core/workspace';
 import { describe, expect, it, vi } from 'vitest';
 
+import { createProviderWorkItemForTests } from '../storage/test-utils.js';
 import { createSessionApprovalNotifier, createSessionRunEndReporter } from './reports.js';
-import { observeSessionRunReports } from './run-watch.js';
+import { observeSessionRunReports, reportsTellingOfWaits } from './run-watch.js';
 
 function fakeSession() {
   const listeners = new Set<(event: AgentControllerEvent) => void>();
@@ -48,9 +56,29 @@ describe('observeSessionRunReports', () => {
     session.emit(end('suspended'));
 
     expect(report).toHaveBeenCalledWith(
-      { status: 'blocked', toolName: 'factory_transition_work_item', approval: true },
+      { status: 'blocked', toolName: 'factory_transition_work_item', toolCallId: 'call-1', approval: true },
       expect.any(Date),
     );
+  });
+
+  it('reports a run a memory-model failure stopped as failed, quoting the failure', () => {
+    const session = fakeSession();
+    const report = vi.fn(async () => {});
+    observeSessionRunReports(session, report);
+
+    session.emit({
+      type: 'error',
+      error: new Error('Observational memory observation run failed: insufficient_quota'),
+    } as AgentControllerEvent);
+    session.emit({ type: 'agent_end', reason: 'aborted', abortReason: 'memory-failure' } as AgentControllerEvent);
+    session.emit({ type: 'agent_end', reason: 'aborted', abortReason: 'thread-lease-lost' } as AgentControllerEvent);
+
+    expect(report.mock.calls.map(([outcome]) => outcome)).toEqual([
+      {
+        status: 'failed',
+        reason: 'the run ended in error: Observational memory observation run failed: insufficient_quota',
+      },
+    ]);
   });
 
   it('says nothing for an aborted run, and the next run’s window starts where the aborted one did', () => {
@@ -99,6 +127,36 @@ describe('observeSessionRunReports', () => {
     expect(report).not.toHaveBeenCalled();
   });
 
+  it('reports a kickoff run as board-started when it ends after a pause the Factory answered itself', () => {
+    const session = fakeSession();
+    const report = vi.fn(async () => {});
+    observeSessionRunReports(session, report, { answersItself: toolCallId => toolCallId === 'call-1' });
+
+    session.emit({ type: 'agent_start' } as AgentControllerEvent);
+    session.emit({
+      type: 'message_start',
+      message: {
+        role: 'signal',
+        content: { format: 2, parts: [], metadata: { signal: { metadata: { factoryKickoff: 'decision-1' } } } },
+      },
+    } as unknown as AgentControllerEvent);
+    session.emit({
+      type: 'tool_suspended',
+      toolCallId: 'call-1',
+      toolName: 'submit_plan',
+      args: {},
+      suspendPayload: {},
+    } as AgentControllerEvent);
+    session.emit(end('suspended'));
+    expect(report).not.toHaveBeenCalled();
+    // The approved plan resumes as a run of its own, with no kickoff in it.
+    session.emit({ type: 'agent_start' } as AgentControllerEvent);
+    session.emit({ type: 'tool_end', toolCallId: 'call-1', result: {}, isError: false } as AgentControllerEvent);
+    session.emit(end('complete'));
+
+    expect(report.mock.calls.map(([outcome]) => outcome)).toEqual([{ status: 'done', boardStarted: true }]);
+  });
+
   it("quotes the run's error in a failed report", () => {
     const session = fakeSession();
     const report = vi.fn(async () => {});
@@ -115,44 +173,57 @@ describe('observeSessionRunReports', () => {
     ]);
   });
 
-  it('reports a usage-limit rejection from the provider body instead of Bad Request', () => {
+  function failedReport(error: Error) {
     const session = fakeSession();
     const report = vi.fn(async () => {});
     observeSessionRunReports(session, report);
-    const error = new Error('Bad Request');
-    Object.assign(error, {
-      statusCode: 400,
-      responseBody: JSON.stringify({
-        error: { message: 'You have exceeded your current quota, please check your plan.' },
-      }),
-    });
-
+    // A kickoff whose model call fails: the run carried its prompt and nothing else.
+    session.emit({
+      type: 'message_start',
+      message: { role: 'signal', content: { format: 2, parts: [] } },
+    } as unknown as AgentControllerEvent);
     session.emit({ type: 'error', error } as AgentControllerEvent);
     session.emit(end('error'));
+    return report.mock.calls.map(([outcome]) => outcome)[0];
+  }
 
-    expect(report).toHaveBeenCalledWith(
-      {
-        status: 'failed',
-        reason: 'the run ended in error: You have exceeded your current quota, please check your plan.',
-      },
-      expect.any(Date),
-    );
+  function badRequest(body: unknown) {
+    return Object.assign(new Error('Bad Request'), { statusCode: 400, responseBody: JSON.stringify(body) });
+  }
+
+  it.each([
+    {
+      name: 'a usage-limit sentence in the provider body',
+      error: badRequest({ error: { message: 'You have exceeded your current quota, please check your plan.' } }),
+      reason: 'You have exceeded your current quota, please check your plan.',
+    },
+    {
+      name: 'any other sentence in the provider body',
+      error: badRequest({ error: { message: 'Invalid model id' } }),
+      reason: 'Invalid model id',
+    },
+    {
+      name: 'a Codex detail sentence',
+      error: badRequest({ detail: 'You have exceeded your usage limit for Codex' }),
+      reason: 'You have exceeded your usage limit for Codex',
+    },
+    {
+      name: 'a provider sentence behind a wrapping cause',
+      error: new Error('Agent stream failed', {
+        cause: badRequest({ error: { message: 'prompt is too long: 210345 tokens > 200000 maximum' } }),
+      }),
+      reason: 'prompt is too long: 210345 tokens > 200000 maximum',
+    },
+  ])('quotes $name instead of Bad Request', ({ error, reason }) => {
+    expect(failedReport(error)).toEqual({ status: 'failed', reason: `the run ended in error: ${reason}` });
   });
 
-  it('leaves a plain Bad Request unchanged when the provider body has no usage-limit reason', () => {
-    const session = fakeSession();
-    const report = vi.fn(async () => {});
-    observeSessionRunReports(session, report);
-    const error = new Error('Bad Request');
-    Object.assign(error, { statusCode: 400, responseBody: JSON.stringify({ error: { message: 'Invalid model id' } }) });
-
-    session.emit({ type: 'error', error } as AgentControllerEvent);
-    session.emit(end('error'));
-
-    expect(report).toHaveBeenCalledWith(
-      { status: 'failed', reason: 'the run ended in error: Bad Request' },
-      expect.any(Date),
-    );
+  it('quotes at most 400 characters of the provider sentence', () => {
+    const sentence = `Your weekly usage limit is reached. ${'x'.repeat(500)}`;
+    expect(failedReport(badRequest({ error: { message: sentence } }))).toEqual({
+      status: 'failed',
+      reason: `the run ended in error: ${sentence.slice(0, 400)}`,
+    });
   });
 
   it('keeps listening when a report fails', async () => {
@@ -168,6 +239,91 @@ describe('observeSessionRunReports', () => {
 
     expect(report).toHaveBeenCalledTimes(2);
     warn.mockRestore();
+  });
+
+  it('says nothing when a stage-transition note is saved to an idle session, and reports the run that follows', async () => {
+    const storage = new InMemoryStore();
+    const model = new MastraLanguageModelV2Mock({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(stream) {
+            stream.enqueue({ type: 'stream-start', warnings: [] });
+            stream.enqueue({ type: 'response-metadata', id: 'id-text', modelId: 'mock', timestamp: new Date(0) });
+            stream.enqueue({ type: 'text-start', id: 'text-1' });
+            stream.enqueue({ type: 'text-delta', id: 'text-1', delta: 'Triaged.' });
+            stream.enqueue({ type: 'text-end', id: 'text-1' });
+            stream.enqueue({
+              type: 'finish',
+              finishReason: 'stop',
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            });
+            stream.close();
+          },
+        }),
+      }),
+    });
+    const agent = new Agent({
+      id: 'factory-agent',
+      name: 'factory agent',
+      instructions: 'You work Factory cards.',
+      model,
+      memory: new MockMemory({ storage }),
+    });
+    const mastra = new Mastra({ agents: { 'factory-agent': agent }, logger: false, storage });
+    const controller = new AgentController({
+      workspace: new Workspace({ name: 'test-workspace', skills: ['/tmp/test-skills'] }),
+      id: 'code',
+      storage,
+      modes: [{ id: 'build', name: 'Build', default: true, agent: mastra.getAgent('factory-agent') }],
+    });
+    await controller.init();
+    const session = await controller.createSession({ id: 'session-1', resourceId: 'project-1', ownerId: 'user-1' });
+    await session.thread.create();
+
+    const reports: Array<{ status: string; since: Date; run?: { id: string } }> = [];
+    // Wired as the Factory wires it, so the run id has to pass through the board engine's wrapper too.
+    const waits = reportsTellingOfWaits({
+      reportRunEnd: async (outcome, since, run) =>
+        void reports.push({ status: outcome.status, since, ...(run ? { run } : {}) }),
+      notifyApproval: async () => {},
+      runPaused: async () => {},
+      answersItself: () => false,
+    });
+    observeSessionRunReports(session, waits.report);
+    let runEnds = 0;
+    let answeringRunId: string | null = null;
+    session.subscribe(event => {
+      if (event.type === 'agent_end') runEnds += 1;
+      if (event.type === 'message_start' && event.message.role === 'assistant') answeringRunId = session.run.getRunId();
+    });
+
+    // What the dispatcher sends ahead of a kickoff when a person moved the card. Core broadcasts
+    // a signal saved to an idle thread as a run of its own, which calls no model.
+    const noteSentAt = new Date();
+    const note = await session.sendNotificationSignal(
+      {
+        source: 'factory',
+        kind: 'stage-transition',
+        summary: 'This work was moved to the triage stage.',
+        priority: 'medium',
+        payload: { message: 'This work was moved to the triage stage.' },
+        sourceId: 'decision-1:stage-transition',
+        dedupeKey: 'decision-1:stage-transition',
+      },
+      { ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'persist' } },
+    );
+    await Promise.all([note.persisted, note.accepted]);
+    await vi.waitFor(() => expect(runEnds).toBe(1), { timeout: 10_000 });
+    expect(reports).toEqual([]);
+
+    await session.sendMessage({ content: 'Triage the card.' });
+    await vi.waitFor(() => expect(runEnds).toBe(2), { timeout: 10_000 });
+    expect(reports.map(report => report.status)).toEqual(['done']);
+    // The run's id keys the report, so processes holding the same session send it once (COR-1740).
+    expect(answeringRunId).toEqual(expect.any(String));
+    expect(reports[0]!.run).toEqual({ id: answeringRunId });
+    // The window still opens before the note, so a report the agent made since then counts.
+    expect(reports[0]!.since.getTime()).toBeLessThanOrEqual(noteSentAt.getTime());
   });
 });
 
@@ -336,7 +492,13 @@ describe('createSessionRunEndReporter for the run that finishes its card', () =>
             revokedAt,
           }) as never,
         listWorkItemSubscribers: async () => [{ sessionId: 'follower', threadId: 'follower-thread' }] as never,
-        getForProject: async () => ({ title: 'Fix it', externalSource: null, metadata: {} }) as never,
+        getForProject: async () =>
+          ({
+            title: 'Fix it',
+            externalSource: null,
+            metadata: {},
+            workItem: createProviderWorkItemForTests({ id: 'item-1', title: 'Fix it', source: null, metadata: null }),
+          }) as never,
       },
       reporting: async () => ({ deliver, notifications: { listNotifications: async () => [] } as never }),
     });
@@ -392,7 +554,13 @@ describe('createSessionApprovalNotifier', () => {
             { sessionId: 'follower', threadId: 'follower-thread' },
             { sessionId: 'worker', threadId: 'worker-thread' },
           ] as never,
-        getForProject: async () => ({ title: 'Fix it', externalSource: null, metadata: {} }) as never,
+        getForProject: async () =>
+          ({
+            title: 'Fix it',
+            externalSource: null,
+            metadata: {},
+            workItem: createProviderWorkItemForTests({ id: 'item-1', title: 'Fix it', source: null, metadata: null }),
+          }) as never,
       },
       reporting: async () => ({ deliver, notifications: {} as never }),
     });
@@ -462,5 +630,69 @@ describe('createSessionApprovalNotifier', () => {
     const { notify, deliver } = notifier(false);
     await notify(request);
     expect(deliver).not.toHaveBeenCalled();
+  });
+});
+
+describe('reportsTellingOfWaits', () => {
+  function held() {
+    let release = () => {};
+    const told: string[] = [];
+    const hold = new Promise<void>(resolve => (release = resolve));
+    const session = fakeSession();
+    const waits = reportsTellingOfWaits({
+      reportRunEnd: async outcome => void told.push(`ended:${outcome.status}`),
+      notifyApproval: async request => void told.push(`notice:${request.toolCallId}`),
+      runPaused: async () => {
+        told.push('engine asked');
+        await hold;
+        told.push('engine answered');
+      },
+      answersItself: toolCallId => toolCallId === 'answered-by-factory',
+    });
+    observeSessionRunReports(session, waits.report, { onApprovalRequested: waits.onApprovalRequested });
+    return { session, told, release };
+  }
+  const approval = (toolCallId: string) =>
+    ({ type: 'tool_approval_required', toolCallId, toolName: 'execute_command', args: {} }) as AgentControllerEvent;
+
+  it("sends the approval notice while the board engine still hasn't taken the wait", async () => {
+    const { session, told, release } = held();
+
+    session.emit(approval('call-1'));
+    await vi.waitFor(() => expect(told).toContain('engine asked'));
+
+    expect(told).toEqual(['notice:call-1', 'engine asked']);
+    release();
+    await vi.waitFor(() => expect(told).toEqual(['notice:call-1', 'engine asked', 'engine answered']));
+  });
+
+  it("reports a run that ended waiting on a person while the board engine still hasn't taken the wait", async () => {
+    const { session, told, release } = held();
+
+    session.emit({
+      type: 'tool_suspended',
+      toolCallId: 'call-2',
+      toolName: 'submit_plan',
+      resumeSchema: JSON.stringify({
+        properties: { action: { enum: ['approved', 'rejected'] } },
+        required: ['action'],
+      }),
+    } as AgentControllerEvent);
+    session.emit(end('suspended'));
+    await vi.waitFor(() => expect(told).toContain('engine asked'));
+
+    expect(told).toEqual(['ended:blocked', 'engine asked']);
+    release();
+  });
+
+  it('tells the board engine of no wait for a call Factory answers itself, or a run that just ended', async () => {
+    const { session, told } = held();
+
+    session.emit(approval('answered-by-factory'));
+    session.emit(end('complete'));
+
+    await vi.waitFor(() => expect(told).toEqual(['notice:answered-by-factory', 'ended:done']));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(told).not.toContain('engine asked');
   });
 });

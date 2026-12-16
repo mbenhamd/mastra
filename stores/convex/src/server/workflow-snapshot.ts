@@ -190,6 +190,21 @@ export function mergeWorkflowStepResult({
       const mergedSuspendPayload = mergeForeachProgress(existingResult, result, mergedOutput);
       if (mergedSuspendPayload) nextResult.suspendPayload = mergedSuspendPayload;
     }
+    // A failed foreach stays failed with its first failure. Siblings settling from a read taken
+    // before the failure landed would otherwise flip it back to running, and a later failure
+    // would replace the error (and the failed index) the run fails with.
+    if (existingResult.status === 'failed') {
+      const failedIndex = existingResult.metadata?.foreachFailedIndex;
+      nextResult = {
+        ...nextResult,
+        status: 'failed',
+        error: existingResult.error,
+        endedAt: existingResult.endedAt,
+        ...(failedIndex !== undefined
+          ? { metadata: { ...nextResult.metadata, foreachFailedIndex: failedIndex } }
+          : {}),
+      };
+    }
   } else {
     nextResult = result;
   }
@@ -217,5 +232,5 @@ export function mergeWorkflowStepResult({
   }
 
   snapshot.requestContext = { ...snapshot.requestContext, ...requestContext };
-  return JSON.parse(JSON.stringify(snapshot.context));
+  return snapshot.context;
 }

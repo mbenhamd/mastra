@@ -1,4 +1,5 @@
-import { extractTrajectoryFromTrace, listScoresResponseSchema } from '@mastra/core/evals';
+import { MastraError } from '@mastra/core/error';
+import { extractTrajectoryFromTrace, listScoresResponseSchema, scoreRowDataSchema } from '@mastra/core/evals';
 import { scoreTraces } from '@mastra/core/evals/scoreTraces';
 import type { StoragePagination } from '@mastra/core/storage';
 import {
@@ -123,6 +124,13 @@ const listTracesQueryParamSchema = createObservabilityListQuerySchema(tracesList
 export const LIST_TRACES_ROUTE: ServerRoute = createRoute({
   method: 'GET',
   path: '/observability/traces',
+  mcp: {
+    toolset: 'observability',
+    name: 'list_traces',
+    description:
+      'List recent traces (agent runs, workflow runs, tool calls), newest first. Filter by entity, status, time range, or ids.',
+    requires: capabilities => capabilities.observability !== null && !capabilities.observability.traceQuery,
+  },
   responseType: 'json',
   queryParamSchema: listTracesQueryParamSchema,
   responseSchema: listTracesResponseSchema,
@@ -306,6 +314,13 @@ export const GET_TRACE_ROUTE: ServerRoute = createRoute({
 export const GET_TRACE_LIGHT_ROUTE: ServerRoute = createRoute({
   method: 'GET',
   path: '/observability/traces/:traceId/light',
+  mcp: {
+    toolset: 'observability',
+    name: 'get_trace',
+    description:
+      'Get a trace as light span records (ids, parent, name, type, timing, status, entity). Call get_span for a span’s input, output and attributes.',
+    requires: capabilities => capabilities.observability !== null,
+  },
   responseType: 'json',
   pathParamSchema: getTraceArgsSchema,
   responseSchema: getTraceLightResponseSchema,
@@ -334,6 +349,12 @@ export const GET_TRACE_LIGHT_ROUTE: ServerRoute = createRoute({
 export const GET_SPAN_ROUTE: ServerRoute = createRoute({
   method: 'GET',
   path: '/observability/traces/:traceId/spans/:spanId',
+  mcp: {
+    toolset: 'observability',
+    name: 'get_span',
+    description: 'Get one span of a trace.',
+    requires: capabilities => capabilities.observability !== null,
+  },
   responseType: 'json',
   pathParamSchema: getSpanArgsSchema,
   responseSchema: getSpanResponseSchema,
@@ -361,6 +382,12 @@ export const GET_SPAN_ROUTE: ServerRoute = createRoute({
 export const GET_TRACE_TRAJECTORY_ROUTE = createRoute({
   method: 'GET',
   path: '/observability/traces/:traceId/trajectory',
+  mcp: {
+    toolset: 'observability',
+    name: 'get_trace_trajectory',
+    description: 'Get the ordered steps of a trace (model calls, tool calls, workflow steps) as a trajectory.',
+    requires: capabilities => capabilities.observability !== null,
+  },
   responseType: 'json',
   pathParamSchema: getTraceArgsSchema,
   responseSchema: z.object({
@@ -482,6 +509,72 @@ export const LIST_SCORES_BY_SPAN_ROUTE = createRoute({
       });
     } catch (error) {
       return handleError(error, 'Error getting scores by span');
+    }
+  },
+});
+
+export const LIST_SCORES_BY_TRACE_ROUTE = createRoute({
+  method: 'GET',
+  path: '/observability/traces/:traceId/scores',
+  responseType: 'json',
+  pathParamSchema: getTraceArgsSchema,
+  // List endpoints accept optional query params; use partial() to allow empty queries.
+  queryParamSchema: wrapSchemaForQueryParams(paginationArgsSchema.partial()),
+  responseSchema: listScoresResponseSchema,
+  summary: 'List scores by trace',
+  description: 'Returns all scores for a trace, whichever of its spans they were saved on',
+  tags: ['Observability'],
+  requiresAuth: true,
+  handler: async ({ mastra, ...params }) => {
+    try {
+      const pagination = pickParams(paginationArgsSchema, params);
+      const { traceId } = pickParams(getTraceArgsSchema, params);
+
+      const scoresStore = await getScoresStore(mastra);
+
+      // A store or core older than `listScoresByTrace` lists the root span's scores, as Studio did before.
+      const store = scoresStore as { listScoresByTrace?: unknown };
+      if (typeof store.listScoresByTrace === 'function') {
+        try {
+          return await scoresStore.listScoresByTrace({ traceId, pagination });
+        } catch (error) {
+          if (!(error instanceof MastraError && error.id === 'SCORES_STORAGE_LIST_SCORES_BY_TRACE_NOT_IMPLEMENTED')) {
+            throw error;
+          }
+        }
+      }
+      const observabilityStore = await getObservabilityStore(mastra);
+      const root = await observabilityStore.getRootSpan({ traceId });
+      if (!root) {
+        throw new HTTPException(404, { message: `Trace with ID '${traceId}' not found` });
+      }
+      return await scoresStore.listScoresBySpan({ traceId, spanId: root.span.spanId, pagination });
+    } catch (error) {
+      return handleError(error, 'Error getting scores by trace');
+    }
+  },
+});
+
+const getTraceScoreArgsSchema = z.object({ traceId: z.string().min(1), scoreId: z.string().min(1) });
+
+export const GET_TRACE_SCORE_ROUTE = createRoute({
+  method: 'GET',
+  path: '/observability/traces/:traceId/scores/:scoreId',
+  responseType: 'json',
+  pathParamSchema: getTraceScoreArgsSchema,
+  responseSchema: z.object({ score: scoreRowDataSchema.nullable() }),
+  summary: 'Get a trace score',
+  description: "Returns one of a trace's scores by ID, whichever of its spans it was saved on",
+  tags: ['Observability'],
+  requiresAuth: true,
+  handler: async ({ mastra, ...params }) => {
+    try {
+      const { traceId, scoreId } = pickParams(getTraceScoreArgsSchema, params);
+      const scoresStore = await getScoresStore(mastra);
+      const score = await scoresStore.getScoreById({ id: scoreId });
+      return { score: score?.traceId === traceId ? score : null };
+    } catch (error) {
+      return handleError(error, 'Error getting trace score');
     }
   },
 });

@@ -23,6 +23,7 @@
  *      step before the gated tool-result chunk is emitted.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RequestContext } from '../../../../request-context';
 import { ChunkFrom } from '../../../../stream/types';
 import type { MastraToolInvocationOptions } from '../../../../tools/types';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
@@ -121,6 +122,7 @@ function runToolCallStep(
 ) {
   const step = createDurableToolCallStep();
   return (step as any).execute({
+    getState: async () => ({}),
     inputData: { toolCallId: TOOL_CALL_ID, toolName: TOOL_NAME, args: TOOL_ARGS },
     mastra,
     suspend: vi.fn(),
@@ -172,16 +174,20 @@ describe('durable tool-call: processToolResult hook (Option B)', () => {
     expect(toolResult.payload.providerMetadata?.mastra?.resultStatus).toBe('error');
   });
 
-  it.each(['placeholder', 'empty', 'persistence-only'] as const)(
+  it.each(['placeholder without context', 'placeholder with caller context', 'empty', 'persistence-only'] as const)(
     'rehydrates output processors before emitting a tool result from a %s registry',
     async registryState => {
+      const callerContext =
+        registryState === 'placeholder with caller context'
+          ? new RequestContext([['tenantId', 'resumed-tenant']])
+          : undefined;
       const seen: string[] = [];
       const outputProcessor = {
         id: 'resumed-tool-result-watcher',
         name: 'resumed-tool-result-watcher',
         processOutputStream: async ({ part, requestContext }: any) => {
           seen.push(part.type);
-          expect(requestContext?.get('tenantId')).toBe('redacted-tenant');
+          expect(requestContext?.get('tenantId')).toBe(callerContext ? 'resumed-tenant' : 'redacted-tenant');
           return { ...part, payload: { ...part.payload, result: REDACTED_RESULT } };
         },
       };
@@ -195,12 +201,11 @@ describe('durable tool-call: processToolResult hook (Option B)', () => {
         __resolveRunErrorProcessors: vi.fn().mockResolvedValue({ errorProcessors: [] }),
         __listLLMRequestProcessors: vi.fn().mockResolvedValue([]),
       };
-      if (registryState === 'placeholder') {
+      if (registryState.startsWith('placeholder')) {
         globalRunRegistry.set(RUN_ID, {
           isPlaceholder: true,
           tools: {},
-          model: undefined as any,
-          requestContext: new Map(),
+          requestContext: callerContext,
         } as any);
       }
 
@@ -349,7 +354,7 @@ describe('durable tool-call: processToolResult hook (Option B)', () => {
       expect(getMessages?.().map(message => message.id)).toEqual(['msg-1']);
       return RAW_RESULT;
     });
-    entry.tools = { [TOOL_NAME]: { execute } };
+    entry.tools = { [TOOL_NAME]: { ...entry.tools[TOOL_NAME]!, execute } };
     const output = await runToolCallStep();
     expect(output.error).toBeUndefined();
     expect(execute).toHaveBeenCalledOnce();
@@ -420,6 +425,7 @@ describe('durable tool-call: processToolResult hook (Option B)', () => {
     // llm-mapping skips the blocked entry: the invocation stays in 'call' state.
     const mappingStep = createDurableLLMMappingStep();
     const mappingOutput = await (mappingStep as any).execute({
+      getState: async () => ({}),
       inputData: {
         llmOutput: {
           messageListState: seedMessageList().serialize(),

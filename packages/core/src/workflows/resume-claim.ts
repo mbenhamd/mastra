@@ -6,6 +6,7 @@ import type { ExecutionEngineOptions } from './execution-engine';
 import { cloneLifecyclePayload } from './handlers/entry';
 import { workflowSnapshotNotFoundError } from './lifecycle-errors';
 import type { WorkflowClaimErrorId } from './lifecycle-errors';
+import type { RunStorage } from './run-storage';
 import type { WorkflowResumeIntentV1, WorkflowRunState } from './types';
 import { omitPriorCompletionFields } from './utils';
 
@@ -159,6 +160,7 @@ export function getRestartableWorkflowResumeIntent(snapshot: WorkflowRunState): 
 }
 
 export async function claimWorkflowResume({
+  runStorage,
   workflowsStore,
   snapshot,
   executionGeneration,
@@ -168,6 +170,7 @@ export async function claimWorkflowResume({
   allowUnclaimedResumes,
   resumeIntent,
 }: {
+  runStorage?: RunStorage;
   workflowsStore: WorkflowsStorage | undefined;
   snapshot: WorkflowRunState;
   executionGeneration: string;
@@ -192,22 +195,27 @@ export async function claimWorkflowResume({
     return;
   }
 
-  const claimed = await workflowsStore.updateWorkflowState({
-    workflowName: workflowId,
-    runId,
-    opts: {
-      status: 'running',
-      expectedStatus: 'suspended',
-      expectedExecutionGeneration: executionGeneration,
-      expectedLifecycleResumeAttempt: snapshot.lifecycleResumeAttempt ?? 0,
-      lifecycleResumeAttempt: (snapshot.lifecycleResumeAttempt ?? 0) + 1,
-      ...(resumeIntent === undefined ? {} : { resumeIntent }),
-    },
-  });
+  const claimOpts = {
+    status: 'running' as const,
+    expectedStatus: 'suspended' as const,
+    expectedExecutionGeneration: executionGeneration,
+    expectedLifecycleResumeAttempt: snapshot.lifecycleResumeAttempt ?? 0,
+    lifecycleResumeAttempt: (snapshot.lifecycleResumeAttempt ?? 0) + 1,
+    ...(resumeIntent === undefined ? {} : { resumeIntent }),
+  };
+  const claimed = runStorage
+    ? await runStorage.updateHeader(claimOpts)
+    : await workflowsStore.updateWorkflowState({
+        workflowName: workflowId,
+        runId,
+        opts: claimOpts,
+      });
 
   if (claimed) return;
 
-  const current = await workflowsStore.loadWorkflowSnapshot({ workflowName: workflowId, runId });
+  const current = runStorage
+    ? await runStorage.loadHeader()
+    : await workflowsStore.loadWorkflowSnapshot({ workflowName: workflowId, runId });
   if (!current) {
     throw workflowSnapshotNotFoundError({
       workflowId,

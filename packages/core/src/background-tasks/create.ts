@@ -137,6 +137,7 @@ export function createBackgroundTask(
       await ensureHookRequirementPersisted();
       manager.registerTaskContext(taskId, context);
       try {
+        // Only forward options when given, so existing callers see the same call.
         return resumeOptions
           ? await manager.resume(taskId, resumeData, resumeOptions)
           : await manager.resume(taskId, resumeData);

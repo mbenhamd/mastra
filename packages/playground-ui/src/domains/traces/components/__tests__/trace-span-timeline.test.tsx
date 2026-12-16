@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { getSpanTimingLayout } from '../../utils/span-timing';
 import { formatHierarchicalSpans } from '../format-hierarchical-spans';
+import type { SpanRowContext } from '../span-rows';
 import { TraceSpanTimeline } from '../trace-span-timeline';
-import { nestedSpanFixture } from './fixtures/trace-data-panel-view';
+import type { TraceStreamingTimings } from '../trace-span-timeline';
+import { nestedSpanFixture } from './fixtures/trace-spans';
+import { formatDuration } from '@/utils/duration';
 
 const scrollIntoView = vi.fn();
 Element.prototype.scrollIntoView = scrollIntoView;
@@ -29,11 +32,15 @@ function Harness({
   onSpanClick = () => {},
   revealSpanId,
   featuredSpanIds,
+  streamingTimings,
+  renderTrailing,
 }: {
   initialExpanded?: string[];
   onSpanClick?: (id: string) => void;
   revealSpanId?: string;
   featuredSpanIds?: string[];
+  streamingTimings?: TraceStreamingTimings;
+  renderTrailing?: (ctx: SpanRowContext) => React.ReactNode;
 }) {
   const [expandedSpanIds, setExpandedSpanIds] = useState<string[]>(initialExpanded);
   return (
@@ -44,6 +51,8 @@ function Harness({
       setExpandedSpanIds={setExpandedSpanIds}
       revealSpanId={revealSpanId}
       featuredSpanIds={featuredSpanIds}
+      streamingTimings={streamingTimings}
+      renderTrailing={renderTrailing}
     />
   );
 }
@@ -127,6 +136,11 @@ describe('TraceSpanTimeline', () => {
       `${layout.leftPercent}%`,
       `${layout.widthPercent}%`,
     ]);
+
+    // The duration is printed right where the bar ends.
+    const childRow = screen.getByLabelText(`View details for span ${child.name}`);
+    const duration = within(childRow).getByText(formatDuration(child.latency));
+    expect(duration.style.left).toBe(`${layout.leftPercent + layout.widthPercent}%`);
   });
 
   it('scrolls the reveal span into view once its parent expands', () => {
@@ -140,6 +154,117 @@ describe('TraceSpanTimeline', () => {
   it('labels the time axis from zero to the trace duration', () => {
     render(<Harness />);
     const axis = screen.getByLabelText('Trace time axis');
-    expect(axis.textContent).toBe('0 ms250 ms500 ms750 ms1.000 s');
+    expect(axis.textContent).toBe('0 ms250 ms500 ms750 ms1.00 s');
+  });
+
+  describe('when the trace streamed', () => {
+    // The root runs for 1s, so each millisecond is a tenth of a percent of the axis.
+    const startedAt = '2026-06-01T10:00:00.000Z';
+    const streamed = { startedAt, timeToFirstChunkMs: 400, timeToFirstTokenMs: 150 };
+    const timingRow = (name: string) => screen.queryByRole('group', { name });
+    const barOf = (row: HTMLElement | null) => {
+      const bar = row?.querySelector<HTMLElement>('[data-testid="streaming-timing-bar"]');
+      return [bar?.style.left, bar?.style.width];
+    };
+    const openMetrics = () => fireEvent.click(screen.getByRole('button', { name: 'Metrics' }));
+
+    it('keeps the timings folded under Metrics until the user opens it', () => {
+      render(<Harness streamingTimings={streamed} />);
+
+      const metrics = screen.getByRole('button', { name: 'Metrics' });
+      expect(metrics.getAttribute('aria-expanded')).toBe('false');
+      expect(timingRow('Time to first chunk')).toBeNull();
+      expect(timingRow('Time to first token')).toBeNull();
+    });
+
+    it('shows each timing as its own dashed row above the spans once Metrics is open', () => {
+      render(<Harness initialExpanded={['root']} streamingTimings={streamed} />);
+      openMetrics();
+
+      const firstChunk = screen.getByRole('group', { name: 'Time to first chunk' });
+      const firstToken = screen.getByRole('group', { name: 'Time to first token' });
+      expect(firstChunk.textContent).toBe('Time to first chunk400ms');
+      expect(firstToken.textContent).toBe('Time to first token150ms');
+      expect(barOf(firstChunk)).toEqual(['0%', '40%']);
+      expect(barOf(firstToken)).toEqual(['25%', '15%']);
+
+      const [firstSpanRow] = screen.getAllByLabelText(/^View details for span/);
+      expect(firstToken.compareDocumentPosition(firstSpanRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it('folds the timings away again when Metrics is closed', async () => {
+      render(<Harness streamingTimings={streamed} />);
+      openMetrics();
+      openMetrics();
+
+      await waitFor(() => expect(timingRow('Time to first chunk')).toBeNull());
+    });
+
+    it('shows only the time to first chunk when no time to first token was recorded', () => {
+      render(<Harness streamingTimings={{ startedAt, timeToFirstChunkMs: 400, timeToFirstTokenMs: null }} />);
+      openMetrics();
+
+      expect(timingRow('Time to first chunk')?.textContent).toBe('Time to first chunk400ms');
+      expect(timingRow('Time to first token')).toBeNull();
+    });
+
+    it('offers no Metrics when the trace has no time to first chunk', () => {
+      render(<Harness streamingTimings={{ startedAt, timeToFirstChunkMs: null, timeToFirstTokenMs: null }} />);
+
+      expect(screen.queryByRole('button', { name: 'Metrics' })).toBeNull();
+    });
+  });
+
+  describe('with a trailing cell', () => {
+    const renderTrailing = (ctx: SpanRowContext) => <span>{`cost ${ctx.span.id}`}</span>;
+
+    it("shows the host's cell at the end of each row, inside the row it belongs to", () => {
+      render(<Harness initialExpanded={['root']} renderTrailing={renderTrailing} />);
+
+      // The row element carries the hover and selection background, so the cell must sit inside it, after the bar.
+      const childRow = screen.getByLabelText('View details for span weather tool');
+      const cell = within(childRow).getByText('cost child');
+      const bar = within(childRow).getByTestId('span-timeline-bar');
+      expect(bar.compareDocumentPosition(cell) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      within(screen.getByLabelText('View details for span agent run')).getByText('cost root');
+    });
+
+    it('selects the span when its trailing cell is clicked', () => {
+      const onSpanClick = vi.fn();
+      render(<Harness initialExpanded={['root']} renderTrailing={renderTrailing} onSpanClick={onSpanClick} />);
+
+      fireEvent.click(screen.getByText('cost child'));
+
+      expect(onSpanClick).toHaveBeenCalledTimes(1);
+      expect(onSpanClick).toHaveBeenCalledWith('child');
+    });
+
+    it('keeps a trailing render of several nodes in one cell at the end of its row', () => {
+      render(
+        <TraceSpanTimeline
+          hierarchicalSpans={hierarchicalSpans}
+          onSpanClick={() => {}}
+          expandedSpanIds={['root']}
+          renderTrailing={ctx => (
+            <>
+              <span>cost</span>
+              <span>{`$${ctx.depth + 1}`}</span>
+            </>
+          )}
+        />,
+      );
+
+      // Each child of the row is one cell of the grid: the name, the bar, then the trailing cell. Nodes placed as cells of
+      // their own would wrap past the trailing column, under the span name.
+      const row = screen.getByLabelText('View details for span weather tool');
+      expect(row.children).toHaveLength(3);
+      expect(row.lastElementChild?.textContent).toBe('cost$2');
+    });
+  });
+
+  it('offers no Metrics without streaming timings', () => {
+    render(<Harness initialExpanded={['root']} />);
+
+    expect(screen.queryByRole('button', { name: 'Metrics' })).toBeNull();
   });
 });

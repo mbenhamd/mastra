@@ -25,7 +25,7 @@ import type {
 import { schemaNamePrefix } from '../../../shared/schema-name';
 import { PgDB, resolvePgConfig, generateTableSQL, generateIndexSQL } from '../../db';
 import type { DbClient, PgDomainConfig } from '../../db';
-import { truncateIdentifierWithHash } from '../../db/constraint-utils';
+import { normalizeDefaultIndexNames } from '../../db/constraint-utils';
 import { toPgJson } from '../../db/sanitize-json';
 import { getTableName, getSchemaName, parseJsonResilient } from '../utils';
 
@@ -61,14 +61,14 @@ export class MCPServersPG extends MCPServersStorage {
   }
 
   static getDefaultIndexDefs(schemaPrefix: string): CreateIndexOptions[] {
-    return [
+    return normalizeDefaultIndexNames([
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}idx_mcp_server_versions_server_version`),
+        name: `${schemaPrefix}idx_mcp_server_versions_server_version`,
         table: TABLE_MCP_SERVER_VERSIONS,
         columns: ['mcpServerId', 'versionNumber'],
         unique: true,
       },
-    ];
+    ]);
   }
 
   static getExportDDL(schemaName?: string): string[] {

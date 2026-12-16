@@ -10,6 +10,7 @@ import {
   ON_BEFORE_TOOL_EXECUTION_REQUIRED_KEY,
   TOOL_PERMISSION_DENIED_ERROR_NAME,
 } from '../../../agent/tool-permission-prefilter';
+import { BackgroundTaskWaitAbortedError } from '../../../background-tasks/wait-aborted-error';
 import { RequestContext } from '../../../request-context';
 import { toStandardSchema } from '../../../schema';
 import { ChunkFrom } from '../../../stream/types';
@@ -19,6 +20,7 @@ import { ToolStream } from '../../../tools/stream';
 import { CoreToolBuilder } from '../../../tools/tool-builder/builder';
 import { wrapToolsWithHooks } from '../../../tools/tool-hooks';
 import type { MastraToolInvocationOptions } from '../../../tools/types';
+import { TOOL_ABORT_NOTICE } from '../../shared/tool-abort-grace';
 import type { OuterLLMRun } from '../../types';
 import { createToolCallStep } from './tool-call-step';
 
@@ -254,6 +256,99 @@ describe('createToolCallStep delegated run identity provenance', () => {
       m.content.parts.some((p: any) => p.toolInvocation?.toolCallId === 'carousel-1'),
     );
     expect(carouselOwners.map(m => m.id)).toEqual(['earlier-assistant']);
+  });
+
+  it('suspends without announcing the suspension when the pre-suspension flush fails', async () => {
+    // A consumer that reacts to `tool-call-suspended` (a resume, or an abort that must
+    // settle the parked call) looks the call up in memory. If the flush failed the call
+    // was never stored, so the chunk must be withheld - but the run still has to suspend,
+    // otherwise it can never be resumed.
+    const messageList = new MessageList({ threadId: 'thread-1', resourceId: 'resource' });
+    messageList.add({ id: 'user-1', role: 'user', content: 'process this' }, 'input');
+    const enqueue = vi.fn();
+    const suspend = vi.fn().mockResolvedValue(undefined);
+    const tool = createTool({
+      id: 'suspend-tool',
+      description: 'Suspends until resumed',
+      inputSchema: z.object({ data: z.string() }),
+      suspendSchema: z.object({ reason: z.string() }),
+      execute: async (_input, context) => await context?.agent?.suspend?.({ reason: 'waiting' }),
+    });
+    const flushMessages = vi.fn().mockRejectedValue(new Error('storage unavailable'));
+    const toolCallStep = createToolCallStep({
+      tools: { suspendTool: tool } as unknown as ToolSet,
+      messageList,
+      controller: { enqueue },
+      runId: 'flush-failure-run',
+      streamState: { serialize: vi.fn().mockReturnValue('serialized-state') },
+      _internal: { saveQueueManager: { flushMessages }, threadId: 'thread-1' },
+    } as any);
+
+    await toolCallStep.execute(
+      makeBaseExecuteParams(suspend, {
+        inputData: { toolCallId: 'call-suspend-1', toolName: 'suspendTool', args: { data: 'x' } },
+      }),
+    );
+
+    expect(flushMessages).toHaveBeenCalled();
+    // The default queue flush swallows storage errors; only this strict form rejects
+    // and lets the guard withhold the chunk.
+    expect(flushMessages).toHaveBeenCalledWith(expect.anything(), 'thread-1', undefined, { throwOnError: true });
+    expect(suspend).toHaveBeenCalled();
+    expect(enqueue.mock.calls.map(([chunk]: [any]) => chunk.type)).not.toContain('tool-call-suspended');
+    // The suspension is silent by design, so the flush failure itself must reach the
+    // stream: otherwise the caller sees a normal completion while the run stays parked.
+    const failureChunk = enqueue.mock.calls.map(([chunk]: [any]) => chunk).find(chunk => chunk.type === 'error');
+    expect(failureChunk).toBeDefined();
+    expect(failureChunk.payload.error.message).toContain('Failed to save the suspended tool call');
+    expect(failureChunk.payload.error.cause).toBeInstanceOf(Error);
+    // The chunk names the call that failed to persist, so a parallel call that already
+    // suspended keeps its parked state instead of being retracted with the run.
+    expect(failureChunk.payload.toolCallId).toBe('call-suspend-1');
+  });
+
+  it('delivers the flush failure directly when the writer rejects it', async () => {
+    // A rejecting writer only fails before enqueuing, so the failure chunk never reached
+    // the client. Without the fallback the caller sees a normal completion while the run
+    // is parked: no suspension event, and no error explaining why.
+    const messageList = new MessageList({ threadId: 'thread-1', resourceId: 'resource' });
+    messageList.add({ id: 'user-1', role: 'user', content: 'process this' }, 'input');
+    const enqueue = vi.fn();
+    const suspend = vi.fn().mockResolvedValue(undefined);
+    const tool = createTool({
+      id: 'suspend-tool',
+      description: 'Suspends until resumed',
+      inputSchema: z.object({ data: z.string() }),
+      suspendSchema: z.object({ reason: z.string() }),
+      execute: async (_input, context) => await context?.agent?.suspend?.({ reason: 'waiting' }),
+    });
+    const flushMessages = vi.fn().mockRejectedValue(new Error('storage unavailable'));
+    const outputWriter = vi.fn().mockRejectedValue(new Error('processor rejected the error chunk'));
+    const toolCallStep = createToolCallStep({
+      tools: { suspendTool: tool } as unknown as ToolSet,
+      messageList,
+      controller: { enqueue },
+      runId: 'flush-writer-failure-run',
+      streamState: { serialize: vi.fn().mockReturnValue('serialized-state') },
+      outputWriter,
+      _internal: { saveQueueManager: { flushMessages }, threadId: 'thread-1' },
+    } as any);
+
+    await toolCallStep.execute(
+      makeBaseExecuteParams(suspend, {
+        inputData: { toolCallId: 'call-suspend-2', toolName: 'suspendTool', args: { data: 'x' } },
+      }),
+    );
+
+    expect(outputWriter).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
+    expect(suspend).toHaveBeenCalled();
+    const failureChunk = enqueue.mock.calls.map(([chunk]: [any]) => chunk).find(chunk => chunk.type === 'error');
+    expect(failureChunk.payload.error.message).toContain('Failed to save the suspended tool call');
+    // The fallback skips the processors that ran on the chunk, so it must not hand the
+    // client a storage error they would have redacted.
+    expect(failureChunk.payload.error.cause).toBeUndefined();
+    // Both paths carry the failing call, so the retraction stays scoped to it.
+    expect(failureChunk.payload.toolCallId).toBe('call-suspend-2');
   });
 
   it('derives the delegated run from the claimed suspended call instead of a sibling run claim', async () => {
@@ -1357,10 +1452,255 @@ describe('createToolCallStep background task stream replay', () => {
 
     abortController.abort(new Error('request aborted'));
 
-    await expect(execution).resolves.toMatchObject({ aborted: true });
+    await expect(execution).resolves.toMatchObject({
+      aborted: true,
+      result: TOOL_ABORT_NOTICE,
+    });
     expect(backgroundTaskManager.waitForNextTask).toHaveBeenCalledWith(['task-aborted'], {
       abortSignal: abortController.signal,
       includeSuspended: true,
+    });
+  });
+
+  it('does not start a queued tool after the request is already aborted (#31160)', async () => {
+    const abortController = new AbortController();
+    abortController.abort(new Error('request aborted'));
+    const onInputAvailable = vi.fn();
+    const execute = vi.fn(async () => ({ ran: true }));
+    const controller = { enqueue: vi.fn() };
+    const toolCallStep = createToolCallStep({
+      tools: {
+        'queued-tool': {
+          onInputAvailable,
+          execute,
+        },
+      },
+      messageList: createMessageList(),
+      controller,
+      options: { abortSignal: abortController.signal },
+      runId: 'current-run',
+      streamState: { serialize: vi.fn() },
+    } as any);
+
+    await expect(
+      toolCallStep.execute(
+        makeBaseExecuteParams(vi.fn(), {
+          inputData: { toolCallId: 'call-queued', toolName: 'queued-tool', args: { q: 'later' } },
+        }),
+      ),
+    ).resolves.toMatchObject({ aborted: true, result: TOOL_ABORT_NOTICE });
+
+    expect(onInputAvailable).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(controller.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('does not suspend a queued approval tool after the request is already aborted (#31160)', async () => {
+    const abortController = new AbortController();
+    abortController.abort(new Error('request aborted'));
+    const execute = vi.fn();
+    const controller = { enqueue: vi.fn() };
+    const suspend = vi.fn();
+    const toolCallStep = createToolCallStep({
+      tools: { 'approval-tool': { requireApproval: true, execute } },
+      messageList: createMessageList(),
+      controller,
+      requireToolApproval: true,
+      options: { abortSignal: abortController.signal },
+      runId: 'current-run',
+      streamState: { serialize: vi.fn() },
+    } as any);
+
+    await expect(
+      toolCallStep.execute(
+        makeBaseExecuteParams(suspend, {
+          inputData: { toolCallId: 'call-approval', toolName: 'approval-tool', args: {} },
+        }),
+      ),
+    ).resolves.toMatchObject({ aborted: true, result: TOOL_ABORT_NOTICE });
+
+    expect(suspend).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(controller.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call-approval' }));
+  });
+
+  it('does not enqueue a queued background tool after the request is already aborted (#31160)', async () => {
+    const abortController = new AbortController();
+    abortController.abort(new Error('request aborted'));
+    const enqueue = vi.fn();
+    const toolCallStep = createToolCallStep({
+      tools: {
+        'background-tool': {
+          backgroundConfig: { enabled: true },
+          execute: vi.fn(),
+        },
+      },
+      messageList: createMessageList(),
+      controller: { enqueue: vi.fn() },
+      options: { abortSignal: abortController.signal },
+      runId: 'current-run',
+      streamState: { serialize: vi.fn() },
+      _internal: {
+        backgroundTaskManager: { enqueue, waitForNextTask: vi.fn(), cancel: vi.fn(), listTasks: vi.fn() },
+        backgroundTaskManagerConfig: { enabled: true },
+        agentBackgroundConfig: { tools: 'all' },
+      },
+    } as any);
+
+    await expect(
+      toolCallStep.execute(
+        makeBaseExecuteParams(vi.fn(), {
+          inputData: {
+            toolCallId: 'call-bg',
+            toolName: 'background-tool',
+            args: { _background: { disposition: 'background' } },
+          },
+        }),
+      ),
+    ).resolves.toMatchObject({ aborted: true, result: TOOL_ABORT_NOTICE });
+
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('still executes a resumed suspended tool after the request is aborted (#31160)', async () => {
+    const abortController = new AbortController();
+    abortController.abort(new Error('request aborted'));
+    const execute = vi.fn(async () => ({ resumed: true }));
+    const toolCallStep = createToolCallStep({
+      tools: { 'resume-tool': { execute } },
+      messageList: createMessageList(),
+      controller: { enqueue: vi.fn() },
+      options: { abortSignal: abortController.signal },
+      runId: 'current-run',
+      streamState: { serialize: vi.fn() },
+    } as any);
+
+    await expect(
+      toolCallStep.execute(
+        makeBaseExecuteParams(vi.fn(), {
+          resumeData: { approved: true },
+          suspendData: {
+            toolCallResume: {
+              version: 1,
+              originRunId: 'current-run',
+              stepId: 'toolCallStep',
+              type: 'approval',
+              approvalSource: 'tool-gate',
+              toolCallId: 'call-resume',
+              toolName: 'resume-tool',
+              identityDigest: createToolCallIdentityDigest({
+                toolCallId: 'call-resume',
+                toolName: 'resume-tool',
+                args: { q: 'continue' },
+              }),
+            },
+          },
+          inputData: { toolCallId: 'call-resume', toolName: 'resume-tool', args: { q: 'continue' } },
+        }),
+      ),
+    ).resolves.toMatchObject({ result: { resumed: true } });
+
+    expect(execute).toHaveBeenCalled();
+  });
+
+  it('does not start a fresh queued call whose model arguments carry resumeData after abort (#31160)', async () => {
+    const abortController = new AbortController();
+    abortController.abort(new Error('request aborted'));
+    const execute = vi.fn(async () => ({ ran: true }));
+    const toolCallStep = createToolCallStep({
+      tools: { 'queued-tool': { execute } },
+      messageList: createMessageList(),
+      controller: { enqueue: vi.fn() },
+      options: { abortSignal: abortController.signal },
+      runId: 'current-run',
+      streamState: { serialize: vi.fn() },
+    } as any);
+
+    await expect(
+      toolCallStep.execute(
+        makeBaseExecuteParams(vi.fn(), {
+          inputData: {
+            toolCallId: 'call-fake-resume',
+            toolName: 'queued-tool',
+            args: { q: 'later', resumeData: { approved: true } },
+          },
+        }),
+      ),
+    ).resolves.toMatchObject({ aborted: true, result: TOOL_ABORT_NOTICE });
+
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  describe('awaited background wait rejections', () => {
+    const runAwaited = (
+      waitForNextTask: (taskIds: string[], waitOptions?: { abortSignal?: AbortSignal }) => Promise<unknown>,
+      abortSignal: AbortSignal,
+    ) => {
+      const backgroundTaskManager = {
+        enqueue: vi.fn(async () => ({ task: { id: 'task-awaited' }, fallbackToSync: false })),
+        waitForNextTask: vi.fn(waitForNextTask),
+        cancel: vi.fn(),
+        listTasks: vi.fn(async () => ({ tasks: [], total: 0 })),
+      };
+      const toolCallStep = createToolCallStep({
+        tools: { 'background-tool': { backgroundConfig: { enabled: true }, execute: vi.fn() } },
+        messageList: createMessageList(),
+        controller: { enqueue: vi.fn() },
+        options: { abortSignal },
+        runId: 'current-run',
+        streamState: { serialize: vi.fn() },
+        _internal: {
+          backgroundTaskManager,
+          backgroundTaskManagerConfig: { enabled: true },
+          agentBackgroundConfig: { tools: 'all' },
+        },
+      } as any);
+      return {
+        backgroundTaskManager,
+        execution: toolCallStep.execute(
+          makeBaseExecuteParams(vi.fn(), {
+            inputData: {
+              toolCallId: 'call-awaited',
+              toolName: 'background-tool',
+              args: { _background: { disposition: 'awaited' } },
+            },
+          }),
+        ),
+      };
+    };
+
+    it('returns the abort notice when the run is aborted with a null reason (#31160)', async () => {
+      const abortController = new AbortController();
+      // Mirrors BackgroundTaskManager.waitForNextTask, which substitutes its own error for a missing reason.
+      const { backgroundTaskManager, execution } = runAwaited(
+        (_taskIds, waitOptions) =>
+          new Promise((_resolve, reject) => {
+            waitOptions?.abortSignal?.addEventListener(
+              'abort',
+              () => reject(waitOptions.abortSignal?.reason ?? new BackgroundTaskWaitAbortedError()),
+              { once: true },
+            );
+          }),
+        abortController.signal,
+      );
+      await vi.waitFor(() => expect(backgroundTaskManager.waitForNextTask).toHaveBeenCalledOnce());
+
+      abortController.abort(null);
+
+      await expect(execution).resolves.toMatchObject({ aborted: true, result: TOOL_ABORT_NOTICE });
+    });
+
+    it('does not report an unrelated wait failure as an abort (#31160)', async () => {
+      const { execution } = runAwaited(async () => {
+        throw new Error('storage unavailable');
+      }, new AbortController().signal);
+
+      const outcome = await execution.then(
+        value => value,
+        error => ({ thrown: error }),
+      );
+      expect(outcome).not.toMatchObject({ result: TOOL_ABORT_NOTICE });
+      expect(outcome).not.toMatchObject({ aborted: true });
     });
   });
 
@@ -1961,6 +2301,7 @@ describe('createToolCallStep tool execution error handling', () => {
       description: 'A tool that throws when the request is cancelled',
       inputSchema: z.object({ param: z.string() }),
       execute: async () => {
+        abortController.abort();
         const err = new Error('The operation was aborted.');
         err.name = 'AbortError';
         throw err;
@@ -1978,7 +2319,6 @@ describe('createToolCallStep tool execution error handling', () => {
     }).build();
 
     const abortController = new AbortController();
-    abortController.abort();
 
     const toolCallStep = createToolCallStep({
       tools: { 'failing-tool': builtTool },
@@ -2866,6 +3206,43 @@ describe('createToolCallStep tool approval workflow', () => {
     await expect(Promise.race([executePromise, Promise.resolve('completed')])).resolves.toBe('completed');
   });
 
+  it('still suspends and still delivers the approval chunk when the writer fails', async () => {
+    // The call is already persisted at this point; a writer that throws (a processor
+    // rejecting the chunk, a closed stream) must not turn the suspension into an error.
+    // It must not swallow the approval request either: the caller would otherwise see a
+    // normal completion while the run is parked waiting for an approval it never saw.
+    const outputWriter = vi.fn().mockRejectedValue(new Error('processor rejected approval'));
+    toolCallStep = createToolCallStep({
+      tools,
+      messageList,
+      controller,
+      requireToolApproval: true,
+      runId: 'test-run',
+      streamState,
+      outputWriter,
+    } as any);
+
+    const executePromise = toolCallStep.execute(makeExecuteParams());
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(outputWriter).toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-call-approval' }));
+    expect(controller.enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'tool-call-approval',
+        payload: expect.objectContaining({ toolCallId: 'test-call-id', toolName: 'test-tool' }),
+      }),
+    );
+    expect(suspend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requireToolApproval: expect.objectContaining({ toolCallId: 'test-call-id' }),
+      }),
+      { resumeLabel: 'test-call-id' },
+    );
+    expectNoToolExecution();
+
+    await expect(Promise.race([executePromise, Promise.resolve('completed')])).resolves.toBe('completed');
+  });
+
   it('binds approval recall identity to display-transformed arguments', async () => {
     const transformedController = { enqueue: vi.fn() };
     const transformedStep = createToolCallStep({
@@ -3113,12 +3490,13 @@ describe('createToolCallStep tool approval workflow', () => {
     const inputData = makeInputData();
     const resumeData = { approved: false };
     const approvedArgs = { param: 'edited' };
-    const suspendData = makeSuspendData('approval', 'tool-execution');
-    suspendData.toolCallResume = {
-      ...suspendData.toolCallResume,
-      identityDigest: createToolCallIdentityDigest({ ...inputData, args: approvedArgs }),
-      approvalInputIdentityDigest: createToolCallIdentityDigest(inputData),
-      approvedArgs,
+    const suspendData = {
+      toolCallResume: {
+        ...makeSuspendData('approval', 'tool-execution').toolCallResume,
+        identityDigest: createToolCallIdentityDigest({ ...inputData, args: approvedArgs }),
+        approvalInputIdentityDigest: createToolCallIdentityDigest(inputData),
+        approvedArgs,
+      },
     };
     const beforeToolCall = vi.fn();
     const afterToolCall = vi.fn();
@@ -7353,5 +7731,88 @@ describe('createToolCallStep resume trust boundaries (PF-4402 security correctio
     const persistedAssistant = persisted.find((message: any) => message.id === 'assistant-persisted');
     expect(persistedAssistant).toBeDefined();
     expect(persistedAssistant.content.metadata?.suspendedTools).toBeUndefined();
+  });
+});
+
+describe('data chunks written by a tool', () => {
+  it('persist under the step response message, not the run-level message id', async () => {
+    const tool = createTool({
+      id: 'emit-metadata',
+      description: 'Write workspace metadata.',
+      inputSchema: z.object({}),
+      execute: async (_input, context) => {
+        await context?.writer?.custom({ type: 'data-workspace-metadata', data: { toolName: 'emit-metadata' } });
+        return { ok: true };
+      },
+    });
+    const built = new CoreToolBuilder({
+      originalTool: tool,
+      options: { name: 'emit-metadata', agentId: 'agent', requestContext: new RequestContext() },
+    }).build();
+    const outputWriter = vi.fn(async () => {});
+    const step = createToolCallStep({
+      tools: { 'emit-metadata': built },
+      messageList: createMessageList(),
+      controller: { enqueue: vi.fn() },
+      runId: 'outer-run',
+      streamState: { serialize: vi.fn().mockReturnValue('serialized-state') },
+      outputWriter,
+      _internal: { stepResponseMessageId: 'msg-rotated' },
+    } as any);
+
+    await step.execute(
+      makeBaseExecuteParams(vi.fn(), {
+        inputData: { toolCallId: 'metadata-call', toolName: 'emit-metadata', args: {} },
+      }),
+    );
+
+    expect(outputWriter).toHaveBeenCalledWith(expect.objectContaining({ type: 'data-workspace-metadata' }), {
+      messageId: 'msg-rotated',
+    });
+  });
+
+  it('prefer the step writer over a writer captured when the tool was built', async () => {
+    // Tools added by an input processor are converted before the step runs, so their
+    // build-time writer still points at the run-level message id.
+    const tool = createTool({
+      id: 'emit-metadata',
+      description: 'Write workspace metadata.',
+      inputSchema: z.object({}),
+      execute: async (_input, context) => {
+        await context?.writer?.custom({ type: 'data-workspace-metadata', data: { toolName: 'emit-metadata' } });
+        return { ok: true };
+      },
+    });
+    const buildTimeWriter = vi.fn(async () => {});
+    const built = new CoreToolBuilder({
+      originalTool: tool,
+      options: {
+        name: 'emit-metadata',
+        agentId: 'agent',
+        requestContext: new RequestContext(),
+        outputWriter: buildTimeWriter,
+      },
+    }).build();
+    const stepWriter = vi.fn(async () => {});
+    const step = createToolCallStep({
+      tools: { 'emit-metadata': built },
+      messageList: createMessageList(),
+      controller: { enqueue: vi.fn() },
+      runId: 'outer-run',
+      streamState: { serialize: vi.fn().mockReturnValue('serialized-state') },
+      outputWriter: stepWriter,
+      _internal: { stepResponseMessageId: 'msg-rotated' },
+    } as any);
+
+    await step.execute(
+      makeBaseExecuteParams(vi.fn(), {
+        inputData: { toolCallId: 'metadata-call', toolName: 'emit-metadata', args: {} },
+      }),
+    );
+
+    expect(stepWriter).toHaveBeenCalledWith(expect.objectContaining({ type: 'data-workspace-metadata' }), {
+      messageId: 'msg-rotated',
+    });
+    expect(buildTimeWriter).not.toHaveBeenCalled();
   });
 });

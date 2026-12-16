@@ -14,6 +14,14 @@ export const TRANSIENT_EXECUTION_SYMBOL = Symbol('transient_execution');
 // Unlike TRANSIENT_EXECUTION_SYMBOL, this does not force an inherited nested
 // run ID to be transient.
 export const PROCESSOR_EXECUTION_SYMBOL = Symbol('processor_execution');
+// Symbol used to hand a nested workflow step its storage v2 parent's `ParentStateLink`, so the
+// nested run can store only its changes to a stored version of the parent's state.
+export const PARENT_STATE_SYMBOL = Symbol('parent_state');
+
+// Symbol used to give a nested workflow step's run a `setState` that hands back its state with
+// the state its changes are relative to, so they're applied to the parent's state then.
+export const HAND_BACK_STATE_SYMBOL = Symbol('hand_back_state');
+
 // Abort reason used when workflow code explicitly cancels a run.
 export const WORKFLOW_CANCELLED_SYMBOL = Symbol('workflow_cancelled');
 

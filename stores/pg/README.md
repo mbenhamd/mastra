@@ -514,5 +514,6 @@ if (efficiency < 0.5) {
 
 ## Related Links
 
+- [@mastra/pg documentation](https://mastra.ai/integrations/vectors/pg)
 - [pgvector Documentation](https://github.com/pgvector/pgvector)
 - [PostgreSQL Documentation](https://www.postgresql.org/docs/)

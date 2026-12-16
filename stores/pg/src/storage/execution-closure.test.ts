@@ -33,7 +33,7 @@ import {
 } from '@mastra/core/storage';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
-import { PostgresStore } from '..';
+import { PostgresStore } from '../index';
 import {
   EXPORTED_FENCE_AUTHORITY,
   EXPORTED_FENCE_EXPIRES_AT,
@@ -208,6 +208,7 @@ describe('exportExecutionClosure', () => {
     expect(byTable[TABLE_HARNESS_SESSIONS]!.rowCount).toBe(2);
     expect(byTable[TABLE_MESSAGES]!.rowCount).toBe(3);
     expect(byTable[TABLE_THREADS]!.rowCount).toBe(2);
+    for (const row of rows[TABLE_THREADS]!) expect(row).not.toHaveProperty('signalRunId');
     expect(byTable[TABLE_OBSERVATIONAL_MEMORY]!.rowCount).toBe(1);
     expect(byTable[TABLE_WORKFLOW_SNAPSHOT]!.rowCount).toBe(1);
     expect(rows[TABLE_HARNESS_SESSIONS]!.map(r => r.id).sort()).toEqual(['s1', 's1-child']);
@@ -217,6 +218,34 @@ describe('exportExecutionClosure', () => {
     const verified = verifyExecutionClosurePayload(manifest, rows);
     expect(verified.mismatches).toEqual([]);
     expect(verified.ok).toBe(true);
+  });
+
+  it('pins a live signal run without transferring its local delivery target', async () => {
+    const { s, schemaName } = await store('signalrun');
+    const { threadId, runId } = await seedClosure(s, schemaName, 'signal1');
+    await s.stores.memory!.setSignalRun({ threadId, runId });
+
+    const { manifest, rows } = await s.exportExecutionClosure({ harnessName: HARNESS, sessionId: 'signal1' });
+    expect(manifest.completeness).toBe('pinned');
+    expect(manifest.pins).toEqual([{ reason: 'thread-signal-run-active', detail: { threadId } }]);
+    for (const row of rows[TABLE_THREADS]!) expect(row).not.toHaveProperty('signalRunId');
+    await expect(s.stores.memory!.getSignalRun({ threadId })).resolves.toBe(runId);
+  });
+
+  it('pins undelivered signals only for threads in the exported subtree', async () => {
+    const { s, schemaName } = await store('signals');
+    const { threadId, resourceId } = await seedClosure(s, schemaName, 'signal2');
+    await seedClosure(s, schemaName, 'unrelated');
+    await s.stores.memory!.enqueuePendingSignal({
+      message: createSampleMessageV2({ threadId, resourceId, content: { content: 'pending signal' } }),
+    });
+
+    const other = await s.exportExecutionClosure({ harnessName: HARNESS, sessionId: 'unrelated' });
+    expect(other.manifest.completeness).toBe('complete');
+    const { manifest, rows } = await s.exportExecutionClosure({ harnessName: HARNESS, sessionId: 'signal2' });
+    expect(manifest.completeness).toBe('pinned');
+    expect(manifest.pins).toEqual([{ reason: 'thread-signals-pending', detail: { threadId } }]);
+    expect(rows[TABLE_MESSAGES]).toHaveLength(3);
   });
 
   it('exports a consistent snapshot that a concurrent commit cannot interleave into', async () => {

@@ -10,7 +10,7 @@ import { Harness } from '@mastra/core/harness/v1';
 import { InMemoryStore } from '@mastra/core/storage';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 60_000 });
 

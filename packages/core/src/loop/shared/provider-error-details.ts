@@ -10,12 +10,19 @@
 
 export const MAX_PERSISTED_RESPONSE_BODY_LENGTH = 2000;
 
+export function capPersistedText(text: string): string {
+  return text.length > MAX_PERSISTED_RESPONSE_BODY_LENGTH
+    ? `${text.slice(0, MAX_PERSISTED_RESPONSE_BODY_LENGTH)}…`
+    : text;
+}
+
 const REQUEST_ID_HEADERS = ['request-id', 'x-request-id'];
 
 export type ProviderErrorDetails = {
   statusCode?: number;
   responseBody?: string;
   requestId?: string;
+  modelId?: string;
 };
 
 function readField(error: object, field: string): unknown {
@@ -26,13 +33,19 @@ function readField(error: object, field: string): unknown {
   }
 }
 
-function readRequestId(headers: unknown): string | undefined {
+export function readRequestId(headers: unknown): string | undefined {
   if (!headers || typeof headers !== 'object') return undefined;
   for (const header of REQUEST_ID_HEADERS) {
     const value = readField(headers, header);
     if (typeof value === 'string' && value.trim()) return value.trim();
   }
   return undefined;
+}
+
+export function readRequestedModel(requestBody: unknown): string | undefined {
+  if (!requestBody || typeof requestBody !== 'object') return undefined;
+  const model = readField(requestBody, 'model');
+  return typeof model === 'string' && model.trim() ? model.trim() : undefined;
 }
 
 export function readProviderErrorDetails(error: unknown): ProviderErrorDetails {
@@ -45,14 +58,14 @@ export function readProviderErrorDetails(error: unknown): ProviderErrorDetails {
 
   const responseBody = readField(error, 'responseBody');
   if (typeof responseBody === 'string' && responseBody.trim()) {
-    details.responseBody =
-      responseBody.length > MAX_PERSISTED_RESPONSE_BODY_LENGTH
-        ? `${responseBody.slice(0, MAX_PERSISTED_RESPONSE_BODY_LENGTH)}…`
-        : responseBody;
+    details.responseBody = capPersistedText(responseBody);
   }
 
   const requestId = readRequestId(readField(error, 'responseHeaders'));
   if (requestId) details.requestId = requestId;
+
+  const modelId = readRequestedModel(readField(error, 'requestBodyValues'));
+  if (modelId) details.modelId = modelId;
 
   return details;
 }
@@ -62,23 +75,33 @@ export function readProviderErrorDetails(error: unknown): ProviderErrorDetails {
  * OpenAI), a top-level `message` or string `detail` (FastAPI backends such as the
  * ChatGPT Codex endpoint), or the raw text when the body isn't JSON.
  */
-function providerExplanation(responseBody: string): string {
-  try {
-    const parsed = JSON.parse(responseBody) as {
-      error?: { message?: unknown } | string;
-      message?: unknown;
-      detail?: unknown;
-    };
-    if (parsed && typeof parsed === 'object') {
-      const nested = typeof parsed.error === 'object' ? parsed.error?.message : parsed.error;
-      if (typeof nested === 'string' && nested.trim()) return nested.trim();
-      if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
-      if (typeof parsed.detail === 'string' && parsed.detail.trim()) return parsed.detail.trim();
-    }
-  } catch {
-    // Not JSON; show the raw text.
+function structuredExplanation(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const error = readField(value, 'error');
+  const nested = error && typeof error === 'object' ? readField(error, 'message') : error;
+  for (const candidate of [nested, readField(value, 'message'), readField(value, 'detail')]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
   }
-  return responseBody.trim();
+  return undefined;
+}
+
+function jsonExplanation(body: string): string | undefined {
+  try {
+    return structuredExplanation(JSON.parse(body));
+  } catch {
+    return undefined;
+  }
+}
+
+export function readStructuredProviderExplanation(error: object): string | undefined {
+  const data = structuredExplanation(readField(error, 'data'));
+  if (data) return data;
+  const body = readField(error, 'responseBody');
+  return typeof body === 'string' ? jsonExplanation(body) : undefined;
+}
+
+function providerExplanation(responseBody: string): string {
+  return jsonExplanation(responseBody) ?? responseBody.trim();
 }
 
 /**

@@ -498,7 +498,7 @@ export class SkillSearchProcessor implements Processor<'skill-search'> {
   }
 
   async processInputStep(args: ProcessInputStepArgs) {
-    const { tools, messageList } = args;
+    const { tools, messageList, activeTools } = args;
     const configuredSkills = this.skills;
 
     if (!configuredSkills) {
@@ -546,22 +546,34 @@ export class SkillSearchProcessor implements Processor<'skill-search'> {
 
     const autoLoad = this.searchConfig.autoLoad;
 
-    // Add system instruction about the meta-tools
-    messageList.addSystem(
-      autoLoad
-        ? 'To discover available skills, call search_skills with a keyword query. ' +
-            'Matching skills are loaded automatically and their instructions apply once the search returns. ' +
-            'There is no separate load step; after searching, follow the loaded instructions.'
-        : 'To discover available skills, call search_skills with a keyword query. ' +
-            "To load a skill's instructions, call load_skill with the skill name. " +
-            'Loaded skills provide context and instructions for the conversation.',
-    );
+    // Gate each meta-tool on the caller's activeTools allowlist: when a caller
+    // removes a meta-tool, the model must never be told it exists. `activeTools`
+    // is optional — undefined means unrestricted.
+    const searchAvailable = !activeTools || activeTools.includes('search_skills');
+    const loadAvailable = !autoLoad && (!activeTools || activeTools.includes('load_skill'));
+
+    // Add system instruction about the meta-tools, mentioning only those the
+    // model can actually call.
+    const instructionParts: string[] = [];
+    if (searchAvailable) {
+      instructionParts.push('To discover available skills, call search_skills with a keyword query.');
+    }
+    if (searchAvailable && autoLoad) {
+      instructionParts.push('Matching skills are loaded automatically and their instructions apply once the search returns. There is no separate load step; after searching, follow the loaded instructions.');
+    }
+    if (loadAvailable) {
+      instructionParts.push("To load a skill's instructions, call load_skill with the skill name.");
+    }
+    if (instructionParts.length > 0) {
+      instructionParts.push('Loaded skills provide context and instructions for the conversation.');
+      messageList.addSystem(instructionParts.join(' '));
+    }
 
     if (staleSkillNames.length > 0) {
       messageList.addSystem(
         `Previously loaded skills changed or became unavailable and are no longer active: ${staleSkillNames.join(
           ', ',
-        )}. Call ${autoLoad ? 'search_skills' : 'load_skill'} again before relying on them.`,
+        )}.` + ((autoLoad && searchAvailable) || loadAvailable ? ` Call ${autoLoad ? 'search_skills' : 'load_skill'} again before relying on them.` : ''),
       );
     }
 
@@ -573,8 +585,8 @@ export class SkillSearchProcessor implements Processor<'skill-search'> {
           'Matching skills are loaded automatically and their instructions apply once the search returns. ' +
           'No separate load step is required.'
         : 'Search for available skills by keyword. ' +
-          'Returns a list of matching skills with their names and descriptions. ' +
-          'After finding a useful skill, use load_skill to load its instructions.',
+        'Returns a list of matching skills with their names and descriptions.' +
+        (loadAvailable ? ' After finding a useful skill, use load_skill to load its instructions.' : ''),
       inputSchema: z.object({
         query: z
           .string()
@@ -693,7 +705,9 @@ export class SkillSearchProcessor implements Processor<'skill-search'> {
 
         return {
           results,
-          message: `Found ${results.length} skill(s). Use load_skill with the exact skill name to load its instructions.`,
+          message: loadAvailable
+            ? `Found ${results.length} skill(s). Use load_skill with the exact skill name to load its instructions.`
+            : `Found ${results.length} skill(s): ${results.map(r => r.name).join(', ')}.`,
         };
       },
     });
@@ -703,7 +717,7 @@ export class SkillSearchProcessor implements Processor<'skill-search'> {
       id: 'load_skill',
       description:
         "Load a skill's full instructions into the conversation. " +
-        'Call this after finding a skill with search_skills. ' +
+        (searchAvailable ? 'Call this after finding a skill with search_skills. ' : '') +
         "The skill's instructions will be available as context.",
       inputSchema: z.object({
         skillName: z.string().describe('The exact name of the skill to load (from search results)'),
@@ -730,7 +744,7 @@ export class SkillSearchProcessor implements Processor<'skill-search'> {
           let message = `Skill "${skillName}" not found.`;
           if (suggestions.length > 0) {
             message += ` Did you mean: ${suggestions.map(s => s.name).join(', ')}?`;
-          } else {
+          } else if (searchAvailable) {
             message += ' Use search_skills to find available skills.';
           }
 
@@ -766,9 +780,10 @@ export class SkillSearchProcessor implements Processor<'skill-search'> {
       messageList.addSystem(`[Skill: ${skillName}]\n\n${skill.instructions}`);
     }
 
-    const metaTools = autoLoad
-      ? { search_skills: searchSkillTool }
-      : { search_skills: searchSkillTool, load_skill: loadSkillTool };
+    const metaTools = {
+      ...(searchAvailable ? { search_skills: searchSkillTool } : {}),
+      ...(loadAvailable ? { load_skill: loadSkillTool } : {}),
+    };
     if (tools) {
       for (const key of Object.keys(tools)) {
         if (key in metaTools) {

@@ -1,11 +1,14 @@
 import { Menu as MenuPrimitive } from '@base-ui/react/menu';
 import type { MenuPopupProps, MenuPositionerProps } from '@base-ui/react/menu';
-import { CheckIcon, ChevronDown } from 'lucide-react';
 import * as React from 'react';
+import { KeyLabel } from '@/ds/components/Kbd/key-label';
+import { IconCheckmark2Medium } from '@/ds/icons/central/IconCheckmark2Medium';
+import { IconChevronDownMedium } from '@/ds/icons/central/IconChevronDownMedium';
+import { IconMagnifyingGlass } from '@/ds/icons/central/IconMagnifyingGlass';
 import { FLOATING_POSITION_METHOD } from '@/ds/primitives/floating';
-import { useFluidMenu, useFluidMenuItemRef } from '@/ds/primitives/fluid-menu';
 import {
   MENU_SIDE_OFFSET,
+  menuEmptyClass,
   menuItemCheckClass,
   menuItemClass,
   menuItemDestructiveClass,
@@ -16,10 +19,12 @@ import {
   menuLabelInsetClass,
   menuPopupClass,
   menuPositionerClass,
+  menuSearchClasses,
   menuSeparatorClass,
   menuShortcutClass,
 } from '@/ds/primitives/menu-item';
 import { menuScrollPopupClass, MenuScrollArea } from '@/ds/primitives/menu-scroll-area';
+import { passwordManagerOptOutProps } from '@/ds/primitives/password-manager-autofill';
 import { usePortalContainer } from '@/ds/primitives/portal-container';
 import { resolveTriggerRender } from '@/ds/primitives/trigger-button';
 import type { TriggerButtonProps } from '@/ds/primitives/trigger-button';
@@ -43,8 +48,8 @@ export type DropdownMenuTriggerProps = Omit<MenuPrimitive.Trigger.Props, 'classN
  * to project the behavior onto your own element (then the look is yours).
  */
 const DropdownMenuTrigger = React.forwardRef<HTMLButtonElement, DropdownMenuTriggerProps>(
-  ({ className, asChild, render, children, variant, size, tooltip, ...props }, ref) => {
-    const resolved = resolveTriggerRender({ render, asChild, children, variant, size, tooltip, className });
+  ({ className, asChild, render, children, variant, size, tooltip, grip, ...props }, ref) => {
+    const resolved = resolveTriggerRender({ render, asChild, children, variant, size, tooltip, grip, className });
 
     return (
       <MenuPrimitive.Trigger ref={ref} className={resolved.className} render={resolved.render} {...props}>
@@ -63,7 +68,7 @@ type DropdownMenuSubTriggerProps = MenuPrimitive.SubmenuTrigger.Props & {
 const DropdownMenuSubTrigger = React.forwardRef<HTMLDivElement, DropdownMenuSubTriggerProps>(
   ({ className, inset, hint, children, ...props }, ref) => (
     <MenuPrimitive.SubmenuTrigger
-      ref={useFluidMenuItemRef(ref)}
+      ref={ref}
       className={cn(menuItemClass, inset && menuItemInsetClass, className)}
       {...props}
     >
@@ -74,7 +79,7 @@ const DropdownMenuSubTrigger = React.forwardRef<HTMLDivElement, DropdownMenuSubT
         </span>
       )}
       <span className={cn(menuItemTrailingIconClass, hint != null && 'ml-0')}>
-        <ChevronDown className="-rotate-90" />
+        <IconChevronDownMedium className="-rotate-90" />
       </span>
     </MenuPrimitive.SubmenuTrigger>
   ),
@@ -83,7 +88,11 @@ DropdownMenuSubTrigger.displayName = 'DropdownMenuSubTrigger';
 
 type DropdownMenuContentPositionerProps = Omit<MenuPositionerProps, keyof MenuPopupProps>;
 
-type DropdownMenuSubContentProps = MenuPopupProps & DropdownMenuContentPositionerProps;
+type DropdownMenuSubContentProps = MenuPopupProps &
+  DropdownMenuContentPositionerProps & {
+    /** Fixed content above the scrolling options, such as a search field. */
+    header?: React.ReactNode;
+  };
 
 const DropdownMenuSubContent = React.forwardRef<HTMLDivElement, DropdownMenuSubContentProps>(
   (
@@ -101,6 +110,7 @@ const DropdownMenuSubContent = React.forwardRef<HTMLDivElement, DropdownMenuSubC
       arrowPadding,
       disableAnchorTracking,
       collisionAvoidance,
+      header,
       children,
       ...props
     },
@@ -109,7 +119,6 @@ const DropdownMenuSubContent = React.forwardRef<HTMLDivElement, DropdownMenuSubC
     // Default to the nearest SideDialog/Drawer popup so the submenu stays
     // interactive inside a modal drawer.
     const resolvedContainer = usePortalContainer();
-    const menu = useFluidMenu();
     const positionerProps: DropdownMenuContentPositionerProps = {
       align,
       alignOffset,
@@ -134,7 +143,8 @@ const DropdownMenuSubContent = React.forwardRef<HTMLDivElement, DropdownMenuSubC
             className={cn(menuPopupClass, menuScrollPopupClass, className)}
             {...props}
           >
-            <MenuScrollArea menu={menu}>{children}</MenuScrollArea>
+            {header && <div className="shrink-0">{header}</div>}
+            <MenuScrollArea>{children}</MenuScrollArea>
           </MenuPrimitive.Popup>
         </MenuPrimitive.Positioner>
       </MenuPrimitive.Portal>
@@ -175,7 +185,6 @@ const DropdownMenuContent = React.forwardRef<HTMLDivElement, DropdownMenuContent
     // Default to the nearest SideDialog/Drawer popup so the menu stays
     // interactive inside a modal drawer; an explicit `container` still wins.
     const resolvedContainer = usePortalContainer(container);
-    const menu = useFluidMenu();
     const positionerProps: DropdownMenuContentPositionerProps = {
       align,
       alignOffset,
@@ -205,9 +214,7 @@ const DropdownMenuContent = React.forwardRef<HTMLDivElement, DropdownMenuContent
             )}
             {...props}
           >
-            <MenuScrollArea menu={menu} size={size}>
-              {children}
-            </MenuScrollArea>
+            <MenuScrollArea size={size}>{children}</MenuScrollArea>
           </MenuPrimitive.Popup>
         </MenuPrimitive.Positioner>
       </MenuPrimitive.Portal>
@@ -216,18 +223,29 @@ const DropdownMenuContent = React.forwardRef<HTMLDivElement, DropdownMenuContent
 );
 DropdownMenuContent.displayName = 'DropdownMenuContent';
 
-type DropdownMenuItemProps = MenuPrimitive.Item.Props & {
-  inset?: boolean;
-  variant?: 'default' | 'destructive';
-  size?: 'default' | 'sm';
-  /** Alias for `onClick`, kept for compatibility with the previous Radix API. */
-  onSelect?: MenuPrimitive.Item.Props['onClick'];
+type DropdownMenuMultilineProps = {
+  /**
+   * The item carries a second line (a name over its description). Its leading icon and check sit on the
+   * first line instead of centring on the whole block.
+   */
+  multiline?: boolean;
 };
 
+const menuItemMultilineClass = 'items-start';
+
+type DropdownMenuItemProps = MenuPrimitive.Item.Props &
+  DropdownMenuMultilineProps & {
+    inset?: boolean;
+    variant?: 'default' | 'destructive';
+    size?: 'default' | 'sm';
+    /** Alias for `onClick`, kept for compatibility with the previous Radix API. */
+    onSelect?: MenuPrimitive.Item.Props['onClick'];
+  };
+
 const DropdownMenuItem = React.forwardRef<HTMLDivElement, DropdownMenuItemProps>(
-  ({ className, inset, variant = 'default', size = 'default', onSelect, onClick, ...props }, ref) => (
+  ({ className, inset, multiline, variant = 'default', size = 'default', onSelect, onClick, ...props }, ref) => (
     <MenuPrimitive.Item
-      ref={useFluidMenuItemRef(ref)}
+      ref={ref}
       data-inset={inset ? '' : undefined}
       data-variant={variant}
       onClick={event => {
@@ -238,6 +256,7 @@ const DropdownMenuItem = React.forwardRef<HTMLDivElement, DropdownMenuItemProps>
         variant === 'destructive' ? menuItemDestructiveClass : menuItemClass,
         size === 'sm' && 'h-control-sm gap-2 rounded-sm py-1 text-caption leading-none',
         inset && menuItemInsetClass,
+        multiline && menuItemMultilineClass,
         className,
       )}
       {...props}
@@ -246,33 +265,47 @@ const DropdownMenuItem = React.forwardRef<HTMLDivElement, DropdownMenuItemProps>
 );
 DropdownMenuItem.displayName = 'DropdownMenuItem';
 
-const DropdownMenuCheckboxItem = React.forwardRef<HTMLDivElement, MenuPrimitive.CheckboxItem.Props>(
-  ({ className, children, checked, ...props }, ref) => (
-    <MenuPrimitive.CheckboxItem
-      ref={useFluidMenuItemRef(ref)}
-      className={cn(menuItemClass, className)}
-      checked={checked}
-      {...props}
-    >
-      {children}
-      <MenuPrimitive.CheckboxItemIndicator className={menuItemCheckClass}>
-        <CheckIcon />
-      </MenuPrimitive.CheckboxItemIndicator>
-    </MenuPrimitive.CheckboxItem>
+/** A menu row that navigates. Pass `render` to route it through your framework's link. */
+const DropdownMenuLinkItem = React.forwardRef<HTMLAnchorElement, MenuPrimitive.LinkItem.Props>(
+  ({ className, ...props }, ref) => (
+    <MenuPrimitive.LinkItem ref={ref} className={cn(menuItemClass, className)} {...props} />
   ),
 );
+DropdownMenuLinkItem.displayName = 'DropdownMenuLinkItem';
+
+const DropdownMenuCheckboxItem = React.forwardRef<
+  HTMLDivElement,
+  MenuPrimitive.CheckboxItem.Props & DropdownMenuMultilineProps
+>(({ className, children, checked, multiline, ...props }, ref) => (
+  <MenuPrimitive.CheckboxItem
+    ref={ref}
+    className={cn(menuItemClass, multiline && menuItemMultilineClass, className)}
+    checked={checked}
+    {...props}
+  >
+    {children}
+    <MenuPrimitive.CheckboxItemIndicator className={menuItemCheckClass}>
+      <IconCheckmark2Medium />
+    </MenuPrimitive.CheckboxItemIndicator>
+  </MenuPrimitive.CheckboxItem>
+));
 DropdownMenuCheckboxItem.displayName = 'DropdownMenuCheckboxItem';
 
-const DropdownMenuRadioItem = React.forwardRef<HTMLDivElement, MenuPrimitive.RadioItem.Props>(
-  ({ className, children, ...props }, ref) => (
-    <MenuPrimitive.RadioItem ref={useFluidMenuItemRef(ref)} className={cn(menuItemClass, className)} {...props}>
-      {children}
-      <MenuPrimitive.RadioItemIndicator className={menuItemCheckClass}>
-        <CheckIcon />
-      </MenuPrimitive.RadioItemIndicator>
-    </MenuPrimitive.RadioItem>
-  ),
-);
+const DropdownMenuRadioItem = React.forwardRef<
+  HTMLDivElement,
+  MenuPrimitive.RadioItem.Props & DropdownMenuMultilineProps
+>(({ className, children, multiline, ...props }, ref) => (
+  <MenuPrimitive.RadioItem
+    ref={ref}
+    className={cn(menuItemClass, multiline && menuItemMultilineClass, className)}
+    {...props}
+  >
+    {children}
+    <MenuPrimitive.RadioItemIndicator className={menuItemCheckClass}>
+      <IconCheckmark2Medium />
+    </MenuPrimitive.RadioItemIndicator>
+  </MenuPrimitive.RadioItem>
+));
 DropdownMenuRadioItem.displayName = 'DropdownMenuRadioItem';
 
 type DropdownMenuLabelProps = React.HTMLAttributes<HTMLDivElement> & {
@@ -293,8 +326,12 @@ const DropdownMenuSeparator = React.forwardRef<HTMLDivElement, MenuPrimitive.Sep
 );
 DropdownMenuSeparator.displayName = 'DropdownMenuSeparator';
 
-const DropdownMenuShortcut = ({ className, ...props }: React.HTMLAttributes<HTMLSpanElement>) => {
-  return <span className={cn(menuShortcutClass, className)} {...props} />;
+const DropdownMenuShortcut = ({ className, children, ...props }: React.HTMLAttributes<HTMLSpanElement>) => {
+  return (
+    <span className={cn(menuShortcutClass, className)} {...props}>
+      <KeyLabel>{children}</KeyLabel>
+    </span>
+  );
 };
 DropdownMenuShortcut.displayName = 'DropdownMenuShortcut';
 
@@ -304,12 +341,15 @@ type DropdownMenuRadioOptionsProps<V extends string> = {
   options: readonly DropdownMenuRadioOption<V>[];
   value: V;
   onValueChange: (value: V) => void;
+  /** Closes the menu once an option is picked, for a menu that holds only this choice. Default `false`. */
+  closeOnSelect?: boolean;
 };
 
 function DropdownMenuRadioOptions<V extends string>({
   options,
   value,
   onValueChange,
+  closeOnSelect = false,
 }: DropdownMenuRadioOptionsProps<V>) {
   return (
     <DropdownMenuRadioGroup
@@ -320,7 +360,7 @@ function DropdownMenuRadioOptions<V extends string>({
       }}
     >
       {options.map(option => (
-        <DropdownMenuRadioItem key={option.value} value={option.value}>
+        <DropdownMenuRadioItem key={option.value} value={option.value} closeOnClick={closeOnSelect}>
           {option.icon}
           <span>{option.label}</span>
         </DropdownMenuRadioItem>
@@ -340,6 +380,7 @@ function DropdownMenuRadioSub<V extends string>({
   options,
   value,
   onValueChange,
+  closeOnSelect,
 }: DropdownMenuRadioSubProps<V>) {
   const selected = options.find(option => option.value === value);
   return (
@@ -349,10 +390,52 @@ function DropdownMenuRadioSub<V extends string>({
         <span>{label}</span>
       </DropdownMenuSubTrigger>
       <DropdownMenuSubContent>
-        <DropdownMenuRadioOptions options={options} value={value} onValueChange={onValueChange} />
+        <DropdownMenuRadioOptions
+          options={options}
+          value={value}
+          onValueChange={onValueChange}
+          closeOnSelect={closeOnSelect}
+        />
       </DropdownMenuSubContent>
     </DropdownMenuSub>
   );
+}
+
+type DropdownMenuSearchProps = Omit<React.ComponentPropsWithoutRef<'input'>, 'type' | 'className'>;
+
+/**
+ * A search field for a menu's `header`: a magnifier and the input, on the options' grid, above a divider. Name it
+ * with `aria-label` ("Search labels"). What's typed stays in the field, ArrowDown moves to the first option, and
+ * Escape and Tab still close or leave the menu. Password managers leave it alone.
+ */
+const DropdownMenuSearch = React.forwardRef<HTMLInputElement, DropdownMenuSearchProps>(
+  ({ onKeyDown, ...props }, ref) => (
+    <div className={menuSearchClasses.header}>
+      <IconMagnifyingGlass className={menuSearchClasses.icon} aria-hidden />
+      <input
+        ref={ref}
+        type="text"
+        className={menuSearchClasses.input}
+        {...passwordManagerOptOutProps}
+        {...props}
+        onKeyDown={event => {
+          onKeyDown?.(event);
+          if (event.defaultPrevented || event.key === 'Escape' || event.key === 'Tab') return;
+          // The menu would read the letters as typeahead and the arrows as moves between its options.
+          event.stopPropagation();
+          if (event.key !== 'ArrowDown') return;
+          event.preventDefault();
+          event.currentTarget.closest('[role=menu]')?.querySelector<HTMLElement>('[role^=menuitem]')?.focus();
+        }}
+      />
+    </div>
+  ),
+);
+DropdownMenuSearch.displayName = 'DropdownMenuSearch';
+
+/** What a menu shows in place of its options when none match ("No matches"). */
+function DropdownMenuEmpty({ children }: { children: React.ReactNode }) {
+  return <div className={menuEmptyClass}>{children}</div>;
 }
 
 function DropdownMenu({
@@ -380,6 +463,7 @@ DropdownMenu.Content = DropdownMenuContent;
 DropdownMenu.Group = DropdownMenuGroup;
 DropdownMenu.Portal = DropdownMenuPortal;
 DropdownMenu.Item = DropdownMenuItem;
+DropdownMenu.LinkItem = DropdownMenuLinkItem;
 DropdownMenu.CheckboxItem = DropdownMenuCheckboxItem;
 DropdownMenu.RadioItem = DropdownMenuRadioItem;
 DropdownMenu.Label = DropdownMenuLabel;
@@ -391,5 +475,7 @@ DropdownMenu.SubTrigger = DropdownMenuSubTrigger;
 DropdownMenu.RadioGroup = DropdownMenuRadioGroup;
 DropdownMenu.RadioOptions = DropdownMenuRadioOptions;
 DropdownMenu.RadioSub = DropdownMenuRadioSub;
+DropdownMenu.Search = DropdownMenuSearch;
+DropdownMenu.Empty = DropdownMenuEmpty;
 
 export { DropdownMenu };

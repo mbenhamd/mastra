@@ -30,7 +30,7 @@ import type {
 } from '@mastra/core/storage';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 import { TEST_CONFIG } from '../../test-utils';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });

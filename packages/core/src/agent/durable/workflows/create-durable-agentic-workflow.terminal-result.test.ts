@@ -56,6 +56,7 @@ describe('createDurableAgenticWorkflow terminal result finalization', () => {
   function finalizerParams(state: ReturnType<typeof createRecoverableTerminalState>, published: unknown[]) {
     return {
       inputData: state,
+      getState: async () => ({}),
       getInitData: () => ({
         runId: state.runId,
         runtimeBindingId: state.runtimeBindingId,
@@ -124,6 +125,7 @@ describe('createDurableAgenticWorkflow terminal result finalization', () => {
       await expect(
         finalOutputEntry.step.execute({
           inputData: state,
+          getState: async () => ({}),
           getInitData: () => ({
             runId,
             runtimeBindingId,

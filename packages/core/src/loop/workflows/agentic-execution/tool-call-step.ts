@@ -1,7 +1,8 @@
 import type { ToolSet } from '@internal/ai-sdk-v5';
 import { z } from 'zod/v4';
-import { stopGoalActivity } from '../../../agent/goal';
+import { stopGoalActivity } from '../../../agent/goal/activity';
 import { MemoryMessageRefs } from '../../../agent/message-list/memory-message-refs';
+import { startRunStep } from '../../../agent/run-lease-fence';
 import { resolveDeclineReason } from '../../../agent/tool-approval';
 import {
   createToolCallIdentityDigest,
@@ -19,7 +20,9 @@ import {
 import type { BeforeToolExecutionHook, ToolPermissionPolicy } from '../../../agent/tool-permission-prefilter';
 import { MastraFGAPermissions } from '../../../auth/ee';
 import { executeAdoptedBackgroundOperation } from '../../../background-tasks/adoption';
+import { sanitizeToolArguments } from '../../../background-tasks/resolve-config';
 import type { BackgroundTaskProgressChunk, ToolBackgroundConfig } from '../../../background-tasks/types';
+import { BackgroundTaskWaitAbortedError } from '../../../background-tasks/wait-aborted-error';
 import type { MastraDBMessage } from '../../../memory';
 import { BACKGROUND_WORK_CONTEXT, notifyBackgroundWorkTerminal } from '../../../processors/background-work-signals';
 import { RequestContext } from '../../../request-context';
@@ -44,7 +47,12 @@ import {
 import { findProviderToolByName } from '../../../tools/provider-tool-utils';
 import { getToolTitle } from '../../../tools/tool-title';
 import type { CoreTool, MastraToolInvocationOptions, RequireToolApproval } from '../../../tools/types';
-import { resolveToolOutputValidationSchema, validateToolOutput } from '../../../tools/validation';
+import {
+  getModelFacingValidationError,
+  resolveToolOutputValidationSchema,
+  validateToolOutput,
+} from '../../../tools/validation';
+import type { ModelFacingValidationError } from '../../../tools/validation';
 import { ensureSerializable } from '../../../utils';
 import type { InnerOutput, SuspendOptions } from '../../../workflows/step';
 import { createStep } from '../../../workflows/workflow';
@@ -65,6 +73,8 @@ import {
   SAVE_QUEUE_MANAGER_KEY,
   STEP_ACTIVE_TOOLS_KEY,
   STEP_MODEL_MESSAGES_KEY,
+  STEP_RESPONSE_MESSAGE_ID_KEY,
+  STEP_PROVIDER_METADATA_KEY,
   STEP_TOOLS_KEY,
   STEP_USAGE_KEY,
   STEP_WORKSPACE_KEY,
@@ -75,11 +85,18 @@ import {
 } from '../../run-scope-keys';
 import { approvalResumeSchema } from '../../shared/approval-schema';
 import { dispatchBackgroundTool } from '../../shared/steps/background-dispatch-core';
-import { applyBackgroundToolResult } from '../../shared/steps/background-task-result-core';
+import {
+  applyBackgroundToolExecution,
+  applyBackgroundToolResult,
+} from '../../shared/steps/background-task-result-core';
 import { executeToolCall } from '../../shared/steps/execute-tool-core';
-import { withToolResultStatusProviderMetadata } from '../../shared/steps/tool-result-commit-core';
-import { resolveFrameworkSuspendedToolIdentity } from '../../shared/suspended-tool-run-id';
+import {
+  withAgentWorkflowToolMarker,
+  withToolResultStatusProviderMetadata,
+} from '../../shared/steps/tool-result-commit-core';
+import { ownToolCallSuspendData, resolveFrameworkSuspendedToolIdentity } from '../../shared/suspended-tool-run-id';
 import type { ResolvedSuspendedToolIdentity } from '../../shared/suspended-tool-run-id';
+import { TOOL_ABORT_NOTICE } from '../../shared/tool-abort-grace';
 import { applyToolPayloadTransformToChunk } from '../../shared/tool-payload-transform';
 import { dehydrateStreamState } from '../../suspended-stream-state';
 import { raceAgainstAbort } from '../../timeout';
@@ -96,7 +113,7 @@ import {
   eagerToolCallSuspensionIntent,
 } from './eager-tool-execution';
 import type { EagerSuspensionIntent, EagerToolBailout } from './eager-tool-execution';
-import { runBeforeApprovalChecks } from './tool-approval-verdict';
+import { resolveRunToolApprovalPolicy, runBeforeApprovalChecks } from './tool-approval-verdict';
 import { notifyToolDenied, TOOL_DENIED_CALLBACK_KEY } from './tool-permission-notify';
 import type { ToolDeniedCallback } from './tool-permission-notify';
 
@@ -112,11 +129,14 @@ type AddToolMetadataOptions = {
   approvalSource?: 'tool-gate' | 'tool-execution';
   approvalInputIdentityDigest?: string;
   approvedArgs?: Record<string, unknown>;
+  delegatedToolCallId?: string;
+  delegatedToolName?: string;
   metadata?: Record<string, unknown>;
 } & (
   | {
       type: 'approval';
-      suspendPayload?: never;
+      /** What a tool passed to `suspend()` along with its approval request. */
+      suspendPayload?: unknown;
     }
   | {
       type: 'suspension';
@@ -187,11 +207,13 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
   agentVersionId,
   resolvedScopes,
   returnScorerData,
+  autoResumeSuspendedTools,
   mastra,
   requireToolApproval: requireToolApprovalFromFactory,
   requestContext: factoryRequestContext,
   actor,
   mcp,
+  agent,
 }: OuterLLMRun<Tools, OUTPUT>) {
   // Function-valued requestContext entries do not survive `RequestContext.toJSON()`
   // across the evented engine's event bus. The factory closure captured the live
@@ -214,7 +236,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
     inputSchema: toolCallInputSchema,
     outputSchema: toolCallOutputSchema,
     execute: async executionContext => {
-      const { suspend, resumeData: workflowResumeData, suspendData, requestContext } = executionContext;
+      const { suspend, resumeData: workflowResumeData, requestContext } = executionContext;
       let inputData = executionContext.inputData;
       // Eager dispatch invokes this step with its own signal, chained to the run's, so a
       // call started for a model attempt that is later discarded can be cancelled on its
@@ -360,6 +382,35 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         } as ChunkType<OUTPUT>;
       };
 
+      /**
+       * A suspend payload that travels with an approval, as clients see it (`display`) and as the
+       * transcript stores it: each through the run's or tool's `suspend` transform, when one is set.
+       * The approval chunk's own transform only covers the args.
+       */
+      const approvalSuspendPayload = async (
+        suspendPayload: unknown,
+      ): Promise<{ display?: unknown; transcript?: unknown }> => {
+        if (suspendPayload === undefined) return {};
+        const transform = await transformToolPayloadForTargets(
+          {
+            phase: 'suspend',
+            toolName: inputData.toolName,
+            toolCallId: inputData.toolCallId,
+            input: inputData.args,
+            suspendPayload,
+            providerMetadata: inputData.providerMetadata as Record<string, unknown> | undefined,
+          },
+          transformSource,
+          logger,
+        );
+        const display = transform?.display?.suspend;
+        const transcript = transform?.transcript?.suspend;
+        return {
+          display: hasTransformedToolPayload(display) ? display.transformed : suspendPayload,
+          transcript: hasTransformedToolPayload(transcript) ? transcript.transformed : suspendPayload,
+        };
+      };
+
       const addToolMetadata = ({
         toolCallId,
         toolName,
@@ -374,6 +425,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         approvalSource,
         approvalInputIdentityDigest,
         approvedArgs,
+        delegatedToolCallId,
+        delegatedToolName,
         metadata: toolStateTransformMetadata,
       }: AddToolMetadataOptions) => {
         const metadataKey = type === 'suspension' ? 'suspendedTools' : 'pendingToolApprovals';
@@ -391,11 +444,9 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               ? inputTransform.transformed
               : args;
         const transformedSuspendPayload =
-          type === 'suspension'
-            ? hasTransformedToolPayload(suspendTransform)
-              ? suspendTransform.transformed
-              : suspendPayload
-            : undefined;
+          type === 'suspension' && hasTransformedToolPayload(suspendTransform)
+            ? suspendTransform.transformed
+            : suspendPayload;
         const entry = {
           version: 1,
           originRunId: runId,
@@ -413,7 +464,12 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           ...(approvalSource ? { approvalSource } : {}),
           ...(approvalInputIdentityDigest ? { approvalInputIdentityDigest } : {}),
           ...(approvedArgs ? { approvedArgs } : {}),
-          ...(type === 'suspension' ? { suspendPayload: transformedSuspendPayload } : {}),
+          // The delegate's own tool call that paused. Resume stays keyed on `toolCallId`.
+          ...(delegatedToolCallId ? { delegatedToolCallId } : {}),
+          ...(delegatedToolName ? { delegatedToolName } : {}),
+          ...(type === 'suspension' || transformedSuspendPayload !== undefined
+            ? { suspendPayload: transformedSuspendPayload }
+            : {}),
           resumeSchema,
           ...(toolStateTransformMetadata ? { metadata: toolStateTransformMetadata } : {}),
         };
@@ -464,9 +520,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       ): Promise<Record<string, any> | undefined> => {
         const { saveQueueManager, memoryConfig, threadId } = _internal || {};
         // Fork: without a persisting memory the suspension metadata is the only resume record
-        // (auto-resume reconstructs the call from it), so leave it in place and only report the
-        // matched entry for the upstream #25491 `tool-call-resumed` chunk.
-        const retireMetadata = Boolean(saveQueueManager && threadId);
+        // (auto-resume reconstructs the call from it), so leave `suspendedTools` in place and
+        // only report the matched entry for the upstream #25491 `tool-call-resumed` chunk.
+        // Approvals are never auto-resumed, so retire `pendingToolApprovals` unconditionally.
+        const retireMetadata = type === 'approval' || Boolean(saveQueueManager && threadId);
 
         const metadataKey = type === 'suspension' ? 'suspendedTools' : 'pendingToolApprovals';
         const expectedPartType = type === 'suspension' ? 'data-tool-call-suspended' : 'data-tool-call-approval';
@@ -547,6 +604,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               toolName: entry.toolName ?? inputData.toolName,
               kind,
               args: entry.args,
+              ...(typeof entry.delegatedToolCallId === 'string'
+                ? { delegatedToolCallId: entry.delegatedToolCallId }
+                : {}),
+              ...(typeof entry.delegatedToolName === 'string' ? { delegatedToolName: entry.delegatedToolName } : {}),
               ...(kind === 'suspension' ? { suspendPayload: entry.suspendPayload } : {}),
               resumeSchema: entry.resumeSchema,
             },
@@ -561,7 +622,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         safeEnqueue(controller, resumedChunk);
       };
 
-      // Helper function to flush messages before suspension
+      // Helper function to flush messages before suspension. Returns false when the flush
+      // failed: the caller then skips publishing the suspension chunk, because a consumer
+      // reacting to it would look for a parked call that memory never received. The run must
+      // still suspend, so the failure is logged rather than thrown.
       const flushMessagesBeforeSuspension = async () => {
         const saveQueueManager = readScoped(scopeCtx, SAVE_QUEUE_MANAGER_KEY, 'saveQueueManager');
         const memoryConfig = readScoped(scopeCtx, MEMORY_CONFIG_KEY, 'memoryConfig');
@@ -570,7 +634,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         const memory = readScoped(scopeCtx, MEMORY_KEY, 'memory');
 
         if (!saveQueueManager || !threadId || memoryConfig?.readOnly) {
-          return;
+          return true;
         }
 
         try {
@@ -589,10 +653,52 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             writeScoped(scopeCtx, THREAD_EXISTS_KEY, 'threadExists', true);
           }
 
-          // Flush all pending messages immediately
-          await saveQueueManager.flushMessages(messageList, threadId, memoryConfig);
+          // Flush all pending messages immediately. `throwOnError` is required here: by
+          // default the save queue logs a storage failure and resolves, which would look
+          // like a successful flush and let the suspension chunk announce an unsaved call.
+          await saveQueueManager.flushMessages(messageList, threadId, memoryConfig, { throwOnError: true });
+          return true;
         } catch (error) {
           logger?.error('Error flushing messages before suspension:', error);
+          // Suspending silently would leave the caller with a normal completion while the
+          // run stays parked on a call memory never received. Surface it on the stream so
+          // the client sees why there is no suspension event.
+          const flushFailureMessage =
+            'Failed to save the suspended tool call to memory before suspending; no suspension event was published';
+          // `toolCallId` scopes the signal to this call: the consumer must not retract
+          // suspensions parked for sibling calls of the same run, which were saved and
+          // announced before this flush failed.
+          const failureChunk = {
+            type: 'error',
+            runId,
+            from: ChunkFrom.AGENT,
+            payload: { error: new Error(flushFailureMessage, { cause: error }), toolCallId: inputData.toolCallId },
+          } as ChunkType<OUTPUT>;
+          try {
+            if (outputWriter) {
+              await outputWriter(failureChunk);
+            } else {
+              safeEnqueue(controller, failureChunk);
+            }
+          } catch (publishError) {
+            // A rejecting writer only fails before enqueuing, so the failure chunk never
+            // reached the client. Fall back to the step controller; otherwise the caller
+            // sees a normal completion with neither a suspension event nor an error.
+            // No processor saw this chunk, so none could redact the storage error it
+            // carries: the fallback keeps the message but drops the cause, which stays in
+            // the log above.
+            logger?.error(
+              'Error publishing the suspension flush failure; delivering it directly instead:',
+              publishError,
+            );
+            safeEnqueue(controller, {
+              type: 'error',
+              runId,
+              from: ChunkFrom.AGENT,
+              payload: { error: new Error(flushFailureMessage), toolCallId: inputData.toolCallId },
+            } as ChunkType<OUTPUT>);
+          }
+          return false;
         }
       };
 
@@ -642,6 +748,18 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         };
       }
 
+      // A queued call must not start side effects after the run has stopped (#31160).
+      // Eager invocations settle on their own signal, and a workflow resume is work the
+      // caller already asked to continue. Model-supplied `args.resumeData` is untrusted and
+      // does not exempt a call. A tool already inside execute is not reached here.
+      if (!isEagerExecution && workflowResumeData == null && abortSignal?.aborted) {
+        return {
+          ...inputData,
+          result: TOOL_ABORT_NOTICE,
+          aborted: true,
+        };
+      }
+
       if (tool && 'onInputAvailable' in tool && !inputAlreadyAnnouncedEagerly) {
         try {
           await tool?.onInputAvailable?.({
@@ -675,9 +793,9 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         // The factory closure value is authoritative when set: a function-valued policy
         // doesn't survive `RequestContext.toJSON()` across the evented engine's event bus,
         // so reading only from requestContext would lose it. Fall back to requestContext for
-        // direct callers (e.g. legacy tests) that seed the value there.
-        const requireToolApproval =
-          requireToolApprovalFromFactory ?? requestContext.get('__mastra_requireToolApproval');
+        // direct callers (e.g. legacy tests) that seed the value there, and for a resume that
+        // only has the stored stand-in of a function policy.
+        const requireToolApproval = resolveRunToolApprovalPolicy(requireToolApprovalFromFactory, requestContext);
 
         let resumeDataFromArgs: any = undefined;
         let args: any = inputData.args;
@@ -686,6 +804,23 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           const { resumeData: resumeDataFromInput, ...argsFromInput } = inputData.args;
           args = argsFromInput;
           resumeDataFromArgs = resumeDataFromInput;
+        }
+
+        // Drop a `_background` override the resolved policy disallows (#31614, #31612) before the
+        // args reach schema validation, the approval checks, `beforeApproval`, and execute, so a
+        // stray model field cannot fail a strict schema or leak into the tool. An allowed override
+        // is left in place for the background dispatch extraction below.
+        if (typeof args === 'object' && args !== null) {
+          const sanitized = sanitizeToolArguments({
+            args,
+            toolName: inputData.toolName,
+            toolConfig: (tool as { backgroundConfig?: ToolBackgroundConfig } | undefined)?.backgroundConfig,
+            agentConfig: readScoped(scopeCtx, AGENT_BACKGROUND_CONFIG_KEY, 'agentBackgroundConfig'),
+          });
+          if (sanitized !== args) {
+            args = sanitized;
+            inputData = { ...inputData, args: sanitized };
+          }
         }
 
         let resumeData = resumeDataFromArgs ?? workflowResumeData;
@@ -726,6 +861,21 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         const metadataToolCallId = isFrameworkDrivenResume
           ? inputData.toolCallId
           : (modelSuspendedToolCallIdClaim ?? inputData.toolCallId);
+        // The workflow may hand this foreach item a sibling's suspension. Fork
+        // snapshots also identify the owner inside the private resume envelope.
+        const rawSuspendData = executionContext.suspendData as
+          | {
+              toolCallId?: string;
+              requireToolApproval?: { toolCallId?: string };
+              toolCallResume?: { toolCallId?: string };
+            }
+          | undefined;
+        const suspendData =
+          rawSuspendData?.toolCallId === undefined &&
+          rawSuspendData?.requireToolApproval?.toolCallId === undefined &&
+          rawSuspendData?.toolCallResume?.toolCallId === metadataToolCallId
+            ? rawSuspendData
+            : ownToolCallSuspendData(rawSuspendData, metadataToolCallId);
         const suppliedSuspendedToolRunId = isFrameworkDrivenResume ? undefined : modelSuspendedToolRunIdClaim;
         // Evidence of ignored model claims on framework resumes (never used above for routing).
         void modelSuspendedToolCallIdClaim;
@@ -1456,6 +1606,17 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         const cachedApprovalRequirement = approvalVerdicts?.get(inputData.toolCallId);
         approvalVerdicts?.delete(inputData.toolCallId);
         const approvalWorkspace = readScoped(scopeCtx, STEP_WORKSPACE_KEY, 'stepWorkspace');
+        // With no policy, a fresh call handed a sibling's approval payload still asks, as it did before
+        // suspend data was matched to its call: a run stored before function policies left a stand-in
+        // has nothing else that says its calls need approval. A delegated approval never gated a sibling.
+        const siblingSuspendData = executionContext.suspendData as
+          | { requireToolApproval?: unknown; suspendedToolRunId?: unknown }
+          | undefined;
+        const siblingApprovalWithoutPolicy =
+          requireToolApproval === undefined &&
+          suspendData === undefined &&
+          !!siblingSuspendData?.requireToolApproval &&
+          !siblingSuspendData?.suspendedToolRunId;
         // Upstream #24763: reuse the scheduling evaluation (verdict AND its reasons) so a
         // possibly stateful policy runs exactly once per call.
         const approvalRequirement =
@@ -1483,7 +1644,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         // The cached requirement covers only tool-owned and run-level approval. The
         // session policy `ask` is additive and never cached (so per-turn yolo can
         // still clear it); a cached `required: false` must never short-circuit it.
-        const toolRequiresApproval = approvalRequirement.required || policyAsk;
+        const toolRequiresApproval = approvalRequirement.required || policyAsk || siblingApprovalWithoutPolicy;
 
         // Unparseable arguments are refused at the step's own guard below, after
         // approval. Refuse them here instead, so the user is never asked to approve
@@ -1509,6 +1670,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           const preflightValidation = await validateInput(args, { backgroundRemoval: 'truthy' });
           if (preflightValidation.error !== undefined) {
             return {
+              validationError: getModelFacingValidationError(preflightValidation.error),
               result:
                 preflightValidation.error instanceof Error
                   ? serializeToolError(preflightValidation.error)
@@ -1568,6 +1730,13 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               })
             : approvalInputSchema,
         );
+        // Publish provider metadata only on the first suspension. Usage goes
+        // directly to the output in transformChunk, including on cold resume.
+        const takeSuspendedStepProviderMetadata = () => {
+          const providerMetadata = readScoped(scopeCtx, STEP_PROVIDER_METADATA_KEY, 'stepProviderMetadata');
+          if (providerMetadata) writeScoped(scopeCtx, STEP_PROVIDER_METADATA_KEY, 'stepProviderMetadata', undefined);
+          return providerMetadata;
+        };
 
         // The real suspension sequence, extracted so it has exactly one implementation with
         // two entry points: the tool's own `suspend()` closure below, and the hand-back of an
@@ -1579,6 +1748,14 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             isAgentTool && typeof options?.suspendedToolCallId === 'string' && options.suspendedToolCallId.length > 0
               ? options.suspendedToolCallId
               : undefined;
+          // Set by the agent-tool wrapper when a delegated sub-agent paused: the sub-agent's own
+          // tool call. Carried alongside the delegation call, which stays the resume key. Ignored
+          // unless the wrapper raised the pause, so a plain tool's suspend options can't set it.
+          const fromDelegate = options?.isAgentSuspend === true;
+          const delegatedToolCallId =
+            fromDelegate && typeof options?.delegatedToolCallId === 'string' ? options.delegatedToolCallId : undefined;
+          const delegatedToolName =
+            fromDelegate && typeof options?.delegatedToolName === 'string' ? options.delegatedToolName : undefined;
           if (options?.requireToolApproval) {
             const innerApproval =
               typeof options.requireToolApproval === 'object' && options.requireToolApproval
@@ -1595,6 +1772,11 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               runId,
               now: readScoped(scopeCtx, NOW_KEY, 'now'),
             });
+            const suspendedStepProviderMetadata = takeSuspendedStepProviderMetadata();
+            // What the tool passed along with its approval request, as a suspension carries its payload.
+            // Not for a delegated pause: there the payload is the wrapper's copy of the sub-agent's
+            // approval, whose args would be stored without their transcript transform.
+            const approvalPayload = fromDelegate ? {} : await approvalSuspendPayload(suspendPayload);
             const approvalChunk = await transformChunk(
               {
                 type: 'tool-call-approval',
@@ -1610,17 +1792,16 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                   parentToolName: inputData.toolName,
                   parentArgs: inputData.args,
                   ...(options.runId && options.runId !== runId ? { delegatedRunId: options.runId } : {}),
+                  ...(approvalPayload.display !== undefined ? { suspendPayload: approvalPayload.display } : {}),
+                  ...(delegatedToolCallId ? { delegatedToolCallId } : {}),
+                  ...(delegatedToolName ? { delegatedToolName } : {}),
+                  updatedAt: Date.now(),
+                  ...(suspendedStepProviderMetadata && { providerMetadata: suspendedStepProviderMetadata }),
                   resumeSchema: approvalResumeSchema,
                 },
               },
               'approval',
             );
-            if (outputWriter) {
-              await outputWriter(approvalChunk);
-            } else {
-              safeEnqueue(controller, approvalChunk);
-            }
-
             // Add approval metadata to message before persisting
             addToolMetadata({
               toolCallId: metadataToolCallId,
@@ -1631,13 +1812,43 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                 : {}),
               type: 'approval',
               approvalSource: 'tool-execution',
+              // Stored too, so a client can read it after a reload.
+              suspendPayload: approvalPayload.transcript,
               suspendedToolRunId: options.runId,
+              delegatedToolCallId,
+              delegatedToolName,
               resumeSchema: approvalResumeSchema,
               metadata: approvalChunk.metadata,
             });
 
             // Flush messages before suspension to ensure they are persisted
-            await flushMessagesBeforeSuspension();
+            const flushed = await flushMessagesBeforeSuspension();
+
+            // Publish only after the approval state is persisted: a consumer that reacts
+            // to this chunk (approve/decline, or abort) must find the parked tool call
+            // in memory instead of racing the flush still in flight. When the
+            // flush failed, publishing would send that consumer after a call the store
+            // never received, so the run suspends without announcing it.
+            // A writer that throws must not stop the suspension: the call is already
+            // persisted, and failing here would return an error instead of parking it.
+            // The writer only throws before enqueuing (a processor rejecting the chunk),
+            // so fall back to the step controller: otherwise the caller sees a normal
+            // completion while the run sits parked, waiting for an approval it never got.
+            if (flushed) {
+              try {
+                if (outputWriter) {
+                  await outputWriter(approvalChunk);
+                } else {
+                  safeEnqueue(controller, approvalChunk);
+                }
+              } catch (error) {
+                logger?.error(
+                  'Error publishing approval chunk before suspension; delivering it directly instead:',
+                  error,
+                );
+                safeEnqueue(controller, approvalChunk);
+              }
+            }
 
             return suspend(
               {
@@ -1664,6 +1875,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                 // whose resume adopts the supplied scopes instead of rejecting them.
                 __resolvedScopes: resolvedScopes ?? [],
                 ...(returnScorerData !== undefined ? { __returnScorerData: returnScorerData } : {}),
+                // The run's own setting, so a resume that leaves it out keeps it, in any process. (#30190)
+                ...(autoResumeSuspendedTools !== undefined
+                  ? { __autoResumeSuspendedTools: autoResumeSuspendedTools }
+                  : {}),
                 // Persist the inner suspended run id in the workflow snapshot, partitioned per
                 // tool call (resumeLabel = toolCallId). Persisted message metadata exposes the
                 // same id as delegatedRunId for cold reloads, while the snapshot remains the
@@ -1675,72 +1890,87 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                 resumeLabel: metadataToolCallId,
               },
             );
-          } else {
-            const suspensionChunk = await transformChunk(
-              {
-                type: 'tool-call-suspended',
-                runId,
-                from: ChunkFrom.AGENT,
-                payload: {
-                  ...expectedResumeIdentity,
-                  type: 'suspension',
-                  ...(approvalGrant ?? {}),
-                  toolCallId: metadataToolCallId,
-                  toolName: inputData.toolName,
-                  suspendPayload,
-                  args,
-                  resumeSchema: options?.resumeSchema,
-                },
-              },
-              'suspend',
-              { suspendPayload },
-            );
-            safeEnqueue(controller, suspensionChunk);
-
-            // Add suspension metadata to message before persisting
-            addToolMetadata({
-              toolCallId: metadataToolCallId,
-              toolName: inputData.toolName,
-              args: approvedArgsResume?.approvedArgs ?? args,
-              suspendPayload,
-              suspendedToolRunId: options?.runId,
-              type: 'suspension',
-              approval: approvalGrant?.approval,
-              ...(approvedArgsResume ?? {}),
-              resumeSchema: options?.resumeSchema,
-              metadata: suspensionChunk.metadata,
-            });
-
-            // Flush messages before suspension to ensure they are persisted
-            await flushMessagesBeforeSuspension();
-
-            return await suspend(
-              {
-                toolCallResume: {
-                  ...expectedResumeIdentity,
-                  ...(approvedArgsResume ?? {}),
-                  type: 'suspension',
-                  ...(approvalGrant ?? {}),
-                },
-                toolCallSuspended: suspendPayload,
-                __streamState: await serializeStreamStateForSuspend(),
-                __agentId: agentId,
-                ...(agentVersionId ? { __agentVersionId: agentVersionId } : {}),
-                // Persisted unconditionally — [] included — so absence marks a pre-upgrade snapshot,
-                // whose resume adopts the supplied scopes instead of rejecting them.
-                __resolvedScopes: resolvedScopes ?? [],
-                ...(returnScorerData !== undefined ? { __returnScorerData: returnScorerData } : {}),
+          }
+          const suspendedStepProviderMetadata = takeSuspendedStepProviderMetadata();
+          const suspensionChunk = await transformChunk(
+            {
+              type: 'tool-call-suspended',
+              runId,
+              from: ChunkFrom.AGENT,
+              payload: {
+                ...expectedResumeIdentity,
+                type: 'suspension',
+                ...(approvalGrant ?? {}),
                 toolCallId: metadataToolCallId,
                 toolName: inputData.toolName,
-                resumeLabel: options?.resumeLabel,
-                suspendedToolRunId: options?.runId,
-                ...(delegatedSuspendedToolCallId ? { suspendedToolCallId: delegatedSuspendedToolCallId } : {}),
+                ...(delegatedToolCallId ? { delegatedToolCallId } : {}),
+                ...(delegatedToolName ? { delegatedToolName } : {}),
+                suspendPayload,
+                args,
+                resumeSchema: options?.resumeSchema,
+                ...(suspendedStepProviderMetadata && { providerMetadata: suspendedStepProviderMetadata }),
               },
-              {
-                resumeLabel: metadataToolCallId,
-              },
-            );
+            },
+            'suspend',
+            { suspendPayload },
+          );
+          // Add suspension metadata to message before persisting
+          addToolMetadata({
+            toolCallId: metadataToolCallId,
+            toolName: inputData.toolName,
+            args: approvedArgsResume?.approvedArgs ?? args,
+            approval: approvalGrant?.approval,
+            ...(approvedArgsResume ?? {}),
+            suspendPayload,
+            suspendedToolRunId: options?.runId,
+            delegatedToolCallId,
+            delegatedToolName,
+            type: 'suspension',
+            resumeSchema: options?.resumeSchema,
+            metadata: suspensionChunk.metadata,
+          });
+
+          // Flush messages before suspension to ensure they are persisted
+          const flushed = await flushMessagesBeforeSuspension();
+
+          // Publish only after the parked tool call is persisted: a consumer that reacts
+          // to this chunk (abort, resume) must find the suspended invocation in memory
+          // instead of racing the flush still in flight. If the flush failed, the
+          // run still suspends but stays silent, so no consumer acts on a missing call.
+          if (flushed) {
+            safeEnqueue(controller, suspensionChunk);
           }
+
+          return await suspend(
+            {
+              toolCallResume: {
+                ...expectedResumeIdentity,
+                ...(approvedArgsResume ?? {}),
+                type: 'suspension',
+                ...(approvalGrant ?? {}),
+              },
+              toolCallSuspended: suspendPayload,
+              __streamState: await serializeStreamStateForSuspend(),
+              __agentId: agentId,
+              ...(agentVersionId ? { __agentVersionId: agentVersionId } : {}),
+              // Persisted unconditionally — [] included — so absence marks a pre-upgrade snapshot,
+              // whose resume adopts the supplied scopes instead of rejecting them.
+              __resolvedScopes: resolvedScopes ?? [],
+              ...(returnScorerData !== undefined ? { __returnScorerData: returnScorerData } : {}),
+              // The run's own setting, so a resume that leaves it out keeps it, in any process. (#30190)
+              ...(autoResumeSuspendedTools !== undefined
+                ? { __autoResumeSuspendedTools: autoResumeSuspendedTools }
+                : {}),
+              toolCallId: metadataToolCallId,
+              toolName: inputData.toolName,
+              resumeLabel: options?.resumeLabel,
+              suspendedToolRunId: options?.runId,
+              ...(delegatedSuspendedToolCallId ? { suspendedToolCallId: delegatedSuspendedToolCallId } : {}),
+            },
+            {
+              resumeLabel: metadataToolCallId,
+            },
+          );
         };
 
         // An eager attempt that suspended at runtime hands its intent back here. The body
@@ -1777,13 +2007,19 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               logger,
             });
             if (rejection) {
-              return { result: rejection.output, ...inputData };
+              // A failed input check here is Mastra's own validation error: carry it so mapping skips the mapper.
+              return {
+                result: rejection.output,
+                ...inputData,
+                validationError: getModelFacingValidationError(rejection.output),
+              };
             }
             await stopGoalActivity({
               agentId,
               runId,
               now: readScoped(scopeCtx, NOW_KEY, 'now'),
             });
+            const suspendedStepProviderMetadata = takeSuspendedStepProviderMetadata();
             const approvalChunk = await transformChunk(
               {
                 type: 'tool-call-approval',
@@ -1796,18 +2032,14 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                   toolCallId: inputData.toolCallId,
                   toolName: inputData.toolName,
                   args: inputData.args,
+                  updatedAt: Date.now(),
+                  ...(suspendedStepProviderMetadata && { providerMetadata: suspendedStepProviderMetadata }),
                   resumeSchema: JSON.stringify(standardSchemaToJSONSchema(toolGateApprovalSchema)),
                   ...(approvalReasons.length > 0 ? { approvalReasons } : {}),
                 },
               },
               'approval',
             );
-            if (outputWriter) {
-              await outputWriter(approvalChunk);
-            } else {
-              safeEnqueue(controller, approvalChunk);
-            }
-
             // Add approval metadata to message before persisting
             addToolMetadata({
               toolCallId: inputData.toolCallId,
@@ -1820,7 +2052,30 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             });
 
             // Flush messages before suspension to ensure they are persisted
-            await flushMessagesBeforeSuspension();
+            const flushed = await flushMessagesBeforeSuspension();
+
+            // Publish only after the approval state is persisted. A failed flush
+            // means the parked call never reached the store, so the run suspends quietly
+            // rather than inviting an approval that cannot be resolved.
+            // A writer that throws must not stop the suspension for the same reason as
+            // the approval path above: the call is persisted and must stay resolvable.
+            // Deliver the chunk directly in that case so the caller still learns that an
+            // approval is pending instead of seeing a normal completion.
+            if (flushed) {
+              try {
+                if (outputWriter) {
+                  await outputWriter(approvalChunk);
+                } else {
+                  safeEnqueue(controller, approvalChunk);
+                }
+              } catch (error) {
+                logger?.error(
+                  'Error publishing approval chunk before suspension; delivering it directly instead:',
+                  error,
+                );
+                safeEnqueue(controller, approvalChunk);
+              }
+            }
 
             return suspend(
               {
@@ -1843,6 +2098,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                 // whose resume adopts the supplied scopes instead of rejecting them.
                 __resolvedScopes: resolvedScopes ?? [],
                 ...(returnScorerData !== undefined ? { __returnScorerData: returnScorerData } : {}),
+                // The run's own setting, so a resume that leaves it out keeps it, in any process. (#30190)
+                ...(autoResumeSuspendedTools !== undefined
+                  ? { __autoResumeSuspendedTools: autoResumeSuspendedTools }
+                  : {}),
               },
               {
                 resumeLabel: inputData.toolCallId,
@@ -1911,6 +2170,15 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           toolCallId: inputData.toolCallId,
         });
 
+        // Everything the tool writes goes through the step's response message, not the
+        // run-level id: a signal or retry rotated the response id mid-run, and a chunk
+        // persisted under the stale run id replaces an earlier sealed assistant row.
+        const stepResponseMessageId = readScoped(scopeCtx, STEP_RESPONSE_MESSAGE_ID_KEY, 'stepResponseMessageId');
+        const stepOutputWriter = outputWriter
+          ? (chunk: any, writerOptions?: { messageId?: string }) =>
+              outputWriter(chunk, { messageId: writerOptions?.messageId ?? stepResponseMessageId })
+          : undefined;
+
         const toolOptions: MastraToolInvocationOptions = {
           abortSignal,
           runId,
@@ -1921,7 +2189,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             ? (readScoped(scopeCtx, STEP_MODEL_MESSAGES_KEY, 'stepModelMessages') ?? messageList.get.all.aiV5.model())
             : messageList.get.input.aiV5.model(),
           getMessages: () => messageList.get.all.db(),
-          outputWriter,
+          outputWriter: stepOutputWriter,
           // Pass current step span as parent for tool call spans
           tracingContext: modelSpanTracker?.getTracingContext(),
           // Pass workspace from the run scope (set by llmExecutionStep via prepareStep/processInputStep)
@@ -2159,10 +2427,17 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         // been reconciled into the message list (or reconciliation threw).
         // Lives outside `taskContext` because the `awaited` disposition below
         // must block the turn on it after the ladder returns.
-        let resolveReconciliation!: (outcome: { error?: unknown }) => void;
-        const reconciliationComplete = new Promise<{ error?: unknown }>(resolve => {
-          resolveReconciliation = resolve;
-        });
+        // `validationError` is read from the result in `onResult`, in the process that ran the
+        // task, so an awaited call can carry it past the step boundary.
+        let resolveReconciliation!: (outcome: {
+          error?: unknown;
+          validationError?: ModelFacingValidationError;
+        }) => void;
+        const reconciliationComplete = new Promise<{ error?: unknown; validationError?: ModelFacingValidationError }>(
+          resolve => {
+            resolveReconciliation = resolve;
+          },
+        );
         const backgroundResultMetadata = (taskId: string, status: 'running' | 'completed' | 'failed') => ({
           ...inputData.providerMetadata,
           mastra: {
@@ -2248,6 +2523,16 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             }
             let backgroundChunkTransformQueue: Promise<void> = Promise.resolve();
             const emittedReplayedToolCalls = new Set<string>();
+            const flushBackgroundMessages = async () => {
+              const sqm = readScoped(scopeCtx, SAVE_QUEUE_MANAGER_KEY, 'saveQueueManager');
+              const tid = readScoped(scopeCtx, THREAD_ID_KEY, 'threadId');
+              const mcfg = readScoped(scopeCtx, MEMORY_CONFIG_KEY, 'memoryConfig');
+              // readOnly runs must not persist background-task updates to memory —
+              // mirrors the durable engine's readOnly flush guard.
+              if (sqm && tid && !mcfg?.readOnly) {
+                await sqm.flushMessages(messageList, tid, mcfg);
+              }
+            };
 
             return {
               // Fork: lets the manager run a queued awaited nested dispatch inline
@@ -2263,6 +2548,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     suspend?: (data?: unknown, options?: SuspendOptions) => Promise<void>;
                     resumeData?: unknown;
                     suspendedToolRunId?: string;
+                    suspendPayload?: unknown;
                   },
                 ) => {
                   if (typeof onBeforeToolExecution === 'function') {
@@ -2324,7 +2610,9 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                           invocationKind: isAgentTool ? 'agent' : 'tool',
                           disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
                         },
-                        ...(opts?.resumeData !== undefined ? { resumeData: opts.resumeData } : {}),
+                        ...(opts?.resumeData !== undefined
+                          ? { resumeData: opts.resumeData, suspendPayload: opts.suspendPayload }
+                          : {}),
                         // Framework-resolved delegated run id recovered from persisted
                         // suspension state (#23739) — never the model-authored one.
                         suspendedToolRunId: opts?.suspendedToolRunId,
@@ -2483,6 +2771,11 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               // the research was still running.
               onResult: async params => {
                 try {
+                  // Marked so a result recovery appends still reads as a workflow result (#30219).
+                  const baseProviderMetadata = withAgentWorkflowToolMarker(
+                    inputData.providerMetadata as ProviderMetadata | undefined,
+                    resolvedTool,
+                  ) as ProviderMetadata | undefined;
                   await applyBackgroundToolResult({
                     params,
                     currentRunId: runId,
@@ -2490,7 +2783,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     args: verifiedApprovedArgs ?? args,
                     messageList,
                     approvalGrant: approvalGrant as Record<string, unknown> | undefined,
-                    baseProviderMetadata: inputData.providerMetadata as ProviderMetadata | undefined,
+                    baseProviderMetadata,
                     transformForTranscript: async result => {
                       const transformCarrier = await applyToolPayloadTransformToChunk(
                         {
@@ -2530,7 +2823,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                           ? transcriptResultTransform.transformed
                           : result,
                         providerMetadata: withToolPayloadTransformProviderMetadata(
-                          inputData.providerMetadata as ProviderMetadata | undefined,
+                          baseProviderMetadata,
                           transformCarrier.metadata,
                         ) as ProviderMetadata | undefined,
                       };
@@ -2541,19 +2834,13 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                       ?.resultStatus,
                     generateId: readScoped(scopeCtx, GENERATE_ID_KEY, 'generateId'),
                     logger,
-                    flush: async () => {
-                      const sqm = readScoped(scopeCtx, SAVE_QUEUE_MANAGER_KEY, 'saveQueueManager');
-                      const tid = readScoped(scopeCtx, THREAD_ID_KEY, 'threadId');
-                      const mcfg = readScoped(scopeCtx, MEMORY_CONFIG_KEY, 'memoryConfig');
-                      // readOnly runs must not persist the patched background result
-                      // to memory — mirrors the durable engine's readOnly flush guard.
-                      if (sqm && tid && !mcfg?.readOnly) {
-                        await sqm.flushMessages(messageList, tid, mcfg);
-                      }
-                    },
+                    flush: flushBackgroundMessages,
                   });
 
-                  resolveReconciliation({});
+                  resolveReconciliation({
+                    validationError:
+                      params.status === 'completed' ? getModelFacingValidationError(params.result) : undefined,
+                  });
                   void notifyBackgroundWorkTerminal(mastra, {
                     originRunId: runId,
                     originToolCallId: params.toolCallId,
@@ -2563,24 +2850,45 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
                     status: params.status === 'failed' ? 'failed' : 'completed',
                   });
+                  if (info.disposition !== 'awaited') {
+                    const threadId = readScoped(scopeCtx, THREAD_ID_KEY, 'threadId');
+                    const resourceId = readScoped(scopeCtx, RESOURCE_ID_KEY, 'resourceId');
+                    if (agent && threadId && resourceId) {
+                      void agent.__notifyBackgroundTaskFinished({
+                        threadId,
+                        resourceId,
+                        taskId: params.taskId,
+                        toolCallId: params.toolCallId,
+                        toolName: params.toolName,
+                        status: params.status === 'failed' ? 'failed' : 'completed',
+                        requestContext,
+                      });
+                    }
+                  }
                 } catch (error) {
                   resolveReconciliation({ error });
                   throw error;
                 }
               },
-              // Execution injector — records background task lifecycle metadata on the
-              // assistant message without changing the model-visible tool result.
+              // Execution injector — records background task lifecycle metadata (and an
+              // open suspension) on the assistant message without changing the
+              // model-visible tool result.
               onExecution: async params => {
-                messageList.updateMessageMetadataByToolCallId(params.toolCallId, {
-                  mode: 'stream',
-                  backgroundTasks: {
-                    [params.toolCallId]: {
-                      startedAt: params.startedAt,
-                      suspendedAt: params.suspendedAt,
-                      taskId: params.taskId,
-                    },
-                  },
+                const changed = await applyBackgroundToolExecution({
+                  params,
+                  args,
+                  messageList,
+                  transformChunk: chunk =>
+                    applyToolPayloadTransformToChunk(chunk, {
+                      policy: transformSource.policy,
+                      toolTransform: transformSource.toolTransform,
+                      logger,
+                      transformInput: {
+                        providerMetadata: inputData.providerMetadata as Record<string, unknown> | undefined,
+                      },
+                    }),
                 });
+                if (changed) await flushBackgroundMessages();
               },
 
               // Per-task callbacks
@@ -2599,7 +2907,24 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           // restart-reattach was added during the shared-core extraction):
           // a replayed awaited call still owes the model the real result.
           if (bgOutcome.disposition === 'awaited') {
-            const completedTask = await bgOutcome.waitForCompletion({ abortSignal, includeSuspended: true });
+            let completedTask: Awaited<ReturnType<typeof bgOutcome.waitForCompletion>>;
+            try {
+              completedTask = await bgOutcome.waitForCompletion({ abortSignal, includeSuspended: true });
+            } catch (error) {
+              // Only the abort that stopped this wait: its reason, or the manager's stand-in when the
+              // signal carried none. An unrelated rejection still fails the step.
+              const stoppedByAbort =
+                abortSignal?.aborted &&
+                (abortSignal.reason != null
+                  ? error === abortSignal.reason
+                  : error instanceof BackgroundTaskWaitAbortedError);
+              if (!stoppedByAbort) throw error;
+              return {
+                ...inputData,
+                result: TOOL_ABORT_NOTICE,
+                aborted: true,
+              };
+            }
             if (completedTask.status === 'suspended') {
               // The task's executor normally requests this parent suspension before the
               // background workflow records its own suspended state. The guard also covers
@@ -2607,6 +2932,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               return await requestParentSuspension(completedTask.suspendPayload);
             }
             // Cancellation deregisters the task context without calling onResult, so there is no reconciliation to await.
+            let reconciledValidationError: ModelFacingValidationError | undefined;
             if (completedTask.status !== 'cancelled') {
               const reconciliationTimeoutMs = Number.isFinite(completedTask.timeoutMs)
                 ? completedTask.timeoutMs
@@ -2632,6 +2958,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                 if (reconciliation.error) {
                   throw reconciliation.error;
                 }
+                reconciledValidationError = reconciliation.validationError;
               } finally {
                 if (reconciliationTimer !== undefined) clearTimeout(reconciliationTimer);
               }
@@ -2657,6 +2984,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               ...(approvalGrant ?? {}),
               ...(verifiedApprovedArgs ? { approvedArgs: verifiedApprovedArgs } : {}),
               providerMetadata: backgroundResultMetadata(bgOutcome.taskId, 'completed'),
+              // The stored task result is a copy without the marker; onResult read it from the original.
+              validationError: reconciledValidationError,
             };
           }
           if (bgOutcome.status === 'started') {
@@ -2680,6 +3009,9 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           };
         }
 
+        // A run that loses its thread lease while this call runs lets it finish before it stops. The step stays
+        // running until the tool body settles, even after the abort grace hands control back to the loop.
+        const settleRunTool = startRunStep(options?.stepOwner ?? options?.abortSignal);
         const outcome = await executeToolCall({
           tool: tool as any,
           args,
@@ -2687,6 +3019,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           toolCallId: inputData.toolCallId,
           toolName: inputData.toolName,
           abortSignal,
+          settleSignal: isEagerExecution ? callerAbortSignal : undefined,
           // The tool asked to suspend or bail and then swallowed the throw. Its return value
           // is the return value of a call that was never supposed to complete here, so bail
           // before it is published: `onOutput` is a side effect the foreach will produce
@@ -2707,9 +3040,11 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               });
             }
           },
+          onToolSettled: settleRunTool,
           logger,
         });
         if (outcome.status === 'aborted') {
+          if (outcome.error === undefined) return { ...inputData, aborted: true, result: TOOL_ABORT_NOTICE };
           return {
             aborted: true,
             // The tool threw while the request was aborted: preserve its
@@ -2739,6 +3074,9 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           ...(resumedFromSuspension ? { resumedFromSuspension: true as const } : {}),
           ...(approvalGrant ?? {}),
           ...(verifiedApprovedArgs ? { approvedArgs: verifiedApprovedArgs } : {}),
+          // Read here, in the process that ran the tool: the marker does not survive serialization.
+          // Read the marker from the live value: ensureSerializable may return a JSON copy without it.
+          validationError: getModelFacingValidationError(outcome.rawResult),
         };
       } catch (error) {
         // Re-throw FGA authorization errors instead of swallowing them

@@ -12,7 +12,7 @@ import { getWorkflowTerminalRecoveryEnvelopeHash } from '@mastra/core/workflows'
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTerminalRecoveryEnvelope } from './terminalization-test-utils';
-import { WorkflowsPG } from '.';
+import { WorkflowsPG } from './index';
 
 const NESTED_PARENT_GRAPH: WorkflowRunState['serializedStepGraph'] = [
   { type: 'step', step: { id: 'nested', component: 'WORKFLOW' } },

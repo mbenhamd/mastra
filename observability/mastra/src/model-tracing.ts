@@ -4,9 +4,10 @@
  * Provides span tracking for Model generations, including:
  * - MODEL_STEP spans (one per Model API call - includes processors and tool executions)
  * - MODEL_INFERENCE spans (the provider call itself - model latency only)
- * - MODEL_CHUNK spans (individual streaming chunks within an inference)
+ * - MODEL_CHUNK spans (processed streaming content within a logical step)
  *
- * Hierarchy: MODEL_GENERATION -> MODEL_STEP -> MODEL_INFERENCE -> MODEL_CHUNK
+ * Hierarchy: MODEL_GENERATION -> MODEL_STEP -> MODEL_INFERENCE (provider timing)
+ *                                          -> MODEL_CHUNK (processed content)
  *
  * Processors and tool executions remain children of MODEL_STEP (siblings of
  * MODEL_INFERENCE), so MODEL_INFERENCE measures pure model time.
@@ -16,6 +17,7 @@ import { TransformStream } from 'node:stream/web';
 import { isProxy } from 'node:util/types';
 import { RequestContext } from '@mastra/core/di';
 import { coreFeatures } from '@mastra/core/features';
+import * as coreObservability from '@mastra/core/observability';
 import { SpanType } from '@mastra/core/observability';
 import type {
   EndGenerationOptions,
@@ -30,6 +32,8 @@ import type {
   ModelSpanTrackerOptions,
   ModelStepInput,
   Span,
+  SpanTermination,
+  SpanOutcomeFields,
   TracingContext,
   UpdateSpanOptions,
   UsageStats,
@@ -49,8 +53,31 @@ function supportsModelInference(): boolean {
   return coreFeatures.has('model-inference-span');
 }
 
-import { extractOpenRouterCost, extractUsageMetrics } from './usage';
+/**
+ * Whether the installed @mastra/core traces a suspended model call before the
+ * run resumes. From 1.79 the suspension chunk carries the step's usage, so the
+ * call's tokens are recorded then. An older core records them only when the
+ * resumed run replays the step. `execution-outcomes` (1.81) is the nearest flag.
+ */
+function tracesSuspendedCallBeforeResume(): boolean {
+  return coreFeatures.has('execution-outcomes');
+}
+
+import { extractOpenRouterCost, extractUsageMetrics, getServiceTier } from './usage';
 import type { OpenRouterCostResult } from './usage';
+
+// Run cancellation/deadlines interrupt work inside the model generation.
+function interruptedByRun(termination: SpanTermination): SpanTermination;
+function interruptedByRun(termination: SpanOutcomeFields): SpanOutcomeFields;
+function interruptedByRun(termination: SpanOutcomeFields): SpanOutcomeFields {
+  return termination.outcome === 'abort' ||
+    (termination.stopReason === 'timeout' &&
+      termination.stopReasonContext &&
+      'timeoutType' in termination.stopReasonContext &&
+      termination.stopReasonContext.timeoutType === 'total')
+    ? { ...termination, outcome: 'interrupted' }
+    : termination;
+}
 
 type StepInputPreview = ModelStepInput | undefined;
 
@@ -632,11 +659,17 @@ function summarizePart(part: unknown): string {
           providerOptions?: Record<string, unknown>;
         };
         const mastraMeta = (toolResult.providerMetadata?.mastra ?? toolResult.providerOptions?.mastra) as
-          | Record<string, unknown>
-          | undefined;
+          Record<string, unknown> | undefined;
         const toolName = formatPreviewLabel((part as { toolName?: unknown }).toolName, 'unknown');
-        if (mastraMeta?.modelOutput !== undefined) {
+        // A nullish `modelOutput` means no mapping (the background-task path writes null).
+        if (mastraMeta?.modelOutput != null) {
           return formatToolResultPreviewValue(mastraMeta.modelOutput);
+        }
+        // Workflow tools can't define `toModelOutput`; core marks their results
+        // instead. Show the prompt `output` the model received (#30219).
+        const output = (part as { output?: unknown }).output;
+        if (mastraMeta?.workflowTool === true && output !== undefined) {
+          return formatToolResultPreviewValue(output);
         }
         return `[tool-result: ${toolName}]`;
       }
@@ -823,14 +856,29 @@ export class ModelSpanTracker {
   #modelSpan?: Span<SpanType.MODEL_GENERATION>;
   #currentStepSpan?: Span<SpanType.MODEL_STEP>;
   #currentInferenceSpan?: Span<SpanType.MODEL_INFERENCE>;
+  #stepHasInference = false;
+  #tracksProviderStream = false;
+  /**
+   * Processed text and tool calls of the open MODEL_INFERENCE, for loops whose
+   * `step-finish` payload carries only usage (the durable loop rewrites the
+   * provider's `finish` into `step-finish`).
+   */
+  #inferenceContent: { text: string; toolCalls: { toolCallId: string; toolName: string; args: unknown }[] } = {
+    text: '',
+    toolCalls: [],
+  };
   #currentChunkSpan?: Span<SpanType.MODEL_CHUNK>;
   #currentChunkType?: string;
   #accumulator: Record<string, any> = {};
   #providerChunkTimestamps = new WeakMap<object, Date>();
+  // Processors may clone a chunk. Retain the first time for each semantic
+  // boundary in this attempt, without buffering token data or every delta.
+  #providerBoundaryTimes = new Map<string, Date>();
   #stepIndex: number = 0;
   #chunkSequence: number = 0;
   #completionStartTime?: Date;
-  /** First provider content for the currently open inference only. */
+  #timeToFirstTokenMs?: number;
+  #inferenceTimeToFirstTokenMs?: number;
   #currentInferenceCompletionStartTime?: Date;
   /**
    * True between a step's `step-start` and `step-finish` chunks, the window in which
@@ -972,28 +1020,56 @@ export class ModelSpanTracker {
     runSpanOperation(() => this.#modelSpan?.update({ attributes: this.#providerOutcomeCounts }));
   }
 
-  /**
-   * Record when the provider's first chunk arrived and copy that clock up the
-   * agent's own chain (inference → step → generation → agent run), first write
-   * wins at each level. Time to first chunk is derived later as
-   * `completionStartTime - startTime` on whichever span is being read.
-   */
-  #captureCompletionStartTime(): void {
-    // Older callers may omit the explicit pre-dispatch startInference() call.
-    // Open its bounded fallback before taking the timestamp so TTFT never
-    // predates the inference span that owns it.
-    if (!this.#currentInferenceSpan) this.#ensureStepAndInference();
-    if (this.#currentInferenceCompletionStartTime) return;
-    const completionStartedAt = new Date();
-    this.#completionStartTime ??= completionStartedAt;
-    this.#currentInferenceCompletionStartTime = completionStartedAt;
+  /** Copy the first provider clock and its inference latency together, first write wins. */
+  #captureCompletionStartTime(observedAt?: Date): void {
+    this.#ensureStepAndInference();
+    if (!this.#currentInferenceLifecycleOpen || this.#currentInferenceCompletionStartTime) return;
+    const inference = this.#currentInferenceSpan;
+    const completionStartTime = observedAt ?? new Date();
+    const timeToFirstTokenMs = inference
+      ? Math.max(0, completionStartTime.getTime() - inference.startTime.getTime())
+      : undefined;
+    this.#currentInferenceCompletionStartTime = completionStartTime;
+    this.#inferenceTimeToFirstTokenMs = timeToFirstTokenMs;
+    if (!this.#completionStartTime) {
+      this.#completionStartTime = completionStartTime;
+      this.#timeToFirstTokenMs = timeToFirstTokenMs;
+    }
     for (const span of [this.#currentStepSpan, this.#modelSpan, this.#agentRunSpan]) {
       runSpanOperation(() => {
-        if (span && !span.attributes?.completionStartTime) {
-          span.update({ attributes: { completionStartTime: completionStartedAt } });
-        }
+        if (!span || span.attributes?.completionStartTime) return;
+        span.update({
+          attributes: {
+            completionStartTime,
+            ...(timeToFirstTokenMs !== undefined ? { timeToFirstTokenMs } : {}),
+          },
+        });
       });
     }
+  }
+
+  #inferenceStreamAttributes() {
+    return {
+      ...this.#currentInferenceResponse,
+      ...(this.#currentInferenceCompletionStartTime
+        ? { completionStartTime: this.#currentInferenceCompletionStartTime }
+        : {}),
+      ...(this.#inferenceTimeToFirstTokenMs !== undefined
+        ? { timeToFirstTokenMs: this.#inferenceTimeToFirstTokenMs }
+        : {}),
+    };
+  }
+
+  #resetInference(): void {
+    this.#providerBoundaryTimes.clear();
+    this.#currentInferenceSpan = undefined;
+    this.#currentInferenceCompletionStartTime = undefined;
+    this.#inferenceTimeToFirstTokenMs = undefined;
+    this.#currentInferenceResponse = undefined;
+    this.#hasNormalizedInferenceResponse = false;
+    this.#pendingInferenceFinishPayload = undefined;
+    this.#pendingInferenceEndTime = undefined;
+    this.#inferenceContent = { text: '', toolCalls: [] };
   }
 
   /**
@@ -1012,42 +1088,36 @@ export class ModelSpanTracker {
    * doesn't leave them dangling. No-op if they were already closed.
    */
   reportGenerationError(options: ErrorSpanOptions<SpanType.MODEL_GENERATION>): void {
-    if (!this.#flushPendingInferenceFinish()) this.#endChunkSpan();
-    const inferenceSpan = this.#currentInferenceSpan;
-    const stepSpan = this.#currentStepSpan;
-    const completionStartTime = this.#currentInferenceCompletionStartTime;
-    const inferenceResponse = this.#currentInferenceResponse;
-    const providerInferenceEndedWithoutUsage = inferenceSpan !== undefined || this.#currentInferenceLifecycleOpen;
-    const providerOutcome: Extract<ProviderInferenceOutcome, 'error' | 'abort'> = isDescriptorSafeAbortError(
-      options.error,
-    )
-      ? 'abort'
-      : 'error';
-    const failureFinishReason = providerOutcome === 'abort' ? 'abort' : 'error';
-    this.#currentInferenceSpan = undefined;
-    this.#currentInferenceCompletionStartTime = undefined;
-    this.#currentInferenceResponse = undefined;
-    this.#hasNormalizedInferenceResponse = false;
-    this.#pendingInferenceEndTime = undefined;
-    if (stepSpan) this.#resetCurrentStep();
-    this.#recordProviderOutcome(providerOutcome);
-    if (providerOutcome === 'abort') this.#terminalGenerationFinishReason = 'abort';
-
-    runSpanOperation(() =>
-      inferenceSpan?.error({
+    this.#flushPendingInferenceFinish();
+    this.#endChunkSpan();
+    const termination =
+      options.outcome != null
+        ? { outcome: options.outcome, stopReason: options.stopReason, stopReasonContext: options.stopReasonContext }
+        : coreObservability.executionFailureTermination?.(options.error);
+    const childTermination = termination ? interruptedByRun(termination) : {};
+    const providerInferenceEndedWithoutUsage = this.#currentInferenceLifecycleOpen;
+    const failureFinishReason =
+      isDescriptorSafeAbortError(options.error) || termination?.outcome === 'abort' ? 'abort' : 'error';
+    if (failureFinishReason === 'abort') this.#terminalGenerationFinishReason = 'abort';
+    this.#reportInferenceFailure(
+      {
         error: options.error,
-        endSpan: true,
-        attributes: {
-          ...providerUsageStates(undefined, {}),
-          providerOutcome,
-          finishReason: failureFinishReason,
-          ...(completionStartTime === undefined ? {} : { completionStartTime }),
-          ...inferenceResponse,
-        },
-      }),
+        ...childTermination,
+        attributes: { finishReason: failureFinishReason },
+        endTime: options.endTime,
+      },
+      failureFinishReason,
     );
+    const stepSpan = this.#currentStepSpan;
+    if (stepSpan) this.#resetCurrentStep();
     runSpanOperation(() =>
-      stepSpan?.error({ error: options.error, endSpan: true, attributes: { finishReason: failureFinishReason } }),
+      stepSpan?.error({
+        error: options.error,
+        ...childTermination,
+        endSpan: true,
+        endTime: options.endTime,
+        attributes: { finishReason: failureFinishReason },
+      }),
     );
     if (providerInferenceEndedWithoutUsage) {
       this.#providerUsageState = 'provider_not_reported';
@@ -1057,6 +1127,7 @@ export class ModelSpanTracker {
     runSpanOperation(() =>
       this.#modelSpan?.error({
         ...options,
+        ...termination,
         attributes: {
           ...options.attributes,
           finishReason: failureFinishReason,
@@ -1073,38 +1144,42 @@ export class ModelSpanTracker {
    * If usage is provided, it will be converted to UsageStats with cache token details.
    */
   endGeneration(options?: EndGenerationOptions): void {
-    // Upstream: prefer provider-reported OpenRouter cost when present. Inject it
-    // into `options.attributes` so the shared end-span aggregation below — which
-    // re-reads `options` — prefers it over the gateway-reported fallback.
-    if (options) {
-      const model =
-        options.attributes?.responseModel ??
-        this.#modelSpan?.attributes?.responseModel ??
-        this.#modelSpan?.attributes?.model;
-      const providerCostContext = getOpenRouterCostContext(
-        { providerMetadata: options.providerMetadata, stepProviderMetadata: options.stepProviderMetadata },
-        model,
-      );
-      if (providerCostContext) {
-        options.attributes = { ...options.attributes, costContext: providerCostContext };
-      }
-    }
-
+    this.#flushPendingInferenceFinish(options?.outcome === 'suspend' ? this.#inferenceContent : undefined);
     if (this.#currentStepSpan) {
       const finishReason = runSpanOperation(() => options?.attributes?.finishReason);
-      const pendingInferenceFinish = this.#pendingInferenceFinishPayload;
-      if (pendingInferenceFinish) this.#endInferenceSpan(pendingInferenceFinish);
+      const interrupted = options?.outcome === 'abort' || options?.stopReason === 'timeout';
+      const termination = interrupted
+        ? interruptedByRun({
+            outcome: options.outcome,
+            stopReason: options.stopReason,
+            stopReasonContext: options.stopReasonContext,
+          })
+        : undefined;
+      if (termination) this.interruptInference(termination);
       this.endStep({
+        ...termination,
+        endTree: interrupted,
         attributes: {
-          finishReason: typeof finishReason === 'string' ? finishReason : 'unknown',
+          finishReason:
+            typeof finishReason === 'string' ? finishReason : options?.outcome === 'abort' ? 'abort' : 'unknown',
           isContinued: false,
         },
       });
     }
     runSpanOperation(() => {
       const { usage, providerMetadata, stepProviderMetadata, ...spanOptions } = options ?? {};
+      const model =
+        spanOptions.attributes?.responseModel ??
+        this.#modelSpan?.attributes?.responseModel ??
+        this.#modelSpan?.attributes?.model;
       const normalizedUsage = extractUsageMetrics(usage, providerMetadata);
-      const costContext = spanOptions.attributes?.costContext ?? getGatewayCostContext({ stepProviderMetadata });
+      const costContext =
+        getOpenRouterCostContext({ providerMetadata, stepProviderMetadata }, model) ??
+        spanOptions.attributes?.costContext ??
+        getGatewayCostContext({ stepProviderMetadata });
+      const serviceTiers = (stepProviderMetadata ?? [providerMetadata]).map(getServiceTier);
+      const serviceTier =
+        serviceTiers[0] && serviceTiers.every(tier => tier === serviceTiers[0]) ? serviceTiers[0] : undefined;
       const reportedUsageState = providerUsageStates(usage, normalizedUsage).providerUsageState;
       const providerUsageState =
         this.#providerUsageState ??
@@ -1123,9 +1198,8 @@ export class ModelSpanTracker {
             : {}),
           ...this.#preparedRequestAggregate,
           ...this.#providerOutcomeCounts,
-          // Durable execution ends the generation from a fresh tracker and passes the
-          // clock it carried through the loop state.
-          completionStartTime: this.#completionStartTime ?? spanOptions.attributes?.completionStartTime,
+          // Only a uniform tier can price the sum of all steps.
+          ...(serviceTier ? { serviceTier } : {}),
           usage: normalizedUsage,
           providerUsageState,
           ...(costContext === undefined ? {} : { costContext }),
@@ -1136,6 +1210,10 @@ export class ModelSpanTracker {
 
   getCompletionStartTime(): Date | undefined {
     return this.#completionStartTime;
+  }
+
+  getTimeToFirstTokenMs(): number | undefined {
+    return this.#timeToFirstTokenMs;
   }
 
   /**
@@ -1216,11 +1294,13 @@ export class ModelSpanTracker {
       return;
     }
 
+    this.#stepHasInference = false;
     this.#currentStepSpan = runSpanOperation(() => {
       const input = extractStepInput(payload);
       return this.#modelSpan?.createChildSpan({
         name: `step: ${this.#stepIndex}`,
         type: SpanType.MODEL_STEP,
+        ...(typeof coreObservability.agentLoopTermination === 'function' ? { outcome: null } : {}),
         attributes: {
           stepIndex: this.#stepIndex,
           ...(payload?.messageId ? { messageId: payload.messageId } : {}),
@@ -1243,37 +1323,30 @@ export class ModelSpanTracker {
 
   /** End the active step without closing its generation. */
   endStep(options?: EndSpanOptions<SpanType.MODEL_STEP>): void {
-    if (!this.#flushPendingInferenceFinish()) this.#endChunkSpan();
-    const inferenceSpan = this.#currentInferenceSpan;
-    const completionStartTime = this.#currentInferenceCompletionStartTime;
-    const inferenceResponse = this.#currentInferenceResponse;
-    const inferenceEndTime = this.#pendingInferenceEndTime;
+    this.#flushPendingInferenceFinish();
+    this.#endChunkSpan();
     const finishReason = runSpanOperation(() => options?.attributes?.finishReason);
-    this.#currentInferenceSpan = undefined;
-    this.#currentInferenceCompletionStartTime = undefined;
-    this.#currentInferenceResponse = undefined;
-    this.#hasNormalizedInferenceResponse = false;
-    this.#pendingInferenceEndTime = undefined;
-    if (inferenceSpan || this.#currentInferenceLifecycleOpen) {
-      const providerOutcome: Extract<ProviderInferenceOutcome, 'error' | 'abort'> =
-        finishReason === 'abort' || finishReason === 'tripwire' ? 'abort' : 'error';
-      this.#recordProviderOutcome(providerOutcome);
-      this.#providerUsageState = 'provider_not_reported';
-      runSpanOperation(() =>
-        inferenceSpan?.error({
+    const termination =
+      options?.outcome != null
+        ? {
+            outcome: options.outcome,
+            stopReason: options.stopReason,
+            stopReasonContext: options.stopReasonContext,
+          }
+        : typeof finishReason === 'string'
+          ? coreObservability.agentLoopTermination?.({ finishReason })
+          : undefined;
+    if (this.#currentInferenceLifecycleOpen) {
+      const providerOutcome = finishReason === 'abort' || finishReason === 'tripwire' ? 'abort' : 'error';
+      this.#reportInferenceFailure(
+        {
           error: boundedProviderFinishError(providerOutcome),
-          endSpan: true,
-          attributes: {
-            ...providerUsageStates(undefined, {}),
-            providerOutcome,
-            ...(typeof finishReason === 'string' ? { finishReason } : {}),
-            ...(completionStartTime === undefined ? {} : { completionStartTime }),
-            ...inferenceResponse,
-          },
-          endTime: inferenceEndTime,
-        }),
+          ...termination,
+          attributes: { finishReason },
+          endTime: options?.endTime,
+        },
+        providerOutcome,
       );
-      runSpanOperation(() => this.#modelSpan?.update({ attributes: { providerUsageState: this.#providerUsageState } }));
     }
     if (finishReason === 'abort') {
       this.#terminalGenerationFinishReason = finishReason;
@@ -1282,7 +1355,7 @@ export class ModelSpanTracker {
     const stepSpan = this.#currentStepSpan;
     if (!stepSpan) return;
     this.#resetCurrentStep();
-    runSpanOperation(() => stepSpan.end(options));
+    runSpanOperation(() => stepSpan.end({ ...options, ...termination }));
   }
 
   /** Error the active step without closing its generation. */
@@ -1294,40 +1367,32 @@ export class ModelSpanTracker {
     const stepSpan = this.#currentStepSpan;
     if (!stepSpan) return;
     this.#resetCurrentStep();
-    runSpanOperation(() => stepSpan.error({ ...options, endSpan: true }));
+    runSpanOperation(() =>
+      stepSpan.error({ ...coreObservability.executionFailureTermination?.(options.error), ...options, endSpan: true }),
+    );
   }
 
-  /**
-   * End the current MODEL_INFERENCE span when the provider stream finishes.
-   * Fields are duplicated onto MODEL_STEP (in #endStepSpan) so existing
-   * integrations that read usage/finishReason from the step span continue
-   * to work unchanged.
-   *
-   * Safe to call multiple times - no-ops if the span is already closed.
-   */
-  #endInferenceSpan(payload: ModelInferenceFinishPayload | StepFinishPayload<any, any>): void {
+  /** Only accepted step output may accompany provider timing, identity and usage. */
+  #endInferenceSpan(payload: ModelInferenceFinishPayload, output?: Record<string, unknown>): void {
     const inferenceSpan = this.#currentInferenceSpan;
     if (!inferenceSpan && !this.#currentInferenceLifecycleOpen) return;
     const inferenceEndTime = this.#pendingInferenceEndTime;
     this.#endChunkSpan(undefined, inferenceEndTime);
-    const completionStartTime = this.#currentInferenceCompletionStartTime;
-    const inferenceResponse = this.#currentInferenceResponse;
-    this.#currentInferenceSpan = undefined;
-    this.#currentInferenceCompletionStartTime = undefined;
-    this.#currentInferenceResponse = undefined;
-    this.#hasNormalizedInferenceResponse = false;
-    this.#pendingInferenceFinishPayload = undefined;
-    this.#pendingInferenceEndTime = undefined;
+    const streamAttributes = this.#inferenceStreamAttributes();
+    this.#resetInference();
     const providerOutcome: ProviderInferenceOutcome =
       payload.stepResult.reason === 'abort' ? 'abort' : payload.stepResult.reason === 'error' ? 'error' : 'success';
     this.#recordProviderOutcome(providerOutcome);
     if (providerOutcome === 'abort') this.#terminalGenerationFinishReason = 'abort';
-    this.#currentStepInferenceApplicable = false;
+    const termination = coreObservability.agentLoopTermination?.({
+      stopCause: 'model_finished',
+      finishReason: payload.stepResult.reason,
+    });
 
     let endedWithPayload = false;
     if (inferenceSpan)
       runSpanOperation(() => {
-        const { usage: rawUsage, ...otherOutput } = payload.output;
+        const rawUsage = payload.output?.usage;
         const usage = extractUsageMetrics(rawUsage, payload.metadata?.providerMetadata);
         // Upstream fallback (#21154): providers that never emit a `response-metadata` chunk
         // still report the served model on the finish payload. Read it here, inside the
@@ -1350,21 +1415,17 @@ export class ModelSpanTracker {
           usage,
           finishReason: payload.stepResult.reason,
           warnings: payload.stepResult.warnings,
-          completionStartTime,
-          // Precedence is encoded by spread order: the raw finish-payload model is the
-          // weakest source. `inferenceResponse` holds either the core-normalized identity
-          // (resolveResponseModelId, which resolves server-side model fallback from
-          // providerMetadata) or this attempt's `response-metadata` chunk, and both must
-          // win when present. The payload value only fills a gap neither one reported.
+          // A normalized provider identity takes precedence over a raw finish model.
           ...(payloadResponseModel?.trim() ? { responseModel: payloadResponseModel } : {}),
-          ...inferenceResponse,
+          ...streamAttributes,
           ...usageStates,
           providerOutcome,
         };
         if (providerOutcome === 'success') {
-          inferenceSpan.end({ output: otherOutput, attributes, endTime: inferenceEndTime });
+          inferenceSpan.end({ ...termination, output, attributes, endTime: inferenceEndTime });
         } else {
           inferenceSpan.error({
+            ...termination,
             error: boundedProviderFinishError(providerOutcome),
             endSpan: true,
             attributes,
@@ -1379,14 +1440,14 @@ export class ModelSpanTracker {
       runSpanOperation(() => {
         const attributes = {
           ...providerUsageStates(undefined, {}),
-          ...(completionStartTime === undefined ? {} : { completionStartTime }),
-          ...inferenceResponse,
+          ...streamAttributes,
           providerOutcome,
         };
         if (providerOutcome === 'success') {
-          inferenceSpan.end({ attributes, endTime: inferenceEndTime });
+          inferenceSpan.end({ ...termination, attributes, endTime: inferenceEndTime });
         } else {
           inferenceSpan.error({
+            ...termination,
             error: boundedProviderFinishError(providerOutcome),
             endSpan: true,
             attributes,
@@ -1398,9 +1459,8 @@ export class ModelSpanTracker {
   }
 
   /**
-   * Open the MODEL_INFERENCE span for the current step. Chunks (including tool-call
-   * chunks emitted by the model) parent under this span so its duration reflects
-   * pure model latency.
+   * Open the MODEL_INFERENCE span for the provider call. Processed chunks
+   * are siblings under MODEL_STEP and may arrive after the provider finished.
    *
    * Should be called immediately before invoking the model — after any input
    * processors / `prepareStep` work has completed — so the span's startTime
@@ -1411,23 +1471,58 @@ export class ModelSpanTracker {
    * feature flag, or when called without an active step span. Auto-invoked from
    * chunk handlers as a safety net; explicit callers get the most accurate
    * start time.
+   *
+   * `payload.modelId` / `payload.provider` name the model the caller is about
+   * to invoke and are recorded on MODEL_STEP and the inference. A named call
+   * while an inference is still open is the next attempt of the same step (a
+   * fallback model after a failure): that inference ends as failed and the
+   * attempt gets its own, so its timing and model are its own. The safety net
+   * never records them: a replayed step-start chunk names the model of the
+   * original call.
    */
   startInference(payload?: StepStartPayload, providerAttempt?: number): void {
     if (!this.#currentStepSpan || !this.#currentStepInferenceApplicable) {
       return;
     }
+    if (payload?.modelId && payload.provider) {
+      runSpanOperation(() =>
+        this.#currentStepSpan?.update({ attributes: { model: payload.modelId, provider: payload.provider } }),
+      );
+      // A numbered dispatch can enrich an already-open request. An explicit
+      // new model call replaces an unclosed fallback attempt.
+      if (providerAttempt === undefined && this.#currentInferenceLifecycleOpen) {
+        this.failInference(new Error('Model call ended without a result before the next attempt started'));
+      }
+    }
+    this.#openInference(payload, providerAttempt);
+  }
+
+  /** Close the attempt without ending the generation or its owning agent. */
+  endAttempt(termination: SpanTermination): void {
+    termination = interruptedByRun(termination);
+    const payload = this.#pendingStepFinishPayload;
+    this.#flushPendingInferenceFinish();
+    if (payload) {
+      this.#endStepSpan(payload, termination);
+    } else {
+      this.interruptInference(termination);
+      this.endStep(termination);
+    }
+  }
+
+  #openInference(payload?: StepStartPayload, providerAttempt?: number): void {
+    const stepSpan = this.#currentStepSpan;
+    if (!stepSpan || !this.#currentStepInferenceApplicable) return;
     if (!this.#startProviderInferenceLifecycle()) {
       if (providerAttempt !== undefined) {
         runSpanOperation(() => this.#currentInferenceSpan?.update({ attributes: { providerAttempt } }));
       }
       return;
     }
+    this.#stepHasInference = true;
+    this.#resetInference();
     if (runSpanOperation(supportsModelInference) !== true) return;
 
-    this.#currentInferenceCompletionStartTime = undefined;
-    this.#pendingInferenceFinishPayload = undefined;
-    this.#pendingInferenceEndTime = undefined;
-    const stepSpan = this.#currentStepSpan;
     this.#currentInferenceSpan = runSpanOperation(() => {
       const input = extractStepInput(payload);
       const generationAttrs = this.#modelSpan?.attributes;
@@ -1435,10 +1530,11 @@ export class ModelSpanTracker {
       return stepSpan.createChildSpan({
         name: `inference: ${this.#stepIndex}`,
         type: SpanType.MODEL_INFERENCE,
+        ...(typeof coreObservability.agentLoopTermination === 'function' ? { outcome: null } : {}),
         attributes: {
           stepIndex: this.#stepIndex,
-          model: generationAttrs?.model,
-          provider: generationAttrs?.provider,
+          model: payload?.modelId ?? generationAttrs?.model,
+          provider: payload?.provider ?? generationAttrs?.provider,
           streaming: generationAttrs?.streaming,
           ...(providerAttempt === undefined ? {} : { providerAttempt }),
           ...(ctx?.parameters !== undefined ? { parameters: ctx.parameters } : {}),
@@ -1467,31 +1563,26 @@ export class ModelSpanTracker {
     if (this.#flushPendingInferenceFinish()) return;
     const inferenceSpan = this.#currentInferenceSpan;
     if (!inferenceSpan && !this.#currentInferenceLifecycleOpen) return;
-    this.#endChunkSpan();
-    const completionStartTime = this.#currentInferenceCompletionStartTime;
-    const inferenceResponse = this.#currentInferenceResponse;
-    this.#currentInferenceSpan = undefined;
-    this.#currentInferenceCompletionStartTime = undefined;
-    this.#currentInferenceResponse = undefined;
-    this.#hasNormalizedInferenceResponse = false;
-    this.#pendingInferenceFinishPayload = undefined;
-    this.#pendingInferenceEndTime = undefined;
+    this.#endChunkSpan(undefined, options.endTime);
+    const streamAttributes = this.#inferenceStreamAttributes();
+    this.#resetInference();
     this.#recordProviderOutcome(providerOutcome);
     this.#providerUsageState = 'provider_not_reported';
-    if (providerOutcome === 'abort') {
-      this.#terminalGenerationFinishReason = 'abort';
-    }
+    const aborted = providerOutcome === 'abort' && options.attributes?.finishReason !== 'tripwire';
+    if (aborted) this.#terminalGenerationFinishReason = 'abort';
     runSpanOperation(() =>
       inferenceSpan?.error({
+        ...(providerOutcome === 'abort'
+          ? coreObservability.agentLoopTermination?.({ finishReason: 'abort' })
+          : coreObservability.executionFailureTermination?.(options.error, 'model_error')),
         ...options,
         endSpan: true,
         attributes: {
           ...options.attributes,
           ...providerUsageStates(undefined, {}),
           providerOutcome,
-          ...(providerOutcome === 'abort' ? { finishReason: 'abort' } : {}),
-          ...(completionStartTime === undefined ? {} : { completionStartTime }),
-          ...inferenceResponse,
+          ...(providerOutcome === 'abort' && !options.attributes?.finishReason ? { finishReason: 'abort' } : {}),
+          ...streamAttributes,
         },
       }),
     );
@@ -1499,7 +1590,7 @@ export class ModelSpanTracker {
       this.#modelSpan?.update({
         attributes: {
           providerUsageState: this.#providerUsageState,
-          ...(providerOutcome === 'abort' ? { finishReason: 'abort' } : {}),
+          ...(aborted ? { finishReason: 'abort' } : {}),
         },
       }),
     );
@@ -1517,17 +1608,14 @@ export class ModelSpanTracker {
 
   /** Close at the inner provider finish boundary after core normalization. */
   endInference(payload?: ModelInferenceFinishPayload): void {
-    const pendingPayload = this.#pendingInferenceFinishPayload ?? payload;
-    // `providerFinishEvidence` is deliberately content-free - usage and providerMetadata only.
-    // Closing on it here would publish a MODEL_INFERENCE span with an empty `output`, which
-    // contradicts the documented contract that provider measurements do not make the rest of
-    // the trace content-free (docs/.../observability/tracing/overview.mdx) and the unit
-    // contract pinning identical output on MODEL_STEP and MODEL_INFERENCE. Hold the evidence
-    // and let `#endStepSpan` merge it with the completed step payload; the provider's own end
-    // timestamp is retained separately in `#pendingInferenceEndTime`, so waiting does not
-    // inflate measured provider latency.
+    // The adapter evidence has no processed output yet. Keep its exact time
+    // and usage through the logical step, even if an inner finish also arrives.
     if (payload && this.#pendingInferenceFinishPayload) return;
-    if (pendingPayload) this.#endInferenceSpan(pendingPayload);
+    if (payload) {
+      this.#finishProcessedInference(payload);
+    } else {
+      this.#flushPendingInferenceFinish();
+    }
   }
 
   /** Retain an eager provider timestamp without observing chunk content. */
@@ -1564,10 +1652,10 @@ export class ModelSpanTracker {
       typeof timestamp === 'number' && Number.isFinite(timestamp) ? new Date(timestamp) : undefined;
   }
 
-  #flushPendingInferenceFinish(): boolean {
+  #flushPendingInferenceFinish(output?: Record<string, unknown>): boolean {
     const pendingPayload = this.#pendingInferenceFinishPayload;
     if (!pendingPayload) return false;
-    this.#endInferenceSpan(pendingPayload);
+    this.#endInferenceSpan(pendingPayload, output);
     return true;
   }
 
@@ -1580,33 +1668,34 @@ export class ModelSpanTracker {
    * End the open MODEL_INFERENCE span as interrupted while keeping MODEL_STEP open,
    * so a replacement request for the same step gets its own inference span.
    */
-  interruptInference(): void {
+  interruptInference(termination?: SpanOutcomeFields): void {
+    this.#flushPendingInferenceFinish();
     this.#endChunkSpan();
+    if (!this.#currentInferenceLifecycleOpen) return;
     const inferenceSpan = this.#currentInferenceSpan;
-    if (!inferenceSpan && !this.#currentInferenceLifecycleOpen) return;
-    const completionStartTime = this.#currentInferenceCompletionStartTime;
-    const inferenceResponse = this.#currentInferenceResponse;
-    this.#currentInferenceSpan = undefined;
-    this.#currentInferenceCompletionStartTime = undefined;
-    this.#currentInferenceResponse = undefined;
-    this.#hasNormalizedInferenceResponse = false;
-    this.#pendingInferenceFinishPayload = undefined;
-    this.#pendingInferenceEndTime = undefined;
-    // Mastra abandoned this provider attempt for a replacement request in the
-    // same step: close the lifecycle as aborted and keep usage fail-closed,
-    // but leave the step and generation open.
+    const streamAttributes = this.#inferenceStreamAttributes();
+    this.#resetInference();
     this.#recordProviderOutcome('abort');
     this.#providerUsageState = 'provider_not_reported';
     runSpanOperation(() =>
       inferenceSpan?.end({
+        ...(termination ??
+          (typeof coreObservability.agentLoopTermination === 'function'
+            ? { outcome: 'interrupted', stopReason: null, stopReasonContext: null }
+            : {})),
         attributes: {
-          finishReason: 'interrupted',
-          ...(completionStartTime === undefined ? {} : { completionStartTime }),
-          ...inferenceResponse,
+          finishReason: termination?.stopReason === 'caller_cancelled' ? 'abort' : 'interrupted',
+          providerOutcome: 'abort',
+          ...providerUsageStates(undefined, {}),
+          ...streamAttributes,
         },
       }),
     );
     runSpanOperation(() => this.#modelSpan?.update({ attributes: { providerUsageState: this.#providerUsageState } }));
+  }
+
+  failInference(error: Error): void {
+    this.reportInferenceError({ error });
   }
 
   /**
@@ -1652,61 +1741,31 @@ export class ModelSpanTracker {
     runSpanOperation(() => this.#currentInferenceSpan?.update({ attributes }));
   }
 
-  /**
-   * End the current Model execution step with token usage, finish reason, output, and metadata
+  /** Preserve provider evidence even when a processor replaces the finish chunk.
+   * In particular, absent provider metadata and model identity must stay absent.
    */
-  #endStepSpan<OUTPUT>(payload: StepFinishPayload<any, OUTPUT>) {
+  #finishProcessedInference(payload: ModelInferenceFinishPayload): void {
+    if (!this.#currentInferenceLifecycleOpen) return;
+    const evidence = this.#pendingInferenceFinishPayload;
+    const output = runSpanOperation(() => {
+      const { usage: _usage, ...processed } = payload.output ?? {};
+      return 'text' in processed || 'toolCalls' in processed || 'object' in processed
+        ? processed
+        : this.#inferenceContent;
+    });
+    const finish = evidence
+      ? {
+          ...evidence,
+          stepResult: { warnings: runSpanOperation(() => payload.stepResult.warnings), ...evidence.stepResult },
+        }
+      : payload;
+    this.#endInferenceSpan(finish, output);
+  }
+
+  #endStepSpan<OUTPUT>(payload: StepFinishPayload<any, OUTPUT>, termination?: SpanTermination) {
     const stepSpan = this.#currentStepSpan;
     if (!stepSpan) return;
-
-    // Inference may already be closed (closed eagerly on step-finish in defer
-    // mode so its duration reflects pure model latency, not subsequent tool
-    // execution). Close it here for the non-deferred path.
-    const providerEvidence = this.#pendingInferenceFinishPayload;
-    if (!providerEvidence) {
-      this.#endInferenceSpan(payload);
-    } else {
-      // Provider evidence wins for every field it carries; the completed step payload supplies
-      // only the content the evidence deliberately omits (text, object, warnings).
-      const merged = runSpanOperation<ModelInferenceFinishPayload>(() => {
-        const { usage: _stepUsage, ...stepOutput } = payload.output;
-        // Both producer-identity fields are dropped from the step side. Provider evidence is
-        // captured before output processors run, so its absence is authoritative: anything that
-        // appears only on the step payload crossed the provider boundary and may have been
-        // written by a processor.
-        const {
-          modelId: _producerIdentityFromStep,
-          providerMetadata: _producerMetadataFromStep,
-          ...stepMetadata
-        } = (payload.metadata ?? {}) as Record<string, unknown>;
-        return {
-          ...payload,
-          ...providerEvidence,
-          stepResult: { ...payload.stepResult, ...providerEvidence.stepResult },
-          output: { ...stepOutput, ...providerEvidence.output },
-          // `modelId` is deliberately excluded from the step side. The #21154 fallback below
-          // reads `metadata.modelId` to attribute providers that never emit a
-          // `response-metadata` chunk, but on this path the producer's identity travels
-          // separately in the normalized `response` argument that `recordInferenceFinish`
-          // retained. A `modelId` sitting on the step payload can have been injected by a
-          // processor, and the fork pins that a processor-supplied model must NOT be reported
-          // as producer identity (durable-agent-tracing.test.ts: "keeps absent
-          // producer response identity absent when a processor adds one").
-          // `providerMetadata` is NOT taken from the step side either. Provider evidence is
-          // captured before output processors run, so its absence is authoritative: a
-          // `providerMetadata` appearing only on the step payload was written after the
-          // provider boundary and cannot be attributed to the provider. Falling back to it let
-          // a processor inject metadata that `extractUsageMetrics` then treats as provider
-          // evidence - with injected `cacheReadInputTokens: 1000` against a real
-          // `inputTokens: 4`, the exported input count became 1004.
-          metadata: {
-            ...stepMetadata,
-            ...providerEvidence.metadata,
-          },
-        } as ModelInferenceFinishPayload;
-      });
-      this.#endInferenceSpan(merged ?? providerEvidence);
-    }
+    this.#finishProcessedInference(payload);
     // Safety net for callers that created a chunk without an inference span.
     this.#endChunkSpan();
     this.#resetCurrentStep();
@@ -1731,6 +1790,12 @@ export class ModelSpanTracker {
       }
 
       stepSpan.end({
+        ...(termination ??
+          coreObservability.agentLoopTermination?.({
+            stopCause: 'model_finished',
+            finishReason: stepResult.reason,
+            tripwire: output.steps?.at(-1)?.tripwire,
+          })),
         output: otherOutput,
         attributes: {
           usage,
@@ -1744,7 +1809,7 @@ export class ModelSpanTracker {
       });
       endedWithOutput = true;
     });
-    if (!endedWithOutput) runSpanOperation(() => stepSpan.end());
+    if (!endedWithOutput) runSpanOperation(() => stepSpan.end(termination));
   }
 
   #resetCurrentStep(): void {
@@ -1757,6 +1822,9 @@ export class ModelSpanTracker {
     this.#deferredStepCloseRequested = false;
     this.#currentInferenceResponse = undefined;
     this.#hasNormalizedInferenceResponse = false;
+    this.#inModelResponse = false;
+    this.#tracksProviderStream = false;
+    this.#providerObservedChunks = new WeakSet<object>();
     this.#providerObservedChunkKeys.clear();
     this.#stepIndex++;
   }
@@ -1772,35 +1840,39 @@ export class ModelSpanTracker {
     if (!usage) return;
 
     this.#inModelResponse = false;
-    this.#endStepSpan({
-      output: { usage },
-      stepResult: { reason: 'suspended', isContinued: false, warnings: [] },
-      metadata: {},
-    } as unknown as StepFinishPayload<any, OUTPUT>);
+    // The suspension payload carries no model output; the response is what the stream delivered.
+    this.#flushPendingInferenceFinish(this.#inferenceContent);
+    this.#endStepSpan(
+      {
+        output: { usage },
+        stepResult: { reason: 'suspended', isContinued: false, warnings: [] },
+        metadata: {},
+      } as unknown as StepFinishPayload<any, OUTPUT>,
+      coreObservability.agentLoopTermination?.({
+        finishReason: 'suspended',
+        suspension: {
+          approvalRequired: chunk.type === 'tool-call-approval',
+          toolCallId: chunk.payload.toolCallId,
+          toolName: chunk.payload.toolName,
+        },
+      }),
+    );
   }
 
-  /**
-   * Returns the parent span for chunks. Chunks parent under MODEL_INFERENCE
-   * (the provider call) when available, falling back to MODEL_STEP only if
-   * startStep() was bypassed.
-   */
-  #chunkParent(): Span<SpanType.MODEL_INFERENCE> | Span<SpanType.MODEL_STEP> | undefined {
-    return this.#currentInferenceSpan ?? this.#currentStepSpan;
+  /** Processed content belongs to the logical step, independently of provider timing. */
+  #chunkParent(): Span<SpanType.MODEL_STEP> | undefined {
+    return this.#currentStepSpan?.endTime ? undefined : this.#currentStepSpan;
   }
 
-  /**
-   * Safety-net invoked from chunk handlers: auto-create MODEL_STEP and
-   * MODEL_INFERENCE if a chunk arrives before the loop has explicitly opened
-   * them, so chunks parent under MODEL_INFERENCE rather than falling through
-   * to MODEL_STEP. Idempotent — each public start* method is itself a no-op
-   * when its span is already live.
-   */
+  /** Ensure a logical step and provider timing span exist for legacy stream callers. */
   #ensureStepAndInference(): void {
     if (!this.#currentStepSpan) {
       this.startStep();
     }
-    if (!this.#currentInferenceSpan) {
-      this.startInference();
+    // Post-provider tool events belong to the logical step. They must not
+    // fabricate another inference; real replacement requests open explicitly.
+    if (!this.#currentInferenceSpan && !this.#stepHasInference) {
+      this.#openInference();
     }
   }
 
@@ -1808,7 +1880,35 @@ export class ModelSpanTracker {
     if ((typeof chunk !== 'object' && typeof chunk !== 'function') || chunk === null) return undefined;
     const timestamp = this.#providerChunkTimestamps.get(chunk);
     this.#providerChunkTimestamps.delete(chunk);
-    return timestamp;
+    const key = this.#providerBoundaryKey(chunk);
+    if (!key) return timestamp;
+    const boundary = this.#providerBoundaryTimes.get(key);
+    this.#providerBoundaryTimes.delete(key);
+    return timestamp ?? boundary;
+  }
+
+  #providerBoundaryKey(chunk: unknown): string | undefined {
+    const type = ownStringDataProperty(chunk, 'type');
+    const payload = ownDataProperty(chunk, 'payload');
+    switch (type) {
+      case 'text-start':
+      case 'text-delta':
+      case 'text-end':
+      case 'reasoning-start':
+      case 'reasoning-delta':
+      case 'reasoning-end':
+        return `${type}:${ownStringDataProperty(payload, 'id') ?? ''}`;
+      case 'tool-call-input-streaming-start':
+      case 'tool-call-input-streaming-end':
+      case 'tool-call':
+      case 'tool-result': {
+        const id = ownStringDataProperty(payload, 'toolCallId');
+        return id === undefined ? undefined : `${type}:${id}`;
+      }
+      case 'object':
+      case 'object-result':
+        return type;
+    }
   }
 
   /**
@@ -1871,7 +1971,13 @@ export class ModelSpanTracker {
     output: any,
     options?: { attributes?: Record<string, any>; metadata?: Record<string, any>; startTime?: Date },
   ) {
-    this.#ensureStepAndInference();
+    // A tool result comes after the model call. A resumed run replays it for a step
+    // whose model call was traced before the suspension, so it opens no inference.
+    if (!tracesSuspendedCallBeforeResume()) {
+      this.#ensureStepAndInference();
+    } else if (!this.#currentStepSpan) {
+      this.startStep();
+    }
 
     const span = runSpanOperation(() =>
       this.#chunkParent()?.createEventSpan({
@@ -2004,9 +2110,6 @@ export class ModelSpanTracker {
   }
 
   /**
-   * Handle object chunk spans (object, object-result)
-   */
-  /**
    * Emit the point-in-time MODEL_CHUNK event span for a `tool-result` chunk. Extracted from
    * the inner provider stream so the outer step stream can emit it for downstream and
    * client-executed tools, which the provider stream never sees.
@@ -2103,12 +2206,29 @@ export class ModelSpanTracker {
       this.#chunkSequence++;
     }
   }
-  /**
-   * Observe the outer workflow boundary without reprocessing provider chunks.
-   * Regular agents use this wrapper so MODEL_STEP remains live through output
-   * processors and client tools while the inner provider wrapper owns precise
-   * MODEL_INFERENCE / MODEL_CHUNK timing.
+
+  /** Raw provider streams supply clocks, usage and identity only. Content
+   * reaches recordChunk after output processors have accepted it.
    */
+  wrapInferenceStream<T extends { pipeThrough: Function }>(stream: T): T {
+    this.#tracksProviderStream = true;
+    return stream.pipeThrough(
+      new TransformStream({
+        transform: (chunk, controller) => {
+          runSpanOperation(() => {
+            const observedAt = this.#providerChunkTimestamps.get(chunk) ?? new Date();
+            if (MODEL_RESPONSE_CHUNK_TYPES.has(chunk.type)) this.#captureCompletionStartTime(observedAt);
+            const key = this.#providerBoundaryKey(chunk);
+            if (key && !this.#providerBoundaryTimes.has(key)) this.#providerBoundaryTimes.set(key, observedAt);
+            if (chunk.type === 'response-metadata') this.#recordInferenceResponse(chunk.payload);
+            if (chunk.type === 'finish') this.recordInferenceFinish(chunk.payload, observedAt);
+          });
+          controller.enqueue(chunk);
+        },
+      }),
+    ) as T;
+  }
+
   /**
    * Records what the inner provider stream already observed, so the outer step stream does not
    * emit a second MODEL_CHUNK span for the same event. Two records, because object identity
@@ -2149,24 +2269,16 @@ export class ModelSpanTracker {
     return stream.pipeThrough(
       new TransformStream({
         transform: (chunk, controller) => {
-          const providerObserved = this.#wasProviderObserved(chunk);
           runSpanOperation(() => {
+            if (this.#wasProviderObserved(chunk)) return;
             switch (chunk.type) {
               case 'object':
               case 'object-result':
-                if (!providerObserved) this.#handleObjectChunk(chunk);
-                break;
               case 'tool-result':
-                if (!providerObserved) this.#handleToolResultChunk(chunk);
-                break;
               case 'step-finish':
-                this.#endStepSpan(chunk.payload);
-                break;
               case 'abort':
-                this.endStep({ attributes: { finishReason: 'abort', isContinued: false } });
-                break;
               case 'tripwire':
-                this.endStep({ attributes: { finishReason: 'tripwire', isContinued: false } });
+                this.recordChunk(chunk);
                 break;
             }
           });
@@ -2176,164 +2288,180 @@ export class ModelSpanTracker {
     ) as T;
   }
 
-  /**
-   * Wraps a stream with model tracing transform to track MODEL_STEP and MODEL_CHUNK spans.
-   *
-   * This should be added to the stream pipeline to automatically
-   * create MODEL_STEP and MODEL_CHUNK spans for each semantic unit in the stream.
-   */
+  /** Trace an already processed stream, or a legacy caller's single stream. */
   wrapStream<T extends { pipeThrough: Function }>(stream: T): T {
     return stream.pipeThrough(
       new TransformStream({
         transform: (chunk, controller) => {
-          const providerObservedAt = this.#takeProviderChunkTimestamp(chunk);
-          this.#markProviderObserved(chunk);
-          // Capture completion start time on the provider's first response chunk
-          // (time to first chunk). Chunks outside a step's provider window are
-          // Mastra's own and never start the clock.
-          runSpanOperation(() => {
-            // The fork's explicit pre-dispatch startInference() also opens that window.
-            if (
-              (this.#inModelResponse || this.#deferStepClose || this.#currentInferenceLifecycleOpen) &&
-              MODEL_RESPONSE_CHUNK_TYPES.has(chunk.type)
-            ) {
-              this.#captureCompletionStartTime();
-            }
-          });
-
-          // Handle chunk span tracking based on chunk type
-          runSpanOperation(() => {
-            switch (chunk.type) {
-              case 'text-start':
-              case 'text-delta':
-              case 'text-end':
-                this.#handleTextChunk(chunk, providerObservedAt);
-                break;
-
-              case 'tool-call-input-streaming-start':
-              case 'tool-call-delta':
-              case 'tool-call-input-streaming-end':
-              case 'tool-call':
-                this.#handleToolCallChunk(chunk, providerObservedAt);
-                break;
-
-              case 'reasoning-start':
-              case 'reasoning-delta':
-              case 'reasoning-end':
-                this.#handleReasoningChunk(chunk, providerObservedAt);
-                break;
-
-              case 'object':
-              case 'object-result':
-                this.#handleObjectChunk(chunk, providerObservedAt);
-                break;
-
-              case 'step-start':
-                this.#inModelResponse = true;
-                // If step already started (via startStep()), just update with payload data
-                // Otherwise start a new step (for backwards compatibility)
-                if (this.#currentStepSpan) {
-                  this.updateStep(chunk.payload);
-                } else {
-                  this.startStep(chunk.payload);
-                }
-                // step-start fires when the provider stream has begun. Open the
-                // inference span here as a safety net for callers that don't
-                // explicitly call startInference() before invoking the model —
-                // chunks that follow will parent under MODEL_INFERENCE.
-                if (!this.#currentInferenceSpan) {
-                  this.startInference(chunk.payload);
-                }
-                break;
-
-              case 'step-finish':
-                this.#inModelResponse = false;
-                if (this.#deferStepClose) {
-                  // Durable mode: save payload for later, don't close the step.
-                  // Close MODEL_INFERENCE eagerly though - the provider stream is
-                  // done, and any subsequent tool execution under the step should
-                  // not inflate inference duration.
-                  this.#pendingStepFinishPayload = chunk.payload;
-                  this.#endChunkSpan();
-                  this.#endInferenceSpan(chunk.payload);
-                  if (this.#deferredStepCloseRequested) {
-                    this.#endStepSpan(chunk.payload);
-                  }
-                } else {
-                  // Normal mode: close the step immediately
-                  this.#endStepSpan(chunk.payload);
-                }
-                break;
-
-              case 'finish':
-                if (this.#currentInferenceLifecycleOpen) {
-                  this.recordInferenceFinish(chunk.payload, providerObservedAt);
-                  this.#endChunkSpan(undefined, providerObservedAt);
-                }
-                break;
-
-              case 'response-metadata': // Response metadata (not semantic content)
-                this.#recordInferenceResponse(chunk.payload);
-                break;
-              case 'abort': // Terminal abort may arrive without step-finish
-                this.endStep({ attributes: { finishReason: 'abort', isContinued: false } });
-                break;
-
-              case 'tripwire': // Terminal processor bail may arrive without step-finish
-                this.endStep({ attributes: { finishReason: 'tripwire', isContinued: false } });
-                break;
-
-              // Infrastructure chunks - skip creating spans for these
-              // They are either redundant, metadata-only, or error/control flow
-              case 'raw': // Redundant raw data
-              case 'start': // Stream start marker
-              case 'source': // Source references (metadata)
-              case 'file': // Binary file data (too large/not semantic)
-              case 'error': // Error handling
-              case 'watch': // Internal watch event
-              case 'tool-error': // Tool error handling
-              case 'reasoning-signature': // Signature metadata
-              case 'redacted-reasoning': // Redacted content metadata
-              case 'step-output': // Step output wrapper (content is nested)
-                // Don't create spans for these chunks
-                break;
-
-              // Close the suspended step here, before the chunk is forwarded below:
-              // downstream handling of the suspension finishes the run and ends the span tree.
-              case 'tool-call-suspended':
-                this.#endSuspendedStep(chunk);
-                break;
-
-              case 'tool-call-approval': // Approval request - create span for debugging
-                this.#handleToolApprovalChunk(chunk, providerObservedAt);
-                this.#endSuspendedStep(chunk);
-                break;
-
-              case 'tool-output':
-                // tool-output chunks are streaming progress from tools (e.g., sub-agents)
-                // No span created - the final tool-result event captures the result
-                break;
-
-              case 'tool-result':
-                this.#handleToolResultChunk(chunk, providerObservedAt);
-                break;
-
-              // Default: skip creating spans for unrecognized chunk types
-              // All semantic content chunks should be explicitly handled above
-              // Unknown chunks are likely infrastructure or custom chunks that don't need tracing
-              default:
-                // No span created - reduces trace noise
-                break;
-            }
-          });
-
-          // Observe the provider boundary before releasing the chunk to the
-          // workflow queue. A fast provider and slow consumer must not let a
-          // later finish close MODEL_INFERENCE before its semantic chunks (or
-          // terminal abort) have been attributed.
+          this.recordChunk(chunk);
           controller.enqueue(chunk);
         },
       }),
     ) as T;
+  }
+
+  /** Keep the processed response of the open inference; see #inferenceContent. */
+  #collectInferenceContent<OUTPUT>(chunk: ChunkType<OUTPUT>): void {
+    if (!this.#currentInferenceSpan) return;
+    if (chunk.type === 'text-delta' && typeof chunk.payload.text === 'string') {
+      this.#inferenceContent.text += chunk.payload.text;
+    } else if (chunk.type === 'tool-call') {
+      const { toolCallId, toolName, args } = chunk.payload;
+      this.#inferenceContent.toolCalls.push({ toolCallId, toolName, args });
+    }
+  }
+
+  /** @internal Record a chunk only after output processors accept it. */
+  recordChunk<OUTPUT>(chunk: ChunkType<OUTPUT>): void {
+    try {
+      const observedAt = this.#takeProviderChunkTimestamp(chunk);
+      this.#markProviderObserved(chunk);
+      if (
+        !this.#tracksProviderStream &&
+        (this.#inModelResponse || this.#deferStepClose || this.#currentInferenceLifecycleOpen) &&
+        MODEL_RESPONSE_CHUNK_TYPES.has(chunk.type)
+      ) {
+        this.#captureCompletionStartTime(observedAt);
+      }
+
+      // Close the suspended step before forwarding: downstream handling of
+      // the suspension finishes the run and ends the span tree.
+      if (chunk.type === 'tool-call-suspended' || chunk.type === 'tool-call-approval') {
+        if (chunk.type === 'tool-call-approval') {
+          this.#handleToolApprovalChunk(chunk, observedAt);
+        }
+        this.#endSuspendedStep(chunk);
+      }
+
+      this.#collectInferenceContent(chunk);
+
+      // Handle chunk span tracking based on chunk type
+      switch (chunk.type) {
+        case 'text-start':
+        case 'text-delta':
+        case 'text-end':
+          this.#handleTextChunk(chunk, observedAt);
+          break;
+
+        case 'tool-call-input-streaming-start':
+        case 'tool-call-delta':
+        case 'tool-call-input-streaming-end':
+        case 'tool-call':
+          this.#handleToolCallChunk(chunk, observedAt);
+          break;
+
+        case 'reasoning-start':
+        case 'reasoning-delta':
+        case 'reasoning-end':
+          this.#handleReasoningChunk(chunk, observedAt);
+          break;
+
+        case 'object':
+        case 'object-result':
+          this.#handleObjectChunk(chunk, observedAt);
+          break;
+
+        case 'step-start':
+          this.#inModelResponse = true;
+          // If step already started (via startStep()), just update with payload data
+          // Otherwise start a new step (for backwards compatibility)
+          if (this.#currentStepSpan) {
+            this.updateStep(chunk.payload);
+          } else {
+            this.startStep(chunk.payload);
+          }
+          // step-start fires when the provider stream has begun. Open the
+          // inference span here as a safety net for callers that don't
+          // explicitly call startInference() before invoking the model —
+          // processed chunks remain children of the logical step.
+          if (!this.#currentInferenceSpan && !this.#stepHasInference) {
+            // Replayed step-start identity may describe a previous model.
+            this.#openInference({ ...chunk.payload, modelId: undefined, provider: undefined });
+          }
+          break;
+
+        case 'step-finish':
+          this.#inModelResponse = false;
+          if (this.#deferStepClose) {
+            // Durable mode: save payload for later, don't close the step.
+            // Close MODEL_INFERENCE eagerly though - the provider stream is
+            // done, and any subsequent tool execution under the step should
+            // not inflate inference duration.
+            this.#pendingStepFinishPayload = chunk.payload;
+            this.#finishProcessedInference(chunk.payload);
+            this.#endChunkSpan();
+            if (this.#deferredStepCloseRequested) this.#endStepSpan(chunk.payload);
+          } else {
+            // Normal mode: close the step immediately
+            this.#endStepSpan(chunk.payload);
+          }
+          break;
+
+        case 'tripwire': {
+          const termination = coreObservability.agentLoopTermination?.({ tripwire: chunk.payload });
+          if (termination && this.#pendingStepFinishPayload) {
+            this.endAttempt(termination);
+          } else {
+            this.endStep({ ...termination, attributes: { finishReason: 'tripwire', isContinued: false } });
+          }
+          break;
+        }
+
+        case 'abort':
+          this.endStep({ attributes: { finishReason: 'abort', isContinued: false } });
+          break;
+
+        case 'finish':
+          if (this.#tracksProviderStream) {
+            // A processor may have dropped the processed step-finish.
+            this.#flushPendingInferenceFinish();
+          } else if (this.#currentInferenceLifecycleOpen) {
+            this.recordInferenceFinish(chunk.payload, observedAt);
+            this.#endChunkSpan(undefined, observedAt);
+          }
+          break;
+
+        case 'response-metadata':
+          if (!this.#tracksProviderStream) this.#recordInferenceResponse(chunk.payload);
+          break;
+
+        // Infrastructure chunks - skip creating spans for these
+        // They are either redundant, metadata-only, or error/control flow
+        case 'raw': // Redundant raw data
+        case 'start': // Stream start marker
+        case 'source': // Source references (metadata)
+        case 'file': // Binary file data (too large/not semantic)
+        case 'error': // Error handling
+        case 'watch': // Internal watch event
+        case 'tool-error': // Tool error handling
+        case 'reasoning-signature': // Signature metadata
+        case 'redacted-reasoning': // Redacted content metadata
+        case 'step-output': // Step output wrapper (content is nested)
+          // Don't create spans for these chunks
+          break;
+
+        case 'tool-call-suspended': // Suspension (handled before enqueue)
+        case 'tool-call-approval': // Approval request (handled before enqueue)
+          break;
+
+        case 'tool-output':
+          // tool-output chunks are streaming progress from tools (e.g., sub-agents)
+          // No span created - the final tool-result event captures the result
+          break;
+
+        case 'tool-result':
+          this.#handleToolResultChunk(chunk, observedAt);
+          break;
+
+        // Default: skip creating spans for unrecognized chunk types
+        // All semantic content chunks should be explicitly handled above
+        // Unknown chunks are likely infrastructure or custom chunks that don't need tracing
+        default:
+          // No span created - reduces trace noise
+          break;
+      }
+    } catch {
+      // Optional telemetry must not affect stream delivery.
+    }
   }
 }

@@ -7379,7 +7379,6 @@ export class Harness {
           await this._setThreadDeleteInProgress(memory, opts.threadId, false, opts.resourceId);
         }
       }
-      if (!deletedRootThread) return;
     },
 
     /**

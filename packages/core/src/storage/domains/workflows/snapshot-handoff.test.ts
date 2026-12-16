@@ -1352,7 +1352,7 @@ describe('workflow snapshot handoff', () => {
     source.value = value;
     // JSON.stringify accepts this input; the clone must not throw redefining
     // the accessor.
-    await expect(workflows.persistWorkflowSnapshot({ workflowName, runId, snapshot: source })).resolves.toBeUndefined();
+    await expect(workflows.persistWorkflowSnapshot({ workflowName, runId, snapshot: source })).resolves.toBe(true);
     await expect(workflows.loadWorkflowSnapshot({ workflowName, runId })).resolves.toMatchObject({
       status: 'success',
       value: { frozen: 42 },

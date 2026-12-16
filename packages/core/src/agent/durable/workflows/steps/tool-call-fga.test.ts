@@ -12,6 +12,9 @@ vi.mock('../../utils/resolve-runtime', async () => ({
   resolveTool: vi.fn(),
   toolApprovalRequirement: vi.fn().mockResolvedValue({ required: false, reasons: [] }),
   rebuildRunToolsFromMastra: vi.fn().mockResolvedValue(undefined),
+  restoreWorkerApprovalPolicy: (
+    await vi.importActual<typeof import('../../utils/resolve-runtime')>('../../utils/resolve-runtime')
+  ).restoreWorkerApprovalPolicy,
 }));
 
 const RUNTIME_BINDING_ID = 'durable-tool-fga-binding';
@@ -19,6 +22,7 @@ const toolApprovalRequirement = vi.mocked(resolveRuntime.toolApprovalRequirement
 
 function makeParams(runId: string, overrides: Record<string, any> = {}) {
   return {
+    getState: async () => ({}),
     inputData: {
       toolCallId: 'call-1',
       toolName: 'secureTool',

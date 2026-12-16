@@ -1,7 +1,8 @@
 import { ScrollArea as ScrollAreaPrimitive } from '@base-ui/react/scroll-area';
-import { ChevronLeftIcon, ChevronRightIcon } from 'lucide-react';
 import * as React from 'react';
-
+import { IconChevronLeftMedium } from '@/ds/icons/central/IconChevronLeftMedium';
+import { IconChevronRightMedium } from '@/ds/icons/central/IconChevronRightMedium';
+import { raisedSurfaceStyle } from '@/ds/primitives/raised-surface';
 import { controlStateColorTransition, focusRing } from '@/ds/primitives/transitions';
 import { quietTextHover } from '@/ds/primitives/typography';
 import { useAutoscroll } from '@/hooks/use-autoscroll';
@@ -63,6 +64,10 @@ export type ScrollAreaScrollButtons =
 export type ScrollAreaProps = React.ComponentProps<typeof ScrollAreaPrimitive.Root> & {
   maxHeight?: string;
   autoScroll?: boolean;
+  /** With `autoScroll`, start pinned to the end. `false` resumes where the reader left a remounted area. */
+  autoScrollStartFollowing?: boolean;
+  /** With `autoScroll`, called when the reader scrolls away from the end or back to it. */
+  onAutoScrollFollowingChange?: (following: boolean) => void;
   orientation?: Orientation;
   /** Show left/right controls for horizontal overflow. Only applies to `horizontal` and `both` orientations. */
   scrollButtons?: ScrollAreaScrollButtons;
@@ -73,6 +78,23 @@ export type ScrollAreaProps = React.ComponentProps<typeof ScrollAreaPrimitive.Ro
    * the scrollbar only appears while actively scrolling. Defaults to `true`.
    */
   revealScrollbarOnHover?: boolean;
+  /**
+   * Keep the scrollbar visible whenever the content overflows, so readers can tell there is more
+   * to scroll to. Overrides `revealScrollbarOnHover`. Defaults to `false`.
+   */
+  alwaysShowScrollbar?: boolean;
+  /**
+   * Draws the area as a box of its own: `border`, a rule around it (a list that scrolls inside a dialog
+   * or a form); `raised`, a card. Its corners pull the scrollbar's ends in so they aren't clipped.
+   */
+  frame?: ScrollAreaFrame;
+};
+
+export type ScrollAreaFrame = 'border' | 'raised';
+
+const frameClassNames: Record<ScrollAreaFrame, string> = {
+  border: 'rounded-lg border border-border [--scroll-area-scrollbar-inset:0.5rem]',
+  raised: cn(raisedSurfaceStyle, 'rounded-lg [--scroll-area-scrollbar-inset:0.5rem]'),
 };
 
 type ResolvedMask = Record<'top' | 'bottom' | 'left' | 'right', MaskFadeDepth | false>;
@@ -132,7 +154,7 @@ type ScrollButtonProps = {
 };
 
 const ScrollButton = ({ direction, label, onStartScrolling, onStopScrolling, onKeyboardScroll }: ScrollButtonProps) => {
-  const Icon = direction === 'left' ? ChevronLeftIcon : ChevronRightIcon;
+  const Icon = direction === 'left' ? IconChevronLeftMedium : IconChevronRightMedium;
 
   return (
     <button
@@ -253,12 +275,19 @@ type ScrollAreaViewportContextValue = {
 const ScrollAreaViewportContext = React.createContext<ScrollAreaViewportContextValue | null>(null);
 
 export type ScrollAreaViewportProps = {
-  /**
-   * Viewport layout and scroll chaining overrides. Chaining stays native by default;
-   * use `overscroll-y-contain` to isolate vertical scrolling while allowing browser history swipes.
-   */
+  /** Placement of the viewport. Scroll chaining stays native unless `containOverscroll` is set. */
   className?: string;
   contentClassName?: string;
+  /**
+   * Stretches the content to at least the viewport's height, as a column, so a child can take the space
+   * left: an empty state centred in the area (`flex-1`), or messages anchored to its bottom.
+   */
+  fill?: boolean;
+  /**
+   * Keeps vertical scrolling inside the area once it reaches an end, instead of scrolling the page behind it.
+   * Horizontal swipes still reach the browser, so history gestures keep working.
+   */
+  containOverscroll?: boolean;
   children?: React.ReactNode;
   /** The scrolling element, e.g. a virtualizer's `getScrollElement`. */
   ref?: React.Ref<HTMLDivElement>;
@@ -275,7 +304,15 @@ function useScrollAreaViewportContext() {
   return viewport;
 }
 
-function ScrollAreaViewport({ className, contentClassName, children, ref, render }: ScrollAreaViewportProps) {
+function ScrollAreaViewport({
+  className,
+  contentClassName,
+  fill = false,
+  containOverscroll = false,
+  children,
+  ref,
+  render,
+}: ScrollAreaViewportProps) {
   const viewport = useScrollAreaViewportContext();
   const { areaRef } = viewport;
   const viewportRef = React.useMemo(() => mergeRefs(areaRef, ref), [areaRef, ref]);
@@ -283,11 +320,19 @@ function ScrollAreaViewport({ className, contentClassName, children, ref, render
   return (
     <ScrollAreaPrimitive.Viewport
       ref={viewportRef}
-      className={cn(viewport.className, className)}
+      className={cn(
+        viewport.className,
+        fill && 'flex flex-col',
+        containOverscroll && 'overscroll-y-contain',
+        className,
+      )}
       style={viewport.style}
       render={render}
     >
-      <ScrollAreaPrimitive.Content className={contentClassName} style={viewport.contentStyle}>
+      <ScrollAreaPrimitive.Content
+        className={cn(fill && 'flex flex-1 flex-col', contentClassName)}
+        style={viewport.contentStyle}
+      >
         <ScrollAreaViewportContext value={null}>{children}</ScrollAreaViewportContext>
       </ScrollAreaPrimitive.Content>
     </ScrollAreaPrimitive.Viewport>
@@ -299,14 +344,22 @@ function ScrollArea({
   children,
   maxHeight,
   autoScroll = false,
+  autoScrollStartFollowing,
+  onAutoScrollFollowingChange,
   orientation = 'vertical',
   scrollButtons,
   mask,
   revealScrollbarOnHover = true,
+  alwaysShowScrollbar = false,
+  frame,
   ...props
 }: ScrollAreaProps) {
   const areaRef = React.useRef<HTMLDivElement>(null);
-  useAutoscroll(areaRef, { enabled: autoScroll });
+  useAutoscroll(areaRef, {
+    enabled: autoScroll,
+    startFollowing: autoScrollStartFollowing,
+    onFollowingChange: onAutoScrollFollowingChange,
+  });
 
   const sides = resolveMask(mask, orientation);
   const fadesAnySide = Object.values(sides).some(Boolean);
@@ -341,16 +394,23 @@ function ScrollArea({
   const callerRendersViewport = callerViewportCount === 1;
 
   return (
-    <ScrollAreaPrimitive.Root className={cn('group/scroll-area relative overflow-hidden', className)} {...props}>
+    <ScrollAreaPrimitive.Root
+      className={cn('group/scroll-area relative overflow-hidden', frame && frameClassNames[frame], className)}
+      {...props}
+    >
       <ScrollAreaViewportContext value={viewport}>
         {callerRendersViewport ? children : <ScrollAreaViewport>{children}</ScrollAreaViewport>}
       </ScrollAreaViewportContext>
       {scrollButtons && orientation !== 'vertical' && <ScrollButtons areaRef={areaRef} scrollButtons={scrollButtons} />}
       {(orientation === 'vertical' || orientation === 'both') && (
-        <ScrollBar orientation="vertical" revealOnHover={revealScrollbarOnHover} />
+        <ScrollBar orientation="vertical" revealOnHover={revealScrollbarOnHover} alwaysVisible={alwaysShowScrollbar} />
       )}
       {(orientation === 'horizontal' || orientation === 'both') && (
-        <ScrollBar orientation="horizontal" revealOnHover={revealScrollbarOnHover} />
+        <ScrollBar
+          orientation="horizontal"
+          revealOnHover={revealScrollbarOnHover}
+          alwaysVisible={alwaysShowScrollbar}
+        />
       )}
       {orientation === 'both' && <ScrollAreaPrimitive.Corner />}
     </ScrollAreaPrimitive.Root>
@@ -361,16 +421,17 @@ function ScrollBar({
   className,
   orientation = 'vertical',
   revealOnHover = true,
+  alwaysVisible = false,
   ...props
-}: React.ComponentProps<typeof ScrollAreaPrimitive.Scrollbar> & { revealOnHover?: boolean }) {
+}: React.ComponentProps<typeof ScrollAreaPrimitive.Scrollbar> & { revealOnHover?: boolean; alwaysVisible?: boolean }) {
   return (
     <ScrollAreaPrimitive.Scrollbar
       data-slot="scroll-area-scrollbar"
       orientation={orientation}
       className={cn(
         'flex touch-none transition-opacity duration-normal ease-out-custom select-none',
-        'opacity-0 data-[scrolling]:opacity-100 data-[scrolling]:duration-0',
-        revealOnHover && 'data-[hovering]:opacity-100',
+        alwaysVisible ? 'opacity-100' : 'opacity-0 data-[scrolling]:opacity-100 data-[scrolling]:duration-0',
+        revealOnHover && !alwaysVisible && 'data-[hovering]:opacity-100',
         // Base UI pins the bar to both ends of the area (top/bottom or left/right), so it spans it
         // without a size class. `--scroll-area-scrollbar-inset` pulls its ends in, so a rounded
         // container (a popup) doesn't clip them; 0 by default.

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryPG } from './domains/memory';
 import { ObservabilityStoragePostgresVNext } from './domains/observability/v-next';
 import { connectionString } from './test-utils';
-import { PostgresStore, PostgresStoreVNext } from '.';
+import { PostgresStore, PostgresStoreVNext } from './index';
 
 const DEAD_CONNECTION_STRING = 'postgresql://user:pass@127.0.0.1:1/db';
 const CROSS_DOMAIN_SQL = /mastra_(workflow|harness|agents?|agent_versions)/i;

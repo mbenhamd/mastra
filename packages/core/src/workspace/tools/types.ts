@@ -164,6 +164,14 @@ export interface WorkspaceToolConfig {
 export interface BackgroundProcessMeta {
   pid: string;
   toolCallId?: string;
+  /** Agent that started the process, when it was started from an agent run. */
+  agentId?: string;
+  /** Memory thread of the run that started the process, if any. */
+  threadId?: string;
+  /** Memory resource of the run that started the process, if any. */
+  resourceId?: string;
+  /** Run that started the process. */
+  runId?: string;
 }
 
 /** Metadata passed to the onExit callback. */
@@ -175,11 +183,20 @@ export interface BackgroundProcessExitMeta extends BackgroundProcessMeta {
   stderrTruncated?: boolean;
   stdoutDroppedBytes?: number;
   stderrDroppedBytes?: number;
+  /**
+   * True when the process was killed because the abort signal fired (for example the user
+   * cancelled the run). False for normal exits and for `kill_process`.
+   */
+  killedByAbort?: boolean;
 }
 
 /**
  * Configuration for background process lifecycle callbacks.
  * Used by execute_command when `background: true`.
+ *
+ * `onStdout`, `onStderr` and `onExit` run in the process that spawned the
+ * command. If that process exits or restarts before the command ends, they
+ * never fire, even when the command keeps running in a remote sandbox.
  */
 export interface BackgroundProcessConfig {
   /** Callback for stdout chunks from the background process. */

@@ -111,6 +111,19 @@ const observerText = `<observations>
 </observations>
 <current-task>Help the user</current-task>`;
 
+const resourceObserverText = `<observations>
+<thread id="thread-A">
+## January 28, 2026
+- 🔴 User asked for help with a task
+<current-task>Help the user</current-task>
+</thread>
+<thread id="thread-B">
+## January 28, 2026
+- 🔴 User continued the task on another thread
+<current-task>Help the user</current-task>
+</thread>
+</observations>`;
+
 const omTriggerTool = createTool({
   id: 'test',
   description: 'Trigger tool for OM testing',
@@ -152,7 +165,9 @@ describe('count-free observational memory context', () => {
 
     const context = await memory.getContext({ threadId, resourceId });
 
-    expect(listMessages).toHaveBeenCalledWith(expect.objectContaining({ perPage: false, includeTotal: false }));
+    // A never-observed history is read newest-first in pages; no read asks for a total.
+    expect(listMessages).toHaveBeenCalled();
+    for (const [args] of listMessages.mock.calls) expect(args).toMatchObject({ includeTotal: false });
     expect(context.messages.map(message => message.id)).toContain(`message-${scope}`);
   });
 });
@@ -168,7 +183,7 @@ describe('repro #15367 — cross-thread messages with resource-scoped OM', () =>
           enabled: true,
           scope: 'resource',
           observation: {
-            model: createSimpleModel(observerText) as any,
+            model: createSimpleModel(resourceObserverText) as any,
             messageTokens: 20,
             bufferTokens: false,
           },

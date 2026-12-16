@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitest/config';
+import { defineConfig } from '@internal/lint/vitest';
 
 // This test makes the lazy validator import fail, so it needs a process where no other file has loaded it.
 const BLOB_WORKER_TEST = 'src/standard-schema/adapters/json-schema-blob-worker.test.ts';
@@ -28,7 +28,7 @@ export default defineConfig({
           name: 'unit:packages/schema-compat:v4',
           environment: 'node',
           include: ['src/**/*.test.ts'],
-          exclude: ['src/**/*-v3.test.ts', ...FRESH_PROCESS_TESTS],
+          exclude: ['src/**/*-v3.test.ts', 'src/**/*.e2e.test.ts', ...FRESH_PROCESS_TESTS],
           isolate: false,
         },
       },
@@ -42,6 +42,7 @@ export default defineConfig({
             // Exclude provider-compats tests from v3 since they have snapshot tests
             // that produce different output between v3 (zod-to-json-schema) and v4 (native toJSONSchema)
             'src/provider-compats/*.test.ts',
+            'src/**/*.e2e.test.ts',
             ...FRESH_PROCESS_TESTS,
           ],
           isolate: false,
@@ -51,6 +52,15 @@ export default defineConfig({
             // Alias 'zod' to 'zod-v4' so all imports resolve to the same v4 package
             zod: 'zod-v3',
           },
+        },
+      },
+      {
+        test: {
+          // Provider round-trips replayed from __recordings__; they run in the e2e job, not the unit shards.
+          name: 'e2e:packages/schema-compat',
+          environment: 'node',
+          include: ['src/**/*.e2e.test.ts'],
+          isolate: false,
         },
       },
     ],

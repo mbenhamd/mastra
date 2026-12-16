@@ -5,9 +5,13 @@ import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { createStep } from '../../../../workflows/workflow';
 import { MessageList } from '../../../message-list';
 import { DurableAgentDefaults, DurableStepIds } from '../../constants';
-import { getRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getLiveRunRequestContext } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
-import { resolveDurableRequestContext } from '../shared';
+import type { SerializableDurableOptions } from '../../types';
+import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
+import { restoreCustomContext, restoreRequestContext } from '../../utils/resolve-runtime';
+import { restoreCompletionPolicy } from '../../utils/restore-completion';
+import { loadAccumulatedSteps } from '../shared/accumulated-steps';
 import { readMessageListState, storeMessageListState } from '../shared/message-list-state';
 
 /**
@@ -17,9 +21,9 @@ import { readMessageListState, storeMessageListState } from '../shared/message-l
  * IterationState.
  *
  * The scorer instances + `onComplete` closure come from the in-process run
- * registry. They can't survive the wire, so cross-process engines (Inngest
- * after a worker restart) simply skip this step and fall back to
- * `maxSteps` + `stopWhen`.
+ * registry. They can't survive the wire, so a process that did not prepare
+ * the run rebuilds a policy taken from the agent defaults, and warns and falls
+ * back to `maxSteps` + `stopWhen` for one it cannot rebuild.
  */
 export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = DurableAgentDefaults.MAX_STEPS) {
   // The step is a pass-through over the IterationState — we update
@@ -35,17 +39,20 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
       const { inputData, mastra, getInitData } = params;
       const state = inputData as {
         runId: string;
+        runtimeBindingId?: string;
         messageId?: string;
         iterationCount: number;
         /** Present only on runs that thread the transcript through step payloads. */
         messageListState?: any;
-        accumulatedSteps: Array<{
+        /** Present only on runs that thread step records through step payloads. */
+        accumulatedSteps?: Array<{
           text?: string;
           toolCalls?: Array<{ toolName?: string; args?: unknown }>;
           toolResults?: Array<{ toolName?: string; result?: unknown }>;
         }>;
         lastStepResult?: { isContinued?: boolean; reason?: string; signalPreempted?: boolean };
         options?: { maxSteps?: number };
+        state?: { scopeGrant?: unknown };
         backgroundTaskPending?: boolean;
         terminalToolResult?: unknown;
       };
@@ -56,13 +63,39 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
         agentName?: string;
         state?: { threadId?: string; resourceId?: string };
         requestContextEntries?: Record<string, unknown>;
+        options?: Pick<SerializableDurableOptions, 'isTaskComplete' | 'callOutputProcessors'>;
       };
 
       if (state.terminalToolResult) return state;
 
-      const registryEntry = getRunRegistryEntry(state.runId, mastra);
+      const registryEntry = getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
+      let policy = registryEntry?.isTaskComplete;
+      // Preparation and recovery always set the key. Without it this process
+      // never saw the run's policy, so rebuild it from the persisted shadow.
+      if (initData.options?.isTaskComplete && !(registryEntry && 'isTaskComplete' in registryEntry)) {
+        let agent: Parameters<typeof restoreCompletionPolicy>[0]['agent'];
+        try {
+          agent = initData.agentId ? mastra?.getAgentById(initData.agentId) : undefined;
+        } catch {
+          // Reported below as a policy that cannot be restored.
+        }
+        const restored = await restoreCompletionPolicy({
+          agent,
+          persisted: initData.options.isTaskComplete,
+          requestContext: restoreRequestContext(
+            initData.requestContextEntries,
+            params.requestContext,
+            getLiveRunRequestContext(registryEntry, state.runId, params.requestContext),
+            state.state?.scopeGrant,
+          ),
+          runId: state.runId,
+          logger: mastra?.getLogger?.(),
+        });
+        if (registryEntry) registryEntry.isTaskComplete = restored;
+        policy = restored;
+      }
       // No scorers → nothing to grade.
-      if (!registryEntry?.isTaskComplete?.scorers?.length) return state;
+      if (!policy?.scorers?.length) return state;
 
       // Build the message list lazily — only when the core actually grades
       // this iteration does it read the transcript / append feedback.
@@ -76,17 +109,9 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
         return messageList;
       };
 
-      const lastStep = state.accumulatedSteps[state.accumulatedSteps.length - 1];
-      // The live registry context preserves warm-run parity for scorer
-      // resolvers and callbacks. Cold recovery sees only the explicitly
-      // allowlisted entries serialized in workflow input.
-      const { customContext } = resolveDurableRequestContext(
-        registryEntry?.requestContext,
-        initData.requestContextEntries,
-      );
-
+      const lastStep = (await loadAccumulatedSteps(params, state)).at(-1);
       const outcome = await evaluateTaskCompletion({
-        policy: registryEntry?.isTaskComplete,
+        policy,
         // Durable steps replay under at-least-once redelivery: a
         // throwing scorer/callback would fail the step and be re-invoked
         // against the same state forever, so failures are logged and grading
@@ -111,11 +136,22 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
         agentName: initData.agentName,
         threadId: initData.state?.threadId,
         resourceId: initData.state?.resourceId,
-        customContext,
+        customContext: restoreCustomContext(
+          initData.requestContextEntries,
+          getLiveRunRequestContext(registryEntry, state.runId, params.requestContext) ?? params.requestContext,
+        ),
         generateId: () => mastra?.generateId?.(),
+        // Marked processed: plain enqueues the completion check's chunks past the output processors. A
+        // process without the call's own outputProcessors leaves every chunk to the reader, unmarked.
         emitChunk: chunk => {
           if (!pubsub) return;
-          return emitChunkEvent(pubsub, state.runId, chunk as any);
+          const leaves = leavesOutputProcessorsToCaller(
+            initData.options,
+            getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
+            params.requestContext,
+            state.runId,
+          );
+          return emitChunkEvent(pubsub, state.runId, chunk as any, leaves ? undefined : true);
         },
         logger: mastra?.getLogger?.(),
       });

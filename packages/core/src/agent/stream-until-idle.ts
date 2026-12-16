@@ -20,6 +20,7 @@
  */
 import type { BackgroundTaskManager } from '../background-tasks/manager';
 import { runIdleLoop } from '../loop/shared/stream-until-idle-helpers';
+import type { ResolvedScope } from '../loop/shared/stream-until-idle-helpers';
 import type { MastraModelOutput } from '../stream/base/output';
 import type { Agent } from './agent';
 import type { ResolvedAgentMemory, ResolvedAgentMemoryHandoff } from './execution-memory';
@@ -44,7 +45,12 @@ export const STREAM_UNTIL_IDLE_DEFAULT_OPTIONS = Symbol('streamUntilIdleDefaultO
 function agentForIdleLoop(
   agent: Agent<any, any, any, any>,
   streamOptions: Record<string, any> | undefined,
-): { id: string; getDefaultOptions: (opts?: any) => any | Promise<any>; getMemory: (opts?: any) => Promise<any> } {
+): {
+  id: string;
+  getDefaultOptions: (opts?: any) => any | Promise<any>;
+  getMemory: (opts?: any) => Promise<any>;
+  getScopes?: (opts?: any) => Promise<string[]>;
+} {
   const preflightedDefaultOptions = (streamOptions as Record<string | symbol, any> | undefined)?.[
     STREAM_UNTIL_IDLE_DEFAULT_OPTIONS
   ] as Record<string, any> | undefined;
@@ -60,6 +66,7 @@ function agentForIdleLoop(
       return agent.getDefaultOptions(options);
     },
     getMemory: (opts?: any) => agent.getMemory(opts),
+    getScopes: (opts?: any) => agent.getScopes(opts),
   };
 }
 
@@ -80,6 +87,12 @@ export interface StreamUntilIdleDeps {
    * `runStreamUntilIdle` falls through to a plain `agent.stream` call.
    */
   bgManager: BackgroundTaskManager | undefined;
+  /** The call's options merged with the agent's default options, used to pick the thread to watch. */
+  resolvedOptions?: Record<string, any>;
+  /** The thread to watch, when the caller already knows it. */
+  scope?: ResolvedScope;
+  /** Options every continuation turn gets on top of the caller's. */
+  continuationOptions?: Record<string | symbol, unknown>;
   /** Re-authorize each dynamically resolved continuation before memory. */
   prepareContinuation?: (resolvedOptions: Record<string, any>) => Promise<Record<string, any>>;
   /** Keep live memory in runScope and pass only its random token downstream. */
@@ -168,6 +181,7 @@ export async function runStreamUntilIdle<OUTPUT>(
         },
       }) as MastraModelOutput<OUTPUT>;
     },
+    { detachOnCancel: streamOptions?._detachObserverOnCancel === true },
   );
 }
 
@@ -189,6 +203,8 @@ export async function runResumeStreamUntilIdle<OUTPUT>(
   resumeData: any,
   streamOptions: (Record<string, any> & { maxIdleMs?: number; runId?: string; toolCallId?: string }) | undefined,
   deps: StreamUntilIdleDeps,
+  // Replaces the initial resume, for resumes that are not a plain `resumeStream()` call.
+  resume?: (opts: Record<string, any>) => Promise<MastraModelOutput<OUTPUT>>,
   executionMemoryId?: string,
 ): Promise<MastraModelOutput<OUTPUT>> {
   return runIdleLoop<ReturnType<typeof agentForIdleLoop>, MastraModelOutput<OUTPUT>, MastraModelOutput<OUTPUT>>(
@@ -196,6 +212,7 @@ export async function runResumeStreamUntilIdle<OUTPUT>(
     streamOptions,
     deps,
     async (opts, memory, defaultOptions, _mergedOptions) => {
+      if (resume) return resume(opts);
       const runId = opts.runId as string | undefined;
       const resolvedOptions = withDefaultOptions(runId ? { ...opts, runId } : opts, defaultOptions);
       if (!runId) {
@@ -234,5 +251,6 @@ export async function runResumeStreamUntilIdle<OUTPUT>(
         },
       }) as MastraModelOutput<OUTPUT>;
     },
+    { detachOnCancel: streamOptions?._detachObserverOnCancel === true },
   );
 }

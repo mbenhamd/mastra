@@ -11,7 +11,7 @@ import { MemoryPG } from '../domains/memory';
 import { PromptBlocksPG } from '../domains/prompt-blocks';
 import { WorkflowDefinitionsPG } from '../domains/workflow-definitions';
 import { WorkflowsPG } from '../domains/workflows';
-import { PgDB, resolvePgConfig } from '.';
+import { PgDB, resolvePgConfig } from './index';
 
 const TABLE = 'mastra_threads' as const;
 

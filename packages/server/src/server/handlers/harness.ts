@@ -1134,7 +1134,7 @@ function matchesAllowedMimeType(mimeType: string, allowed: string): boolean {
   const mime = mimeType.split(';', 1)[0]?.trim().toLowerCase();
   const pattern = allowed.trim().toLowerCase();
   if (!mime || !pattern) return false;
-  if (pattern.endsWith('/*')) return mime.startsWith(`${pattern.slice(0, -1)}`);
+  if (pattern.endsWith('/*')) return mime.startsWith(pattern.slice(0, -1));
   return mime === pattern;
 }
 

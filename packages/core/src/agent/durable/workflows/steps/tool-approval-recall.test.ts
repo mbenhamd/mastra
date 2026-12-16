@@ -46,6 +46,9 @@ vi.mock('../../utils/resolve-runtime', async () => ({
   rebuildRunToolsFromMastra: vi.fn().mockResolvedValue({ tools: {} }),
   resolveRuntimeDependencies: vi.fn(),
   toolApprovalRequirement: vi.fn().mockResolvedValue({ required: true, reasons: ['tool-config'] }),
+  restoreWorkerApprovalPolicy: (
+    await vi.importActual<typeof import('../../utils/resolve-runtime')>('../../utils/resolve-runtime')
+  ).restoreWorkerApprovalPolicy,
 }));
 
 vi.mock('../../stream-adapter', () => ({
@@ -173,6 +176,7 @@ function runToolCallStep(
 ) {
   const step = createDurableToolCallStep();
   return (step as any).execute({
+    getState: async () => ({}),
     inputData: { toolCallId: TOOL_CALL_ID, toolName: TOOL_NAME, args: TOOL_ARGS },
     mastra: { getLogger: () => undefined },
     suspend,
@@ -265,6 +269,7 @@ async function runMappingStep(toolResults: unknown[], messageListState = seedMes
   setupRegistry(vi.fn());
   const step = createDurableLLMMappingStep();
   const output = await (step as any).execute({
+    getState: async () => ({}),
     inputData: {
       llmOutput: {
         messageListState,
@@ -370,8 +375,8 @@ describe('cold-worker durable approval resume', () => {
           },
           requestContext: new Map(),
           getInitData: () => makeInitData(),
-          state: { messageListState },
-          getStepResult: () => undefined,
+          getState: async () => ({ messageListState }),
+          getStepResultAsync: async () => undefined,
           [PUBSUB_SYMBOL]: mockPubsub(),
         });
         expect(suspend).toHaveBeenCalledTimes(1);
@@ -387,8 +392,10 @@ describe('cold-worker durable approval resume', () => {
         ['call-1'],
         ['call-2'],
       ]);
+      // The tool reads the run's conversation from the replayed transcript.
+      const conversation = messageList.get.all.db().map(m => m.id);
       for (const [, context] of execute.mock.calls) {
-        expect(context.getMessages).toBeUndefined();
+        expect(context.getMessages().map((m: MastraDBMessage) => m.id)).toEqual(conversation);
       }
       expect(globalRunRegistry.has(RUN_ID)).toBe(false);
       expect(messageList.serialize()).toEqual(messageListState);

@@ -9,6 +9,8 @@ packages:
 
 The `SkillSearchProcessor` is an **input processor** that enables on-demand skill discovery and loading. Instead of injecting all skill metadata into the system prompt upfront (like `SkillsProcessor`), it gives the agent `search_skills` and, by default, `load_skill` to find and load skills on demand. This reduces context token usage when workspaces have many skills.
 
+To hide the skills list but keep the standard `skill`, `skill_read`, and `skill_search` tools, use `SkillsProcessor` with `injectCatalog: false` instead. See [Turn off the skills list](/docs/sandbox/skills#turn-off-the-skills-list).
+
 By default, when you attach only `SkillSearchProcessor` to an agent with a skill-enabled `Workspace`, the agent treats skills as on-demand:
 
 - The default eager `SkillsProcessor` isn't auto-added.
@@ -173,7 +175,7 @@ const agent = new Agent({
   name: 'skill-agent',
   instructions:
     'You are a helpful assistant. Use search_skills to find and activate relevant skills.',
-  model: '__GATEWAY_OPENAI_MODEL__',
+  model: '__ROUTER_OPENAI_MODEL__',
   workspace,
   inputProcessors: [skillSearch],
 })
@@ -236,6 +238,7 @@ Reserve workspace file tools such as `mastra_workspace_read_file` for explicit f
 
 ## Related
 
+- [SkillsProcessor](/reference/processors/skills-processor)
 - [ToolSearchProcessor](/reference/processors/tool-search-processor)
 - [Processors](/docs/agents/processors)
 - [Workspace Skills](/docs/sandbox/skills)

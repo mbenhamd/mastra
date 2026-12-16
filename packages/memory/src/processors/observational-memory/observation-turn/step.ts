@@ -8,6 +8,7 @@ import { isOmModelExecutionError } from '../error';
 import { filterObservedMessages, getObservableMessages } from '../message-utils';
 import { getLastActivityFromMessages, getLatestStepParts } from '../observational-memory';
 import { resolveRetentionFloor } from '../thresholds';
+import { timePhase } from '../tracing';
 
 import { selectSafeBufferPrefix } from './safe-buffer-prefix';
 import type { ObservationTurn } from './turn';
@@ -29,6 +30,8 @@ export class ObservationStep {
    * would orphan the seed (markers would sit on a message the agent never streams into).
    */
   private seededResponseMessage = false;
+  /** Time `prepare()` spent per phase, for the `memory: recall` span. Repeats of a phase add up. */
+  readonly phasesMs: Record<string, number> = {};
 
   constructor(
     private readonly turn: ObservationTurn,
@@ -67,6 +70,7 @@ export class ObservationStep {
    * builds system message, filters observed.
    */
   async prepare(): Promise<StepContext> {
+    this.turn.abortSignal?.throwIfAborted();
     if (this._prepared) throw new Error(`Step ${this.stepNumber} already prepared`);
 
     const { threadId, resourceId, messageList } = this.turn;
@@ -86,17 +90,20 @@ export class ObservationStep {
     // new head (storage resolves the head and carries chunks across the rollover).
     const step0Messages = this.stepNumber === 0 ? getObservableMessages(messageList) : [];
     if (this.stepNumber === 0) {
-      const activation = await om.activate({
-        threadId,
-        resourceId,
-        checkThreshold: true,
-        messages: step0Messages,
-        record: this.turn.record,
-        currentModel: this.turn.actorModelContext,
-        writer: this.turn.writer,
-        messageList,
-        sourceWriteGuard: this.turn.sourceWriteGuard,
-      });
+      const activation = await this.timed('activate', () =>
+        om.activate({
+          abortSignal: this.turn.abortSignal,
+          threadId,
+          resourceId,
+          checkThreshold: true,
+          messages: step0Messages,
+          sourceWriteGuard: this.turn.sourceWriteGuard,
+          record: this.turn.record,
+          currentModel: this.turn.actorModelContext,
+          writer: this.turn.writer,
+          messageList,
+        }),
+      );
 
       this.turn.setRecord(activation.record);
       if (activation.activated) {
@@ -104,12 +111,15 @@ export class ObservationStep {
         if (activation.activatedMessageIds?.length) {
           messageList.removeByIds(activation.activatedMessageIds, { pruned: true });
         }
-        await om.resetBufferingState({
-          threadId,
-          resourceId,
-          recordId: activation.record.id,
-        });
-        await this.turn.refreshRecord();
+        await this.timed('resetBuffering', () =>
+          om.resetBufferingState({
+            threadId,
+            resourceId,
+            recordId: activation.record.id,
+            abortSignal: this.turn.abortSignal,
+          }),
+        );
+        await this.timed('refreshRecord', () => this.turn.refreshRecord());
       }
 
       // Check if reflection is needed (whether or not activation happened).
@@ -118,21 +128,24 @@ export class ObservationStep {
       const record = this.turn.record;
       const preReflectGeneration = record.generationCount;
       const obsTokens = record.observationTokenCount ?? 0;
-      await om.reflector.maybeReflect({
-        record,
-        observationTokens: obsTokens,
-        threadId,
-        writer: this.turn.writer,
-        messageList,
-        currentModel: this.turn.actorModelContext,
-        requestContext: this.turn.requestContext,
-        observabilityContext: this.turn.observabilityContext,
-        lastActivityAt: getLastActivityFromMessages(getObservableMessages(messageList)),
-        reflectionHooks: om.composeHooks(undefined, { threadId, resourceId, trigger: 'turn-sync' }),
-        trigger: 'turn-sync',
-        sourceWriteGuard: this.turn.sourceWriteGuard,
-      });
-      await this.turn.refreshRecord();
+      await this.timed('reflect', () =>
+        om.reflector.maybeReflect({
+          abortSignal: this.turn.abortSignal,
+          sourceWriteGuard: this.turn.sourceWriteGuard,
+          record,
+          observationTokens: obsTokens,
+          threadId,
+          writer: this.turn.writer,
+          messageList,
+          currentModel: this.turn.actorModelContext,
+          requestContext: this.turn.requestContext,
+          observabilityContext: this.turn.observabilityContext,
+          lastActivityAt: getLastActivityFromMessages(getObservableMessages(messageList)),
+          reflectionHooks: om.composeHooks(undefined, { threadId, resourceId, trigger: 'turn-sync' }),
+          trigger: 'turn-sync',
+        }),
+      );
+      await this.timed('refreshRecord', () => this.turn.refreshRecord());
       if (this.turn.record.generationCount > preReflectGeneration) {
         reflected = true;
       }
@@ -158,26 +171,30 @@ export class ObservationStep {
     );
 
     // ── Check thresholds + buffer trigger (all steps) ──────────
-    let statusSnapshot = await om.getStatus({
-      threadId,
-      resourceId,
-      record: this.turn.record,
-      messages: getObservableMessages(messageList),
-      sourceWriteGuard: this.turn.sourceWriteGuard,
-    });
+    let statusSnapshot = await this.timed('status', () =>
+      om.getStatus({
+        threadId,
+        resourceId,
+        sourceWriteGuard: this.turn.sourceWriteGuard,
+        record: this.turn.record,
+        messages: getObservableMessages(messageList),
+      }),
+    );
 
     if (statusSnapshot.inAsyncObservationBand && !statusSnapshot.canActivate && !hasIncompleteToolCalls) {
       // In the band without a chunk per the turn's cached record. A background buffer op
       // may have persisted its chunk since the record was cached; refresh once so a ready
       // chunk is activated instead of lingering behind a newly started buffer op.
-      await this.turn.refreshRecord();
-      statusSnapshot = await om.getStatus({
-        threadId,
-        resourceId,
-        record: this.turn.record,
-        messages: getObservableMessages(messageList),
-        sourceWriteGuard: this.turn.sourceWriteGuard,
-      });
+      await this.timed('refreshRecord', () => this.turn.refreshRecord());
+      statusSnapshot = await this.timed('status', () =>
+        om.getStatus({
+          threadId,
+          resourceId,
+          sourceWriteGuard: this.turn.sourceWriteGuard,
+          record: this.turn.record,
+          messages: getObservableMessages(messageList),
+        }),
+      );
     }
 
     // In the threshold→blockAfter band with a chunk ready, activate this step instead of
@@ -200,6 +217,7 @@ export class ObservationStep {
       // response messages synchronously. If sealing/rotation happens after that drain,
       // the sealed messages get re-added as memory (unsealed) and all new content keeps
       // appending to the same assistant message — producing the "mega-message" bug.
+      const generatedResponseIds = new Set(messageList.get.response.db().map(message => message.id));
       const candidates = om.getUnobservedMessages(unobservedMessages, statusSnapshot.record, {
         excludeBuffered: true,
       });
@@ -230,6 +248,7 @@ export class ObservationStep {
           existingCandidates.map(msg => [msg.id, om.snapshotMessageSealState([msg])] as const),
         );
         const rollbackNew = newCandidates.length > 0 ? om.snapshotMessageSealState(newCandidates) : undefined;
+        this.turn.abortSignal?.throwIfAborted();
         om.sealMessagesForBuffering(safeCandidates);
 
         try {
@@ -249,38 +268,59 @@ export class ObservationStep {
                 )
               : newCandidates;
           let persistedExisting = false;
+          const generatedIds = normalizedNewCandidates
+            .filter(message => generatedResponseIds.has(message.id))
+            .map(message => message.id);
+          const memory = this.turn.memory;
           try {
-            if (om.toolCallFilter === undefined) {
-              // Preserve the pre-filter OM buffering path when no policy is configured,
-              // keeping already-stored memory messages update-only so selectively deleted
-              // history cannot be resurrected, and binding writes to the live OM guard so
-              // moved threads cannot be overwritten under new ownership.
-              if (existingCandidates.length > 0) {
-                await this.turn.memory.persistMessages(existingCandidates, bufferPersistGuard, {
-                  updateExistingOnly: true,
-                  onUpdatedIds: ids => {
-                    updatedExistingIds = ids;
-                  },
-                });
-                persistedExisting = true;
+            this.turn.abortSignal?.throwIfAborted();
+            await this.timed('save', async () => {
+              if (om.toolCallFilter === undefined) {
+                // Preserve the pre-filter OM buffering path when no policy is configured,
+                // keeping already-stored memory messages update-only so selectively deleted
+                // history cannot be resurrected, and binding writes to the live OM guard so
+                // moved threads cannot be overwritten under new ownership.
+                if (existingCandidates.length > 0) {
+                  await memory.persistMessages(existingCandidates, bufferPersistGuard, {
+                    updateExistingOnly: true,
+                    onUpdatedIds: ids => {
+                      updatedExistingIds = ids;
+                    },
+                  });
+                  persistedExisting = true;
+                }
+                if (normalizedNewCandidates.length > 0) {
+                  await memory.persistMessages(
+                    normalizedNewCandidates,
+                    bufferPersistGuard,
+                    undefined,
+                    generatedIds,
+                    this.turn.observabilityContext,
+                  );
+                }
+              } else {
+                if (existingCandidates.length > 0) {
+                  await om.persistMessagesForBuffering(existingCandidates, threadId, resourceId, bufferPersistGuard, {
+                    updateExistingOnly: true,
+                    onUpdatedIds: ids => {
+                      updatedExistingIds = ids;
+                    },
+                  });
+                  persistedExisting = true;
+                }
+                if (normalizedNewCandidates.length > 0) {
+                  await om.persistMessagesForBuffering(
+                    normalizedNewCandidates,
+                    threadId,
+                    resourceId,
+                    bufferPersistGuard,
+                    undefined,
+                    generatedIds,
+                    this.turn.observabilityContext,
+                  );
+                }
               }
-              if (normalizedNewCandidates.length > 0) {
-                await this.turn.memory.persistMessages(normalizedNewCandidates, bufferPersistGuard);
-              }
-            } else {
-              if (existingCandidates.length > 0) {
-                await om.persistMessagesForBuffering(existingCandidates, threadId, resourceId, bufferPersistGuard, {
-                  updateExistingOnly: true,
-                  onUpdatedIds: ids => {
-                    updatedExistingIds = ids;
-                  },
-                });
-                persistedExisting = true;
-              }
-              if (normalizedNewCandidates.length > 0) {
-                await om.persistMessagesForBuffering(normalizedNewCandidates, threadId, resourceId, bufferPersistGuard);
-              }
-            }
+            });
           } catch (error) {
             if (!persistedExisting) {
               for (const rollback of rollbackExistingById.values()) rollback();
@@ -312,9 +352,7 @@ export class ObservationStep {
         const inputIds = new Set(messageList.get.input.db().map(msg => msg.id));
         const sealedOutput = candidatesForBuffer.filter(msg => !inputIds.has(msg.id));
         messageList.removeByIds(sealedOutput.map(msg => msg.id));
-        for (const msg of sealedOutput) {
-          messageList.add(msg, 'memory');
-        }
+        if (sealedOutput.length) messageList.add(sealedOutput, 'memory');
       }
 
       if (!deferred && (safeCandidates.length === 0 || candidatesForBuffer.length > 0)) {
@@ -388,15 +426,23 @@ export class ObservationStep {
           .map(msg => msg.id);
         inFlightIds = [...new Set(unreadIds)];
         if (messagesToSave.length > 0) {
-          for (const msg of messagesToSave) {
-            messageList.add(msg, 'memory');
-          }
+          messageList.add(messagesToSave, 'memory');
           const stepDrainGuard = this.turn.sourceWriteGuard ?? bufferPersistGuard;
           const drainPayload = stepDrainGuard
             ? messagesToSave.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: stepDrainGuard.resourceId }))
             : messagesToSave;
           try {
-            await om.persistMessages(drainPayload, threadId, resourceId, stepDrainGuard);
+            await this.timed('save', () =>
+              om.persistMessages(
+                drainPayload,
+                threadId,
+                resourceId,
+                undefined,
+                { sourceWriteGuard: stepDrainGuard },
+                newOutput.map(message => message.id),
+                this.turn.observabilityContext,
+              ),
+            );
           } catch (error) {
             restoreDrainedMessages(messageList, newInput, 'input');
             restoreDrainedMessages(messageList, newOutput, 'response');
@@ -416,13 +462,24 @@ export class ObservationStep {
         // starve them. Persisting alone is enough for post-observation cleanup to operate
         // on stored state; persistMessages is an upsert, so the step > 0 drain re-saving
         // these messages later is harmless.
-        const pending = [...messageList.get.input.db(), ...messageList.get.response.db()];
+        const pendingOutput = messageList.get.response.db();
+        const pending = [...messageList.get.input.db(), ...pendingOutput];
         if (pending.length > 0) {
           const stepPendingGuard = this.turn.sourceWriteGuard ?? bufferPersistGuard;
           const pendingPayload = stepPendingGuard
             ? pending.map(msg => (msg.resourceId ? msg : { ...msg, resourceId: stepPendingGuard.resourceId }))
             : pending;
-          await om.persistMessages(pendingPayload, threadId, resourceId, stepPendingGuard);
+          await this.timed('save', () =>
+            om.persistMessages(
+              pendingPayload,
+              threadId,
+              resourceId,
+              undefined,
+              { sourceWriteGuard: stepPendingGuard },
+              pendingOutput.map(message => message.id),
+              this.turn.observabilityContext,
+            ),
+          );
         }
         // The in-flight prompt was just observed, but the model still needs it to answer —
         // protect it (and everything else pending) from cleanup by identity rather than
@@ -454,7 +511,13 @@ export class ObservationStep {
       // Threshold observation (skip if tool calls pending)
       if (willObserveNow) {
         const preObsGeneration = this.turn.record.generationCount;
-        const obsResult = await this.runThresholdObservation(statusSnapshot.inAsyncObservationBand);
+        const saveMsBefore = this.phasesMs.save ?? 0;
+        const obsResult = await this.timed('observe', () =>
+          this.runThresholdObservation(statusSnapshot.inAsyncObservationBand),
+        ).finally(() => {
+          // The seal save inside the observation is counted under `save`, so it is not counted twice.
+          this.phasesMs.observe = (this.phasesMs.observe ?? 0) - ((this.phasesMs.save ?? 0) - saveMsBefore);
+        });
         observerExchange = obsResult.observerExchange;
         if (obsResult.succeeded) {
           observed = true;
@@ -465,34 +528,50 @@ export class ObservationStep {
           // resolves to 0 for sync-only, resource-scope, and explicit `bufferActivation: 1` configs,
           // so it cannot be relied on to keep them). Once the model has answered, the observed request
           // itself is not kept: the observations stand in for it, even mid-task.
-          const observedIds = obsResult.cleanupMessageIds;
+          // Messages an earlier cleanup kept for the floor are observed too: this cleanup decides
+          // again which of them stay, so the floor is re-applied over all of them.
+          const observedIds = [...new Set([...(this.turn.floorRetained?.ids ?? []), ...obsResult.cleanupMessageIds])];
           const minRemaining = resolveRetentionFloor(
             om.getObservationConfig().bufferActivation ?? 1,
             statusSnapshot.threshold,
           );
 
-          await om.cleanupMessages({
-            threadId,
-            resourceId,
-            messages: messageList,
-            observedMessageIds: observedIds,
-            retentionFloor: minRemaining,
-            // Re-check right before removal: output merged in place while the Observer ran (e.g.
-            // a background task result) has not been read either.
-            preserveMessageIds: [...(inFlightIds ?? []), ...this.changedSinceDrain(messageList)],
-            sourceWriteGuard: this.turn.sourceWriteGuard,
-          });
-
-          if (statusSnapshot.asyncObservationEnabled) {
-            await om.resetBufferingState({
+          // Re-check right before removal: output merged in place while the Observer ran (e.g.
+          // a background task result) has not been read either.
+          const cleanupPreserveIds = [...(inFlightIds ?? []), ...this.changedSinceDrain(messageList)];
+          await this.timed('cleanup', () =>
+            om.cleanupMessages({
               threadId,
               resourceId,
-              recordId: obsResult.record.id,
-              activatedMessageIds: obsResult.activatedMessageIds,
-            });
+              messages: messageList,
+              observedMessageIds: observedIds,
+              retentionFloor: minRemaining,
+              preserveMessageIds: cleanupPreserveIds,
+              sourceWriteGuard: this.turn.sourceWriteGuard,
+            }),
+          );
+
+          if (statusSnapshot.asyncObservationEnabled) {
+            await this.timed('resetBuffering', () =>
+              om.resetBufferingState({
+                threadId,
+                resourceId,
+                recordId: obsResult.record.id,
+                activatedMessageIds: obsResult.activatedMessageIds,
+                abortSignal: this.turn.abortSignal,
+              }),
+            );
           }
 
-          await this.turn.refreshRecord();
+          await this.timed('refreshRecord', () => this.turn.refreshRecord());
+          // Observed messages cleanup kept for the floor. Ids it kept only because they were in
+          // flight are left out: once the model has read them, the cursor may drop them.
+          const remainingIds = new Set(getObservableMessages(messageList).map(msg => msg.id));
+          const preservedIds = new Set(cleanupPreserveIds);
+          this.turn.floorRetained = {
+            ids: minRemaining > 0 ? observedIds.filter(id => remainingIds.has(id) && !preservedIds.has(id)) : [],
+            lastObservedAt: this.turn.record.lastObservedAt?.getTime(),
+          };
           if (this.turn.record.generationCount > preObsGeneration) {
             reflected = true;
           }
@@ -500,38 +579,48 @@ export class ObservationStep {
       }
 
       // Re-fetch status after observation/cleanup for the snapshot
-      statusSnapshot = await om.getStatus({
-        threadId,
-        resourceId,
-        record: this.turn.record,
-        messages: getObservableMessages(messageList),
-        sourceWriteGuard: this.turn.sourceWriteGuard,
-      });
+      statusSnapshot = await this.timed('status', () =>
+        om.getStatus({
+          threadId,
+          resourceId,
+          sourceWriteGuard: this.turn.sourceWriteGuard,
+          record: this.turn.record,
+          messages: getObservableMessages(messageList),
+        }),
+      );
     }
 
     // ── Refresh cross-thread context (resource scope) ──────────
-    const otherThreadsContext = await this.turn.refreshOtherThreadsContext();
+    const otherThreadsContext = await this.timed('otherThreadsContext', () => this.turn.refreshOtherThreadsContext());
+
+    // The continuation hints and the fallback cursor come from the same thread row, so it is read once.
+    const cursorThreadId = didThresholdCleanup ? undefined : this.turn.record.threadId;
+    const thread = cursorThreadId === threadId ? await this.readThread(threadId) : undefined;
 
     // ── Build system messages (one per cache-stable chunk) ────
-    const systemMessage = await om.buildContextSystemMessages({
+    const buildStartedAt = Date.now();
+    const building = om.buildContextSystemMessages({
       threadId,
       resourceId,
       record: this.turn.record,
       unobservedContextBlocks: otherThreadsContext,
       sourceWriteGuard: this.turn.sourceWriteGuard,
+      thread,
     });
+    // Timed also when it throws, like the other phases.
+    const systemMessage = await building.finally(() => this.addPhase('buildSystemMessages', buildStartedAt));
 
     // ── Filter observed messages ──────────────────────────────
     if (!didThresholdCleanup) {
-      const fallbackCursor = this.turn.record.threadId
-        ? getThreadOMMetadata((await om.getStorage().getThreadById({ threadId: this.turn.record.threadId }))?.metadata)
+      const fallbackCursor = cursorThreadId
+        ? getThreadOMMetadata((thread !== undefined ? thread : await this.readThread(cursorThreadId))?.metadata)
             ?.lastObservedMessageCursor
         : undefined;
 
       const pendingMessageIds = new Set(
         [...messageList.get.input.db(), ...messageList.get.response.db()]
           .map(msg => msg.id)
-          .concat(inFlightIds ?? [], this.changedSinceDrain(messageList))
+          .concat(inFlightIds ?? [], this.changedSinceDrain(messageList), this.floorRetainedIds())
           .filter(Boolean),
       );
 
@@ -563,6 +652,26 @@ export class ObservationStep {
     };
     this._prepared = true;
     return this._context;
+  }
+
+  private timed<T>(phase: string, work: () => Promise<T>): Promise<T> {
+    return timePhase(this.phasesMs, phase, work);
+  }
+
+  private addPhase(phase: string, startedAt: number): void {
+    this.phasesMs[phase] = (this.phasesMs[phase] ?? 0) + Date.now() - startedAt;
+  }
+
+  /** Reads the thread row for step preparation, timed as `threadRead`. */
+  private readThread(threadId: string) {
+    return this.timed('threadRead', () => this.turn.om.getStorage().getThreadById({ threadId }));
+  }
+
+  /** Ids cleanup kept for the retention floor, while nothing newer has been observed. */
+  private floorRetainedIds(): string[] {
+    const retained = this.turn.floorRetained;
+    if (!retained || retained.lastObservedAt !== this.turn.record.lastObservedAt?.getTime()) return [];
+    return retained.ids;
   }
 
   /** Ids of already-drained messages that now hold parts the model has not been sent. */
@@ -597,7 +706,7 @@ export class ObservationStep {
     // chunk — skip the wait so an in-flight buffer op (Observer call, indexing) or
     // reflection buffer op doesn't block the activation swap.
     if (!inAsyncObservationBand) {
-      await om.waitForBuffering(threadId, resourceId);
+      await om.waitForBuffering(threadId, resourceId, undefined, this.turn.abortSignal);
     }
     await this.turn.refreshRecord();
 
@@ -630,6 +739,7 @@ export class ObservationStep {
     let activated = false;
     while (status.shouldObserve && status.canActivate) {
       const activation = await om.activate({
+        abortSignal: this.turn.abortSignal,
         threadId,
         resourceId,
         record: this.turn.record,
@@ -682,6 +792,7 @@ export class ObservationStep {
       // running a redundant sync reflection from scratch.
       const preReflectionRecord = this.turn.record;
       await om.reflector.maybeReflect({
+        abortSignal: this.turn.abortSignal,
         record: preReflectionRecord,
         observationTokens: preReflectionRecord.observationTokenCount ?? 0,
         threadId,
@@ -760,7 +871,7 @@ export class ObservationStep {
     }
 
     if (obsResult.observed) {
-      const observedMessageIds = new Set(obsResult.record.observedMessageIds ?? []);
+      const observedMessageIds = new Set(observedIdsOf(obsResult.record));
       const liveMessages = getObservableMessages(messageList);
       let latestObservedIndex = -1;
 
@@ -784,6 +895,7 @@ export class ObservationStep {
         messageToSeal = undefined;
       }
       const messagesToSeal = messageToSeal ? [messageToSeal] : [];
+      this.turn.abortSignal?.throwIfAborted();
       om.sealMessagesForBuffering(messagesToSeal);
 
       // Suppress the response-id rotation when this step seeded the response message:
@@ -805,9 +917,20 @@ export class ObservationStep {
       if (messagesToSeal.length > 0) {
         const sealGuard = this.turn.sourceWriteGuard ?? obsResult.sourceWriteGuard;
         try {
-          await om.persistMessages(messagesToSeal, threadId, resourceId, sealGuard, {
-            updateExistingOnly: true,
-          });
+          await this.timed('save', () =>
+            om.persistMessages(
+              messagesToSeal,
+              threadId,
+              resourceId,
+              undefined,
+              {
+                sourceWriteGuard: sealGuard,
+                updateExistingOnly: true,
+              },
+              [],
+              this.turn.observabilityContext,
+            ),
+          );
         } catch (error) {
           if (!this.turn.sourceWriteGuard && error instanceof ObservationalMemorySourceWriteConflictError) {
             omDebug('[OM:observe] skipped final seal persistence after concurrent OM cursor reset');
@@ -823,10 +946,7 @@ export class ObservationStep {
       record: obsResult.record,
       activatedMessageIds: activated ? activatedMessageIds : undefined,
       cleanupMessageIds: [
-        ...new Set([
-          ...activatedMessageIds,
-          ...(obsResult.observed ? (obsResult.record.observedMessageIds ?? []) : []),
-        ]),
+        ...new Set([...activatedMessageIds, ...(obsResult.observed ? observedIdsOf(obsResult.record) : [])]),
       ],
       observerExchange: om.observer.lastExchange,
     };
@@ -898,4 +1018,9 @@ function toolPartIdentity(invocation: ToolInvocation): string {
   const identity = JSON.stringify(['tool-invocation', invocation.toolCallId, invocation.state, result]);
   toolPartIdentityCache.set(invocation, { state: invocation.state, result, identity });
   return identity;
+}
+
+/** Storage that predates observedMessageIds can hand back a non-array value; treat it as none. */
+function observedIdsOf(record: { observedMessageIds?: unknown }): string[] {
+  return Array.isArray(record.observedMessageIds) ? record.observedMessageIds : [];
 }

@@ -7,7 +7,7 @@ import { Input } from './input';
 import { raisedSurfaceStyle } from '@/ds/primitives/raised-surface';
 
 const meta: Meta<typeof Input> = {
-  title: 'Elements/Input',
+  title: 'Design System/Elements/Input',
   component: Input,
   parameters: {
     layout: 'centered',
@@ -15,7 +15,7 @@ const meta: Meta<typeof Input> = {
   argTypes: {
     variant: {
       control: { type: 'select' },
-      options: ['default', 'unstyled'],
+      options: ['default', 'unstyled', 'inline'],
     },
     size: {
       control: { type: 'select' },
@@ -36,7 +36,7 @@ type Story = StoryObj<typeof Input>;
 
 export const Default: Story = {
   args: {
-    placeholder: 'Enter text...',
+    placeholder: 'Enter text',
     variant: 'default',
   },
 };
@@ -46,6 +46,28 @@ export const Variants: Story = {
     <div className="flex w-64 flex-col gap-3">
       <Input variant="default" placeholder="Default" />
       <Input variant="unstyled" placeholder="Unstyled" />
+      <Input variant="inline" defaultValue="Support agent" aria-label="Agent name" />
+    </div>
+  ),
+};
+
+/** `inline` edits a value where it is shown: no frame at rest, a light fill on hover, and the focus rim. */
+export const InlineEdit: Story = {
+  render: () => (
+    <div className="flex w-80 flex-col gap-2">
+      <Input variant="inline" size="lg" textVariant="subheading" defaultValue="Support agent" aria-label="Name" />
+      <Input variant="inline" defaultValue="Answers billing questions" aria-label="Description" />
+    </div>
+  ),
+};
+
+/** `font="mono"` for a value read as code (a header name, an ID); `align` places the value in the box. */
+export const FontAndAlign: Story = {
+  render: () => (
+    <div className="flex w-64 flex-col gap-3">
+      <Input font="mono" defaultValue="x-request-id" aria-label="Header" />
+      <Input align="center" defaultValue="482913" aria-label="Code" />
+      <Input align="end" type="number" defaultValue={12} aria-label="Quantity" />
     </div>
   ),
 };
@@ -138,6 +160,29 @@ export const Number: Story = {
   },
 };
 
+export const Time: Story = {
+  render: () => (
+    <div className="grid w-80 grid-cols-[auto_1fr] items-center gap-x-4 gap-y-3">
+      <Txt variant="caption" tone="muted">
+        Empty
+      </Txt>
+      <Input type="time" aria-label="Empty time" />
+      <Txt variant="caption" tone="muted">
+        Filled
+      </Txt>
+      <Input type="time" aria-label="Filled time" defaultValue="12:00" />
+      <Txt variant="caption" tone="muted">
+        Small, w-24
+      </Txt>
+      <Input type="time" size="sm" aria-label="Narrow time" defaultValue="00:00" className="w-24" />
+      <Txt variant="caption" tone="muted">
+        Disabled
+      </Txt>
+      <Input type="time" aria-label="Disabled time" defaultValue="12:00" disabled />
+    </div>
+  ),
+};
+
 export const SizesWithButton: Story = {
   render: () => (
     <div className="grid grid-cols-[200px_auto] items-center gap-3">
@@ -174,25 +219,25 @@ export const OnDifferentSurfaces: Story = {
         <Txt variant="caption" tone="muted" className="mb-2">
           Sidebar
         </Txt>
-        <Input aria-label="Search agents on the sidebar" placeholder="Search agents..." />
+        <Input aria-label="Search agents on the sidebar" placeholder="Search agents" />
       </div>
       <div className="rounded-lg border border-border bg-background p-4">
         <Txt variant="caption" tone="muted" className="mb-2">
           Main canvas
         </Txt>
-        <Input aria-label="Search agents on the main canvas" placeholder="Search agents..." />
+        <Input aria-label="Search agents on the main canvas" placeholder="Search agents" />
       </div>
       <div className={`${raisedSurfaceStyle} rounded-lg p-4`}>
         <Txt variant="caption" tone="muted" className="mb-2">
           Card
         </Txt>
-        <Input aria-label="Search agents on a card" placeholder="Search agents..." />
+        <Input aria-label="Search agents on a card" placeholder="Search agents" />
       </div>
       <div className="rounded-lg border border-border bg-popover p-4">
         <Txt variant="caption" tone="muted" className="mb-2">
           Popover
         </Txt>
-        <Input aria-label="Search agents in a popover" placeholder="Search agents..." />
+        <Input aria-label="Search agents in a popover" placeholder="Search agents" />
       </div>
     </div>
   ),

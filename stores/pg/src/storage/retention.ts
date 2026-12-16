@@ -34,7 +34,8 @@ export function runPrune({
   domain: string;
   targets: PruneTarget[];
   options?: PruneOptions;
-  deleteBatch?: (target: PruneTarget, cutoff: PruneCutoff, limit: number) => Promise<number>;
+  /** Deletes one batch for targets that need more than a plain row delete; return `undefined` to use the default. */
+  deleteBatch?: (target: PruneTarget, cutoff: PruneCutoff, limit: number) => Promise<number> | undefined;
 }): Promise<PruneResult[]> {
   return executeRetentionPrune({
     domain,
@@ -44,9 +45,8 @@ export function runPrune({
     // Fork extension: domains can substitute a retraction-aware delete batch
     // (e.g. observational-memory message retraction); default to pruned rows.
     deleteBatch: (target, cutoff, limit) =>
-      deleteBatch
-        ? deleteBatch(target, cutoff, limit)
-        : db.pruneBatch({ tableName: target.table, column: target.column, cutoff, limit }),
+      deleteBatch?.(target, cutoff, limit) ??
+      db.pruneBatch({ tableName: target.table, column: target.column, cutoff, limit }),
   });
 }
 

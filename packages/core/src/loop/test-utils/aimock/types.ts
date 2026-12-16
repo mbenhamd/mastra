@@ -2,12 +2,16 @@ import type { JournalEntry, LLMock } from '@copilotkit/aimock';
 import type { AgentConfig, ToolsInput } from '../../../agent';
 import type { MessageListInput } from '../../../agent/message-list';
 import type { MastraServerCache } from '../../../cache';
+import type { ServerConfig } from '../../../server/types';
+import type { ObservabilityEntrypoint, TracingOptions, TracingPolicy } from '../../../observability';
 import type { PubSub } from '../../../events/pubsub';
 import type { MastraMemory } from '../../../memory';
+import type { MemoryConfigInternal } from '../../../memory/types';
 import type { RequestContext } from '../../../request-context';
 import type { MastraModelOutput } from '../../../stream/base/output';
 import type { ChunkType } from '../../../stream/types';
 import type { ToolPayloadTransformPolicy } from '../../../tools';
+import type { ToolHooks } from '../../../tools/types';
 import type { AnyWorkspace } from '../../../workspace/workspace';
 
 /**
@@ -70,7 +74,7 @@ export interface LoopScenarioResult {
  * through {@link describeForAllEngines} cover the file-routing path for free.
  *
  * - `'normal'` — default direct engine (no env var, regular `new Agent(...)`).
- * - `'evented'` — evented workflow engine via `MASTRA_EVENTED_EXECUTION=true`.
+ * - `'native-default'` and `'native-evented'` — durable execution on the host's configured engine.
  * - `'durable'` — durable execution via `createDurableAgent` wrapper.
  * - `'evented'` — durable execution on the evented engine via
  *   `createEventedAgent` wrapper (fire-and-forget run driven by events on the
@@ -91,7 +95,7 @@ export interface LoopScenarioResult {
  *   `setScenarioEngineHost`); the host then replaces the four in-repo variants.
  *   Skipping `'durable'` also skips `'inngest'`.
  */
-export type EngineVariant = 'normal' | 'durable' | 'evented' | 'fs' | 'inngest';
+export type EngineVariant = 'normal' | 'durable' | 'evented' | 'native-default' | 'native-evented' | 'fs' | 'inngest';
 
 /**
  * An engine provided from outside core (e.g. `@mastra/inngest`). When set, scenarios run only on
@@ -106,24 +110,38 @@ export interface ScenarioEngineHost {
 }
 
 /** All supported engine variants for parameterised test runs. */
-export const ALL_ENGINE_VARIANTS: readonly EngineVariant[] = ['normal', 'durable', 'evented', 'fs'] as const;
+export const ALL_ENGINE_VARIANTS: readonly EngineVariant[] = [
+  'normal',
+  'durable',
+  'evented',
+  'native-default',
+  'native-evented',
+  'fs',
+] as const;
 
-/**
- * `true` for variants that run through the durable execution path
- * (`createDurableAgent` / `createEventedAgent`). Use this instead of
- * `engine === 'durable'` in scenarios so durable-conditional behavior
- * automatically covers the evented variant too.
- */
+export function nativeExecutionEngine(engine: EngineVariant | undefined): 'default' | 'evented' | undefined {
+  return engine === 'native-default' ? 'default' : engine === 'native-evented' ? 'evented' : undefined;
+}
+
+/** Whether the variant runs through durable execution, with or without a wrapper. */
 export function isDurableEngineVariant(engine: EngineVariant | undefined): boolean {
-  return engine === 'durable' || engine === 'evented' || engine === 'inngest';
+  return (
+    engine === 'durable' ||
+    engine === 'evented' ||
+    engine === 'native-default' ||
+    engine === 'native-evented' ||
+    engine === 'inngest'
+  );
 }
 
 export interface RunLoopScenarioOptions {
+  /** Wait for run-side effects after the consumer stream ends, before disposing its resources. */
+  afterStream?: () => Promise<void>;
   /** Active AIMock handle for the current suite (from {@link useLoopScenarioAimock}). */
   llm: LLMock;
   /**
    * Execution engine variant. Defaults to `'normal'`.
-   * - `'evented'` sets `MASTRA_EVENTED_EXECUTION=true` for the run.
+   * - `'evented'` wraps the agent with `createEventedAgent`.
    * - `'durable'` wraps the agent with `createDurableAgent`.
    */
   engine?: EngineVariant;
@@ -135,18 +153,21 @@ export interface RunLoopScenarioOptions {
    * Runs once before the loop starts.
    */
   fixtures: (llm: LLMock) => void;
+  /** Real observability implementation for exported-span assertions. */
+  observability?: ObservabilityEntrypoint;
+  /** Server config for the Mastra instance, e.g. an FGA provider. Local engines only. */
+  server?: ServerConfig;
   /** The input that kicks off the loop: a user prompt, or messages (e.g. ending on an assistant prefill). */
   prompt: string | MessageListInput;
   /**
    * Default options for the agent (e.g. `autoResumeSuspendedTools`).
    * Applied to the Agent constructor via `defaultOptions` config.
    */
-  defaultOptions?: {
-    autoResumeSuspendedTools?: boolean;
-    inputProcessors?: any;
-  };
+  defaultOptions?: AgentConfig['defaultOptions'];
+  /** Per-call tool hooks forwarded to agent.stream(). */
+  hooks?: ToolHooks;
   /** Tools available to the loop. Tool ids must match the scripted tool-call names. */
-  tools?: ToolsInput;
+  tools?: AgentConfig['tools'];
   /** Signal providers registered on the Agent constructor. */
   signals?: AgentConfig['signals'];
   /**
@@ -186,6 +207,8 @@ export interface RunLoopScenarioOptions {
   requireToolApproval?: boolean | ((context: { toolName: string; args?: unknown }) => boolean);
   /** Close a durable stream on approval suspension so its output promises settle. */
   closeOnSuspend?: boolean;
+  /** Forwarded to `agent.stream({ autoResumeSuspendedTools })`, overriding the agent's default for this call. */
+  autoResumeSuspendedTools?: boolean;
   /**
    * Stop condition for the loop. Forwarded to `agent.stream({ stopWhen })`.
    * Use this to bound long/looping tool scenarios.
@@ -363,6 +386,8 @@ export interface RunLoopScenarioOptions {
   outputProcessors?: any;
   /** Tool payload transform policy forwarded to `agent.stream`. */
   transform?: ToolPayloadTransformPolicy;
+  /** Output processors set on the Agent constructor (static array or a `({ requestContext }) => processors` function). */
+  agentOutputProcessors?: any;
   /** Forwarded to `agent.stream({ maxProcessorRetries })`. */
   maxProcessorRetries?: number;
   /**
@@ -389,9 +414,11 @@ export interface RunLoopScenarioOptions {
    * Controls recall behavior like `lastMessages` (number of messages to recall)
    * or `semanticRecall` (enable/disable semantic recall).
    */
-  memoryOptions?: { lastMessages?: number | false; semanticRecall?: boolean };
+  memoryOptions?: Pick<MemoryConfigInternal, 'lastMessages' | 'semanticRecall' | 'observationalMemory' | 'readOnly'>;
   /** Forwarded to `agent.stream({ memory: { onTitleGenerated } })`. */
   onTitleGenerated?: (title: string) => void | Promise<void>;
+  /** Forwarded to `agent.stream({ tracingOptions })`. */
+  tracingOptions?: TracingOptions;
   /**
    * Workspace attached to the agent. Passed into tool execution context so tools
    * can read `workspace.filesystem` / `workspace.sandbox` mid-loop.
@@ -405,6 +432,8 @@ export interface RunLoopScenarioOptions {
   pubsub?: PubSub;
   /** Shared cache for durable/evented pubsub scenarios. */
   cache?: MastraServerCache;
+  /** Set to false to publish the agent's run events without a replay cache (`cache: false`). */
+  streamReplay?: false;
   /**
    * When set, {@link runLoopScenario} iterates `output.fullStream` itself
    * (instead of the default `consumeStream` drain) and returns every emitted
@@ -434,6 +463,7 @@ export interface RunLoopScenarioOptions {
    * the same agent+storage must persist across calls.
    */
   sharedAgent?: { agent: any; mastra: any };
+  tracingPolicy?: TracingPolicy;
   /**
    * Build the agent via file-system routing (`assembleAgentFromFsEntry`) instead
    * of `new Agent(...)`, then register it through `Mastra.__registerFsAgents`.
@@ -454,6 +484,8 @@ export interface RunLoopScenarioOptions {
 // Fork: the approval runner accepts the full loop-scenario surface (memory, processors,
 // request context, ...), a superset of upstream's Pick (#27442).
 export interface RunApprovalScenarioOptions extends RunLoopScenarioOptions {
+  /** Options passed to every `approveToolCall` / `declineToolCall`, such as the resume call's `tracingOptions`. */
+  resumeOptions?: Record<string, unknown>;
   /**
    * Decide whether to approve (`true`) or decline (`false`) each suspended tool
    * call. Called once per approval, in order. `approvalIndex` is the 0-based

@@ -26,6 +26,7 @@ import {
   TABLE_HARNESS_TERMINAL_PRESSURE,
   TABLE_HARNESS_WAKEUPS,
   TABLE_HARNESS_WORKSPACE_ACTIONS,
+  TABLE_MESSAGES,
   TABLE_OBSERVATIONAL_MEMORY,
   TABLE_RESOURCES,
   TABLE_SCHEMAS,
@@ -38,6 +39,9 @@ import {
   canonicalClosureRow,
   createStorageErrorId,
   encodeThreadStateScope,
+  pendingQueueThreadId,
+  queuedQueueThreadId,
+  takenQueueThreadId,
   verifyExecutionClosurePayload,
 } from '@mastra/core/storage';
 import type {
@@ -907,10 +911,33 @@ export async function exportExecutionClosure(
       }
       if (tableName === TABLE_THREADS) {
         for (const row of rows[tableName] ?? []) {
+          // A signal target belongs to the source run. Never restore it as thread state.
+          if (row.signalRunId != null) {
+            pins.push({ reason: 'thread-signal-run-active', detail: { threadId: row.id } });
+          }
+          delete row.signalRunId;
           if (typeof row.id === 'string' && typeof row.resourceId === 'string') {
             dims.threadState.add(encodeThreadStateScope({ resourceId: row.resourceId, threadId: row.id }));
           }
         }
+      }
+    }
+
+    // Undelivered signals live under reserved ids outside the thread message scope.
+    // Retiring the source with any of these rows would strand work there.
+    if (dims.thread.size && tablePresent(TABLE_MESSAGES)) {
+      const queues = new Map<string, string>();
+      for (const threadId of dims.thread) {
+        queues.set(pendingQueueThreadId(threadId), threadId);
+        queues.set(takenQueueThreadId(threadId), threadId);
+        queues.set(queuedQueueThreadId(threadId), threadId);
+      }
+      const occupied = await t.manyOrNone<{ thread_id: string }>(
+        `SELECT DISTINCT thread_id FROM ${tableSql(TABLE_MESSAGES, schemaName)} WHERE thread_id = ANY($1::text[])`,
+        [[...queues.keys()]],
+      );
+      for (const threadId of new Set(occupied.map(row => queues.get(row.thread_id)!))) {
+        pins.push({ reason: 'thread-signals-pending', detail: { threadId } });
       }
     }
 

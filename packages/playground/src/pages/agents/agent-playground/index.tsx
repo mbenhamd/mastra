@@ -1,13 +1,14 @@
 import { EmptyState } from '@mastra/playground-ui/components/EmptyState';
 import { Spinner } from '@mastra/playground-ui/components/Spinner';
+import { ActivatedSkillsProvider } from '@mastra/playground-ui/domains/agents/context/activated-skills-context';
 import { PermissionDenied } from '@mastra/playground-ui/domains/auth/components/permission-denied';
-import { SessionExpired } from '@mastra/playground-ui/domains/auth/components/session-expired';
 import { useEntityRequestContext } from '@mastra/playground-ui/domains/request-context/hooks/use-entity-request-context';
 import { is401UnauthorizedError, is403ForbiddenError, is404NotFoundError } from '@mastra/playground-ui/utils/errors';
 import { useAgent, useAgentVersions, useAgentVersion, useStoredAgent } from '@mastra/react/hooks/agents';
 import { useMemory } from '@mastra/react/hooks/memory';
 import { useCallback, useMemo, useState } from 'react';
 import { useParams } from 'react-router';
+import { AgentOverviewPanel } from '@/domains/agents/components/agent-overview-panel/agent-overview-panel';
 import { AgentPlaygroundView } from '@/domains/agents/components/agent-playground/agent-playground-view';
 import { AgentEditFormProvider } from '@/domains/agents/context/agent-edit-form-context';
 import { useAgentCmsForm } from '@/domains/agents/hooks/use-agent-cms-form';
@@ -15,8 +16,10 @@ import { isCodeBackedAgent } from '@/domains/agents/utils/agent-source';
 import { mapAgentResponseToDataSource } from '@/domains/agents/utils/compute-agent-initial-values';
 import type { AgentDataSource } from '@/domains/agents/utils/compute-agent-initial-values';
 import { getEditorOwnership } from '@/domains/agents/utils/editor-ownership';
+import { StudioSessionExpired } from '@/domains/auth/components/studio-session-expired';
 import { useEditorSource } from '@/domains/configuration/hooks/use-editor-source';
 import { useMastraPlatform } from '@/lib/mastra-platform/hooks/use-mastra-platform';
+import { RouteSidePanel } from '@/lib/route-side-panel';
 
 function AgentPlayground() {
   const { agentId } = useParams();
@@ -132,7 +135,7 @@ function AgentPlayground() {
   );
 
   if (error && is401UnauthorizedError(error)) {
-    return <SessionExpired variant="fill" />;
+    return <StudioSessionExpired variant="fill" />;
   }
 
   if (error && is403ForbiddenError(error)) {
@@ -195,6 +198,11 @@ function AgentPlayground() {
         onOpenPr={handleOpenPrClick}
         isViewingPreviousVersion={isViewingPreviousVersion}
       />
+      <RouteSidePanel owner="agent-editor-detail" priority={1}>
+        <ActivatedSkillsProvider key={agentId}>
+          <AgentOverviewPanel agentId={agentId!} />
+        </ActivatedSkillsProvider>
+      </RouteSidePanel>
     </AgentEditFormProvider>
   );
 }

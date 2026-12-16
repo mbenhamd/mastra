@@ -1,4 +1,4 @@
-import { RequestContext } from '@mastra/core/request-context';
+import type { RequestContext } from '@mastra/core/request-context';
 
 /**
  * Normalizes a route path to ensure consistent formatting.
@@ -128,9 +128,20 @@ export function parseSuperJsonString(value: string): unknown {
   return parsed;
 }
 
-export function parseClientRequestContext(requestContext?: RequestContext | Record<string, any>) {
+export function parseClientRequestContext(
+  requestContext?: RequestContext | Record<string, any>,
+): Record<string, any> | undefined {
   if (requestContext) {
-    if (requestContext instanceof RequestContext) {
+    const prototype: object | null = Object.getPrototypeOf(requestContext);
+    // A plain record has no prototype or inherits directly from its realm's Object.prototype.
+    if (
+      prototype !== null &&
+      Object.getPrototypeOf(prototype) !== null &&
+      'entries' in requestContext &&
+      typeof requestContext.entries === 'function' &&
+      'get' in requestContext &&
+      typeof requestContext.get === 'function'
+    ) {
       return Object.fromEntries(requestContext.entries());
     }
     return requestContext;
@@ -179,6 +190,35 @@ export function buildTenancyQuery(tenancy?: { organizationId?: string; projectId
   if (tenancy.projectId) searchParams.set('projectId', tenancy.projectId);
   const queryString = searchParams.toString();
   return queryString ? `?${queryString}` : '';
+}
+
+/**
+ * Merges header records case-insensitively; later layers win and keep their casing.
+ * Spreading would keep `Authorization` and `authorization` apart, and fetch joins them into "a, b".
+ */
+export function mergeHeaders(...layers: Array<Record<string, string> | undefined>): Record<string, string> {
+  const merged: Record<string, string> = {};
+  const namesByLowercase = new Map<string, string>();
+
+  for (const layer of layers) {
+    if (!layer) {
+      continue;
+    }
+
+    for (const [name, value] of Object.entries(layer)) {
+      const lowercase = name.toLowerCase();
+      const previous = namesByLowercase.get(lowercase);
+
+      if (previous !== undefined) {
+        delete merged[previous];
+      }
+
+      namesByLowercase.set(lowercase, name);
+      merged[name] = value;
+    }
+  }
+
+  return merged;
 }
 
 /**

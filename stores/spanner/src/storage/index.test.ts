@@ -33,8 +33,8 @@ import { ScoresSpanner } from './domains/scores';
 import { SkillsSpanner } from './domains/skills';
 import { WorkflowsSpanner } from './domains/workflows';
 import { WorkspacesSpanner } from './domains/workspaces';
-import { SpannerStore } from '.';
-import type { SpannerConfig } from '.';
+import { SpannerStore } from './index';
+import type { SpannerConfig } from './index';
 
 const PROJECT_ID = process.env.SPANNER_PROJECT_ID || 'test-project';
 const INSTANCE_ID = process.env.SPANNER_INSTANCE_ID || 'test-instance';
@@ -90,7 +90,7 @@ const ENABLE_TESTS = process.env.ENABLE_TESTS === 'true';
 
 if (!ENABLE_TESTS) {
   console.log(
-    'Spanner integration tests are disabled by default. Run with ENABLE_TESTS=true and a running Spanner emulator.',
+    'Spanner integration tests are disabled by default. Run `pnpm test:integration` (needs docker) to start the emulator and run them.',
   );
 }
 

@@ -17,7 +17,8 @@ import type { AgentExecutionOptions } from '../agent.types';
 import type { ResolvedAgentMemory } from '../execution-memory';
 import type { MessageListInput } from '../message-list';
 
-import type { DurableAgent, DurableAgentStreamOptions, DurableAgentStreamResult } from './durable-agent';
+import type { DurableAgent } from './durable-agent';
+import type { DurableAgentStreamOptions, DurableAgentStreamResult } from './types';
 
 /**
  * Private handoff from the idle wrapper to DurableAgent.stream(). The wrapper
@@ -117,6 +118,8 @@ export async function runDurableStreamUntilIdle<OUTPUT = undefined>(
         runId: first.runId,
         threadId: ctx.threadId,
         resourceId: ctx.resourceId,
+        traceId: first.traceId,
+        spanId: first.spanId,
         cleanup: ctx.forceClose,
         abort: async (reason?: unknown) => {
           // Fan the abort out to every inner DurableAgent.stream() that has been
@@ -222,6 +225,8 @@ export async function runResumeDurableStreamUntilIdle<OUTPUT = undefined>(
         runId: first.runId,
         threadId: ctx.threadId,
         resourceId: ctx.resourceId,
+        traceId: first.traceId,
+        spanId: first.spanId,
         cleanup: ctx.forceClose,
         abort: async (reason?: unknown) => {
           await Promise.all(

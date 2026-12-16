@@ -231,6 +231,7 @@ export type {
   AzureTokenCredential,
   MastraGatewayConfig,
   GatewayModel,
+  MastraGatewayCredits,
 } from './model/gateways';
 export { GATEWAY_AUTH_HEADER } from './model/gateways/constants';
 export { resolveModelAuth, type ResolveModelAuthArgs } from './model/model-auth-resolver';

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
-import { unwrapToolsFromHooks, wrapToolsWithHooks } from './tool-hooks';
+import { getNestedToolHookWrapper, unwrapToolsFromHooks, wrapToolsWithHooks } from './tool-hooks';
 import type { CoreTool, ToolHooks } from './types';
 
 const metadata = { agentId: 'agent-id', agentName: 'Agent name' };
@@ -140,5 +140,30 @@ describe('wrapToolsWithHooks', () => {
     expect(output).toBe('bound');
     expect(configuredBefore).not.toHaveBeenCalled();
     expect(runBefore).toHaveBeenCalledOnce();
+  });
+
+  it('exposes the active nested hook wrapper during execution and clears it afterward', async () => {
+    const beforeToolCall = vi.fn(({ toolName }) =>
+      toolName === 'inner' ? { proceed: false as const, output: { error: 'blocked' } } : undefined,
+    );
+    const afterToolCall = vi.fn();
+    const innerExecute = vi.fn(async () => 'ran-inner');
+    const outerContext = {} as any;
+    let observedOutput: unknown;
+    const outerExecute = vi.fn(async (_input: unknown, context: any) => {
+      const wrapNested = getNestedToolHookWrapper(context);
+      expect(wrapNested).toBeTypeOf('function');
+      const wrappedInner = wrapNested!('inner', makeTool(innerExecute));
+      observedOutput = await wrappedInner.execute?.({ cmd: 'rm' }, {} as any);
+      return 'outer-done';
+    });
+
+    const wrapped = wrapToolsWithHooks({ outer: makeTool(outerExecute) }, { beforeToolCall, afterToolCall }, metadata);
+    expect(await wrapped.outer!.execute?.({}, outerContext)).toBe('outer-done');
+    expect(observedOutput).toEqual({ error: 'blocked' });
+    expect(innerExecute).not.toHaveBeenCalled();
+    expect(beforeToolCall.mock.calls.map(([ctx]) => ctx.toolName)).toEqual(['outer', 'inner']);
+    expect(afterToolCall.mock.calls.map(([ctx]) => ctx.toolName)).toEqual(['outer']);
+    expect(getNestedToolHookWrapper(outerContext)).toBeUndefined();
   });
 });

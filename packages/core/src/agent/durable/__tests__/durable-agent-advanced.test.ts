@@ -580,7 +580,7 @@ describe('DurableAgent workflow state serialization', () => {
     expect(durableAgent.runRegistry.get(result.runId)?.callTimeHeaders).toEqual({ ok: 'yes' });
   });
 
-  it('should serialize misc options (disableBackgroundTasks, tracingOptions, actor, instructions, system)', async () => {
+  it('should serialize misc options (disableBackgroundTasks, tracingOptions, actor)', async () => {
     const mockModel = createTextModel('Hello');
     const baseAgent = new Agent({
       id: 'misc-options-agent',
@@ -598,8 +598,6 @@ describe('DurableAgent workflow state serialization', () => {
         traceId: '0123456789abcdef0123456789abcdef',
       },
       actor: { actorKind: 'system', sourceWorkflow: 'parity-suite' },
-      instructions: 'Per-call instructions override',
-      system: 'Additional system note',
     });
 
     const serialized = JSON.parse(JSON.stringify(result.workflowInput.options));
@@ -611,8 +609,6 @@ describe('DurableAgent workflow state serialization', () => {
       traceId: '0123456789abcdef0123456789abcdef',
     });
     expect(serialized.actor).toEqual({ actorKind: 'system', sourceWorkflow: 'parity-suite' });
-    expect(serialized.instructionsOverride).toBe('Per-call instructions override');
-    expect(serialized.systemMessage).toBe('Additional system note');
   });
 
   it('uses per-call instructions override in place of the agent default', async () => {

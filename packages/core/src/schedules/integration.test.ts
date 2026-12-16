@@ -209,7 +209,7 @@ describe('Agent schedules — scheduler integration', () => {
       expect(triggers[0]!.outcome).toBe('succeeded');
     }, 10_000);
 
-    it('drops the wake subscription once the scheduler is running and on stopWorkers()', async () => {
+    it('keeps the wake subscription while the scheduler runs and drops it on stopWorkers()', async () => {
       const pubsub = new EventEmitterPubSub();
       const subscribe = vi.spyOn(pubsub, 'subscribe');
       const unsubscribe = vi.spyOn(pubsub, 'unsubscribe');
@@ -244,7 +244,8 @@ describe('Agent schedules — scheduler integration', () => {
       );
       await waitForScheduler(mastra);
       expect(ack).toHaveBeenCalledOnce();
-      expect(unsubscribe).toHaveBeenCalledWith(SCHEDULER_WAKE_TOPIC, wakeCb);
+      // A running scheduler sleeps until its next fire; later wakes re-arm it.
+      expect(unsubscribe).not.toHaveBeenCalledWith(SCHEDULER_WAKE_TOPIC, wakeCb);
 
       const wakeCalls = (spy: typeof subscribe) => spy.mock.calls.filter(([topic]) => topic === SCHEDULER_WAKE_TOPIC);
 
@@ -256,13 +257,13 @@ describe('Agent schedules — scheduler integration', () => {
       expect(wakeCalls(unsubscribe)).toHaveLength(1);
 
       // stop → start: the scheduler worker object survives and is restarted by
-      // the regular start loop. Boot re-subscribes (scheduler not running yet)
-      // and must unwire again once it is, leaving no dangling subscription.
+      // the regular start loop. Boot re-subscribes once (scheduler not running
+      // yet) and keeps that subscription while it runs.
       await mastra.startWorkers();
       await waitForScheduler(mastra);
       expect(mastra.workers.filter(w => w.name === 'scheduler')).toHaveLength(1);
       expect(wakeCalls(subscribe)).toHaveLength(2);
-      expect(wakeCalls(unsubscribe)).toHaveLength(2);
+      expect(wakeCalls(unsubscribe)).toHaveLength(1);
     }, 10_000);
 
     it('still boots the other workers and the boot probe when the wake subscribe fails', async () => {
@@ -568,6 +569,116 @@ describe('Agent schedules — scheduler integration', () => {
 
     // Scheduler should be running because storage has an agent-schedule target.
     await waitForScheduler(mastra2);
+  }, 10_000);
+
+  it('runs a one-off agent schedule that is already due when workers start (#32666)', async () => {
+    const agent = makeAgent('due-at-boot');
+    const storage = new MockStore();
+    const mastra = new Mastra({
+      logger: false,
+      storage,
+      agents: { 'due-at-boot': agent },
+      notifications: { dispatch: { enabled: false } },
+      scheduler: { tickIntervalMs: 50 },
+    });
+    track(mastra);
+
+    // Due before startWorkers(). Scheduler.start() claims this on its first
+    // tick; if the agent-schedule worker is not subscribed yet, the publish is
+    // dropped and the one-off is completed without the agent ever running.
+    const runAt = Date.now() + 30;
+    const schedule = await mastra.schedules.create({
+      runAt,
+      prompt: 'ping',
+      agentId: agent.id,
+    });
+    const waitMs = runAt - Date.now() + 10;
+    if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+
+    await mastra.startWorkers();
+
+    const schedulesStore = (await storage.getStore('schedules'))!;
+    await waitUntil(async () => {
+      const triggers = await schedulesStore.listTriggers(schedule.id);
+      return triggers.some(t => t.outcome === 'succeeded');
+    });
+  }, 10_000);
+
+  it('runs a one-off already due when a scheduler worker is passed via workers (#32666)', async () => {
+    const agent = makeAgent('due-preregistered');
+    const storage = new MockStore();
+    const mastra = new Mastra({
+      logger: false,
+      storage,
+      agents: { 'due-preregistered': agent },
+      notifications: { dispatch: { enabled: false } },
+      // Registered ahead of the lazily added agent-schedule worker.
+      workers: [new SchedulerWorker({ tickIntervalMs: 50 })],
+    });
+    track(mastra);
+
+    const runAt = Date.now() + 30;
+    const schedule = await mastra.schedules.create({
+      runAt,
+      prompt: 'ping',
+      agentId: agent.id,
+    });
+    const waitMs = runAt - Date.now() + 10;
+    if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+
+    await mastra.startWorkers();
+
+    const schedulesStore = (await storage.getStore('schedules'))!;
+    await waitUntil(async () => {
+      const triggers = await schedulesStore.listTriggers(schedule.id);
+      return triggers.some(t => t.outcome === 'succeeded');
+    });
+  }, 10_000);
+
+  it('runs a one-off already due when the scheduler starts from a wake (#32666)', async () => {
+    const agent = makeAgent('due-on-wake');
+    const storage = new MockStore();
+    const pubsub = new EventEmitterPubSub();
+    const mastra = new Mastra({
+      logger: false,
+      storage,
+      pubsub,
+      agents: { 'due-on-wake': agent },
+      notifications: { dispatch: { enabled: false } },
+      scheduler: { tickIntervalMs: 50 },
+    });
+    track(mastra);
+
+    await mastra.startWorkers();
+    expect(mastra.scheduler).toBeUndefined();
+
+    // Became due while this process had no scheduler. The wake is what starts
+    // the workers; starting the scheduler before its consumer drops the fire.
+    const schedulesStore = (await storage.getStore('schedules'))!;
+    const dueAt = Date.now() - 1_000;
+    const schedule = await schedulesStore.createSchedule({
+      id: `sched_${crypto.randomUUID()}`,
+      target: { type: 'agent', agentId: agent.id, prompt: 'ping' },
+      cron: '',
+      runAt: dueAt,
+      status: 'active',
+      nextFireAt: dueAt,
+      createdAt: dueAt,
+      updatedAt: dueAt,
+      ownerType: 'agent',
+      ownerId: agent.id,
+    });
+
+    await pubsub.publish(SCHEDULER_WAKE_TOPIC, {
+      type: SCHEDULER_WAKE_EVENT,
+      runId: schedule.id,
+      data: {},
+    });
+
+    await waitUntil(async () => {
+      const triggers = await schedulesStore.listTriggers(schedule.id);
+      return triggers.some(t => t.outcome === 'succeeded');
+    });
   }, 10_000);
 
   it('does not start the scheduler when scheduler is explicitly disabled', async () => {

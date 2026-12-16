@@ -1,10 +1,11 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
 import { Field, FieldError, FieldLabel } from '../Field';
+import { Form } from '../Form';
 import { Textarea } from './textarea';
 import { raisedSurfaceStyle } from '@/ds/primitives/raised-surface';
 
 const meta: Meta<typeof Textarea> = {
-  title: 'Elements/Textarea',
+  title: 'Design System/Elements/Textarea',
   component: Textarea,
   parameters: {
     layout: 'centered',
@@ -12,7 +13,7 @@ const meta: Meta<typeof Textarea> = {
   argTypes: {
     variant: {
       control: { type: 'select' },
-      options: ['default', 'unstyled'],
+      options: ['default', 'unstyled', 'inline', 'prompt'],
     },
     size: {
       control: { type: 'select' },
@@ -29,7 +30,7 @@ type Story = StoryObj<typeof Textarea>;
 
 export const Default: Story = {
   args: {
-    placeholder: 'Type something...',
+    placeholder: 'Type something',
     className: 'w-75',
   },
 };
@@ -39,7 +40,31 @@ export const Variants: Story = {
     <div className="flex w-75 flex-col gap-3">
       <Textarea variant="default" placeholder="default" />
       <Textarea variant="unstyled" placeholder="unstyled" />
+      <Textarea variant="inline" placeholder="inline" />
     </div>
+  ),
+};
+
+/** `inline` edits a description where it is shown; `autoGrow` lets it take the height of what is typed. */
+export const InlineAutoGrow: Story = {
+  render: () => (
+    <Textarea
+      variant="inline"
+      autoGrow
+      aria-label="Description"
+      defaultValue={'Answers billing questions.\nEscalates refunds over 500 USD to a person.'}
+      className="w-75"
+    />
+  ),
+};
+
+/** `prompt` is the text of a prompt box: no frame of its own, in a `Form variant="prompt"` that draws the box and
+ * its focus border. */
+export const Prompt: Story = {
+  render: () => (
+    <Form variant="prompt" onSubmit={event => event.preventDefault()} className="w-100">
+      <Textarea variant="prompt" size="lg" aria-label="Describe your agent" placeholder="Describe your agent" />
+    </Form>
   ),
 };
 
@@ -55,7 +80,7 @@ export const Sizes: Story = {
 
 export const Error: Story = {
   args: {
-    placeholder: 'Invalid input...',
+    placeholder: 'Invalid input',
   },
   render: args => (
     <Field invalid className="w-75">
@@ -68,7 +93,7 @@ export const Error: Story = {
 
 export const Disabled: Story = {
   args: {
-    placeholder: 'Disabled...',
+    placeholder: 'Disabled',
     disabled: true,
     className: 'w-75',
   },

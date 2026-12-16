@@ -8,7 +8,8 @@ import { InMemoryStore } from '../../../storage/mock';
 import { Agent } from '../../agent';
 import { createDurableAgent } from '../create-durable-agent';
 import { createEventedAgent } from '../create-evented-agent';
-import { globalRunRegistry } from '../run-registry';
+import { __resetExecutionFencesForTests } from '../execution-fence';
+import { clearGlobalRunRegistry } from '../run-registry';
 
 const sensitiveText = 'card: 4111-1111-1111-1111';
 
@@ -35,10 +36,13 @@ function createModel(deltas: string[] = [sensitiveText]) {
 
 describe('durable output processor errors', () => {
   const pubsubs: EventEmitterPubSub[] = [];
+  const mastraInstances: Mastra[] = [];
 
   afterEach(async () => {
-    globalRunRegistry.clear();
+    await Promise.all(mastraInstances.splice(0).map(mastra => mastra.shutdown()));
     await Promise.all(pubsubs.splice(0).map(pubsub => pubsub.close()));
+    clearGlobalRunRegistry();
+    __resetExecutionFencesForTests();
   });
 
   it.each(['durable', 'evented'] as const)(
@@ -67,12 +71,14 @@ describe('durable output processor errors', () => {
       const outputAgent =
         engine === 'durable' ? createDurableAgent({ agent, pubsub }) : createEventedAgent({ agent, pubsub });
 
-      new Mastra({
-        agents: { [agent.id]: outputAgent as any },
-        storage: new InMemoryStore(),
-        pubsub,
-        logger: false,
-      });
+      mastraInstances.push(
+        new Mastra({
+          agents: { [agent.id]: outputAgent as any },
+          storage: new InMemoryStore(),
+          pubsub,
+          logger: false,
+        }),
+      );
 
       const chunks: any[] = [];
       const { output, cleanup } = await outputAgent.stream('Reveal the card number');
@@ -114,22 +120,16 @@ describe('durable output processor errors', () => {
 
     const output = await agent.stream('Say hello');
     let streamError: unknown;
-    const chunks: Array<{ type: string; payload?: any }> = [];
     try {
-      for await (const chunk of output.fullStream) {
-        chunks.push(chunk as { type: string; payload?: any });
+      for await (const _chunk of output.fullStream) {
+        // drain
       }
     } catch (error) {
       streamError = error;
     }
 
-    // PF-5928 adaptation (fork plain-loop failure contract; PF-6047): the plain loop surfaces the
-    // failed run as an `error` chunk and closes the stream, which Harness relies on to classify
-    // the run as failed; upstream rejects `fullStream` instead. The output promises reject with
-    // the processor's error either way.
-    expect(streamError).toBeUndefined();
-    const errorChunk = chunks.find(chunk => chunk.type === 'error');
-    expect(String(errorChunk?.payload?.error?.message ?? errorChunk?.payload?.error)).toContain('threw on step-finish');
+    expect(streamError).toBeInstanceOf(Error);
+    expect((streamError as Error).message).toContain('threw on step-finish');
     await expect(output.text).rejects.toThrow('threw on step-finish');
     await expect(output.finishReason).rejects.toThrow('threw on step-finish');
   });
@@ -137,8 +137,6 @@ describe('durable output processor errors', () => {
   it.each([
     ['durable', 'start'],
     ['evented', 'start'],
-    ['durable', 'step-start'],
-    ['evented', 'step-start'],
     ['durable', 'step-finish'],
     ['evented', 'step-finish'],
     ['durable', 'finish'],
@@ -169,12 +167,14 @@ describe('durable output processor errors', () => {
       const outputAgent =
         engine === 'durable' ? createDurableAgent({ agent, pubsub }) : createEventedAgent({ agent, pubsub });
 
-      new Mastra({
-        agents: { [agent.id]: outputAgent as any },
-        storage: new InMemoryStore(),
-        pubsub,
-        logger: false,
-      });
+      mastraInstances.push(
+        new Mastra({
+          agents: { [agent.id]: outputAgent as any },
+          storage: new InMemoryStore(),
+          pubsub,
+          logger: false,
+        }),
+      );
 
       const { output, cleanup } = await outputAgent.stream('Say hello');
       let streamError: unknown;
@@ -190,6 +190,60 @@ describe('durable output processor errors', () => {
       expect((streamError as Error).message).toContain(`threw on ${chunkType}`);
       await expect(output.text).rejects.toThrow(`threw on ${chunkType}`);
       await expect(output.finishReason).rejects.toThrow(`threw on ${chunkType}`);
+      cleanup();
+    },
+    15_000,
+  );
+
+  // The producer runs output processors on step-start, like on model chunks (#28231),
+  // so a crash there fails the run with an error chunk instead of throwing from the stream.
+  it.each(['durable', 'evented'] as const)(
+    '%s engine fails the run when an output processor throws on step-start',
+    async engine => {
+      const pubsub = new EventEmitterPubSub();
+      pubsubs.push(pubsub);
+      const agent = new Agent({
+        id: `output-processor-error-${engine}-producer-step-start`,
+        name: `Output Processor Error ${engine} producer step-start`,
+        instructions: 'You are a test agent.',
+        model: createModel(['hello']) as LanguageModelV2,
+        outputProcessors: [
+          {
+            id: 'throwing-processor',
+            name: 'Throwing processor',
+            processOutputStream: async ({ part }) => {
+              if (part.type === 'step-start') {
+                throw new Error('threw on step-start');
+              }
+              return part;
+            },
+          },
+        ],
+      });
+      const outputAgent =
+        engine === 'durable' ? createDurableAgent({ agent, pubsub }) : createEventedAgent({ agent, pubsub });
+
+      mastraInstances.push(
+        new Mastra({
+          agents: { [agent.id]: outputAgent as any },
+          storage: new InMemoryStore(),
+          pubsub,
+          logger: false,
+        }),
+      );
+
+      const { output, cleanup } = await outputAgent.stream('Say hello');
+      const chunks: any[] = [];
+      for await (const chunk of output.fullStream) {
+        chunks.push(chunk);
+      }
+
+      const errors = chunks.filter(chunk => chunk.type === 'error');
+      expect(errors).toHaveLength(1);
+      expect(JSON.stringify(errors[0].payload)).toContain('threw on step-start');
+      expect(chunks.some(chunk => chunk.type === 'step-start')).toBe(false);
+      expect(chunks.some(chunk => chunk.type === 'text-delta')).toBe(false);
+      expect(await output.finishReason).toBe('error');
       cleanup();
     },
     15_000,
@@ -227,12 +281,14 @@ describe('durable output processor errors', () => {
       const outputAgent =
         engine === 'durable' ? createDurableAgent({ agent, pubsub }) : createEventedAgent({ agent, pubsub });
 
-      new Mastra({
-        agents: { [agent.id]: outputAgent as any },
-        storage: new InMemoryStore(),
-        pubsub,
-        logger: false,
-      });
+      mastraInstances.push(
+        new Mastra({
+          agents: { [agent.id]: outputAgent as any },
+          storage: new InMemoryStore(),
+          pubsub,
+          logger: false,
+        }),
+      );
 
       const chunks: any[] = [];
       const { output, cleanup } = await outputAgent.stream('Say hello');
@@ -276,12 +332,14 @@ describe('durable output processor errors', () => {
       ],
     });
     const durableAgent = createDurableAgent({ agent, pubsub });
-    new Mastra({
-      agents: { [agent.id]: durableAgent as any },
-      storage: new InMemoryStore(),
-      pubsub,
-      logger: false,
-    });
+    mastraInstances.push(
+      new Mastra({
+        agents: { [agent.id]: durableAgent as any },
+        storage: new InMemoryStore(),
+        pubsub,
+        logger: false,
+      }),
+    );
 
     const threadId = 'thread-output-processor-error';
     const resourceId = 'resource-output-processor-error';

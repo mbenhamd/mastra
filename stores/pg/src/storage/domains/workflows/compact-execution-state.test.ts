@@ -4,7 +4,7 @@ import type { WorkflowRunState } from '@mastra/core/workflows';
 import { Pool, types } from 'pg';
 import type { QueryResult } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { WorkflowsPG } from '.';
+import { WorkflowsPG } from './index';
 
 const connection = {
   host: process.env.POSTGRES_HOST || '127.0.0.1',

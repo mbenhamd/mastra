@@ -8,7 +8,7 @@ import type { WorkflowRunState, WorkflowTerminalRecoveryAncestryV1 } from '@mast
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTerminalRecoveryEnvelope } from './terminalization-test-utils';
-import { WorkflowsPG } from '.';
+import { WorkflowsPG } from './index';
 
 describe('WorkflowsPG terminal producer outbox', () => {
   const pool = new Pool({

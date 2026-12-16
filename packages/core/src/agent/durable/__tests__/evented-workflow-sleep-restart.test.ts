@@ -11,8 +11,7 @@
  *
  * The sleep duration is only checked on the non-mechanism cells: restart and
  * redelivery can re-enter the sleep, so those cells assert the result and exact
- * execution log instead, with stale-detecting known differences for
- * COR-1307/COR-1394's completed-transition replay.
+ * execution log instead.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -243,8 +242,7 @@ describe('T58 wf-evented-redeliver', () => {
         const runId = `${workflowId}-run`;
         const run = await workflow.createRun({ runId });
         const result = await run.start({ inputData: { n: 1 } });
-        expect(result.status).toBe('success');
-        expect(result.result).toEqual({ n: 3 });
+        expect(result).toMatchObject({ status: 'success', result: { n: 3 } });
         expect(executed).toEqual(['before', 'after']);
 
         const match = { spec: `${workflowId}@0`, runId } as const;
@@ -253,19 +251,7 @@ describe('T58 wf-evented-redeliver', () => {
         const { event } = await redeliverAndDrain(driver, match, mode);
         expect(event.data).toEqual(original.data);
         expect(event.data).toMatchObject({ workflowId, runId, executionPath: [0] });
-        expectRedeliveryParity(
-          { executed },
-          { executed: ['before', 'after'] },
-          mode === 'same-id'
-            ? undefined
-            : {
-                // Fork: the replayed first step still executes, but its completion write is fenced
-                // against the run's terminal lineage, so it never drives the sleep chain again.
-                reason:
-                  'COR-1307 / COR-1394: a completed transition executes again on fresh-ID or expired replay (fork: the replay stops at its fenced write).',
-                expect: correct => ({ ...correct, executed: [...correct.executed, correct.executed[0]!] }),
-              },
-        );
+        expectRedeliveryParity({ executed }, { executed: ['before', 'after'] });
       } finally {
         await mastra.stopWorkers();
         driver.dispose();

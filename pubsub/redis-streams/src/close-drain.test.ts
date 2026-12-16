@@ -5,6 +5,22 @@ import { RedisStreamsPubSub } from './index';
 const clients = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock('redis', () => ({ createClient: clients.create }));
 
+// Default publishes (idle TTL on) run XADD + PEXPIRE in one MULTI, or in one
+// script on the topics in deleteAcknowledgedTopics, such as `workflows`.
+function fakeMulti(onExec: () => void = () => {}) {
+  return vi.fn(() => {
+    const tx = {
+      xAdd: () => tx,
+      pExpire: () => tx,
+      exec: vi.fn(async () => {
+        onExec();
+        return ['1-0', 1];
+      }),
+    };
+    return tx;
+  });
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(res => {
@@ -34,9 +50,9 @@ describe('close() drains in-flight publishes', () => {
       quit: vi.fn(async () => {
         order.push('quit');
       }),
-      xAdd: vi.fn(async () => {
+      eval: vi.fn(async () => {
         order.push('xAdd');
-        return '1-0';
+        return 0;
       }),
     };
     clients.create.mockReturnValue(writer);
@@ -59,7 +75,15 @@ describe('close() drains in-flight publishes', () => {
   });
 
   it('rejects publishes issued after close()', async () => {
-    const writer = { isOpen: false, on: vi.fn(), connect: vi.fn(), quit: vi.fn(), xAdd: vi.fn() };
+    const writer = {
+      isOpen: false,
+      on: vi.fn(),
+      connect: vi.fn(),
+      quit: vi.fn(),
+      xAdd: vi.fn(),
+      multi: fakeMulti(),
+      eval: vi.fn(),
+    };
     clients.create.mockReturnValue(writer);
     const pubsub = new RedisStreamsPubSub();
     await pubsub.close();
@@ -67,6 +91,8 @@ describe('close() drains in-flight publishes', () => {
       'cannot publish on closed client',
     );
     expect(writer.xAdd).not.toHaveBeenCalled();
+    expect(writer.multi).not.toHaveBeenCalled();
+    expect(writer.eval).not.toHaveBeenCalled();
   });
 
   it('destroys a cluster writer instead of quitting it while a node is reconnecting', async () => {
@@ -83,7 +109,7 @@ describe('close() drains in-flight publishes', () => {
       }),
       quit: vi.fn(() => new Promise<void>(() => {})),
       destroy: vi.fn(),
-      xAdd: vi.fn(async () => '1-0'),
+      eval: vi.fn(async () => 0),
     };
     const pubsub = new RedisStreamsPubSub({ client: cluster as unknown as RedisClusterType });
     await pubsub.publish('workflows', { type: 'x', data: {}, runId: 'r' });

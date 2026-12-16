@@ -20,22 +20,31 @@ import {
   withToolPayloadTransformProviderMetadata,
 } from '../../../tools/payload-transform';
 import { findProviderToolByName } from '../../../tools/provider-tool-utils';
+import type { ModelFacingValidationError } from '../../../tools/validation';
 import { createStep } from '../../../workflows/workflow';
 import { readScoped, writeScoped } from '../../run-scope-access';
 import type { RunScopeContext } from '../../run-scope-access';
 import {
   DELEGATION_BAILED_KEY,
+  DELEGATION_FAILURE_KEY,
   STEP_CONTENT_KEY,
   STEP_TOOLS_KEY,
   TOOL_PAYLOAD_TRANSFORM_KEY,
 } from '../../run-scope-keys';
+import { takeDelegationFailure } from '../../shared/delegation-outcome';
 import { readToolResultFromMessageList } from '../../shared/read-tool-result';
 import { readStepContent, stepWasRolledBack } from '../../shared/step-content';
 import {
   computeModelOutputProviderMetadata,
+  hasToolResultProcessor,
+  readModelOutput,
+  resolveModelOutputAfterToolResultProcessors,
+  snapshotToolResult,
   withToolResultStatusProviderMetadata,
 } from '../../shared/steps/tool-result-commit-core';
+import { TOOL_CALL_TERMINAL_FINISH_REASONS } from '../../shared/terminal-finish-reasons';
 import { outputProcessorsAllowTerminalToolResult, resolveTerminalToolResult } from '../../shared/terminal-tool-result';
+import { takeEndRunAfterStep } from '../../shared/tool-ended-run';
 import type { OuterLLMRun } from '../../types';
 import { deserializeToolError, getSubAgentErrorResult } from '../errors';
 import { llmIterationOutputSchema, toolCallOutputSchema } from '../schema';
@@ -75,6 +84,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           logger: rest.logger,
           agentName: 'LLMMappingStep',
           processorStates: rest.processorStates,
+          agent: rest.agent,
         })
       : undefined;
 
@@ -154,11 +164,11 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       }
 
       return processed ? (processed as ChunkType<OUTPUT>) : null;
-    } else {
+    }
       // No processor runner, just enqueue the chunk directly
       safeEnqueue(rest.controller, chunk);
       return chunk;
-    }
+
   }
 
   /**
@@ -177,11 +187,12 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     };
     stepNumber: number;
     steps: Array<StepResult<ToolSet>>;
-  }): Promise<{ ok: true } | { ok: false; tripwire: TripWire }> {
+    modelOutput?: unknown;
+  }): Promise<{ ok: true; ran: boolean } | { ok: false; tripwire: TripWire }> {
     if (!processorRunner || !processorsSupportToolResult) {
-      return { ok: true };
+      return { ok: true, ran: false };
     }
-    const { chunk, stepNumber, steps } = args;
+    const { chunk, stepNumber, steps, modelOutput } = args;
     try {
       await processorRunner.runProcessToolResult({
         steps,
@@ -192,6 +203,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         toolCallId: chunk.payload.toolCallId,
         toolArgs: chunk.payload.args,
         result: chunk.payload.result,
+        modelOutput,
         providerExecuted: chunk.payload.providerExecuted,
         ...observabilityContext,
         requestContext: rest.requestContext,
@@ -206,7 +218,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       if (postProcessorResult !== undefined && postProcessorResult !== chunk.payload.result) {
         (chunk.payload as { result: unknown }).result = postProcessorResult;
       }
-      return { ok: true };
+      return { ok: true, ran: true };
     } catch (error) {
       if (error instanceof TripWire) {
         return { ok: false, tripwire: error };
@@ -235,11 +247,12 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     id: 'llmExecutionMappingStep',
     inputSchema: z.array(toolCallOutputSchema),
     outputSchema: llmIterationOutputSchema,
-    execute: async ({ inputData, getStepResult, bail }) => {
-      // Per-execution state: one Agent/workflow instance can serve concurrent
-      // runs, so terminal eligibility must never live in a shared closure.
+    execute: async ({ inputData, getStepResultAsync, bail }) => {
       const terminalResolutionState = { toolResultBlocked: false };
-      const initialResult = getStepResult(llmExecutionStep);
+      const initialResult = await getStepResultAsync(llmExecutionStep);
+      // A tool finished the run's work (a channel reply marked final). Taken on every path
+      // out of this step, so a request context reused by a later run carries no stale mark.
+      const toolEndedRun = takeEndRunAfterStep(rest.requestContext);
       // A processToolResult abort is terminal for the run: stop processing the
       // remaining tool results and end the loop instead of calling the model again.
       const bailOnToolResultTripwire = (tripwire: TripWire) => {
@@ -307,24 +320,27 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
        * When toModelOutput is defined, the transform runs under a MAPPING child span so
        * traces can distinguish "never invoked" from "ran no-op" from "ran transforming."
        */
+      function resolveMappingTool(toolName: string) {
+        return ((
+          readScoped(scopeCtx, STEP_TOOLS_KEY, 'stepTools') as
+            | Record<string, { toModelOutput?: (output: unknown) => unknown }>
+            | undefined
+        )?.[toolName] ?? rest.tools?.[toolName]) as { toModelOutput?: (output: unknown) => unknown } | undefined;
+      }
+
       async function getProviderMetadataWithModelOutput(toolCall: {
         toolName: string;
         toolCallId?: string;
         result?: unknown;
+        validationError?: ModelFacingValidationError;
         providerMetadata?: Record<string, unknown>;
       }) {
-        const tool = ((
-          readScoped(scopeCtx, STEP_TOOLS_KEY, 'stepTools') as
-            | Record<string, { toModelOutput?: (output: unknown) => unknown }>
-            | undefined
-        )?.[toolCall.toolName] ?? rest.tools?.[toolCall.toolName]) as
-          | { toModelOutput?: (output: unknown) => unknown; resultStatus?: (output: unknown) => unknown }
-          | undefined;
         return computeModelOutputProviderMetadata({
-          tool,
+          tool: resolveMappingTool(toolCall.toolName),
           toolName: toolCall.toolName,
           toolCallId: toolCall.toolCallId,
           result: toolCall.result,
+          validationError: toolCall.validationError,
           existingProviderMetadata: toolCall.providerMetadata,
           parentSpan: observabilityContext?.tracingContext?.currentSpan,
         });
@@ -406,6 +422,70 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         return withToolPayloadTransformMetadata(withToolPayloadTransformMetadata(chunk, inputTransform), transform);
       }
 
+      /**
+       * Run processToolResult for one resolved tool call, then settle the model
+       * output a processor may have rewritten (or re-mapped from a rewritten
+       * result) so the commit, the stream chunk and the next prompt all carry it.
+       */
+      async function runToolResultProcessorsForCall(
+        chunk: ChunkType<OUTPUT>,
+        toolCall: {
+          toolName: string;
+          toolCallId: string;
+          providerExecuted?: boolean;
+          aborted?: boolean;
+          validationError?: ModelFacingValidationError;
+        },
+        providerMetadata: Record<string, unknown> | undefined,
+        stepNumber: number,
+        steps: Array<StepResult<ToolSet>>,
+      ): Promise<
+        { ok: true; providerMetadata: Record<string, unknown> | undefined } | { ok: false; tripwire: TripWire }
+      > {
+        const payload = (chunk as { payload: { result?: unknown; providerMetadata?: unknown } }).payload;
+        const resultBeforeProcessors = payload.result;
+        const mappingTool = resolveMappingTool(toolCall.toolName);
+        const resultSnapshotBeforeProcessors =
+          mappingTool?.toModelOutput && hasToolResultProcessor(rest.outputProcessors)
+            ? snapshotToolResult(resultBeforeProcessors)
+            : undefined;
+        const trResult = await runToolResultProcessors({
+          chunk: chunk as ChunkType<OUTPUT> & {
+            payload: {
+              toolCallId: string;
+              toolName: string;
+              args?: unknown;
+              result?: unknown;
+              providerExecuted?: boolean;
+            };
+          },
+          stepNumber,
+          steps,
+          modelOutput: readModelOutput(providerMetadata),
+        });
+        if (!trResult.ok) return trResult;
+        if (toolCall.providerExecuted || toolCall.aborted) return { ok: true, providerMetadata };
+
+        const mapped = trResult.ran
+          ? await resolveModelOutputAfterToolResultProcessors({
+              messageList: rest.messageList,
+              tool: mappingTool,
+              toolName: toolCall.toolName,
+              toolCallId: toolCall.toolCallId,
+              resultBeforeProcessors,
+              resultSnapshotBeforeProcessors,
+              providerMetadata,
+              // Read from the live result by the tool-call step, beside the result.
+              validationError: toolCall.validationError,
+              parentSpan: observabilityContext?.tracingContext?.currentSpan,
+            })
+          : providerMetadata;
+        // Classify the recorded, post-processor result for Harness receipts.
+        const resolved = classifyRecordedToolResult(toolCall.toolName, payload.result, mapped);
+        if (resolved !== providerMetadata) payload.providerMetadata = resolved;
+        return { ok: true, providerMetadata: resolved };
+      }
+
       // A declined approval has no `result` but is fully resolved — it must not be mistaken for a
       // pending HITL/deferred tool call (which would otherwise suspend or stall the loop).
       const isDeniedApproval = (toolCall: { approval?: { approved?: boolean } }) =>
@@ -479,32 +559,34 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         }
       };
       const processDeniedApproval = async (toolCall: z.infer<typeof toolCallOutputSchema>) => {
-        const result = toolCall.approval?.reason ?? 'Tool call was not approved by the user';
-        // This is a compatibility result, not tool output. Do not invoke toModelOutput or
-        // tool-payload output transforms that legitimately expect the tool's output schema.
+        const approval = {
+          id: toolCall.approval!.id,
+          approved: false as const,
+          reason: toolCall.approval!.reason,
+        };
+        // A declined approval has no `result`: persist it as `output-denied` with the approval
+        // decision and enqueue a terminal `tool-output-denied` chunk so live stream clients
+        // resolve the pending tool call (#20880). Do not invoke toModelOutput or output-phase
+        // transforms that legitimately expect the tool's output schema; run input-only
+        // transforms first so the same transcript redaction metadata is persisted on both
+        // denial parts before either the chunk is enqueued or the step bails.
         const chunk = await transformToolChunk(
           {
-            type: 'tool-result',
+            type: 'tool-output-denied',
             runId: rest.runId,
             from: ChunkFrom.AGENT,
             payload: {
-              args: toolCall.args,
               toolCallId: toolCall.toolCallId,
               toolName: toolCall.toolName,
-              result,
-              providerMetadata: toolCall.providerMetadata as ProviderMetadata | undefined,
-              providerExecuted: toolCall.providerExecuted,
+              args: toolCall.args,
+              approval,
             },
           },
           toolCall,
           'input-available',
         );
-        // Keep the recalled message in the approval-specific `output-denied` state, while
-        // retaining the existing public stream contract that exposes a denial in toolResults.
-        // Compute the input-only transform first so the same transcript redaction metadata is
-        // persisted on both denial parts before either the chunk is enqueued or the step bails.
         const providerMetadata = withToolPayloadTransformProviderMetadata(
-          (chunk as { payload: { providerMetadata?: ProviderMetadata } }).payload.providerMetadata,
+          toolCall.providerMetadata as ProviderMetadata | undefined,
           chunk.metadata,
         ) as ProviderMetadata | undefined;
         persistDeniedApproval(toolCall, providerMetadata);
@@ -563,7 +645,9 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
 
       if (
         inputData?.some(
-          toolCall => toolCall?.result === undefined && !toolCall.providerExecuted && !isDeniedApproval(toolCall),
+          toolCall =>
+            toolCall.aborted ||
+            (toolCall?.result === undefined && !toolCall.providerExecuted && !isDeniedApproval(toolCall)),
         )
       ) {
         const errorResults = inputData.filter(toolCall => toolCall?.error && !toolCall.providerExecuted);
@@ -685,9 +769,8 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         // streamed and committed before bailing — otherwise a completed server-side tool is
         // silently dropped: no tool-result chunk reaches the client (which then waits forever
         // for the call to leave `input-available`) and history persists it in `call` state as
-        // if it never ran (issue #21637). Aborted and denied-approval calls have no `result`,
-        // so they are excluded by construction and stay unrecorded (issue #17995 / PR #18034);
-        // a request abort still forbids another model turn below.
+        // if it never ran (issue #21637). Cancellation notices are also results;
+        // denied approvals have no `result` and are handled separately.
         const successfulResults = inputData.filter(tc => tc.result !== undefined);
         if (successfulResults.length) {
           const stepNumber = (initialResult?.output?.steps?.length ?? 0) as number;
@@ -696,13 +779,13 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
             // Compute modelOutput before emitting the chunk so consumers (e.g. harness)
             // can access it on the chunk's providerMetadata.mastra.modelOutput.
             // getProviderMetadataWithModelOutput already returns the fully-merged providerMetadata.
-            const providerMetadata = !toolCall.providerExecuted
-              ? await getProviderMetadataWithModelOutput(toolCall)
-              : undefined;
-            const chunkProviderMetadata = (providerMetadata ?? toolCall.providerMetadata) as
+            const mappedProviderMetadata =
+              !toolCall.providerExecuted && !toolCall.aborted
+                ? await getProviderMetadataWithModelOutput(toolCall)
+                : undefined;
+            const chunkProviderMetadata = (mappedProviderMetadata ?? toolCall.providerMetadata) as
               | ProviderMetadata
               | undefined;
-
             const chunk = await transformToolChunk(
               {
                 type: 'tool-result',
@@ -726,37 +809,17 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
             // list" guarantee — on tripwire the raw value never reaches history.
             // A processor that redacts via messageList.updateToolInvocation has its
             // value synced back into chunk.payload.result, which the commit below uses.
-            const toolResultProcessing = await runToolResultProcessors({
-              chunk: chunk as ChunkType<OUTPUT> & {
-                payload: {
-                  toolCallId: string;
-                  toolName: string;
-                  args?: unknown;
-                  result?: unknown;
-                  providerExecuted?: boolean;
-                };
-              },
+            const trResult = await runToolResultProcessorsForCall(
+              chunk,
+              toolCall,
+              mappedProviderMetadata,
               stepNumber,
               steps,
-            });
-            if (!toolResultProcessing.ok) {
-              terminalResolutionState.toolResultBlocked = true;
-              return bailOnToolResultTripwire(toolResultProcessing.tripwire);
+            );
+            if (!trResult.ok) {
+              return bailOnToolResultTripwire(trResult.tripwire);
             }
-
-            // Classify the final recorded result (after processToolResult) with the
-            // tool's own resultStatus for framework tool-call receipts.
-            const recordedProviderMetadata = toolCall.providerExecuted
-              ? providerMetadata
-              : classifyRecordedToolResult(
-                  toolCall.toolName,
-                  (chunk as { payload: { result: unknown } }).payload.result,
-                  providerMetadata,
-                );
-            if (recordedProviderMetadata !== providerMetadata) {
-              (chunk as { payload: { providerMetadata?: unknown } }).payload.providerMetadata =
-                recordedProviderMetadata;
-            }
+            const recordedProviderMetadata = trResult.providerMetadata;
 
             if (!toolCall.providerExecuted) {
               // Update tool invocations from state:'call' to state:'result' for successful client tools.
@@ -789,20 +852,35 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           }
         }
 
-        if (errorResults?.length > 0 && abortedResults.length === 0 && !hasPendingHITL) {
+        const hasAbortedRequestTool =
+          Boolean(rest.options?.abortSignal?.aborted) && inputData.some(toolCall => toolCall.aborted);
+        const recoversFromToolErrors = errorResults?.length > 0 && !hasPendingHITL && !hasAbortedRequestTool;
+
+        // A delegation hook may bail on a failed delegation (e.g. the sub-agent threw). Consume
+        // the flag whether or not the loop continues, so a reused RequestContext doesn't carry
+        // it into the caller's next run (#29518).
+        if (recoversFromToolErrors && rest.requestContext?.get('__mastra_delegationBailed')) {
+          writeScoped(scopeCtx, DELEGATION_BAILED_KEY, '_delegationBailed', true);
+          rest.requestContext.set('__mastra_delegationBailed', false);
+          const cause = takeDelegationFailure(rest.requestContext);
+          if (cause) rest.tracingScope?.set(DELEGATION_FAILURE_KEY, cause);
+        }
+
+        // A tool that ended the run already posted its answer, so a failed call beside it isn't
+        // worth another model call.
+        // A response that ended on an error, the output limit, or a content filter stays ended:
+        // asking again repeats it, even when its tool calls failed (#29518).
+        if (
+          recoversFromToolErrors &&
+          !toolEndedRun &&
+          !TOOL_CALL_TERMINAL_FINISH_REASONS.has(initialResult.stepResult.reason)
+        ) {
           // Continue the loop — the error messages are already in the messageList,
-          // so the model will see them and can retry with correct tool names. Ordinary
-          // tool errors may self-recover; a request-aborted sibling is terminal and
-          // forbids another turn, so it falls through to the bail below.
+          // so the model will see them and can retry with correct tool names. A bail
+          // consumed above still stops the loop instead of retrying.
           initialResult.stepResult.isContinued = true;
           initialResult.stepResult.reason = 'tool-calls';
           refreshLatestStepResult();
-          // A delegation hook may still bail on a failed delegation (e.g. the sub-agent
-          // threw); honor it here too so the loop stops instead of retrying.
-          if (rest.requestContext?.get('__mastra_delegationBailed')) {
-            writeScoped(scopeCtx, DELEGATION_BAILED_KEY, '_delegationBailed', true);
-            rest.requestContext.set('__mastra_delegationBailed', false);
-          }
           return {
             ...initialResult,
             messages: {
@@ -814,14 +892,13 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         }
 
         // A request abort is terminal even if a sibling error or processor had
-        // already prepared a retry. Without an aborted tool, preserve the
+        // already prepared a retry. Without an aborted request tool, preserve the
         // existing processor-retry contract.
-        if (abortedResults.length > 0 || initialResult.stepResult.reason !== 'retry') {
+        if (toolEndedRun || hasAbortedRequestTool || initialResult.stepResult.reason !== 'retry') {
           initialResult.stepResult.isContinued = false;
         }
 
-        // A run aborted while its tools ran ends here with those calls left incomplete. Report it
-        // as aborted, as an abort seen by the model step does, rather than as a finished turn.
+        // A cancellation notice records the outcome without making the aborted run continue.
         if (rest.options?.abortSignal?.aborted && inputData.some(tc => tc.aborted)) {
           initialResult.stepResult.reason = 'abort';
           initialResult.stepResult.isContinued = false;
@@ -860,10 +937,13 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           // Compute modelOutput before emitting the chunk so consumers (e.g. harness)
           // can access it on the chunk's providerMetadata.mastra.modelOutput.
           // getProviderMetadataWithModelOutput already returns the fully-merged providerMetadata.
-          const providerMetadata = !toolCall.providerExecuted
-            ? await getProviderMetadataWithModelOutput(toolCall)
-            : undefined;
-          const chunkProviderMetadata = (providerMetadata ?? toolCall.providerMetadata) as ProviderMetadata | undefined;
+          const mappedProviderMetadata =
+            !toolCall.providerExecuted && !toolCall.aborted
+              ? await getProviderMetadataWithModelOutput(toolCall)
+              : undefined;
+          const chunkProviderMetadata = (mappedProviderMetadata ?? toolCall.providerMetadata) as
+            | ProviderMetadata
+            | undefined;
 
           const chunk = await transformToolChunk(
             {
@@ -883,36 +963,22 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
             'output-available',
           );
 
-          const toolResultProcessing = await runToolResultProcessors({
-            chunk: chunk as ChunkType<OUTPUT> & {
-              payload: {
-                toolCallId: string;
-                toolName: string;
-                args?: unknown;
-                result?: unknown;
-                providerExecuted?: boolean;
-              };
-            },
-            stepNumber: stepNumberForToolResults,
-            steps: stepsForToolResults,
-          });
-          if (!toolResultProcessing.ok) {
-            terminalResolutionState.toolResultBlocked = true;
-            return bailOnToolResultTripwire(toolResultProcessing.tripwire);
+          // Run processToolResult BEFORE the raw result is committed to messageList.
+          // This honors the documented "before the result is added to the message list"
+          // guarantee — on tripwire the raw value never reaches history. A processor
+          // that redacts via messageList.updateToolInvocation has its value synced
+          // back into chunk.payload.result, which the commit below uses.
+          const trResult = await runToolResultProcessorsForCall(
+            chunk,
+            toolCall,
+            mappedProviderMetadata,
+            stepNumberForToolResults,
+            stepsForToolResults,
+          );
+          if (!trResult.ok) {
+            return bailOnToolResultTripwire(trResult.tripwire);
           }
-
-          // Classify the final recorded result (after processToolResult) with the
-          // tool's own resultStatus for framework tool-call receipts.
-          const recordedProviderMetadata = toolCall.providerExecuted
-            ? providerMetadata
-            : classifyRecordedToolResult(
-                toolCall.toolName,
-                (chunk as { payload: { result: unknown } }).payload.result,
-                providerMetadata,
-              );
-          if (recordedProviderMetadata !== providerMetadata) {
-            (chunk as { payload: { providerMetadata?: unknown } }).payload.providerMetadata = recordedProviderMetadata;
-          }
+          const recordedProviderMetadata = trResult.providerMetadata;
 
           // Provider-executed tools are handled by llm-execution-step; for client-executed
           // tools we patch state:'call' -> state:'result' here after processors have run.
@@ -952,7 +1018,11 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         if (rest.requestContext?.get('__mastra_delegationBailed')) {
           writeScoped(scopeCtx, DELEGATION_BAILED_KEY, '_delegationBailed', true);
           rest.requestContext.set('__mastra_delegationBailed', false);
+          const cause = takeDelegationFailure(rest.requestContext);
+          if (cause) rest.tracingScope?.set(DELEGATION_FAILURE_KEY, cause);
         }
+
+        if (toolEndedRun) initialResult.stepResult.isContinued = false;
 
         const stepTools = readScoped(scopeCtx, STEP_TOOLS_KEY, 'stepTools') as ToolSet | undefined;
         const toolPayloadTransform = readScoped(scopeCtx, TOOL_PAYLOAD_TRANSFORM_KEY, 'toolPayloadTransform');
@@ -965,7 +1035,10 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           // with persisted/materialized output (terminal value only).
           !(typeof initialResult.output?.text === 'string' && initialResult.output.text.length > 0);
         const terminalToolResult =
-          rest.options?.abortSignal?.aborted || terminalResolutionState.toolResultBlocked || !terminalDeliveryIsSafe
+          toolEndedRun ||
+          rest.options?.abortSignal?.aborted ||
+          terminalResolutionState.toolResultBlocked ||
+          !terminalDeliveryIsSafe
             ? undefined
             : await resolveTerminalToolResult({
                 calls: inputData,

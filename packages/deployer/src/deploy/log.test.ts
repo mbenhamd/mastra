@@ -1,5 +1,10 @@
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execPath } from 'node:process';
 import { PassThrough } from 'node:stream';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { noopLogger } from '@mastra/core/logger';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   execa: vi.fn(),
@@ -95,5 +100,51 @@ describe('createChildProcessLogger', () => {
     await expect(
       result.catch(error => JSON.stringify(error, Object.getOwnPropertyNames(error))),
     ).resolves.not.toContain('SECRET');
+  });
+});
+
+describe('package manager process execution', () => {
+  const dirs: string[] = [];
+
+  beforeEach(async () => {
+    const { execa } = await vi.importActual<typeof import('execa')>('execa');
+    mocks.execa.mockImplementation(execa);
+  });
+
+  afterEach(async () => {
+    await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
+  });
+
+  async function tempDir() {
+    const dir = await mkdtemp(join(tmpdir(), 'mastra-cp-logger-'));
+    dirs.push(dir);
+    return dir;
+  }
+
+  it('passes shell metacharacters and paths through to the binary verbatim without running them', async () => {
+    const root = await tempDir();
+    const hostile = ['out dir;touch pwned', '$(touch pwned)', '`touch pwned`', 'a && touch pwned', 'a | touch pwned'];
+    const args = [...hostile, "O'Brien out\\", 'scope-utilities-%v.tgz', 'プロジェクト/out'];
+    const info = vi.fn();
+    const run = createChildProcessLogger({ logger: { info, error: vi.fn() } as never, root });
+
+    await expect(
+      run({
+        cmd: execPath,
+        args: ['-p', 'JSON.stringify(process.argv.slice(1))', ...args],
+        env: { PATH: process.env.PATH! },
+      }),
+    ).resolves.toEqual({ success: true });
+    expect(info).toHaveBeenCalledWith(JSON.stringify(args));
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it('rejects with the exit code when the binary fails', async () => {
+    const root = await tempDir();
+    const run = createChildProcessLogger({ logger: noopLogger, root });
+
+    await expect(
+      run({ cmd: execPath, args: ['-e', 'process.exit(3)'], env: { PATH: process.env.PATH! } }),
+    ).rejects.toMatchObject({ name: 'ChildProcessError', exitCode: 3 });
   });
 });

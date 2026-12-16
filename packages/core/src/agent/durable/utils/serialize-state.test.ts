@@ -7,6 +7,8 @@
  */
 import { MockLanguageModelV2 } from '@internal/ai-sdk-v5/test';
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { claimSpanError } from '../../../observability/error-count';
 import type { CoreTool } from '../../../tools/types';
 import { MessageList } from '../../message-list';
 
@@ -28,9 +30,16 @@ import {
 } from './serialize-state';
 
 describe('createWorkflowInput input tripwires (COR-1481)', () => {
+  it('preserves the origin of a wrapped tool failure through durable serialization', () => {
+    const error = Object.freeze(new Error('tool failed'));
+    expect(claimSpanError(error, 'trace', 'tool')).toBeTypeOf('string');
+    const transported = JSON.parse(JSON.stringify(serializeError(new Error('wrapper', { cause: error }))));
+    expect(claimSpanError(transported, 'trace', 'agent')).toBeUndefined();
+  });
   function serializeTripwire(inputTripwire: TripwireData) {
     return createWorkflowInput({
       runId: 'blocked-run',
+      runtimeBindingId: 'blocked-runtime',
       agentId: 'preflight-agent',
       messageId: 'blocked-message',
       messageList: new MessageList(),
@@ -373,11 +382,6 @@ describe('serializeDurableOptions', () => {
     expect(result.toolChoice).toEqual({ type: 'tool', toolName: 'search' });
   });
 
-  it('leaves toolChoice undefined when not provided', () => {
-    const result = serializeDurableOptions({});
-    expect(result.toolChoice).toBeUndefined();
-  });
-
   it('drops unknown toolChoice object shapes', () => {
     const result = serializeDurableOptions({
       toolChoice: { type: 'unknown-type' } as any,
@@ -416,7 +420,7 @@ describe('serializeDurableOptions', () => {
 
     expect(result.modelSettings?.temperature).toBe(0.5);
     // No headers property at all on the serialized output.
-    expect(result.modelSettings?.headers).toBeUndefined();
+    expect(result.modelSettings).not.toHaveProperty('headers');
 
     // Nothing on the serialized output should contain any header values.
     const serialized = JSON.stringify(result);
@@ -540,16 +544,50 @@ describe('serializeToolMetadata', () => {
 // ---------------------------------------------------------------------------
 
 describe('serializeToolsMetadata', () => {
-  it('maps a record of tools to an array of metadata', () => {
+  it('maps a record of tools to sorted serializable metadata without execute', () => {
     const tools = {
-      search: { description: 'Search tool', execute: async () => '' } as any,
-      calc: { description: 'Calc tool', execute: async () => '' } as any,
+      search: {
+        id: 'search-tool',
+        description: 'Search tool',
+        parameters: { type: 'object', properties: { q: { type: 'string' } } },
+        requireApproval: true,
+        hasSuspendSchema: true,
+        execute: async () => '',
+      } as any,
+      calc: {
+        description: 'Calc tool',
+        parameters: { jsonSchema: { type: 'object' } },
+        execute: async () => '',
+      } as any,
     };
     const result = serializeToolsMetadata(tools);
-    expect(result).toHaveLength(2);
-    const names = result.map(r => r.name);
-    expect(names).toContain('search');
-    expect(names).toContain('calc');
+    expect(result).toEqual([
+      {
+        id: 'calc',
+        name: 'calc',
+        description: 'Calc tool',
+        inputSchema: { $schema: 'http://json-schema.org/draft-07/schema#', type: 'object' },
+        requireApproval: false,
+        hasSuspendSchema: undefined,
+        recoveryFingerprint: undefined,
+        terminalResultFingerprint: undefined,
+      },
+      {
+        id: 'search-tool',
+        name: 'search',
+        description: 'Search tool',
+        inputSchema: {
+          $schema: 'http://json-schema.org/draft-07/schema#',
+          type: 'object',
+          properties: { q: { type: 'string' } },
+          additionalProperties: false,
+        },
+        requireApproval: true,
+        hasSuspendSchema: true,
+        recoveryFingerprint: undefined,
+        terminalResultFingerprint: undefined,
+      },
+    ]);
   });
 
   it('returns empty array for empty tools record', () => {
@@ -564,11 +602,19 @@ describe('serializeToolsMetadata', () => {
     } as CoreTool;
     const acceptsOk = serializeToolMetadata('direct', {
       ...baseTool,
-      terminalResult: { isSuccess: (value: any) => value?.status === 'ok' },
+      terminalResult: {
+        outputSchema: z.object({ answer: z.string() }),
+        project: value => ({ answer: value.answer }),
+        isSuccess: (value: any) => value?.status === 'ok',
+      },
     });
     const acceptsDone = serializeToolMetadata('direct', {
       ...baseTool,
-      terminalResult: { isSuccess: (value: any) => value?.status === 'done' },
+      terminalResult: {
+        outputSchema: z.object({ answer: z.string() }),
+        project: value => ({ answer: value.answer }),
+        isSuccess: (value: any) => value?.status === 'done',
+      },
     });
 
     expect(acceptsOk.recoveryFingerprint).toBeUndefined();

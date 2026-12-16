@@ -1,9 +1,9 @@
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 import { connectionString } from '../../test-utils';
-import type { MemoryPG } from '.';
+import type { MemoryPG } from './index';
 
 describe('MemoryPG revisioned Working Memory', () => {
   const schemaName = `wm_snapshot_${Date.now()}`;
@@ -209,7 +209,7 @@ describe('MemoryPG revisioned Working Memory', () => {
     ).rejects.toMatchObject({ name: 'WorkingMemoryValidationError' });
   });
 
-  it('rejects cross-resource reassignment of governed threads while allowing ordinary reassignment', async () => {
+  it('protects governed threads and requires an explicit transfer for ordinary threads', async () => {
     const guardedThreadId = `${threadId}-guarded-reassignment`;
     const originalResourceId = `${resourceId}-reassignment-a`;
     const reassignedResourceId = `${resourceId}-reassignment-b`;
@@ -271,15 +271,25 @@ describe('MemoryPG revisioned Working Memory', () => {
         updatedAt: createdAt,
       },
     });
-    await secondMemory.saveThread({
-      thread: {
-        id: ordinaryThreadId,
-        resourceId: reassignedResourceId,
-        title: 'Reassigned thread',
-        metadata: {},
-        createdAt,
-        updatedAt: new Date(),
-      },
+    await expect(
+      secondMemory.saveThread({
+        thread: {
+          id: ordinaryThreadId,
+          resourceId: reassignedResourceId,
+          title: 'Reassigned thread',
+          metadata: {},
+          createdAt,
+          updatedAt: new Date(),
+        },
+      }),
+    ).rejects.toMatchObject({ id: 'MASTRA_STORAGE_PG_SAVE_THREAD_RESOURCE_ID_MISMATCH' });
+    await expect(firstMemory.getThreadById({ threadId: ordinaryThreadId })).resolves.toMatchObject({
+      resourceId: originalResourceId,
+      title: 'Ordinary thread',
+    });
+    await secondMemory.updateThreadResourceId({
+      threadId: ordinaryThreadId,
+      resourceId: reassignedResourceId,
     });
     await expect(firstMemory.getThreadById({ threadId: ordinaryThreadId })).resolves.toMatchObject({
       resourceId: reassignedResourceId,

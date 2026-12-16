@@ -666,6 +666,7 @@ describe('RedisStreamsPubSub', () => {
         url: REDIS_URL,
         blockMs: 200,
         maxDeliveryAttempts: Infinity,
+        redeliveryDelayMs: 0,
       });
       pubsubs.push(ps);
 

@@ -41,7 +41,8 @@ import type { ResolvedAgentMemory } from './execution-memory';
 import { assertThreadOwnedByResource } from './memory-thread-ownership';
 import { MessageList } from './message-list';
 import type { MastraDBMessage, MessageListInput, UIMessageWithMetadata } from './message-list/index';
-import { deriveAgentRunRequestContext, parseAgentScope, resolveAgentScopes } from './scopes';
+import { modelSpanAttributes } from './model-span-attributes';
+import { deriveAgentRunRequestContext, incomingAgentScopes, parseAgentScope, resolveAgentScopes } from './scopes';
 import type {
   ZodSchema,
   AgentGenerateOptions,
@@ -97,7 +98,7 @@ export interface AgentLegacyCapabilities {
   /** Check if agent has own memory */
   hasOwnMemory(): boolean;
   /** Get the agent's configured scopes */
-  getScopes(options: { requestContext: RequestContext }): Promise<string[] | undefined>;
+  getScopes(options: { requestContext: RequestContext; scopes?: string[] }): Promise<string[]>;
   /** Get instructions */
   getInstructions(options: { requestContext: RequestContext }): Promise<AgentInstructions>;
   /** Get the agent's LLM instance, optionally using a request-scoped model override */
@@ -179,6 +180,13 @@ export interface AgentLegacyCapabilities {
   getMostRecentUserMessage(
     messages: Array<UIMessage | UIMessageWithMetadata>,
   ): UIMessage | UIMessageWithMetadata | undefined;
+  /** Thread messages to title from, without system reminders, falling back to stored messages */
+  getTitleUiMessages(
+    memory: MastraMemory,
+    messageList: MessageList,
+    threadId: string,
+    resourceId: string,
+  ): Promise<Array<UIMessage | UIMessageWithMetadata>>;
   /** Generate title for thread */
   genTitle(
     userMessage: UIMessage | UIMessageWithMetadata,
@@ -263,6 +271,7 @@ export class AgentLegacyHandler {
   private __primitive({
     instructions,
     messages,
+    model,
     context,
     thread,
     memoryConfig,
@@ -283,6 +292,8 @@ export class AgentLegacyHandler {
     ...rest
   }: {
     instructions: AgentInstructions;
+    /** The resolved model this run was prepared with, named on the AGENT_RUN span */
+    model?: { modelId?: unknown; provider?: unknown };
     toolsets?: ToolsetsInput;
     clientTools?: ToolsInput;
     resourceId?: string;
@@ -316,6 +327,7 @@ export class AgentLegacyHandler {
           },
           attributes: {
             instructions: this.capabilities.convertInstructionsToString(instructions),
+            ...modelSpanAttributes(model),
             availableTools: [
               ...(toolsets ? Object.keys(toolsets) : []),
               ...(clientTools ? Object.keys(clientTools) : []),
@@ -697,11 +709,16 @@ export class AgentLegacyHandler {
               minMessages,
             } = this.capabilities.resolveTitleGenerationConfig(config?.generateTitle);
 
-            const uiMessages = messageList.get.all.ui();
             const messages = messageList.get.all.core();
             const requiredMessages = minMessages ?? 1;
 
             if (shouldGenerate && !thread.title && messages.length >= requiredMessages) {
+              const uiMessages = await this.capabilities.getTitleUiMessages(
+                memory,
+                messageList,
+                thread.id,
+                thread.resourceId,
+              );
               const userMessage = this.capabilities.getMostRecentUserMessage(uiMessages);
 
               if (userMessage) {
@@ -891,9 +908,14 @@ export class AgentLegacyHandler {
     // `resource:`/`thread:` and throw on conflict (see resolveAgentScopes).
     const resourceIdFromContext = callerRequestContext.get(MASTRA_RESOURCE_ID_KEY) as string | undefined;
     const threadIdFromContext = callerRequestContext.get(MASTRA_THREAD_ID_KEY) as string | undefined;
+    const incomingScopes = incomingAgentScopes({
+      requestContext: callerRequestContext,
+      mastra: this.capabilities.mastra,
+    });
     const resolvedScopes = resolveAgentScopes({
       requestContext: callerRequestContext,
-      agentScopes: await this.capabilities.getScopes({ requestContext: callerRequestContext }),
+      agentScopes: await this.capabilities.getScopes({ requestContext: callerRequestContext, scopes: incomingScopes }),
+      incomingScopes,
       memory: args.memory as { resource?: string; thread?: string | { id: string } } | undefined,
       resourceId: resourceIdFromArgs,
       threadId: args.threadId,
@@ -968,6 +990,7 @@ export class AgentLegacyHandler {
     const { before, after } = this.__primitive({
       messages,
       instructions,
+      model: llm.getModel(),
       context,
       thread: threadFromArgs,
       memoryConfig,

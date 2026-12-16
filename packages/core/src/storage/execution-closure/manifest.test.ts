@@ -49,7 +49,7 @@ describe('digestClosureRows', () => {
 
   it('canonicalizes Date, Uint8Array, bigint, and null consistently', () => {
     const d = new Date('2024-01-02T03:04:05.678Z');
-    const rows = [{ id: 'm1', at: d, blob: new Uint8Array([1, 2, 3]), n: BigInt(9), missing: null }];
+    const rows = [{ id: 'm1', at: d, blob: new Uint8Array([1, 2, 3]), n: 9n, missing: null }];
     // Same values, different JS representations of the same column value.
     const roundTripped = [
       { id: 'm1', at: '2024-01-02T03:04:05.678Z', blob: new Uint8Array([1, 2, 3]), n: '9', missing: null },

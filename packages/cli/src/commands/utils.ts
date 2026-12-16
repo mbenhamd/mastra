@@ -52,10 +52,18 @@ export function getPackageManager(): PackageManager {
 export function wrapAction(fn: (...args: any[]) => Promise<void>): (...args: any[]) => void {
   return (...args: any[]) => {
     fn(...args).catch((err: Error) => {
-      console.error(`Error: ${err.message}`);
+      console.error(`Error: ${errorText(err)}`);
       process.exit(1);
     });
   };
+}
+
+// @mastra/client-js puts the whole response body in the message; show the reason the server gave.
+function errorText(err: Error & { status?: number; body?: unknown }): string {
+  if (err.name !== 'MastraClientError' || !err.body || typeof err.body !== 'object') return err.message;
+  const { detail, message, error } = err.body as Record<string, unknown>;
+  const reason = [detail, message, error].find(value => typeof value === 'string' && value.trim() !== '');
+  return reason ? `${reason} (HTTP ${err.status})` : err.message;
 }
 
 export function parseMcp(value: string) {
@@ -100,6 +108,18 @@ export function parseLlmProvider(value: string) {
 
 export function shouldSkipDotenvLoading(): boolean {
   return process.env.MASTRA_SKIP_DOTENV === 'true' || process.env.MASTRA_SKIP_DOTENV === '1';
+}
+
+/**
+ * Node flags that make stack traces resolve through the bundle's source maps.
+ * Skipped when NODE_OPTIONS already sets either form of the flag, since a CLI
+ * flag would override a `--no-enable-source-maps` there. Callers place these
+ * before user-supplied args so `--no-enable-source-maps` in those still wins.
+ */
+export function getSourceMapNodeArgs(sourcemapEnabled: boolean, nodeOptions: string | undefined): string[] {
+  // Node accepts underscores in option names, e.g. `--no-enable_source_maps`.
+  const setInNodeOptions = nodeOptions?.replaceAll('_', '-').includes('enable-source-maps');
+  return sourcemapEnabled && !setInNodeOptions ? ['--enable-source-maps'] : [];
 }
 
 /**

@@ -1,10 +1,12 @@
-import { Bell, ExternalLink } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { ActivityItem } from '../activity';
+import type { ActivityAppearance } from '../activity';
 import { messagePreview, messagePreviewShowsAll } from './message-preview';
 import { Badge } from '@/ds/components/Badge';
 import type { BadgeVariant } from '@/ds/components/Badge';
 import { Txt } from '@/ds/components/Txt';
+import { IconBell2 } from '@/ds/icons/central/IconBell2';
+import { IconSquareArrowTopRight } from '@/ds/icons/central/IconSquareArrowTopRight';
 
 export interface NotificationActivityProps {
   label: string;
@@ -20,6 +22,8 @@ export interface NotificationActivityProps {
   extraBadges?: ReactNode;
   /** A label shown above the message once opened, e.g. to flag it as untrusted. */
   messageLabel?: string;
+  /** `inline` reads like the transcript's other activity lines: their icon size and type, no row surface. */
+  appearance?: ActivityAppearance;
 }
 
 const priorityBadgeVariants: Partial<Record<string, BadgeVariant>> = {
@@ -40,16 +44,18 @@ export function NotificationActivity({
   defaultOpen,
   extraBadges,
   messageLabel,
+  appearance = 'row',
 }: NotificationActivityProps) {
   const lineHoldsMessage = messagePreviewShowsAll(message) && !messageLabel;
   const hasBadges = Boolean(priority || status || pending || extraBadges);
 
   return (
     <ActivityItem
+      appearance={appearance}
+      prominent={appearance === 'inline'}
       label={label}
       detail={messagePreview(message)}
-      detailFont="sans"
-      icon={icon ?? <Bell className="text-warning-foreground" aria-hidden />}
+      icon={icon ?? <IconBell2 className="text-warning-foreground" aria-hidden />}
       badges={
         hasBadges && (
           <>
@@ -103,7 +109,7 @@ function NotificationLink({
       className="flex w-fit items-center gap-1 text-meta text-muted-foreground hover:text-foreground"
     >
       {link.label}
-      <ExternalLink size={12} aria-hidden />
+      <IconSquareArrowTopRight className="size-icon-xs" aria-hidden />
     </a>
   );
 }

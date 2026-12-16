@@ -1,23 +1,25 @@
 import { isProxy } from 'node:util/types';
-import type { SingleStepEntry, StepFlowEntry } from '../..';
 import { RequestContext } from '../../../di';
 import type { PubSub } from '../../../events';
 import type { WorkflowsStorage } from '../../../storage/domains/workflows/base';
+import type { SingleStepEntry, StepFlowEntry } from '../../index';
 import {
   getOrCreateWorkflowStepLifecycleState,
   mergeWorkflowStepLifecycleStates,
   requireWorkflowExecutionGeneration,
 } from '../../lifecycle-events';
+import type { RunStorage } from '../../run-storage';
 import { getSingleStepEntryId } from '../../utils';
 import { resolveCurrentState } from '../helpers';
 import type { StepExecutor } from '../step-executor';
-import type { ProcessorArgs } from '.';
+import type { ProcessorArgs } from './index';
 
 function pathsEqual(left: readonly number[], right: readonly number[]) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 async function reserveBranchLifecycleAttempts({
+  runStorage,
   workflowsStore,
   workflowId,
   runId,
@@ -28,6 +30,7 @@ async function reserveBranchLifecycleAttempts({
   lifecycleAttemptBaselineCaptured = false,
   branches,
 }: {
+  runStorage?: RunStorage;
   workflowsStore?: WorkflowsStorage;
   workflowId: string;
   runId: string;
@@ -44,7 +47,7 @@ async function reserveBranchLifecycleAttempts({
   lifecycleStepAttemptReserved: boolean;
 }> {
   const states = mergeWorkflowStepLifecycleStates(lifecycleStepStates, undefined);
-  if (!workflowsStore || branches.length === 0) {
+  if ((!runStorage && !workflowsStore) || branches.length === 0) {
     return {
       executionGeneration: suppliedExecutionGeneration,
       lifecycleResumeAttempt,
@@ -80,15 +83,20 @@ async function reserveBranchLifecycleAttempts({
     }
   }
 
-  await workflowsStore.updateWorkflowState({
-    workflowName: workflowId,
-    runId,
-    opts: {
-      executionGeneration,
-      lifecycleResumeAttempt,
-      lifecycleStepStates: states,
-    },
-  });
+  const reservationOpts = {
+    expectedExecutionGeneration: executionGeneration,
+    expectedLifecycleResumeAttempt: lifecycleResumeAttempt,
+    lifecycleStepStates: states,
+  };
+  if (runStorage) {
+    await runStorage.updateHeader(reservationOpts);
+  } else {
+    await workflowsStore!.updateWorkflowState({
+      workflowName: workflowId,
+      runId,
+      opts: reservationOpts,
+    });
+  }
 
   return {
     executionGeneration,
@@ -211,13 +219,16 @@ export async function processWorkflowParallel(
     lifecycleStepStates,
     lifecycleIncomingStepStates,
     lifecycleAttemptBaselineCaptured,
+    guardedOnlySnapshotId,
   }: ProcessorArgs,
   {
     pubsub,
+    runStorage,
     workflowsStore,
     step,
   }: {
     pubsub: PubSub;
+    runStorage?: RunStorage;
     workflowsStore?: WorkflowsStorage;
     step: Extract<StepFlowEntry, { type: 'parallel' }>;
   },
@@ -283,6 +294,7 @@ export async function processWorkflowParallel(
     ];
   });
   const lifecycleReservation = await reserveBranchLifecycleAttempts({
+    runStorage,
     workflowsStore,
     workflowId,
     runId,
@@ -323,6 +335,7 @@ export async function processWorkflowParallel(
           perStep,
           state: currentState,
           outputOptions,
+          guardedOnlySnapshotId,
         },
       });
     }),
@@ -352,14 +365,17 @@ export async function processWorkflowConditional(
     lifecycleStepStates,
     lifecycleIncomingStepStates,
     lifecycleAttemptBaselineCaptured,
+    guardedOnlySnapshotId,
   }: ProcessorArgs,
   {
     pubsub,
+    runStorage,
     workflowsStore,
     stepExecutor,
     step,
   }: {
     pubsub: PubSub;
+    runStorage?: RunStorage;
     workflowsStore?: WorkflowsStorage;
     stepExecutor: StepExecutor;
     step: Extract<StepFlowEntry, { type: 'conditional' }>;
@@ -410,6 +426,7 @@ export async function processWorkflowConditional(
     const stepIndex = step.steps.findIndex(child => getSingleStepEntryId(child) === onlyStepToRunId);
     const branchExecutionPath = branchPath(stepIndex);
     const lifecycleReservation = await reserveBranchLifecycleAttempts({
+      runStorage,
       workflowsStore,
       workflowId,
       runId,
@@ -442,6 +459,7 @@ export async function processWorkflowConditional(
         perStep,
         state: currentState,
         outputOptions,
+        guardedOnlySnapshotId,
       },
     });
   } else {
@@ -449,6 +467,7 @@ export async function processWorkflowConditional(
       truthyIdxs[idx] && branch ? [{ stepId: getSingleStepEntryId(branch), executionPath: branchPath(idx) }] : [],
     );
     const lifecycleReservation = await reserveBranchLifecycleAttempts({
+      runStorage,
       workflowsStore,
       workflowId,
       runId,
@@ -491,31 +510,32 @@ export async function processWorkflowConditional(
               perStep,
               state: currentState,
               outputOptions,
-            },
-          });
-        } else {
-          return pubsub.publish('workflows', {
-            type: 'workflow.step.end',
-            runId,
-            data: {
-              ...lifecycleExecution,
-              workflowId,
-              runId,
-              executionPath: branchPath(idx),
-              resumeSteps,
-              stepResults,
-              prevResult: { status: 'skipped' },
-              resumeData,
-              parentWorkflow,
-              activeStepsPath,
-              requestContext,
-              actor,
-              perStep,
-              state: currentState,
-              outputOptions,
+              guardedOnlySnapshotId,
             },
           });
         }
+        return pubsub.publish('workflows', {
+          type: 'workflow.step.end',
+          runId,
+          data: {
+            ...lifecycleExecution,
+            workflowId,
+            runId,
+            executionPath: branchPath(idx),
+            resumeSteps,
+            stepResults,
+            prevResult: { status: 'skipped' },
+            resumeData,
+            parentWorkflow,
+            activeStepsPath,
+            requestContext,
+            actor,
+            perStep,
+            state: currentState,
+            outputOptions,
+            guardedOnlySnapshotId,
+          },
+        });
       }),
     );
   }

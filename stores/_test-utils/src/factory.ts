@@ -8,6 +8,7 @@ import { createExperimentsTests } from './domains/experiments';
 import { createFavoritesTests } from './domains/favorites';
 import { createHarnessTest } from './domains/harness';
 import { createMemoryTest } from './domains/memory';
+import { createNotificationsTests } from './domains/notifications';
 import { createObservabilityTests } from './domains/observability';
 import { createRunFencingTests } from './domains/run-fencing';
 import { createSchedulesTests } from './domains/schedules';
@@ -69,7 +70,19 @@ export type TestCapabilities = {
   skillsMetadataFilter?: boolean;
 };
 
-export function createTestSuite(storage: MastraStorage, capabilities: TestCapabilities = {}) {
+export type TestSuiteOptions = {
+  /**
+   * A second storage instance on the same database, standing in for another
+   * process in the tests that race calls across instances.
+   */
+  peerStorage?: MastraStorage;
+};
+
+export function createTestSuite(
+  storage: MastraStorage,
+  capabilities: TestCapabilities = {},
+  { peerStorage }: TestSuiteOptions = {},
+) {
   describe(storage.constructor.name, () => {
     beforeAll(async () => {
       const start = Date.now();
@@ -154,7 +167,7 @@ export function createTestSuite(storage: MastraStorage, capabilities: TestCapabi
       storage,
       workflowResultsNoopWhenRunMissing: capabilities.workflowResultsNoopWhenRunMissing,
     });
-    createMemoryTest({ storage });
+    createMemoryTest({ storage, peerStorage });
     createScoresTest({ storage, capabilities });
     createObservabilityTests({ storage, capabilities });
     createAgentsTests({ storage });
@@ -170,5 +183,6 @@ export function createTestSuite(storage: MastraStorage, capabilities: TestCapabi
     createWorkflowDefinitionsTests({ storage });
     createRunFencingTests({ storage });
     createWorkflowStepGuardTests({ storage });
+    createNotificationsTests({ storage, peerStorage });
   });
 }

@@ -1344,6 +1344,85 @@ describe('DurableAgent suspended-run discovery', () => {
     ).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_SNAPSHOT_OWNER_CONFLICT' });
   });
 
+  it('matches direct lookup precedence when dual-version storage rows share equal createdAt timestamps', async () => {
+    const storage = new InMemoryStore();
+    const { runId } = await persistSuspendedRun(storage);
+    const workflows = (await storage.getStore('workflows'))!;
+    const persisted = (await workflows.getWorkflowRunById({ workflowName: 'durable-agentic-loop', runId }))!;
+    const tiedTimestamp = persisted.createdAt;
+    const snapshot = persisted.snapshot as WorkflowRunState;
+
+    // Seed a conflicting storage-v2 header/entry pair at the exact same createdAt timestamp
+    // as the v1 row (or overwrite the v2 row with a conflicting resourceId while keeping the
+    // v1 row valid at the exact same createdAt): direct lookup prefers v2 on tied timestamps,
+    // so listSuspendedRuns() must also reject the run instead of exposing the stale v1 row.
+    await workflows.persistWorkflowSnapshot({
+      workflowName: 'durable-agentic-loop',
+      runId,
+      resourceId: 'resource-1',
+      snapshot,
+      createdAt: tiedTimestamp,
+    });
+    const { context: _context, value: _value, ...v2HeaderSnapshot } = snapshot;
+    await workflows.writeWorkflowRunCheckpoint({
+      workflowName: 'durable-agentic-loop',
+      runId,
+      resourceId: 'conflicting-resource',
+      header: v2HeaderSnapshot,
+      steps: snapshot.context,
+      state: snapshot.value ?? {},
+    });
+    // Force exact equal createdAt on the v2 header so v1 and v2 tie on createdAt.
+    const v2Header = (workflows as any).db.workflowRunHeaders.get(JSON.stringify(['durable-agentic-loop', runId]));
+    v2Header.createdAt = tiedTimestamp;
+
+    const restarted = createSetup({ storage, model: textModel() });
+    expect((await workflows.getWorkflowRunById({ workflowName: 'durable-agentic-loop', runId }))?.resourceId).toBe(
+      'conflicting-resource',
+    );
+    expect((await restarted.agent.listSuspendedRuns()).total).toBe(0);
+    // Scoped discovery must also reject the stale v1 row even though storage-level
+    // resourceId filtering excluded the conflicting authoritative v2 row.
+    expect((await restarted.agent.listSuspendedRuns({ resourceId: 'resource-1' })).total).toBe(0);
+    await expect(
+      restarted.agent.resume(runId, { approved: true }, { memory: { thread: 'thread-1', resource: 'resource-1' } }),
+    ).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_SNAPSHOT_OWNER_CONFLICT' });
+  });
+
+  it('rejects a stale suspended v1 row when an authoritative v2 row has transitioned to terminal status', async () => {
+    const storage = new InMemoryStore();
+    const { runId } = await persistSuspendedRun(storage);
+    const workflows = (await storage.getStore('workflows'))!;
+    const persisted = (await workflows.getWorkflowRunById({ workflowName: 'durable-agentic-loop', runId }))!;
+    const snapshot = persisted.snapshot as WorkflowRunState;
+    const olderTimestamp = persisted.createdAt;
+    const newerTimestamp = new Date(olderTimestamp.getTime() + 1_000);
+
+    // Keep a suspended v1 row for resource-1 while writing a newer terminal v2 row.
+    await workflows.persistWorkflowSnapshot({
+      workflowName: 'durable-agentic-loop',
+      runId,
+      resourceId: 'resource-1',
+      snapshot,
+      createdAt: olderTimestamp,
+    });
+    const { context: _context, value: _value, ...v2HeaderSnapshot } = snapshot;
+    await workflows.writeWorkflowRunCheckpoint({
+      workflowName: 'durable-agentic-loop',
+      runId,
+      resourceId: 'resource-1',
+      header: { ...v2HeaderSnapshot, status: 'success' },
+      steps: snapshot.context,
+      state: snapshot.value ?? {},
+    });
+    const v2Header = (workflows as any).db.workflowRunHeaders.get(JSON.stringify(['durable-agentic-loop', runId]));
+    v2Header.createdAt = newerTimestamp;
+
+    const restarted = createSetup({ storage, model: textModel() });
+    expect((await restarted.agent.listSuspendedRuns()).total).toBe(0);
+    expect((await restarted.agent.listSuspendedRuns({ resourceId: 'resource-1' })).total).toBe(0);
+  });
+
   it('rejects inconsistent outer and nested durable snapshots before cold execution', async () => {
     const storage = new InMemoryStore();
     const execute = vi.fn().mockResolvedValue({ ok: true });

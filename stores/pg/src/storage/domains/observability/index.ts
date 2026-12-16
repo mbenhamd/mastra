@@ -16,6 +16,7 @@ import type {
   UpdateSpanArgs,
   BatchDeleteTracesArgs,
   BatchUpdateSpansArgs,
+  BatchUpdateUnendedSpansResponse,
   BatchCreateSpansArgs,
   CreateSpanArgs,
   GetSpanArgs,
@@ -36,7 +37,7 @@ import type {
 import { schemaNamePrefix } from '../../../shared/schema-name';
 import { PgDB, resolvePgConfig, generateTableSQL, generateIndexSQL, generateTimestampTriggerSQL } from '../../db';
 import type { PgDomainConfig } from '../../db';
-import { truncateIdentifierWithHash } from '../../db/constraint-utils';
+import { normalizeDefaultIndexNames } from '../../db/constraint-utils';
 import { toPgJson } from '../../db/sanitize-json';
 import { runPrune, resolveTargets } from '../../retention';
 import { transformFromSqlRow, getTableName, getSchemaName } from '../utils';
@@ -112,66 +113,72 @@ export class ObservabilityPG extends ObservabilityStorage {
    * @param schemaPrefix - Prefix for index names (e.g. "my_schema_" or "")
    */
   static getDefaultIndexDefs(schemaPrefix: string): CreateIndexOptions[] {
-    return [
+    return normalizeDefaultIndexNames([
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_traceid_startedat_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_traceid_startedat_idx`,
         table: TABLE_SPANS,
         columns: ['traceId', 'startedAt DESC'],
       },
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_parentspanid_startedat_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_parentspanid_startedat_idx`,
         table: TABLE_SPANS,
         columns: ['parentSpanId', 'startedAt DESC'],
       },
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_name_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_name_idx`,
         table: TABLE_SPANS,
         columns: ['name'],
       },
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_spantype_startedat_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_spantype_startedat_idx`,
         table: TABLE_SPANS,
         columns: ['spanType', 'startedAt DESC'],
       },
-      // Root spans partial index - every listTraces query filters parentSpanId IS NULL
+      // Root spans partial indexes - every listTraces query filters parentSpanId IS NULL and sorts on startedAtZ
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_root_spans_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_root_startedatz_idx`,
         table: TABLE_SPANS,
-        columns: ['startedAt DESC'],
+        columns: ['startedAtZ DESC'],
+        where: '"parentSpanId" IS NULL',
+      },
+      {
+        name: `${schemaPrefix}mastra_ai_spans_root_thread_startedatz_idx`,
+        table: TABLE_SPANS,
+        columns: ['threadId', 'startedAtZ DESC'],
         where: '"parentSpanId" IS NULL',
       },
       // Entity identification indexes - common filtering patterns
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_entitytype_entityid_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_entitytype_entityid_idx`,
         table: TABLE_SPANS,
         columns: ['entityType', 'entityId'],
       },
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_entitytype_entityname_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_entitytype_entityname_idx`,
         table: TABLE_SPANS,
         columns: ['entityType', 'entityName'],
       },
       // Multi-tenant filtering - organizationId + userId
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_orgid_userid_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_orgid_userid_idx`,
         table: TABLE_SPANS,
         columns: ['organizationId', 'userId'],
       },
       // Metadata JSONB GIN index - for custom filtering with @> containment
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_metadata_gin_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_metadata_gin_idx`,
         table: TABLE_SPANS,
         columns: ['metadata'],
         method: 'gin',
       },
       // Tags array GIN index - for array containment queries
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}mastra_ai_spans_tags_gin_idx`),
+        name: `${schemaPrefix}mastra_ai_spans_tags_gin_idx`,
         table: TABLE_SPANS,
         columns: ['tags'],
         method: 'gin',
       },
-    ];
+    ]);
   }
 
   /**
@@ -228,6 +235,17 @@ export class ObservabilityPG extends ObservabilityStorage {
         // Log but continue - indexes are performance optimizations
         this.logger?.warn?.(`Failed to create index ${indexDef.name}:`, error);
       }
+    }
+
+    // Superseded by the startedAtZ root-span indexes above; dropped after they exist so listTraces always has one.
+    // The lock wait is bounded so an open transaction on the spans table can't stall startup;
+    // a busy table leaves the index for a later init to drop.
+    const schemaPrefix = this.#schema !== 'public' ? `${schemaNamePrefix(this.#schema)}_` : '';
+    const legacyRootIndex = `${schemaPrefix}mastra_ai_spans_root_spans_idx`;
+    try {
+      await this.#db.dropIndex(legacyRootIndex, { lockTimeoutMs: 100 });
+    } catch (error) {
+      this.logger?.warn?.(`Failed to drop legacy index ${legacyRootIndex}:`, error);
     }
   }
 
@@ -357,6 +375,7 @@ export class ObservabilityPG extends ObservabilityStorage {
           "environment", "source", "serviceName", "scope",
           "spanType", "attributes", "metadata", "tags", "links",
           "input", "output", "error", "isEvent",
+          "outcome", "stopReason", "stopReasonContext", "resumedFromSpanId",
           "startedAtZ" as "startedAt", "endedAtZ" as "endedAt",
           "createdAtZ" as "createdAt", "updatedAtZ" as "updatedAt"
         FROM ${tableName}
@@ -404,6 +423,7 @@ export class ObservabilityPG extends ObservabilityStorage {
           "environment", "source", "serviceName", "scope",
           "spanType", "attributes", "metadata", "tags", "links",
           "input", "output", "error", "isEvent",
+          "outcome", "stopReason", "stopReasonContext", "resumedFromSpanId",
           "startedAtZ" as "startedAt", "endedAtZ" as "endedAt",
           "createdAtZ" as "createdAt", "updatedAtZ" as "updatedAt"
         FROM ${tableName}
@@ -451,6 +471,7 @@ export class ObservabilityPG extends ObservabilityStorage {
           "environment", "source", "serviceName", "scope",
           "spanType", "attributes", "metadata", "tags", "links",
           "input", "output", "error", "isEvent",
+          "outcome", "stopReason", "stopReasonContext", "resumedFromSpanId",
           "startedAtZ" as "startedAt", "endedAtZ" as "endedAt",
           "createdAtZ" as "createdAt", "updatedAtZ" as "updatedAt"
         FROM ${tableName}
@@ -769,6 +790,7 @@ export class ObservabilityPG extends ObservabilityStorage {
           r."environment", r."source", r."serviceName", r."scope",
           r."spanType", r."attributes", r."metadata", r."tags", r."links",
           r."input", r."output", r."error", r."isEvent",
+          r."outcome", r."stopReason", r."stopReasonContext", r."resumedFromSpanId",
           r."startedAtZ" as "startedAt", r."endedAtZ" as "endedAt",
           r."createdAtZ" as "createdAt", r."updatedAtZ" as "updatedAt"
         FROM ${tableName} r
@@ -837,33 +859,59 @@ export class ObservabilityPG extends ObservabilityStorage {
     }
   }
 
+  #toSpanUpdates(records: BatchUpdateSpansArgs['records']) {
+    return records.map(record => {
+      const data: Record<string, any> = { ...record.updates };
+      if (data.endedAt instanceof Date) {
+        const endedAt = data.endedAt.toISOString();
+        data.endedAt = endedAt;
+        data.endedAtZ = endedAt;
+      }
+      if (data.startedAt instanceof Date) {
+        const startedAt = data.startedAt.toISOString();
+        data.startedAt = startedAt;
+        data.startedAtZ = startedAt;
+      }
+
+      return {
+        keys: { spanId: record.spanId, traceId: record.traceId },
+        data,
+      };
+    });
+  }
+
   async batchUpdateSpans(args: BatchUpdateSpansArgs): Promise<void> {
     try {
       return this.#db.batchUpdate({
         tableName: TABLE_SPANS,
-        updates: args.records.map(record => {
-          const data: Record<string, any> = { ...record.updates };
-          if (data.endedAt instanceof Date) {
-            const endedAt = data.endedAt.toISOString();
-            data.endedAt = endedAt;
-            data.endedAtZ = endedAt;
-          }
-          if (data.startedAt instanceof Date) {
-            const startedAt = data.startedAt.toISOString();
-            data.startedAt = startedAt;
-            data.startedAtZ = startedAt;
-          }
-
-          return {
-            keys: { spanId: record.spanId, traceId: record.traceId },
-            data,
-          };
-        }),
+        updates: this.#toSpanUpdates(args.records),
       });
     } catch (error) {
       throw new MastraError(
         {
           id: createStorageErrorId('PG', 'BATCH_UPDATE_SPANS', 'FAILED'),
+          domain: ErrorDomain.STORAGE,
+          category: ErrorCategory.USER,
+        },
+        error,
+      );
+    }
+  }
+
+  async batchUpdateUnendedSpans(args: BatchUpdateSpansArgs): Promise<BatchUpdateUnendedSpansResponse> {
+    try {
+      const applied = await this.#db.batchUpdateWhereNull({
+        tableName: TABLE_SPANS,
+        updates: this.#toSpanUpdates(args.records),
+        nullColumns: ['endedAt'],
+      });
+      return {
+        updated: args.records.filter((_, index) => applied[index]).map(({ traceId, spanId }) => ({ traceId, spanId })),
+      };
+    } catch (error) {
+      throw new MastraError(
+        {
+          id: createStorageErrorId('PG', 'BATCH_UPDATE_UNENDED_SPANS', 'FAILED'),
           domain: ErrorDomain.STORAGE,
           category: ErrorCategory.USER,
         },

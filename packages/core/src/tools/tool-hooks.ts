@@ -15,6 +15,29 @@ type ToolHookWrapperState = {
 
 const TOOL_HOOK_WRAPPER_STATE = Symbol('mastra.toolHookWrapperState');
 
+/**
+ * Non-enumerable symbol stamped onto a Mastra tool's execution context when the
+ * outer tool runs inside agent tool hooks, allowing composite tools (such as
+ * Code Mode) to apply the exact same active hook binding to nested tool calls.
+ *
+ * @internal
+ */
+export const NESTED_TOOL_HOOK_WRAPPER = Symbol.for('mastra.tool.nestedHookWrapper');
+
+export type NestedToolHookWrapper = (toolName: string, tool: CoreTool) => CoreTool;
+
+const activeNestedHookWrappers = new WeakMap<object, NestedToolHookWrapper>();
+
+/**
+ * Returns the active nested-tool hook wrapper associated with an invocation
+ * options object, if any.
+ *
+ * @internal
+ */
+export function getNestedToolHookWrapper(context: unknown): NestedToolHookWrapper | undefined {
+  return context !== null && typeof context === 'object' ? activeNestedHookWrappers.get(context) : undefined;
+}
+
 /** A spread drops the non-enumerable approval-exemption marker (upstream #27296); carry it over. */
 function withApprovalExemption(source: CoreTool, clone: CoreTool): CoreTool {
   if (isApprovalExempt(source)) markApprovalExempt(clone);
@@ -103,6 +126,8 @@ function wrapToolWithHooks(
   // applying a changed run-level hook instead of nesting hook invocations.
   const originalExecute = currentState?.originalExecute ?? currentExecute;
   const originalReceiver = currentState?.originalReceiver ?? tool;
+  const wrapNestedTool: NestedToolHookWrapper = (nestedToolName, nestedTool) =>
+    wrapToolWithHooks(nestedToolName, nestedTool, hooks, metadata);
   const wrappedExecute: HookWrappedExecute = async (input: unknown, context: MastraToolInvocationOptions) => {
     const hookContext = {
       toolName,
@@ -116,11 +141,22 @@ function wrapToolWithHooks(
     }
 
     let output: unknown;
+    const hasObjectContext = context !== null && typeof context === 'object';
+    const previousNestedWrapper = hasObjectContext ? activeNestedHookWrappers.get(context) : undefined;
+    if (hasObjectContext) activeNestedHookWrappers.set(context, wrapNestedTool);
     try {
       output = await originalExecute.call(originalReceiver, input, context);
     } catch (error) {
+      if (hasObjectContext) {
+        if (previousNestedWrapper) activeNestedHookWrappers.set(context, previousNestedWrapper);
+        else activeNestedHookWrappers.delete(context);
+      }
       await hooks.afterToolCall?.({ ...hookContext, output, error });
       throw error;
+    }
+    if (hasObjectContext) {
+      if (previousNestedWrapper) activeNestedHookWrappers.set(context, previousNestedWrapper);
+      else activeNestedHookWrappers.delete(context);
     }
 
     await hooks.afterToolCall?.({ ...hookContext, output });

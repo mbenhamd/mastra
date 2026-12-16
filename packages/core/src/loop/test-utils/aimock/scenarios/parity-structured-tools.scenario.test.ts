@@ -22,27 +22,6 @@ describeParity('structured-tools parity', target => {
     const commits = new Map<string, number[]>();
     const observations = await expectParity(target, {
       model: { tapes: [toolCallTape('step', { n: 1 }, 't48-step'), textOnlyTape(JSON.stringify(OBJECT))] },
-      differences: {
-        [target]: {
-          reason: 'COR-1390: wrapped engines emit object-result after step-finish, before finish.',
-          // PF-5928 (PF-6640 sync): on the fork the wrapped engines emit object-result right
-          // after step-finish and before finish (not after finish), with payloads matching
-          // plain's, as durable-agent-structured-output-parity / parity-structured-output pin.
-          expect: plain => {
-            const expected = structuredClone(plain);
-            for (const turn of expected.turns) {
-              const index = turn.chunkTypes.indexOf('object-result');
-              expect(index).toBeGreaterThan(-1);
-              const finishAt = turn.chunkTypes.filter((_, at) => at !== index).indexOf('finish');
-              for (const list of [turn.chunkTypes, turn.chunks, turn.chunkPayloads] as unknown[][]) {
-                const [item] = list.splice(index, 1);
-                list.splice(finishAt < 0 ? list.length : finishAt, 0, item);
-              }
-            }
-            return expected;
-          },
-        },
-      },
       buildAgent: ({ engine, model }) => {
         const committed: number[] = [];
         commits.set(engine, committed);
@@ -81,10 +60,6 @@ describeParity('structured-tools parity', target => {
       const turn = observation.turns[0]!;
       const objectIndex = turn.chunkTypes.indexOf('object-result');
       expect(objectIndex).toBeGreaterThan(turn.chunkTypes.indexOf('tool-result'));
-      // T48 records placement in its comparison contract; COR-1390 owns this delta.
-      // PF-5928 (PF-6640 sync): the fork's wrapped engines place it after step-finish and
-      // before finish; plain places it before step-finish.
-      expect(objectIndex > turn.chunkTypes.lastIndexOf('step-finish')).toBe(engine !== 'plain');
       expect(objectIndex).toBeLessThan(turn.chunkTypes.indexOf('finish'));
     }
   });

@@ -17,7 +17,7 @@ await agent.getLLM()
 
 ```typescript
 await agent.getLLM({
-  model: '__GATEWAY_OPENAI_MODEL__',
+  model: '__ROUTER_OPENAI_MODEL__',
 })
 ```
 
@@ -62,7 +62,7 @@ await agent.getLLM({
   content={[
   {
     name: 'llm',
-    type: 'MastraLLMV1 | Promise<MastraLLMV1>',
+    type: 'MastraLLMV1 | MastraLLMVNext | Promise<MastraLLMV1 | MastraLLMVNext>',
     description:
       'The language model instance configured for the agent, either as a direct instance or a promise that resolves to the LLM.',
   },
@@ -74,7 +74,7 @@ await agent.getLLM({
 ```typescript
 await agent.getLLM({
   requestContext: new RequestContext(),
-  model: '__GATEWAY_OPENAI_MODEL__',
+  model: '__ROUTER_OPENAI_MODEL__',
 })
 ```
 

@@ -4,10 +4,11 @@ import type { DurableAgenticWorkflowInput } from '../types';
 export type DurableAccumulatedStep = Record<string, unknown>;
 
 export function mapDurableIterationToLLMInput(
-  // Upstream #26221 moved the transcript into workflow state, so iteration
-  // state may carry no messageListState; the llm step reads it from state.
-  state: Omit<DurableAgenticWorkflowInput, 'messageListState'> & {
+  // Upstream #26221 moved the transcript and toolsMetadata into workflow state / run constants, so iteration
+  // state may omit messageListState or toolsMetadata; the llm step reads them from state/run constants.
+  state: Omit<DurableAgenticWorkflowInput, 'messageListState' | 'toolsMetadata'> & {
     messageListState?: DurableAgenticWorkflowInput['messageListState'];
+    toolsMetadata?: DurableAgenticWorkflowInput['toolsMetadata'];
     iterationCount?: number;
     accumulatedSteps?: DurableAccumulatedStep[];
     initialUntaggedSystemMessages?: unknown[];

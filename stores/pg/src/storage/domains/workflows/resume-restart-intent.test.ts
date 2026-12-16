@@ -4,7 +4,7 @@ import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod/v4';
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 import { connectionString } from '../../test-utils';
 
 const WORKFLOW_ID = 'pg-resume-restart-intent-wf';
@@ -82,7 +82,13 @@ describe('restart() continues an accepted resume on PostgreSQL (PF-7806)', () =>
     const storage = new PostgresStore({ id: `pg-resume-intent-${stores.length}`, connectionString, schemaName });
     stores.push(storage);
     const probe = createCheckpointWorkflow(behaviour);
-    const mastra = new Mastra({ storage, workflows: { [WORKFLOW_ID]: probe.workflow }, logger: false });
+    const mastra = new Mastra({
+      storage,
+      workflows: { [WORKFLOW_ID]: probe.workflow },
+      // The fixture releases a crashed host's lease and runs the next sweep immediately.
+      recovery: { workflowGraceMs: 0 },
+      logger: false,
+    });
     return { storage, mastra, ...probe };
   }
 

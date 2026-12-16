@@ -20,7 +20,7 @@ import { createEventedAgent } from '../../../../agent/durable/create-evented-age
 import { Mastra } from '../../../../mastra';
 import { InMemoryStore } from '../../../../storage';
 import { createTool } from '../../../../tools';
-import type { CapturedRequest, ParityEngine } from '../parity';
+import type { CapturedRequest, ParityEngine, ParitySnapshot } from '../parity';
 import {
   chunksOfType,
   createRecordingModel,
@@ -57,7 +57,7 @@ function taggedModel(model: unknown, modelId: string, onCall: () => void): unkno
   return clone;
 }
 
-function expectSettled(turn: { finishReason?: string; chunks: Array<{ type: string }> } | undefined) {
+function expectSettled(turn: ParitySnapshot | undefined) {
   expect(turn?.finishReason).toBe('stop');
   expect(chunksOfType(turn!, 'finish')).toBe(1);
 }
@@ -306,26 +306,34 @@ describeParity('prepare-step parity', target => {
     expect(toolNames(requests[1]!)).toEqual(['allowedTool']);
   });
 
-  it('stores the prepareStep closure on the run registry, never on workflowInput', async () => {
+  it('prepares a serializable invocation without executing its live prepareStep closure', async () => {
+    const { model, requests } = createRecordingModel({ tapes: [textOnlyTape('x')] });
     const baseAgent = new Agent({
       id: 'prepare-step-prep-agent',
       name: 'Prepare Step Prep Agent',
       instructions: 'noop',
-      model: createRecordingModel({ tapes: [textOnlyTape('x')] }).model,
+      model,
     });
     const wrapper =
       target === 'durable' ? createDurableAgent({ agent: baseAgent }) : createEventedAgent({ agent: baseAgent });
     hosts.push(new Mastra({ agents: { [baseAgent.id]: wrapper }, storage: new InMemoryStore(), logger: false }));
 
     const prepareStep = vi.fn();
+    const runId = `prepared-${target}`;
     // PF-1875 (PF-6640 sync): the fork's prepare() result never exposes the run's
     // runtime bindings; read the registry entry from the agent's run registry.
-    const prepared = await wrapper.prepare('hello', { prepareStep });
+    const prepared = await wrapper.prepare('hello', { runId, prepareStep });
     const { workflowInput } = prepared;
     const registryEntry = wrapper.runRegistry.get(prepared.runId)!;
 
-    expect((workflowInput.options as any).prepareStep).toBeUndefined();
+    expect(prepared.runId).toBe(runId);
+    expect(workflowInput.runId).toBe(runId);
+    expect(workflowInput.messageId).toBe(prepared.messageId);
+    expect(workflowInput.options).not.toHaveProperty('prepareStep');
+    expect(JSON.parse(JSON.stringify(workflowInput))).toEqual(workflowInput);
     expect(registryEntry.prepareStep).toBe(prepareStep);
+    expect(prepareStep).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(0);
   });
 
   it('rejects a tool call removed by prepareStep for the current step on every engine', async () => {

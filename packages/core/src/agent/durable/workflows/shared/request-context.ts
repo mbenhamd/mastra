@@ -17,13 +17,15 @@ export interface DurableRequestContextResolution {
 export function resolveDurableRequestContext(
   liveRequestContext: RequestContext | undefined,
   persistedEntries: Record<string, unknown> | undefined,
+  scopeGrant?: unknown,
 ): DurableRequestContextResolution {
   let requestContext = liveRequestContext;
   if (!requestContext) {
     requestContext = new RequestContext(Object.entries(persistedEntries ?? {}));
-    // Persisted entries lose the run-scope registration; re-register agent
-    // scopes so cold-recovered steps see the same scope set as the live run.
-    restoreRunAgentScopes(requestContext);
+    // Persisted entries lose the run-scope registration; re-register trusted agent
+    // scopes (and strip any untrusted raw scope entries) so cold-recovered steps
+    // see the same scope set as the live run.
+    restoreRunAgentScopes(requestContext, scopeGrant);
   }
   const customContext = Object.fromEntries(requestContext.entries());
 

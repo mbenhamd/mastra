@@ -9,6 +9,9 @@ vi.mock('../../utils/resolve-runtime', async () => ({
   resolveTool: vi.fn(),
   toolApprovalRequirement: vi.fn().mockResolvedValue({ required: false, reasons: [] }),
   rebuildRunToolsFromMastra: vi.fn().mockResolvedValue(undefined),
+  restoreWorkerApprovalPolicy: (
+    await vi.importActual<typeof import('../../utils/resolve-runtime')>('../../utils/resolve-runtime')
+  ).restoreWorkerApprovalPolicy,
 }));
 
 describe('durable tool-call registry keep-alive', () => {
@@ -43,6 +46,7 @@ describe('durable tool-call registry keep-alive', () => {
       },
       mastra: { getLogger: () => undefined },
       suspend: vi.fn(),
+      getState: async () => ({}),
       getInitData: () => ({
         runId,
         runtimeBindingId,

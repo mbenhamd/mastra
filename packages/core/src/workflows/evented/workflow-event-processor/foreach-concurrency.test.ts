@@ -7,10 +7,11 @@ import { MASTRA_AUTH_TOKEN_KEY } from '../../../request-context';
 import { InMemoryStore } from '../../../storage';
 import { createEmptyWorkflowSnapshot } from '../../../storage/workflow-snapshot';
 import { createEventedWorkflow } from '../../create';
+import { createRunStorage } from '../../run-storage';
 import type { ForeachConcurrencyContext } from '../../types';
 import { createStep } from '../../workflow';
 import { processWorkflowForEach } from './loop';
-import { WorkflowEventProcessor } from '.';
+import { WorkflowEventProcessor } from './index';
 
 /**
  * Regression coverage for execution-time foreach concurrency resolution in the
@@ -59,7 +60,12 @@ async function kickOffForeach({
       published.push(event);
     },
   } as any;
-  const mastra = { getStorage: () => ({ getStore: async () => ({ updateWorkflowResults }) }) } as any;
+  const runStorage = createRunStorage({
+    storageVersion: 1,
+    workflowName: 'wf',
+    runId: 'run-1',
+    getStore: async () => ({ updateWorkflowResults }) as any,
+  });
 
   await processWorkflowForEach(
     {
@@ -86,7 +92,7 @@ async function kickOffForeach({
       prevResult: { status: 'success', output: items, startedAt: 1, endedAt: 2, payload: {} },
       requestContext,
     } as any,
-    { pubsub, mastra, step: makeForeachStep(concurrency) },
+    { pubsub, runStorage, step: makeForeachStep(concurrency) },
   );
 
   return published;
@@ -255,7 +261,12 @@ describe('processWorkflowForEach concurrency resolution', () => {
       } as any,
       {
         pubsub: { publish: async (_topic: string, event: any) => void published.push(event) } as any,
-        mastra: { getStorage: () => undefined } as any,
+        runStorage: createRunStorage({
+          workflowName: 'wf',
+          runId: 'run',
+          storageVersion: 1,
+          getStore: async () => undefined,
+        }),
         step: makeForeachStep(1),
       },
     );

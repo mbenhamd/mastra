@@ -177,15 +177,16 @@ export async function writeObjective(
   record: GoalObjectiveRecord,
   requestContext?: RequestContext,
 ): Promise<void> {
-  if (!store || !resourceId || !threadId) return;
-  // Use the mutation lane even for full replacement so this write is ordered
-  // with a goal verdict that may currently be committing in another turn.
-  await store.mutateState<GoalObjectiveRecord, void>({
-    resourceId,
-    threadId,
-    type: GOAL_STATE_TYPE,
-    mutate: () => ({ operation: 'set', value: record, result: undefined }),
-  });
+  if (store && resourceId && threadId) {
+    // Use the mutation lane even for full replacement so this write is ordered
+    // with a goal verdict that may currently be committing in another turn.
+    await store.mutateState<GoalObjectiveRecord, void>({
+      resourceId,
+      threadId,
+      type: GOAL_STATE_TYPE,
+      mutate: () => ({ operation: 'set', value: record, result: undefined }),
+    });
+  }
   requestContext?.set(GOAL_REQUEST_CONTEXT_KEY, record);
 }
 

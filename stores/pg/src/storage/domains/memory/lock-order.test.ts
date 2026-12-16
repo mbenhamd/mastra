@@ -7,9 +7,9 @@ import type {
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 import { connectionString } from '../../test-utils';
-import type { MemoryPG } from '.';
+import type { MemoryPG } from './index';
 
 const testRunId = `${process.pid}-${Date.now()}`;
 const rollbackApplicationName = `pf1690-lock-a-${testRunId}`;

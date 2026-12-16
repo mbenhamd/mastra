@@ -185,7 +185,7 @@ describe('WorkflowsInMemory persistWorkflowSnapshot expectedExecutionGeneration 
         snapshot: { ...makeSnapshot(runId, 'wfeg:lifetime-a'), status: 'suspended' },
         expectedExecutionGeneration: 'wfeg:lifetime-a',
       }),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(true);
     await expect(workflows.loadWorkflowSnapshot({ workflowName, runId })).resolves.toMatchObject({
       status: 'suspended',
     });
@@ -257,7 +257,7 @@ describe('WorkflowsInMemory persistWorkflowSnapshot expectedExecutionGeneration 
         runId,
         snapshot: makeSnapshot(runId, 'wfeg:lifetime-a'),
       }),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(true);
     await expect(workflows.loadWorkflowSnapshot({ workflowName, runId })).resolves.toMatchObject({
       executionGeneration: 'wfeg:lifetime-a',
     });

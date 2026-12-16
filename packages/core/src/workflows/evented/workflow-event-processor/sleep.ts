@@ -1,12 +1,47 @@
-import type { StepFlowEntry, WorkflowRunState } from '../..';
 import { RequestContext } from '../../../di';
 import type { PubSub } from '../../../events';
-import type { WorkflowsStorage } from '../../../storage/domains/workflows';
-import { isStaleExecutionResult } from '../../../storage/types';
-import { getPersistedRequestContext, withoutAuthToken } from '../helpers';
+import type { StepFlowEntry, WorkflowRunState } from '../../index';
+import type { RunStorage } from '../../run-storage';
+import { setLongTimeout } from '../../utils';
+import { withoutAuthToken, getPersistedRequestContext } from '../helpers';
 import type { StepExecutor } from '../step-executor';
+import { hasRunEnded, UNENDED_RUN_STATUSES } from './run-status';
 import { getStepId } from './utils';
-import type { ProcessorArgs } from '.';
+import type { ProcessorArgs } from './index';
+
+/**
+ * Records the sleep as the run's active step. Returns false when the run ended after the sleep
+ * was dispatched: the write is refused, so the ended run is not reopened, and the sleep stops.
+ */
+async function markSleepRunning(
+  runStorage: RunStorage,
+  executionPath: number[],
+  activeStepsPath: Record<string, number[]>,
+  executionGeneration?: string,
+  lifecycleResumeAttempt?: number,
+): Promise<boolean> {
+  const updated = await runStorage.updateHeader({
+    status: 'running',
+    activePaths: executionPath,
+    activeStepsPath,
+    expectedStatus: UNENDED_RUN_STATUSES,
+    ...(executionGeneration
+      ? {
+          expectedExecutionGeneration: executionGeneration,
+          expectedLifecycleResumeAttempt: lifecycleResumeAttempt ?? 0,
+        }
+      : {}),
+  });
+  if (updated) return true;
+  const stored = await runStorage.loadHeader();
+  return (
+    !hasRunEnded(stored) &&
+    (!executionGeneration ||
+      !stored ||
+      (stored.executionGeneration === executionGeneration &&
+        (stored.lifecycleResumeAttempt ?? 0) === (lifecycleResumeAttempt ?? 0)))
+  );
+}
 
 export async function processWorkflowWaitForEvent(
   workflowData: ProcessorArgs,
@@ -64,67 +99,26 @@ export async function processWorkflowWaitForEvent(
   });
 }
 
-/**
- * Upstream #26268 records a sleeping step as `waiting` (and the run as `running` at that path) so a
- * restart replays the sleep. Fork: both writes are fenced to this execution lifetime (PF-4387 result
- * generation fence; lineage CAS on the run row), so a superseded or terminal lineage is never moved
- * back to `running`. Returns false when the write was rejected and the handler must stop.
- */
-async function recordSleepWaiting({
-  workflowsStore,
-  workflow,
-  workflowId,
-  runId,
-  stepId,
-  executionGeneration,
-  lifecycleResumeAttempt,
-  executionPath,
-  activeStepsPath,
-  payload,
-  startedAt,
-  requestContext,
-}: {
-  workflowsStore?: WorkflowsStorage;
-  workflow: ProcessorArgs['workflow'];
-  workflowId: string;
-  runId: string;
-  stepId: string;
-  executionGeneration?: string;
-  lifecycleResumeAttempt?: number;
-  executionPath: number[];
-  activeStepsPath: Record<string, number[]>;
-  payload: unknown;
-  startedAt: number;
-  requestContext?: Record<string, any>;
-}): Promise<boolean> {
-  if (!workflowsStore) return true;
-  const write = await workflowsStore.updateWorkflowResults({
-    workflowName: workflowId,
-    runId,
-    stepId,
-    result: { status: 'waiting', payload, startedAt } as any,
-    requestContext: getPersistedRequestContext(requestContext ?? {}, workflow),
-    executionGeneration,
-  });
-  if (isStaleExecutionResult(write)) return false;
-  const concurrentCas = workflowsStore.supportsConcurrentUpdates();
-  const updated = await workflowsStore.updateWorkflowState({
-    workflowName: workflowId,
-    runId,
-    opts: {
-      status: 'running',
-      activePaths: executionPath,
-      activeStepsPath: { ...activeStepsPath, [stepId]: executionPath },
-      ...(concurrentCas && executionGeneration
-        ? {
-            expectedStatus: ['running', 'waiting'],
-            expectedExecutionGeneration: executionGeneration,
-            expectedLifecycleResumeAttempt: lifecycleResumeAttempt ?? 0,
-          }
-        : {}),
-    },
-  });
-  return !(concurrentCas && executionGeneration) || updated !== undefined;
+const SLEEP_COMPLETION_PUBLISH_ATTEMPTS = 3;
+
+/** Publishes a sleep's completion, retrying transient failures before reporting the last error. */
+export async function publishSleepCompletion(
+  pubsub: PubSub,
+  onPublishError: (error: unknown) => void,
+  event: Parameters<PubSub['publish']>[1],
+  retryDelayMs = 100,
+) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < SLEEP_COMPLETION_PUBLISH_ATTEMPTS; attempt++) {
+    if (attempt > 0) await new Promise(resolve => setTimeout(resolve, retryDelayMs * 2 ** (attempt - 1)));
+    try {
+      await pubsub.publish('workflows', event);
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  onPublishError(lastError);
 }
 
 export async function processWorkflowSleep(
@@ -147,16 +141,21 @@ export async function processWorkflowSleep(
     requestContext,
     actor,
     perStep,
+    state,
+    outputOptions,
+    guardedOnlySnapshotId,
   }: ProcessorArgs,
   {
     pubsub,
     stepExecutor,
-    workflowsStore,
+    runStorage,
     step,
+    onPublishError,
   }: {
     pubsub: PubSub;
     stepExecutor: StepExecutor;
-    workflowsStore?: WorkflowsStorage;
+    runStorage: RunStorage;
+    onPublishError: (error: unknown) => void;
     step: Extract<StepFlowEntry, { type: 'sleep' }>;
   },
 ) {
@@ -180,21 +179,23 @@ export async function processWorkflowSleep(
     });
   }
 
-  if (
-    !(await recordSleepWaiting({
-      workflowsStore,
-      workflow,
-      workflowId,
-      runId,
-      stepId: step.id,
-      executionGeneration,
-      lifecycleResumeAttempt,
-      executionPath,
-      activeStepsPath,
+  await runStorage.writeStepResult({
+    stepId: step.id,
+    result: {
+      status: 'waiting',
       payload: prevResult.status === 'success' ? prevResult.output : undefined,
       startedAt,
-      requestContext,
-    }))
+    },
+    requestContext: getPersistedRequestContext(requestContext ?? {}, workflow),
+  });
+  if (
+    !(await markSleepRunning(
+      runStorage,
+      executionPath,
+      { ...activeStepsPath, [step.id]: executionPath },
+      executionGeneration,
+      lifecycleResumeAttempt,
+    ))
   ) {
     return;
   }
@@ -213,64 +214,35 @@ export async function processWorkflowSleep(
     actor,
   });
 
-  setTimeout(
-    async () => {
-      if (emitStepEvents) {
-        await pubsub.publish(`workflow.events.v2.${runId}`, {
-          type: 'watch',
-          runId,
-          data: {
-            type: 'workflow-step-result',
-            payload: {
-              id: step.id,
-              status: 'success',
-              payload: prevResult.status === 'success' ? prevResult.output : undefined,
-              output: prevResult.status === 'success' ? prevResult.output : undefined,
-              startedAt,
-              endedAt: Date.now(),
-            },
-          },
-        });
-
-        await pubsub.publish(`workflow.events.v2.${runId}`, {
-          type: 'watch',
-          runId,
-          data: {
-            type: 'workflow-step-finish',
-            payload: {
-              id: step.id,
-              metadata: {},
-            },
-          },
-        });
-      }
-
-      await pubsub.publish('workflows', {
-        type: 'workflow.step.run',
+  setLongTimeout(() => {
+    const output = prevResult.status === 'success' ? prevResult.output : undefined;
+    void publishSleepCompletion(pubsub, onPublishError, {
+      type: 'workflow.step.end',
+      runId,
+      data: {
+        executionGeneration,
+        lifecycleResumeAttempt,
+        lifecycleStepStates,
+        workflowId,
         runId,
-        data: {
-          executionGeneration,
-          lifecycleResumeAttempt,
-          lifecycleStepStates,
-          workflowId,
-          runId,
-          executionPath: executionPath.slice(0, -1).concat([executionPath[executionPath.length - 1]! + 1]),
-          resumeSteps,
-          timeTravel,
-          restart,
-          stepResults,
-          prevResult,
-          resumeData,
-          parentWorkflow,
-          activeStepsPath,
-          requestContext,
-          actor,
-          perStep,
-        },
-      });
-    },
-    duration < 0 ? 0 : duration,
-  );
+        executionPath,
+        resumeSteps,
+        timeTravel,
+        restart,
+        stepResults,
+        prevResult: { status: 'success', payload: output, output, startedAt, endedAt: Date.now() },
+        resumeData,
+        parentWorkflow,
+        activeStepsPath,
+        requestContext,
+        actor,
+        perStep,
+        state,
+        outputOptions,
+        guardedOnlySnapshotId,
+      },
+    });
+  }, duration);
 }
 
 export async function processWorkflowSleepUntil(
@@ -293,16 +265,21 @@ export async function processWorkflowSleepUntil(
     requestContext,
     actor,
     perStep,
+    state,
+    outputOptions,
+    guardedOnlySnapshotId,
   }: ProcessorArgs,
   {
     pubsub,
     stepExecutor,
-    workflowsStore,
+    runStorage,
     step,
+    onPublishError,
   }: {
     pubsub: PubSub;
     stepExecutor: StepExecutor;
-    workflowsStore?: WorkflowsStorage;
+    runStorage: RunStorage;
+    onPublishError: (error: unknown) => void;
     step: Extract<StepFlowEntry, { type: 'sleepUntil' }>;
   },
 ) {
@@ -311,21 +288,23 @@ export async function processWorkflowSleepUntil(
   const emitStepEvents = workflow.options.emitStepEvents !== false;
   const startedAt = Date.now();
 
-  if (
-    !(await recordSleepWaiting({
-      workflowsStore,
-      workflow,
-      workflowId,
-      runId,
-      stepId: step.id,
-      executionGeneration,
-      lifecycleResumeAttempt,
-      executionPath,
-      activeStepsPath,
+  await runStorage.writeStepResult({
+    stepId: step.id,
+    result: {
+      status: 'waiting',
       payload: prevResult.status === 'success' ? prevResult.output : undefined,
       startedAt,
-      requestContext,
-    }))
+    },
+    requestContext: getPersistedRequestContext(requestContext ?? {}, workflow),
+  });
+  if (
+    !(await markSleepRunning(
+      runStorage,
+      executionPath,
+      { ...activeStepsPath, [step.id]: executionPath },
+      executionGeneration,
+      lifecycleResumeAttempt,
+    ))
   ) {
     return;
   }
@@ -360,62 +339,33 @@ export async function processWorkflowSleepUntil(
     });
   }
 
-  setTimeout(
-    async () => {
-      if (emitStepEvents) {
-        await pubsub.publish(`workflow.events.v2.${runId}`, {
-          type: 'watch',
-          runId,
-          data: {
-            type: 'workflow-step-result',
-            payload: {
-              id: step.id,
-              status: 'success',
-              payload: prevResult.status === 'success' ? prevResult.output : undefined,
-              output: prevResult.status === 'success' ? prevResult.output : undefined,
-              startedAt,
-              endedAt: Date.now(),
-            },
-          },
-        });
-
-        await pubsub.publish(`workflow.events.v2.${runId}`, {
-          type: 'watch',
-          runId,
-          data: {
-            type: 'workflow-step-finish',
-            payload: {
-              id: step.id,
-              metadata: {},
-            },
-          },
-        });
-      }
-
-      await pubsub.publish('workflows', {
-        type: 'workflow.step.run',
+  setLongTimeout(() => {
+    const output = prevResult.status === 'success' ? prevResult.output : undefined;
+    void publishSleepCompletion(pubsub, onPublishError, {
+      type: 'workflow.step.end',
+      runId,
+      data: {
+        executionGeneration,
+        lifecycleResumeAttempt,
+        lifecycleStepStates,
+        workflowId,
         runId,
-        data: {
-          executionGeneration,
-          lifecycleResumeAttempt,
-          lifecycleStepStates,
-          workflowId,
-          runId,
-          executionPath: executionPath.slice(0, -1).concat([executionPath[executionPath.length - 1]! + 1]),
-          resumeSteps,
-          timeTravel,
-          restart,
-          stepResults,
-          prevResult,
-          resumeData,
-          parentWorkflow,
-          activeStepsPath,
-          requestContext,
-          actor,
-          perStep,
-        },
-      });
-    },
-    duration < 0 ? 0 : duration,
-  );
+        executionPath,
+        resumeSteps,
+        timeTravel,
+        restart,
+        stepResults,
+        prevResult: { status: 'success', payload: output, output, startedAt, endedAt: Date.now() },
+        resumeData,
+        parentWorkflow,
+        activeStepsPath,
+        requestContext,
+        actor,
+        perStep,
+        state,
+        outputOptions,
+        guardedOnlySnapshotId,
+      },
+    });
+  }, duration);
 }

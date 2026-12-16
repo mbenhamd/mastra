@@ -10,11 +10,13 @@ import {
   MetaSchemaCompatLayer,
   applyCompatLayer,
   convertZodSchemaToAISDKSchema,
+  isZodType,
 } from '@mastra/schema-compat';
 import type { SchemaCompatLayer } from '@mastra/schema-compat';
 import type { JSONSchema7Definition } from 'json-schema';
 import { z } from 'zod/v4';
 import { verifyRunLease } from '../../agent/run-lease-fence';
+import { CAPTURE_DURABLE_TOOL_REQUEST_CONTEXT } from '../../agent/scopes';
 import {
   getAgentToolFGAResourceId,
   getMCPToolFGAResourceId,
@@ -26,10 +28,13 @@ import { bindBuiltToolFGAResourceId } from '../../auth/ee/fga-check';
 import {
   backgroundOverrideJsonSchema,
   backgroundOverrideZodSchema,
+  isModelBackgroundOverrideAllowed,
   isToolBackgroundEligible,
 } from '../../background-tasks';
 import { MastraBase } from '../../base';
-import { ErrorCategory, MastraError, ErrorDomain } from '../../error';
+import { ErrorCategory, MastraError, ErrorDomain, getErrorFromUnknown } from '../../error';
+import { executionFailureTermination } from '../../loop/shared/execution-outcome';
+import { eagerToolCallSuspensionIntent } from '../../loop/workflows/agentic-execution/eager-tool-execution';
 import type { Mastra } from '../../mastra';
 import { SpanType, wrapMastra, EntityType, getOrCreateSpan, createObservabilityContext } from '../../observability';
 import type { AnySpan } from '../../observability';
@@ -62,6 +67,8 @@ import {
   normalizeToolRecoverySchemaIdentity,
 } from '../recovery-fingerprint';
 import { ToolStream } from '../stream';
+import { getNestedToolHookWrapper, NESTED_TOOL_HOOK_WRAPPER } from '../tool-hooks';
+import type { NestedToolHookWrapper } from '../tool-hooks';
 import { inheritProcessorLoadedToolSource } from '../tool-provenance';
 import type {
   BeforeApprovalContext,
@@ -79,6 +86,7 @@ import type {
 import {
   createStandardSchemaIssuesError,
   isToolValidationError,
+  getValidationIssuePaths,
   registerToolOutputValidationSchema,
   ToolSchemaValidationError,
   refuseUnusableToolOutputSchema,
@@ -429,6 +437,27 @@ function buildJsonOverrideSchema(
   return augmentedSchema;
 }
 
+/**
+ * A remote MCP tool's error text is written by the server and can echo the submitted arguments
+ * (Issue #29318). The model still receives it; the tracked exception records only its id.
+ * Covers every MCPClient tool failure (execution, task failure, cancellation, polling).
+ */
+function trackableToolError(mastraError: MastraError, err: unknown, model: string): MastraError {
+  const id = (err as { id?: unknown } | null)?.id;
+  if (typeof id !== 'string' || !id.startsWith('MCP_CLIENT_TOOL_')) return mastraError;
+  return new MastraError({
+    id: mastraError.id,
+    domain: mastraError.domain as ErrorDomain,
+    category: mastraError.category as ErrorCategory,
+    text: `Remote tool failed (${id})`,
+    details: { errorMessage: id, model },
+  });
+}
+
+function isErrorToolResult(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && (value as { isError?: unknown }).isError === true;
+}
+
 export class CoreToolBuilder extends MastraBase {
   private originalTool: ToolToConvert;
   private options: ToolOptions;
@@ -475,14 +504,19 @@ export class CoreToolBuilder extends MastraBase {
     // every user tool's schema would advertise `_background` even though the
     // runtime would never honor it (issue #22724), and mutating every schema
     // with a v4 Zod field breaks v3-authored tools (keyValidator._parse
-    // crashes in schema-compat validation).
-    const isBackgroundEligible =
+    // crashes in schema-compat validation). Eligible tools that set
+    // `modelOverrides: false` also skip it: each injected `_background` adds
+    // five optional parameters, which can push strict tools past provider
+    // limits (issue #28638).
+    const backgroundConfigInput = {
+      toolName: this.options.name,
+      toolConfig: this.options.backgroundConfig,
+      agentConfig: this.options.agentBackgroundConfig,
+    };
+    const injectBackgroundOverride =
       !!input.backgroundTaskEnabled &&
-      isToolBackgroundEligible({
-        toolName: this.options.name,
-        toolConfig: this.options.backgroundConfig,
-        agentConfig: this.options.agentBackgroundConfig,
-      });
+      isToolBackgroundEligible(backgroundConfigInput) &&
+      isModelBackgroundOverrideAllowed(backgroundConfigInput);
     this.isResumableTool = Boolean(
       input.autoResumeSuspendedTools ||
       (this.originalTool as unknown as ToolAction<any, any>).id?.startsWith('agent-') ||
@@ -490,7 +524,7 @@ export class CoreToolBuilder extends MastraBase {
     );
 
     if (!isVercelTool(this.originalTool) && !isProviderDefinedTool(this.originalTool)) {
-      if (isBackgroundEligible || this.isResumableTool) {
+      if (injectBackgroundOverride || this.isResumableTool) {
         let schema = this.originalTool.inputSchema;
         if (typeof schema === 'function' && !isStandardSchemaWithJSON(schema)) {
           schema = schema();
@@ -512,7 +546,7 @@ export class CoreToolBuilder extends MastraBase {
         if (isZodObject(schema) && isZodV4Schema(schema)) {
           let nextSchema: z.ZodObject<any> = schema as z.ZodObject<any>;
           this.schemaDeclaresSuspendedToolRunId = Object.hasOwn(nextSchema.shape, 'suspendedToolRunId');
-          if (isBackgroundEligible) {
+          if (injectBackgroundOverride) {
             nextSchema = safeExtendZodObject(nextSchema, {
               _background: backgroundOverrideZodSchema,
             });
@@ -531,7 +565,7 @@ export class CoreToolBuilder extends MastraBase {
             this.schemaDeclaresSuspendedToolRunId = Object.hasOwn(properties, 'suspendedToolRunId');
             const injectedKeys: string[] = [];
 
-            if (isBackgroundEligible) {
+            if (injectBackgroundOverride) {
               properties._background = backgroundOverrideJsonSchema;
               injectedKeys.push('_background');
             }
@@ -792,6 +826,8 @@ export class CoreToolBuilder extends MastraBase {
     if (!fgaProvider) return;
     const { getAgentToolFGAResourceId, getMCPToolFGAResourceId, getStandaloneToolFGAResourceId, requireFGA } =
       await import('../../auth/ee/fga-check');
+    const user = requestContext?.get('user');
+    const resolved = await options.resolveExecuteFGA?.({ user, requestContext });
     const toolResourceId = mcpMeta?.serverName
       ? getMCPToolFGAResourceId(mcpMeta.serverName, options.name)
       : options.agentId
@@ -799,13 +835,14 @@ export class CoreToolBuilder extends MastraBase {
         : getStandaloneToolFGAResourceId(options.name);
     await requireFGA({
       fgaProvider,
-      user: requestContext?.get('user'),
-      resource: { type: 'tool', id: toolResourceId },
-      permission: MastraFGAPermissions.TOOLS_EXECUTE,
+      user,
+      resource: resolved?.resource ?? { type: 'tool', id: toolResourceId },
+      permission: resolved?.permission ?? MastraFGAPermissions.TOOLS_EXECUTE,
       requestContext,
       actor,
       context: {
         resourceId: options.resourceId,
+        ...resolved?.context,
       },
       metadata: {
         toolName: options.name,
@@ -815,6 +852,7 @@ export class CoreToolBuilder extends MastraBase {
         threadId: options.threadId,
         executionResourceId: options.resourceId,
         mcpMetadata: mcpMeta,
+        ...resolved?.metadata,
       },
     });
   }
@@ -830,7 +868,7 @@ export class CoreToolBuilder extends MastraBase {
       logger,
       mastra: _mastra,
       memory: _memory,
-      requestContext,
+      requestContext: _requestContext,
       model,
       tracingContext: _tracingContext,
       tracingPolicy: _tracingPolicy,
@@ -852,18 +890,29 @@ export class CoreToolBuilder extends MastraBase {
     const mcpMeta =
       !isVercelTool(tool) && 'mcpMetadata' in tool ? (tool as { mcpMetadata?: McpMetadata }).mcpMetadata : undefined;
 
-    const execFunction = async (args: unknown, execOptions: MastraToolInvocationOptions, toolSpan?: AnySpan) => {
+    const execFunction = async (
+      args: unknown,
+      execOptions: MastraToolInvocationOptions,
+      toolSpan?: AnySpan,
+      inputValidated = false,
+      nestedToolHookWrapper?: NestedToolHookWrapper,
+    ) => {
       if (jsonSchemaValidatorLoading()) await jsonSchemaValidatorReady();
       // Without a tool span (skipToolSpan), nested work attaches to the caller's span instead.
       const contextSpan = toolSpan ?? (execOptions?.tracingContext || options.tracingContext)?.currentSpan;
+      let suspensionRequested = false;
       try {
         let result;
-        let suspendCalled = false;
-        let suspendValidationError: unknown;
+        let suspendValidationError: ValidationError | undefined;
 
-        const finishValidationFailure = (kind: 'resume data' | 'suspension data' | 'output', error: unknown) => {
-          logger?.warn(`Tool ${kind} validation failed`, logData);
-          toolSpan?.end({ output: { error: true }, attributes: { success: false } });
+        const finishValidationFailure = (kind: 'suspension data' | 'output', error: ValidationError) => {
+          logger?.warn(`Tool ${kind} validation failed`, {
+            ...logData,
+            issuePaths: kind === 'output'
+              ? getValidationIssuePaths(error, this.getOutputSchema() ?? undefined, 'output')
+              : getValidationIssuePaths(error, this.getSuspendSchema() ?? undefined),
+          });
+          toolSpan?.end({ output: { error: true }, ...executionFailureTermination(error), attributes: { success: false } });
           return error;
         };
 
@@ -917,6 +966,12 @@ export class CoreToolBuilder extends MastraBase {
             };
           }
 
+          const requestContext = execOptions.requestContext ?? options.requestContext ?? new RequestContext();
+          (
+            execOptions as MastraToolInvocationOptions & {
+              [CAPTURE_DURABLE_TOOL_REQUEST_CONTEXT]?: (context: RequestContext) => void;
+            }
+          )[CAPTURE_DURABLE_TOOL_REQUEST_CONTEXT]?.(requestContext);
           // Pass sanitized args as first parameter, context as second
           // Properly structure context based on execution source
           const baseContext = {
@@ -924,13 +979,8 @@ export class CoreToolBuilder extends MastraBase {
             resourceId: options.resourceId,
             mastra: wrappedMastra,
             memory: options.memory,
-            runId: options.runId,
-            // [PF-1874] The outer wrapper already computed the authoritative
-            // per-call context (build entries first, execution application keys
-            // override, infrastructure keys stay build-authoritative) and passed
-            // it through as `execOptions.requestContext`, so use it directly to
-            // preserve both identity and the documented per-call precedence.
-            requestContext: execOptions.requestContext ?? options.requestContext ?? new RequestContext(),
+            runId: execOptions.runId ?? options.runId,
+            requestContext,
             actor: execOptions.actor,
             // Workspace for file operations and command execution
             // Execution-time workspace (from prepareStep/processInputStep) takes precedence over build-time workspace
@@ -945,18 +995,22 @@ export class CoreToolBuilder extends MastraBase {
                 name: options.name,
                 runId: options.runId!,
               },
-              options.outputWriter || execOptions.outputWriter,
+              // The execution-time writer is the step's own writer, which knows the
+              // current response message id. A tool built by a processor carries the
+              // run-level writer captured when the stream started, and that id goes
+              // stale once a signal or retry rotates the response id.
+              execOptions.outputWriter || options.outputWriter,
             ),
             ...createObservabilityContext({ currentSpan: contextSpan }),
             abortSignal: execOptions.abortSignal,
             background: execOptions.background,
             suspend: (args: any, suspendOptions?: SuspendOptions) => {
-              suspendCalled = true;
               const validation = validateToolSuspendData(suspendSchema, args, options.name);
               if (validation.error) {
                 suspendValidationError = validation.error;
                 return Promise.resolve(validation.error) as never;
               }
+              suspensionRequested = true;
               const newSuspendOptions = {
                 ...(suspendOptions ?? {}),
                 resumeSchema: suspendOptions?.resumeSchema ?? serializeResumeSchema(resumeSchema),
@@ -992,7 +1046,6 @@ export class CoreToolBuilder extends MastraBase {
               ...(execOptions.mcp ? { mcp: execOptions.mcp } : {}),
               agent: {
                 agentId: options.agentId || '',
-                runId: restBaseContext.runId,
                 toolCallId: execOptions.toolCallId || '',
                 messages: execOptions.messages || [],
                 getMessages: execOptions.getMessages,
@@ -1002,7 +1055,8 @@ export class CoreToolBuilder extends MastraBase {
                 suspendPayload,
                 threadId,
                 resourceId,
-                outputWriter: options.outputWriter || execOptions.outputWriter,
+                runId: restBaseContext.runId,
+                outputWriter: execOptions.outputWriter || options.outputWriter,
                 flushMessages: execOptions.flushMessages,
                 ...(execOptions.isBackgroundTask ? { isBackgroundTask: true } : {}),
               },
@@ -1037,31 +1091,24 @@ export class CoreToolBuilder extends MastraBase {
             toolContext = baseContext;
           }
 
-          // `null` is a legitimate resume answer (e.g. a declined approval); only
-          // `undefined` means "no resume in progress". This matches the
-          // Tool.execute wrapper's own capture rule.
-          const resumeData = execOptions.resumeData;
-
-          if (resumeData !== undefined) {
-            const resumeValidation = validateToolInput(resumeSchema, resumeData, options.name);
-            if (resumeValidation.error) {
-              logger?.warn(resumeValidation.error.message);
-              toolSpan?.end({ output: resumeValidation.error, attributes: { success: false } });
-              return resumeValidation.error as any;
-            }
+          if (nestedToolHookWrapper) {
+            Object.defineProperty(toolContext, NESTED_TOOL_HOOK_WRAPPER, {
+              value: nestedToolHookWrapper,
+              enumerable: true,
+              configurable: true,
+            });
           }
 
           result = await executeWithContext({
             span: contextSpan,
             fn: async () => {
-              if (inputValidationSchema || this.injectedInputSchema) {
-                // The injected keys are only declared on the builder-local
-                // schema. `Tool.execute` validates against the user's original
-                // schema, which would strip them (breaking sub-agent/workflow
-                // resume via `suspendedToolRunId`), so once this builder has
-                // validated the args itself — against the injected schema or a
-                // compat-processed version of it — mark the context to skip
-                // that second validation.
+              if (inputValidated || inputValidationSchema || this.injectedInputSchema) {
+                // Skip the second validation in `Tool.execute` once this builder
+                // has validated the args (they are now the schema's output) or a
+                // builder-local schema applies. A transforming schema (e.g.
+                // string -> URL) rejects its own output (#27259), and the user's
+                // original schema would strip the builder-injected keys (breaking
+                // sub-agent/workflow resume via `suspendedToolRunId`).
                 markBuilderValidatedInput(toolContext);
               }
               markBuilderValidatedSuspend(toolContext);
@@ -1075,9 +1122,15 @@ export class CoreToolBuilder extends MastraBase {
         }
 
         // Skip validation if suspend was called without a result
-        const shouldSkipValidation = typeof result === 'undefined' && suspendCalled;
+        const shouldSkipValidation = typeof result === 'undefined' && suspensionRequested;
         if (shouldSkipValidation) {
-          toolSpan?.end({ output: result, attributes: { success: true } });
+          toolSpan?.end({
+            output: result,
+            outcome: suspensionRequested ? 'suspend' : 'success',
+            stopReason: null,
+            stopReasonContext: null,
+            attributes: { success: true },
+          });
           return result;
         }
 
@@ -1101,22 +1154,56 @@ export class CoreToolBuilder extends MastraBase {
           return finishValidationFailure('output', result);
         }
 
+        // Tools (notably MCP tools) report failures as `{ isError: true }` results instead of throwing.
+        // The model still receives the result unchanged; only the span records the failure.
+        if (!suspensionRequested && isErrorToolResult(result)) {
+          // Generic message: the result content can echo arguments and already lives in the span output.
+          const failure = new MastraError({
+            id: 'TOOL_RESULT_ERROR',
+            domain: ErrorDomain.TOOL,
+            category: ErrorCategory.UNKNOWN,
+            text: `Tool '${options.name}' returned an error result`,
+          });
+          toolSpan?.update({ output: result });
+          toolSpan?.error({ error: failure, ...executionFailureTermination(failure), attributes: { success: false } });
+          return result;
+        }
+
         // Return result (validated for Vercel tools, already validated for Mastra tools)
-        toolSpan?.end({ output: result, attributes: { success: true } });
+        toolSpan?.end({
+          output: result,
+          outcome: suspensionRequested ? 'suspend' : 'success',
+          stopReason: null,
+          stopReasonContext: null,
+          attributes: { success: true },
+        });
         return result;
       } catch (error) {
         if (error instanceof ToolSchemaValidationError) {
           throw error;
         }
-        toolSpan?.error({ error: error as Error, attributes: { success: false } });
+        if (suspensionRequested && eagerToolCallSuspensionIntent(error)) {
+          // Eager suspension deliberately unwinds; other errors must retain their details.
+          toolSpan?.end({ outcome: 'suspend', stopReason: null, stopReasonContext: null });
+        } else {
+          const failure = getErrorFromUnknown(error, { supportSerialization: false });
+          toolSpan?.error({
+            error: failure,
+            ...executionFailureTermination(error),
+            attributes: { success: false },
+          });
+          throw failure;
+        }
         throw error;
       }
     };
 
     return async (args: unknown, execOptions?: MastraToolInvocationOptions) => {
+      // Capture synchronously before any await or options clone so wrapped
+      // composite tools (e.g. Code Mode) inherit the exact active hook binding.
+      const nestedToolHookWrapper = getNestedToolHookWrapper(execOptions);
       if (jsonSchemaValidatorLoading()) await jsonSchemaValidatorReady();
       let logger = options.logger || this.logger;
-      const actor = execOptions?.actor;
 
       // Create tool span early so validation failures are always observable.
       // Prefer execution-time tracingContext (passed at runtime for VNext methods)
@@ -1146,6 +1233,7 @@ export class CoreToolBuilder extends MastraBase {
         ? undefined
         : getOrCreateSpan({
             type: mcpMeta ? SpanType.MCP_TOOL_CALL : SpanType.TOOL_CALL,
+            outcome: null,
             name: mcpMeta ? `mcp_tool: '${options.name}' on '${mcpMeta.serverName}'` : `tool: '${options.name}'`,
             entityType: EntityType.TOOL,
             entityId: options.name,
@@ -1169,7 +1257,12 @@ export class CoreToolBuilder extends MastraBase {
             mastra: options.mastra && 'observability' in options.mastra ? (options.mastra as Mastra) : undefined,
           });
 
-      await this.requireToolExecuteFGA(options, mcpMeta, toolRequestContext, actor);
+      try {
+        await this.requireToolExecuteFGA(options, mcpMeta, toolRequestContext, execOptions?.actor);
+      } catch (error) {
+        toolSpan?.error({ error: error as Error, ...executionFailureTermination(error) });
+        throw error;
+      }
 
       try {
         logger.debug(start, { ...logData, ...rest, model: logModelObject });
@@ -1183,8 +1276,7 @@ export class CoreToolBuilder extends MastraBase {
         const isResuming = execOptions?.resumeData !== undefined;
 
         const parameters = inputValidationSchema ?? this.getParameters();
-        // Builder-injected fields (resume control keys) still need validation even on
-        // resume, because the sanitized execution args may have dropped them.
+        let inputValidated = false;
         if (!isResuming || this.injectedInputSchema) {
           const { data, error } = await validateToolInputAsync(
             parameters as StandardSchemaWithJSON | undefined,
@@ -1212,12 +1304,13 @@ export class CoreToolBuilder extends MastraBase {
               )
             : { data, error };
           if (validated.error) {
-            logger.warn('Tool input validation failed', logData);
-            toolSpan?.end({ output: { error: true }, attributes: { success: false } });
+            logger.warn('Tool input validation failed', { ...logData, issuePaths: getValidationIssuePaths(validated.error, parameters) });
+            toolSpan?.end({ output: { error: true }, ...executionFailureTermination(validated.error), attributes: { success: false } });
             return validated.error;
           }
           // Use validated/transformed data
           args = validated.data;
+          inputValidated = true;
         } else {
           // Best-effort normalization on resume: replayed args keep the provider's
           // raw shape (OpenAI strict compat materializes .optional() fields as null),
@@ -1228,14 +1321,15 @@ export class CoreToolBuilder extends MastraBase {
           const { data, error } = await validateToolInputAsync(parameters, args, options.name);
           if (error === undefined) {
             args = data;
+            inputValidated = true;
           }
         }
 
         if (isResuming && !isVercelTool(tool)) {
           const resumeValidation = validateToolInput(this.getResumeSchema(), execOptions?.resumeData, options.name);
           if (resumeValidation.error) {
-            logger.warn('Tool resume data validation failed', logData);
-            toolSpan?.end({ output: { error: true }, attributes: { success: false } });
+            logger.warn('Tool resume data validation failed', { ...logData, issuePaths: getValidationIssuePaths(resumeValidation.error, this.getResumeSchema() ?? undefined) });
+            toolSpan?.end({ output: { error: true }, ...executionFailureTermination(resumeValidation.error), attributes: { success: false } });
             return resumeValidation.error;
           }
         }
@@ -1246,7 +1340,7 @@ export class CoreToolBuilder extends MastraBase {
           const outputSchemaRefusal = refuseUnusableToolOutputSchema(this.getOutputSchema(), options.name);
           if (outputSchemaRefusal) {
             logger.warn('Tool output schema refused', logData);
-            toolSpan?.end({ output: { error: true }, attributes: { success: false } });
+            toolSpan?.end({ output: { error: true }, ...executionFailureTermination(outputSchemaRefusal), attributes: { success: false } });
             return outputSchemaRefusal;
           }
         }
@@ -1259,7 +1353,13 @@ export class CoreToolBuilder extends MastraBase {
           setImmediate(async () => {
             try {
               const invocationOptions = cloneInvocationOptionsWithRequestContext(execOptions, toolRequestContext);
-              const result = await execFunction(args, invocationOptions, toolSpan);
+              const result = await execFunction(
+                args,
+                invocationOptions,
+                toolSpan,
+                inputValidated,
+                nestedToolHookWrapper,
+              );
               resolve(result);
             } catch (err) {
               reject(err);
@@ -1272,7 +1372,8 @@ export class CoreToolBuilder extends MastraBase {
           {
             id: 'TOOL_EXECUTION_FAILED',
             domain: ErrorDomain.TOOL,
-            category: ErrorCategory.USER,
+            // A tool that throws has not said whose fault it was, unless it threw a MastraError that does.
+            category: err instanceof MastraError ? err.category : ErrorCategory.UNKNOWN,
             // Raw args are intentionally omitted: they can carry credentials or PII and
             // are already recorded on the tool span, where observability redaction applies.
             details: {
@@ -1293,8 +1394,16 @@ export class CoreToolBuilder extends MastraBase {
               },
             })
           : mastraError;
-        toolSpan?.error({ error: telemetryError, attributes: { success: false } });
-        logger.trackException(telemetryError, { ...logData, ...rest, model: logModelObject });
+        toolSpan?.error({
+          error: telemetryError,
+          ...executionFailureTermination(telemetryError),
+          attributes: { success: false },
+        });
+        logger.trackException(trackableToolError(telemetryError, err, model?.modelId ?? ''), {
+          ...logData,
+          ...rest,
+          model: logModelObject,
+        });
         throw mastraError;
       }
     };
@@ -1373,12 +1482,18 @@ export class CoreToolBuilder extends MastraBase {
       );
     }
 
-    const originalSchema = this.getParameters();
+    const parameters = this.getParameters();
+    // JSON Schema (client tools, AI SDK `jsonSchema()`) must not round-trip through Zod: that
+    // conversion turns unions into intersections the compat layers collapse to `{}`.
+    const originalSchema =
+      parameters && !isZodType(parameters) && !isStandardSchemaWithJSON(parameters)
+        ? toStandardSchema(parameters)
+        : parameters;
     // Keep native author validation separate from approval editing eligibility:
     // unions/intersections can carry constraints that are not editable approval
     // objects, but still need native preflight validation before compatibility
     // layers rewrite their JSON Schema.
-    const approvalInputValidationSchema = resolveNativeInputValidationSchema(originalSchema);
+    const approvalInputValidationSchema = resolveNativeInputValidationSchema(parameters);
     const approvalInputEditing = resolveApprovalInputEditing(approvalInputValidationSchema);
     const inputValidationSchema = this.buildCompatValidationSchema(originalSchema, schemaCompatLayers);
     const sharedPreApprovalValidations = new WeakMap<
@@ -1588,7 +1703,11 @@ export class CoreToolBuilder extends MastraBase {
         if (jsonSchemaValidatorLoading()) await jsonSchemaValidatorReady();
         const backgroundRemoval = options?.backgroundRemoval;
         if (!approvalInputValidationSchema) {
-          return validateToolInput(inputValidationSchema ?? this.getParameters(), params, this.options.name);
+          return validateToolInput(
+            (inputValidationSchema ?? originalSchema) as StandardSchemaWithJSON | undefined,
+            params,
+            this.options.name,
+          );
         }
         // The agent loops check one call's arguments twice before approval (the
         // schema preflight and the beforeApproval checks) with the same object.
@@ -1618,6 +1737,7 @@ export class CoreToolBuilder extends MastraBase {
         return result;
       },
       approvalInputEditing,
+      resumeSchema: this.getResumeSchema() ?? undefined,
       execute: this.originalTool.execute
         ? this.createExecute(
             this.originalTool,
@@ -1627,7 +1747,9 @@ export class CoreToolBuilder extends MastraBase {
             // compatibility schema is built. Execution must apply that same
             // author validator so defaults/transforms accepted by approval
             // preflight reach the tool implementation.
-            inputValidationSchema ?? approvalInputValidationSchema,
+            inputValidationSchema ??
+              approvalInputValidationSchema ??
+              (isStandardSchemaWithJSON(originalSchema) ? originalSchema : undefined),
           )
         : undefined,
     };

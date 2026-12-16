@@ -1,12 +1,13 @@
-import { AGENT_CONTROL_TOPIC, DURABLE_STOP_WHEN_ERROR_ID, emitErrorEvent } from '@mastra/core/agent/durable';
+import { AGENT_CONTROL_TOPIC, DURABLE_STOP_WHEN_ERROR_ID, emitErrorEvent, getRunRegistryEntry } from '@mastra/core/agent/durable';
 import { InMemoryServerCache } from '@mastra/core/cache';
 import { RequestContext } from '@mastra/core/di';
 import { getErrorFromUnknown } from '@mastra/core/error';
 import { CachingPubSub, PubSub } from '@mastra/core/events';
 import type { Event, EventCallback, SubscribeOptions } from '@mastra/core/events';
 import type { Mastra } from '@mastra/core/mastra';
-import { SpanType, EntityType } from '@mastra/core/observability';
-import type { WorkflowRuns } from '@mastra/core/storage';
+import * as coreObservability from '@mastra/core/observability';
+import { SpanType, EntityType, getOrCreateSpan } from '@mastra/core/observability';
+import type { RunFence, WorkflowRuns } from '@mastra/core/storage';
 import {
   Workflow,
   createWorkflowExecutionGeneration,
@@ -31,12 +32,20 @@ import { TRANSIENT_EXECUTION_SYMBOL } from '@mastra/core/workflows/_constants';
 import type { PROCESSOR_EXECUTION_SYMBOL } from '@mastra/core/workflows/_constants';
 import { NonRetriableError } from 'inngest';
 import type { Inngest } from 'inngest';
+import { RESUME_CLAIM_RUN_LEASE_MS } from './durable-event-payload';
 import { InngestExecutionEngine } from './execution-engine';
 import {
   compactNestedWorkflowResult,
   NESTED_WORKFLOW_OUTPUT_MODE,
   resolveNestedWorkflowOutputMode,
 } from './nested-workflow-output';
+import {
+  endFailedSegmentSpans,
+  segmentEndedBySuspension,
+  segmentSpanData,
+  workflowResumeTracingContext,
+  workflowTermination,
+} from './observability-compat';
 import { InngestPubSub } from './pubsub';
 import { inngestWorkflowResumeOperationHash } from './resume-operation';
 import { InngestRun } from './run';
@@ -261,6 +270,10 @@ class WorkflowEventPolicyPubSub extends PubSub {
     return this.pubsub.supportsOffsets;
   }
 
+  override __replaysTopic(topic: string): boolean {
+    return this.pubsub.__replaysTopic(topic);
+  }
+
   getHistory(topic: string, offset?: number): Promise<Event[]> {
     return this.pubsub.getHistory(topic, offset);
   }
@@ -293,7 +306,7 @@ export class InngestWorkflow<
   TPrevSchema = TInput,
   TRequestContext extends Record<string, any> | unknown = unknown,
   TRawInput = TInput,
-> extends Workflow<TEngineType, TSteps, TWorkflowId, TState, TInput, TOutput, TPrevSchema, TRequestContext, TRawInput> {
+> extends Workflow<TEngineType, TSteps, TWorkflowId, TState, TInput, TOutput, TPrevSchema, TRequestContext, 1, TRawInput> {
   #mastra: Mastra;
   public inngest: Inngest;
 
@@ -311,6 +324,9 @@ export class InngestWorkflow<
   #pubsubFactory?: InngestWorkflowPubSubFactory;
   private readonly functionRetries: NonNullable<InngestFlowControlConfig['retries']>;
   #emitWorkflowEvents = true;
+  /** Functions a host (e.g. the durable agent loop) serves alongside this workflow's own. */
+  #hostFunctions: ReturnType<Inngest['createFunction']>[] = [];
+
   constructor(
     params: InngestWorkflowConfig<
       TWorkflowId,
@@ -417,6 +433,10 @@ export class InngestWorkflow<
     }
     this.__setEmitWorkflowEvents(this.#emitWorkflowEvents);
     return committed;
+  }
+
+  __addHostFunctions(functions: ReturnType<Inngest['createFunction']>[]) {
+    this.#hostFunctions.push(...functions);
   }
 
   __setEmitWorkflowEvents(enabled: boolean) {
@@ -606,6 +626,35 @@ export class InngestWorkflow<
     return run as RunWithRawInput<TEngineType, TSteps, TState, TInput, TOutput, TRequestContext, TRawInput>;
   }
 
+  /**
+   * Records a run Inngest gave up on as failed. Only a row still marked live is
+   * rewritten: a run that failed in its own code already wrote a richer terminal
+   * snapshot in finalize, and a suspended row stays resumable.
+   */
+  async #markRunFailed(runId: string, error: unknown, executionGeneration: string, lifecycleResumeAttempt: number) {
+    const workflowsStore = await this.#mastra?.getStorage()?.getStore('workflows');
+    if (!workflowsStore) return;
+    const run = await workflowsStore.getWorkflowRunById({ runId, workflowName: this.id });
+    const snapshot = typeof run?.snapshot === 'string' ? undefined : run?.snapshot;
+    if (!snapshot || !['running', 'pending', 'waiting'].includes(snapshot.status)) return;
+    if (snapshot.executionGeneration !== executionGeneration || snapshot.lifecycleResumeAttempt !== lifecycleResumeAttempt) return;
+    await workflowsStore.persistWorkflowSnapshot({
+      workflowName: this.id,
+      runId,
+      resourceId: run?.resourceId,
+      expectedStatus: ['running', 'pending', 'waiting'],
+      expectedExecutionGeneration: executionGeneration,
+      snapshot: {
+        ...snapshot,
+        status: 'failed',
+        activePaths: [],
+        activeStepsPath: {},
+        error: getErrorFromUnknown(error, { fallbackMessage: 'Inngest run failed' }),
+        timestamp: Date.now(),
+      },
+    });
+  }
+
   //createCronFunction is only called if cronConfig.cron is defined.
   private createCronFunction() {
     if (this.cronFunction) {
@@ -666,6 +715,17 @@ export class InngestWorkflow<
             if: 'async.data.runId == event.data.runId && async.data.executionGeneration == event.data.executionGeneration && async.data.lifecycleResumeAttempt == event.data.lifecycleResumeAttempt',
           },
         ],
+        // Inngest calls this once it gives up on a run. The handler's finalize step is
+        // what records a terminal snapshot, so a run that dies before reaching it
+        // (worker crash, retries exhausted on a failed request) would otherwise stay
+        // `running` in storage forever.
+        // A resumed InngestAgent segment carries a resume claim; the resume-claim release function
+        // ends those under the claim, so a stale segment cannot fail a run a later resume took over.
+        onFailure: async ({ event, error }) => {
+          const original = event.data?.event?.data;
+          if (typeof original?.runId !== 'string' || original.resume?.claim) return;
+          await this.#markRunFailed(original.runId, error, original.executionGeneration, original.lifecycleResumeAttempt);
+        },
         triggers: { event: `workflow.${this.id}` },
         // Spread flow control configuration
         ...this.flowControlConfig,
@@ -676,7 +736,7 @@ export class InngestWorkflow<
        * @param context - The Inngest event, durable step tools, and current attempt.
        * @returns The workflow result and run identifier returned to Inngest.
        */
-      async ({ event, step, attempt }) => {
+      async ({ event, step, attempt, runId: inngestRunId }) => {
         let {
           inputData,
           initialState,
@@ -688,6 +748,7 @@ export class InngestWorkflow<
           timeTravel,
           perStep,
           tracingOptions,
+          parentSampled,
           actor,
           disableScorers,
           receiptKey,
@@ -716,6 +777,20 @@ export class InngestWorkflow<
             `Workflow "${this.id}" was triggered without a runId, so run "${runId}" cannot be cancelled by id. ` +
               `Send \`data.runId\` on the trigger event (or start the run with createRun()) to make it cancellable.`,
           );
+        }
+
+        // An InngestAgent resume runs under a claim on the run, held for the whole segment once it starts.
+        // A claim a later resume took over before this event ran leaves nothing to run. Checked once, in
+        // a step, because the segment releases the claim before its last invocation replays.
+        const resumeClaim: RunFence | undefined = resume?.claim;
+        if (resumeClaim) {
+          const held = await step.run(`workflow.${this.id}.resume-claim`, async () => {
+            const store = await this.#mastra?.getStorage()?.getStore('workflows');
+            if (!store) throw new NonRetriableError(`Workflow storage is required to renew the claim for ${runId}`);
+            const lease = await store.renewRunOwnership({ ...resumeClaim, leaseMs: RESUME_CLAIM_RUN_LEASE_MS });
+            return lease.renewed;
+          });
+          if (!held) return { result: undefined, runId };
         }
 
         const hasSuppliedLifecycleState =
@@ -948,12 +1023,23 @@ export class InngestWorkflow<
         // Create the workflow root span durably - exports SPAN_STARTED immediately on first execution
         // On replay, returns memoized ExportedSpan data without re-creating the span
         const workflowSpanData = await step.run(`workflow.${this.id}.span.start`, async () => {
-          const observability = mastra?.observability?.getSelectedInstance({ requestContext });
-          if (!observability) return undefined;
+          if (!mastra?.observability?.getSelectedInstance({ requestContext })) return undefined;
 
-          const span = observability.startSpan({
+          // A resume continues the suspended run's trace: same sampling decision, nested under its span.
+          const suspendedTracingContext = resume
+            ? (
+                await (
+                  await mastra.getStorage()?.getStore('workflows')
+                )?.loadWorkflowSnapshot({
+                  workflowName: this.id,
+                  runId,
+                })
+              )?.tracingContext
+            : undefined;
+          const span = getOrCreateSpan({
             type: SpanType.WORKFLOW_RUN,
-            name: `workflow run: '${this.id}'`,
+            outcome: null,
+            name: resume ? `workflow run: '${this.id}' (resumed)` : `workflow run: '${this.id}'`,
             entityType: EntityType.WORKFLOW_RUN,
             entityId: this.id,
             entityName: this.id,
@@ -961,16 +1047,29 @@ export class InngestWorkflow<
             metadata: {
               resourceId,
               runId,
+              ...(resume ? { resumed: true, resumedFromSpanId: suspendedTracingContext?.spanId } : {}),
             },
             tracingPolicy,
             tracingOptions,
             requestContext,
+            resumeFrom: suspendedTracingContext,
+            // A nested run repeats the decision of the run that invoked it.
+            samplingDecision: parentSampled,
+            mastra,
           });
 
           return span?.snapshot?.() ?? span?.exportSpan();
         });
 
-        const engine = new InngestExecutionEngine(this.#mastra, step, attempt, this.options, parentStream);
+        const engine = new InngestExecutionEngine(
+          this.#mastra,
+          step,
+          attempt,
+          this.options,
+          parentStream,
+          inngestRunId,
+          workflowSpanData,
+        );
 
         // `step.run` memoizes lifecycle resolution across retries. Re-read the
         // authoritative snapshot outside that memoized step immediately before
@@ -1083,6 +1182,7 @@ export class InngestWorkflow<
               ? {
                   traceId: workflowSpanData.traceId,
                   workflowSpanId: workflowSpanData.id,
+                  sampled: workflowResumeTracingContext(workflowSpanData)?.sampled,
                 }
               : undefined,
             outputOptions,
@@ -1132,12 +1232,15 @@ export class InngestWorkflow<
            */
           const finalizeWorkflow = async () => {
             // For durable agent workflows, emit error event on failure so the
-            // client's stream can receive the error and close properly.
-            if (result.status === 'failed' && inputData?.__workflowKind === 'durable-agent' && inputData?.runId) {
-              // Classify stopWhen predicate failures for rejecting delivery; then publish the
-              // terminal failure before clearing retained abort intent (both reject so Inngest retries).
+            // client's stream can receive the error and close properly. A resume
+            // event carries the resume payload as `inputData`, so read the agent
+            // input from the restored step results instead.
+            const durableAgentInput = [inputData, executionResume?.stepResults?.input].find(
+              input => input?.__workflowKind === 'durable-agent' && input.runId,
+            );
+            if (result.status === 'failed' && durableAgentInput) {
               const { error, delivery } = durableAgentWorkflowError(result.error);
-              await finalizeDurableAgentFailureTransport(pubsub, inputData, error, delivery);
+              await finalizeDurableAgentFailureTransport(pubsub, durableAgentInput, error, delivery);
             }
 
             if (result.status !== 'paused') {
@@ -1166,12 +1269,19 @@ export class InngestWorkflow<
                 const workflowSpan = observability.rebuildSpan(workflowSpanData);
 
                 if (result.status === 'failed') {
+                  const failure = getErrorFromUnknown(result.error, { fallbackMessage: 'Workflow execution failed' });
+                  const origin = coreObservability.getSpanErrorOrigin?.(result.error);
+                  if (origin) coreObservability.setSpanErrorOrigin?.(failure, origin);
                   workflowSpan.error({
-                    error: getErrorFromUnknown(result.error, { fallbackMessage: 'Workflow execution failed' }),
+                    ...workflowTermination(result),
+                    error: failure,
                     attributes: { status: 'failed' },
                   });
+                  const recordedOrigin = coreObservability.getSpanErrorOrigin?.(failure);
+                  if (recordedOrigin) coreObservability.setSpanErrorOrigin?.(result.error, recordedOrigin);
                 } else {
                   workflowSpan.end({
+                    ...workflowTermination(result),
                     output: result.status === 'success' ? result.result : undefined,
                     attributes: { status: result.status },
                   });
@@ -1208,7 +1318,7 @@ export class InngestWorkflow<
               ...existingSnapshot,
               runId,
               resourceId: existingSnapshot?.resourceId ?? resourceId,
-              requestContext: existingSnapshot?.requestContext ?? Object.fromEntries(requestContext.entries()),
+              requestContext: existingSnapshot?.requestContext ?? requestContext.toJSON(),
               status: result.status,
               value: result.state ?? executionInitialState ?? {},
               context: snapshotContext,
@@ -1222,12 +1332,7 @@ export class InngestWorkflow<
               error: serializedError,
               // Persist the durable tracing anchor so a later resume can rebuild the
               // workflow span lineage (upstream #21566) without a live span handle.
-              tracingContext: workflowSpanData
-                ? {
-                    traceId: workflowSpanData.traceId,
-                    spanId: workflowSpanData.id,
-                  }
-                : existingSnapshot?.tracingContext,
+              tracingContext: workflowResumeTracingContext(workflowSpanData) ?? existingSnapshot?.tracingContext,
               timestamp: Date.now(),
               ...finalLifecycleExecution,
               ...(disableScorers !== undefined
@@ -1305,6 +1410,11 @@ export class InngestWorkflow<
               });
             }
 
+            // The run is parked or finished again, so the next resume may claim it.
+            if (resumeClaim) {
+              await (await mastra?.getStorage()?.getStore('workflows'))?.releaseRunOwnership(resumeClaim);
+            }
+
             // Publish workflow-finish event for realtime subscribers (best-effort)
             try {
               await pubsub.publish(`workflow.events.v2.${runId}`, {
@@ -1330,6 +1440,29 @@ export class InngestWorkflow<
               this.logger.debug?.('Failed to publish workflow-finish event:', publishError);
             }
 
+            // Last, so an Inngest retry of this step cannot end the run's spans twice. Only the first iteration's
+            // state keeps the workflow kind.
+            const agentState =
+              durableAgentInput ??
+              [inputData, executionResume?.stepResults?.input].find(input => input?.iterationCount !== undefined && input.runId);
+            let segmentEnded = false;
+            if (result.status === 'failed' && agentState && !engine.segmentEnded) {
+              const steps = result.steps as Record<string, any>;
+              segmentEnded = segmentEndedBySuspension(
+                segmentSpanData(requestContext, agentState.runId, agentState),
+                steps,
+              );
+              endFailedSegmentSpans({
+                mastra,
+                requestContext,
+                runId: agentState.runId,
+                state: agentState,
+                steps,
+                error: durableAgentWorkflowError(result.error).error,
+                live: getRunRegistryEntry(agentState.runId, mastra),
+              });
+            }
+
             if (
               result.status !== 'failed' &&
               publishedWorkflowResult.status === 'failed' &&
@@ -1343,7 +1476,11 @@ export class InngestWorkflow<
             // Throw after span ended for failed workflows
             if (result.status === 'failed') {
               throw new NonRetriableError(`Workflow failed`, {
-                cause: shouldCompactNestedWorkflowOutput ? { ...returnedResult, runId } : result,
+                cause: {
+                  ...(shouldCompactNestedWorkflowOutput ? { ...returnedResult, runId } : result),
+                  __mastraSpanErrorOrigin: coreObservability.getSpanErrorOrigin?.(result.error),
+                  ...(segmentEnded ? { __mastraSegmentEnded: true } : {}),
+                },
               });
             }
 
@@ -1394,6 +1531,7 @@ export class InngestWorkflow<
       this.getFunction(),
       ...(this.cronConfig?.cron ? [this.createCronFunction()] : []),
       ...this.getNestedFunctions(this.executionGraph.steps),
+      ...this.#hostFunctions,
     ];
   }
 }

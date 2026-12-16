@@ -941,7 +941,7 @@ describe('workflow terminal parent patch semantics', () => {
 
   it('rejects PostgreSQL-destructive null and malformed-Unicode strings and keys', () => {
     const parent = parentSnapshot();
-    for (const requestContext of [{ value: 'a\0b' }, { ['key\0collision']: true }, { value: '\ud800' }]) {
+    for (const requestContext of [{ value: 'a\0b' }, { 'key\0collision': true }, { value: '\ud800' }]) {
       const child = retained();
       child.envelope.requestContextPatch = requestContext as never;
       expect(() =>

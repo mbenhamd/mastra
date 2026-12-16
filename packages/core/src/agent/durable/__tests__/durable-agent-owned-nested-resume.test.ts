@@ -227,6 +227,7 @@ describe('DurableAgent owned nested-run authority', () => {
     // Tamper only the routing identity: owned metadata still names N while
     // native dispatch would target M. The pair must reject before dispatch.
     agenticStep.suspendPayload.__workflow_meta.runId = 'contradictory-nested-run';
+    await workflows.deleteWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_LOOP, runId });
     await workflows.persistWorkflowSnapshot({
       workflowName: DurableStepIds.AGENTIC_LOOP,
       runId,
@@ -263,6 +264,7 @@ describe('DurableAgent owned nested-run authority', () => {
     })) as any;
     const outerSnapshot = parseSnapshot(outerRow.snapshot);
     outerSnapshot.context[DurableStepIds.AGENTIC_EXECUTION].metadata.nestedRunId = 12345;
+    await workflows.deleteWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_LOOP, runId });
     await workflows.persistWorkflowSnapshot({
       workflowName: DurableStepIds.AGENTIC_LOOP,
       runId,
@@ -299,6 +301,7 @@ describe('DurableAgent owned nested-run authority', () => {
     })) as any;
     // Same snapshot content, but the row now claims another resource: the
     // outer/nested ownership pair no longer agrees.
+    await workflows.deleteWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_EXECUTION, runId: ownedNestedRunId });
     await workflows.persistWorkflowSnapshot({
       workflowName: DurableStepIds.AGENTIC_EXECUTION,
       runId: ownedNestedRunId,

@@ -85,13 +85,19 @@ describe('evented delayed transition lifecycle propagation', () => {
     await process(baseArgs(), {
       pubsub,
       stepExecutor,
+      runStorage: {
+        writeStepResult: vi.fn(async () => ({})),
+        updateHeader: vi.fn(async () => ({ status: 'running' })),
+        loadHeader: vi.fn(async () => null),
+      } as any,
+      onPublishError: vi.fn(async () => {}),
       step: { type: resolver === 'resolveSleep' ? 'sleep' : 'sleepUntil', id: 'delay' } as any,
     });
     await vi.runAllTimersAsync();
 
     expect(events).toContainEqual(
       expect.objectContaining({
-        type: 'workflow.step.run',
+        type: 'workflow.step.end',
         data: expect.objectContaining(lifecycleExecution),
       }),
     );

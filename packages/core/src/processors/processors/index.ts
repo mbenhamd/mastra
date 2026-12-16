@@ -40,6 +40,11 @@ export {
   type ClassifierResultContext,
 } from './classifier';
 export {
+  type ClassifierOnDecision,
+  type ClassifierProcessorDecision,
+  type ClassifierProcessorErrorMetadata,
+} from './classifier-decision';
+export {
   ModelSelectionProcessor,
   type ModelSelectionProcessorOptions,
   type ModelSelectionSelectOptions,
@@ -132,3 +137,9 @@ export {
   type ResponseCacheKeyInputs,
   type CachedLLMStepResponse,
 } from './response-cache';
+export {
+  AnthropicCacheProcessor,
+  type AnthropicCacheProcessorOptions,
+  type AnthropicCacheScope,
+  type AnthropicCacheTTL,
+} from './anthropic-cache';

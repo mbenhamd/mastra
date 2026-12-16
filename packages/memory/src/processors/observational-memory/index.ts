@@ -24,6 +24,9 @@ export {
   OBSERVATION_CONTEXT_INSTRUCTIONS,
 } from './constants';
 
+// Retry classification
+export { isTransientLLMError } from './retry';
+
 // Processor adapter
 export { ObservationalMemoryProcessor } from './processor';
 export type { MemoryContextProvider } from './processor';
@@ -41,28 +44,6 @@ export type {
   ExtractorSource,
 } from './extractor';
 export { WorkingMemoryExtractor } from './working-memory-extractor';
-export {
-  buildSubconsciousActivitySnapshot,
-  KnowledgeSemanticIndexCoordinator,
-  publishSubconsciousActivity,
-  renderSubconsciousActivity,
-  StaleKnowledgeSemanticIndexError,
-  Subconscious,
-  SUBCONSCIOUS_ACTIVITY_STATE_ID,
-  SubconsciousRemindExtractor,
-} from './subconscious';
-export type {
-  KnowledgeSemanticIndexCoordinatorConfig,
-  ResolvedSubconsciousAgent,
-  SubconsciousActivitySnapshot,
-  SubconsciousActivityUpdate,
-  ResolvedSubconsciousConfig,
-  SubconsciousBuiltInObservationAgent,
-  SubconsciousBuiltInObservationConfig,
-  SubconsciousConfig,
-  SubconsciousCustomObservationConfig,
-  SubconsciousObservationEntry,
-} from './subconscious';
 
 // Standalone conversation summarization (reuses the Observer + extractor plumbing)
 export { summarizeConversation } from './summarize';
@@ -138,4 +119,7 @@ export {
   combineObservationGroupRanges,
   type ObservationGroup,
 } from './observation-groups';
+export { getMessagePartTimestamp, isTemporalGapMarker } from './date-utils';
+export { getTemporalGapReminder, type TemporalGapReminder } from './temporal-markers';
+export { remapObservationalMemoryRecord } from './remap-record';
 export { AUTO_MODEL_BY_PROVIDER, resolveAutoModelId, type ResolveAutoModelIdOptions } from './auto-model';

@@ -4,7 +4,7 @@ import { Mastra } from '../../../mastra';
 import { MockStore } from '../../../storage/mock';
 import { createEmptyWorkflowSnapshot } from '../../../storage/workflow-snapshot';
 import { getOrCreateWorkflowStepLifecycleState } from '../../lifecycle-events';
-import { WorkflowEventProcessor } from '.';
+import { WorkflowEventProcessor } from './index';
 
 class ExposedProcessor extends WorkflowEventProcessor {
   cancel(args: any) {

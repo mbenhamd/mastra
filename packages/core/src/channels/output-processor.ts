@@ -9,7 +9,7 @@ import type { AgentChannels } from './agent-channels';
 import { runStaticDriver } from './chat-driver-static';
 import { runStreamingDriver } from './chat-driver-streaming';
 import type { PendingApprovalRecord } from './stream-helpers';
-import type { ToolDisplay, ToolDisplayFn } from './types';
+import type { ChannelAdapterBaseConfig, ToolDisplay, ToolDisplayFn } from './types';
 
 /**
  * Per-run render dependencies stashed onto `requestContext` by
@@ -37,14 +37,17 @@ export interface ChatChannelRenderContext {
   takePendingApproval: (toolCallId: string) => PendingApprovalRecord | undefined;
   wrapStream: (stream: AsyncIterable<AgentChunkType<any>>) => AsyncIterable<AgentChunkType<any>>;
   typingGate: { active: boolean };
-  formatError?: (error: Error) => unknown;
+  formatError?: ChannelAdapterBaseConfig['formatError'];
   /** Dialect for the final reply text. Absent means `'markdown'` (driver-level default). */
   textFormat?: 'markdown' | 'plain';
   /** `'hidden'` keeps reply text out of the channel. Absent means `'show'`. */
   textDisplay?: 'show' | 'hidden';
+  /** Whether the agent gets the `render_card` tool on this adapter. */
+  generativeUI?: boolean;
   /** Buffered-text behavior on abort. Absent means `'flush'` (driver-level default). */
   onAbort?: 'flush' | 'discard';
-  approvalContext?: { toolCallId: string; messageId: string };
+  /** Set on the run an Approve click resumes: the card, and who pressed Approve. */
+  approvalContext?: { toolCallId: string; messageId: string; byUser?: string };
 }
 
 /** Chunks that carry reply text, kept out of the channel by `textDisplay: 'hidden'`. */
@@ -52,6 +55,23 @@ const TEXT_CHUNK_TYPES: ReadonlySet<string> = new Set(['text-start', 'text-delta
 
 /** Key the processor reads off `requestContext` to locate its render deps. */
 export const CHAT_CHANNEL_RENDER_CONTEXT_KEY = '__mastra_chat_channel_render';
+
+/**
+ * Whether a `requestContext` entry is a live render context rather than the
+ * method-less husk a JSON snapshot round-trip leaves behind (issue #31310).
+ * `wrapStream` is the first method the session calls, so its presence is the
+ * signal that the object is usable.
+ *
+ * Every reader that treats a stashed render context as a live object (the
+ * output processor, `resolveChannelRenderContext`, `AgentChannels.resolveRunRender`
+ * and the generative-UI processor) guards with this, so a husk on a replica's
+ * restored `requestContext` always falls through to a rebuild from the thread.
+ */
+export function isUsableRenderContext(value: unknown): value is ChatChannelRenderContext {
+  return (
+    typeof value === 'object' && value !== null && typeof (value as ChatChannelRenderContext).wrapStream === 'function'
+  );
+}
 
 interface ChunkQueue {
   iterable: AsyncIterable<AgentChunkType<any>>;
@@ -185,7 +205,7 @@ export class ChatChannelOutputProcessor {
     let session = state.session as RenderSession | undefined;
 
     if (!session) {
-      session = this.#openSession(render);
+      session = this.#openSession(render, requestContext);
       state.session = session;
     }
 
@@ -237,7 +257,13 @@ export class ChatChannelOutputProcessor {
     }
 
     const fromRequest = requestContext?.get(CHAT_CHANNEL_RENDER_CONTEXT_KEY) as ChatChannelRenderContext | undefined;
-    if (fromRequest) {
+    // A replica restores `requestContext` from a persisted snapshot, where JSON
+    // has flattened the live render context into a husk: its data fields survive
+    // but every method (`wrapStream`, `getPendingApproval`, ...) is gone. Using it
+    // throws `render.wrapStream is not a function` on the first chunk. Accept the
+    // entry only when it still carries the methods the session calls; otherwise
+    // fall through and rebuild a working context from the run's thread.
+    if (isUsableRenderContext(fromRequest)) {
       state.render = fromRequest;
       return fromRequest;
     }
@@ -253,7 +279,10 @@ export class ChatChannelOutputProcessor {
     return undefined;
   }
 
-  #openSession(render: ChatChannelRenderContext): RenderSession {
+  #openSession(
+    render: ChatChannelRenderContext,
+    requestContext: ProcessOutputStreamArgs['requestContext'],
+  ): RenderSession {
     const queue = createChunkQueue();
     // Hidden text is dropped after the typing-status wrapper, so a run that is
     // only writing text still shows as typing.
@@ -268,12 +297,15 @@ export class ChatChannelOutputProcessor {
       render.onApprovalPosted(render.approvalContext.toolCallId, {
         ...existing,
         messageId: render.approvalContext.messageId,
+        approval: { byUser: render.approvalContext.byUser },
         displayName: existing?.displayName ?? '',
         argsSummary: existing?.argsSummary ?? '',
         startedAt: existing?.startedAt ?? Date.now(),
       });
     }
 
+    const renderError = render.formatError;
+    const formatError = renderError && ((error: Error) => renderError(error, { requestContext }));
     const driverPromise = (
       render.streaming.enabled
         ? runStreamingDriver({
@@ -289,7 +321,7 @@ export class ChatChannelOutputProcessor {
             getPendingApproval: render.getPendingApproval,
             takePendingApproval: render.takePendingApproval,
             typingGate: render.typingGate,
-            formatError: render.formatError,
+            formatError,
             textFormat: render.textFormat,
           })
         : runStaticDriver({
@@ -303,7 +335,7 @@ export class ChatChannelOutputProcessor {
             onApprovalPosted: render.onApprovalPosted,
             getPendingApproval: render.getPendingApproval,
             takePendingApproval: render.takePendingApproval,
-            formatError: render.formatError,
+            formatError,
             textFormat: render.textFormat,
             onAbort: render.onAbort,
           })

@@ -216,6 +216,84 @@ describe('MastraModelOutput', () => {
     },
   );
 
+  it('completes finish hooks after a non-structured error with an early result promise', async () => {
+    const runId = 'non-structured-error';
+    const error = new Error('boom');
+    const onFinish = vi.fn();
+    const onFinishComplete = vi.fn();
+    const output = new MastraModelOutput({
+      model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+      stream: createChunkStream([
+        createTextDeltaChunk(runId, 'hello'),
+        createStepFinishChunk(runId),
+        { type: 'error', runId, from: ChunkFrom.AGENT, payload: { error } },
+        createFinishChunk(runId),
+      ]),
+      messageList: new MessageList({ threadId: 'test-thread' }),
+      messageId: 'msg-1',
+      options: { runId, onFinish },
+      onFinishComplete,
+    });
+    const request = output.request.catch(error => error);
+    const chunks = [];
+    for await (const chunk of output.fullStream) chunks.push(chunk);
+
+    expect(chunks.map(chunk => chunk.type)).toEqual(['text-delta', 'step-finish', 'error', 'finish']);
+    expect(chunks.filter(chunk => chunk.type === 'error')).toEqual([expect.objectContaining({ payload: { error } })]);
+    expect(await request).toBe(error);
+    expect(onFinish).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ finishReason: 'error', error, object: undefined }),
+      expect.anything(),
+    );
+    expect(onFinishComplete).toHaveBeenCalledOnce();
+  });
+
+  it.each(['stop', 'length', 'content-filter'] as const)(
+    'completes finish hooks after a structured error with an early result promise (%s)',
+    async reason => {
+      const runId = `structured-error-${reason}`;
+      const onFinish = vi.fn();
+      const onFinishComplete = vi.fn();
+      const finish = createFinishChunk(runId);
+      if (finish.type === 'finish') finish.payload.stepResult.reason = reason;
+      const output = new MastraModelOutput({
+        model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+        stream: createChunkStream([createTextDeltaChunk(runId, 'not JSON'), createStepFinishChunk(runId), finish]),
+        messageList: new MessageList({ threadId: 'test-thread' }),
+        messageId: 'msg-1',
+        options: {
+          runId,
+          isLLMExecutionStep: true,
+          resolveFinalPromises: true,
+          structuredOutput: { schema: z.object({ name: z.string() }) },
+          onFinish,
+        },
+        onFinishComplete,
+      });
+      const request = output.request.catch(error => error);
+      const object = output.object.catch(error => error);
+      const chunks = [];
+      for await (const chunk of output.fullStream) chunks.push(chunk);
+
+      const errorId = reason === 'stop' ? 'STRUCTURED_OUTPUT_SCHEMA_VALIDATION_FAILED' : 'STRUCTURED_OUTPUT_TRUNCATED';
+      expect(chunks.filter(chunk => chunk.type === 'error')).toEqual([
+        expect.objectContaining({ payload: { error: expect.objectContaining({ id: errorId }) } }),
+      ]);
+      expect(chunks.at(-1)?.type).toBe('finish');
+      expect(await request).toBeInstanceOf(Error);
+      expect(await object).toMatchObject({ id: errorId });
+      expect(onFinish).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          finishReason: 'error',
+          error: expect.objectContaining({ id: errorId }),
+          object: undefined,
+        }),
+        expect.anything(),
+      );
+      expect(onFinishComplete).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each([true, false])('uses the configured logger or preserves the default (injected: %s)', async injectLogger => {
     const logger = new ConsoleLogger({ level: 'debug' });
     vi.spyOn(logger, 'child').mockReturnValue(logger);
@@ -1347,6 +1425,41 @@ describe('MastraModelOutput', () => {
         cacheCreationInputTokens5m: 5,
         cacheCreationInputTokens1h: 6,
       });
+    });
+
+    it('marks a pending suspended step as reported when its leg has token counts', async () => {
+      const runId = 'test-run';
+      const output = new MastraModelOutput({
+        model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+        stream: createChunkStream([createStepFinishChunk(runId)]),
+        messageList: new MessageList({ threadId: 'test-thread' }),
+        messageId: 'msg-1',
+        options: { runId },
+      });
+      await output.consumeStream();
+
+      const state = output.serializeState({ usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 } });
+
+      expect(state.bufferedSteps).toHaveLength(1);
+      expect(state.generationReportedStepCount).toBe(2);
+    });
+
+    it('leaves a pending suspended step unreported when its leg has no token counts', async () => {
+      const runId = 'test-run';
+      const output = new MastraModelOutput({
+        model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+        // A retried model call leaves its step without usage, so the leg records no token counts.
+        stream: createChunkStream([createStepFinishChunk(runId, undefined, {})]),
+        messageList: new MessageList({ threadId: 'test-thread' }),
+        messageId: 'msg-1',
+        options: { runId },
+      });
+      await output.consumeStream();
+
+      const state = output.serializeState({ usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 } });
+
+      expect(state.bufferedSteps).toHaveLength(1);
+      expect(state.generationReportedStepCount).toBe(0);
     });
 
     it('should expose raw usage in onStepFinish callback', async () => {
@@ -2609,12 +2722,14 @@ describe('MastraModelOutput', () => {
               data: { value: 'CALLBACK_SENTINEL' },
             });
           });
+          const onFinishComplete = vi.fn();
           const output = new MastraModelOutput({
             model: { modelId: 'test-model', provider: 'test', version: 'v3' },
             stream: createChunkStream([terminalDataChunk, stepChunk, finishChunk]),
             messageList,
             messageId,
             options: { runId, logger, outputProcessors: [observer, owner], onFinish },
+            onFinishComplete,
           });
           const chunks: ChunkType[] = [];
           // The raw fixture owns the drain. Finish-payload getters must not start
@@ -2638,6 +2753,7 @@ describe('MastraModelOutput', () => {
             }
           }
           expect(onFinish).toHaveBeenCalledOnce();
+          expect(onFinishComplete).toHaveBeenCalledOnce();
           expect(output.terminalToolResult).toEqual(terminalToolResult);
           expect(chunks.filter(chunk => chunk.type === 'data-processor-proof')).toHaveLength(1);
           expect(chunks.filter(chunk => chunk.type === 'data-terminal-tool-result')).toEqual([
@@ -2713,6 +2829,7 @@ describe('MastraModelOutput', () => {
       };
       const onStepFinish = vi.fn();
       const onFinish = vi.fn();
+      const onFinishComplete = vi.fn();
       const output = new MastraModelOutput({
         model: { modelId: 'test-model', provider: 'test', version: 'v3' },
         stream: createChunkStream([terminalDataChunk, terminalStepChunk, terminalFinishChunk]),
@@ -2724,6 +2841,7 @@ describe('MastraModelOutput', () => {
           onStepFinish,
           onFinish,
         },
+        onFinishComplete,
       });
       const earlyText = output.text;
       const earlyFinishReason = output.finishReason;
@@ -2759,6 +2877,7 @@ describe('MastraModelOutput', () => {
       });
       expect(onStepFinish).not.toHaveBeenCalled();
       expect(onFinish).toHaveBeenCalledOnce();
+      expect(onFinishComplete).toHaveBeenCalledOnce();
       expect(onFinish.mock.calls[0]?.[0]).toMatchObject({ finishReason: 'other', text: '' });
       expect(
         messageList.get.all
@@ -2832,6 +2951,7 @@ describe('MastraModelOutput', () => {
       };
       const onStepFinish = vi.fn();
       const onFinish = vi.fn();
+      const onFinishComplete = vi.fn();
       const output = new MastraModelOutput({
         model: { modelId: 'test-model', provider: 'test', version: 'v3' },
         stream: createChunkStream([terminalDataChunk, terminalStepChunk, terminalFinishChunk]),
@@ -2844,6 +2964,7 @@ describe('MastraModelOutput', () => {
           onStepFinish,
           onFinish,
         },
+        onFinishComplete,
       });
 
       const chunks: ChunkType[] = [];
@@ -2858,6 +2979,7 @@ describe('MastraModelOutput', () => {
       expect(existingState.customState).toEqual({ stable: 'before', nested: { count: 1 }, opaqueHandle });
       expect(onStepFinish).not.toHaveBeenCalled();
       expect(onFinish).toHaveBeenCalledOnce();
+      expect(onFinishComplete).not.toHaveBeenCalled();
       expect(
         JSON.stringify({
           chunks,
@@ -2943,6 +3065,7 @@ describe('MastraModelOutput', () => {
         };
         const onStepFinish = vi.fn();
         const onFinish = vi.fn();
+        const onFinishComplete = vi.fn();
         const output = new MastraModelOutput({
           model: { modelId: 'test-model', provider: 'test', version: 'v3' },
           stream: createChunkStream([terminalDataChunk, terminalStepChunk, terminalFinishChunk]),
@@ -2954,6 +3077,7 @@ describe('MastraModelOutput', () => {
             onStepFinish,
             onFinish,
           },
+          onFinishComplete,
         });
         const earlyText = output.text;
         const earlyFinishReason = output.finishReason;
@@ -2975,6 +3099,7 @@ describe('MastraModelOutput', () => {
         expect((chunks[0] as any).payload.stepResult.reason).toBe('error');
         expect(onStepFinish).not.toHaveBeenCalled();
         expect(onFinish).toHaveBeenCalledOnce();
+        expect(onFinishComplete).not.toHaveBeenCalled();
         expect(onFinish.mock.calls[0]?.[0]).toMatchObject({ finishReason: 'error', text: '' });
         expect(
           JSON.stringify({
@@ -3029,6 +3154,7 @@ describe('MastraModelOutput', () => {
 
       const onStepFinish = vi.fn();
       const onFinish = vi.fn();
+      const onFinishComplete = vi.fn();
       const failingPersistenceOwner: Processor = {
         id: 'failing-message-history',
         terminalToolResultPolicy: 'pass-through',
@@ -3048,6 +3174,7 @@ describe('MastraModelOutput', () => {
           onStepFinish,
           onFinish,
         },
+        onFinishComplete,
       });
 
       const chunks: ChunkType[] = [];
@@ -3068,6 +3195,7 @@ describe('MastraModelOutput', () => {
       expect((chunks[0] as any).payload.stepResult.reason).toBe('error');
       expect(onStepFinish).not.toHaveBeenCalled();
       expect(onFinish).toHaveBeenCalledOnce();
+      expect(onFinishComplete).not.toHaveBeenCalled();
       expect(onFinish.mock.calls[0]?.[0]).toMatchObject({ finishReason: 'error' });
       expect(onFinish.mock.calls[0]?.[0]).not.toHaveProperty('terminalToolResult');
       expect(exposed).not.toContain(secret);
@@ -3367,6 +3495,52 @@ describe('MastraModelOutput', () => {
       const { seen } = await run([createTextDeltaChunk(runId, 'hello'), createToolCallsFinishChunk()], true);
 
       expect(seen).toEqual(['text-delta']);
+    });
+  });
+
+  describe('canceled text after state restoration (#32036)', () => {
+    const runId = 'test-run';
+
+    function createOutput(stream: ReadableStream<ChunkType>, initialState?: any) {
+      return new MastraModelOutput({
+        model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+        stream,
+        messageList: new MessageList({ threadId: 'test-thread' }),
+        messageId: 'msg-1',
+        options: {
+          runId,
+          outputProcessors: [{ id: 'noop', name: 'Noop', processOutputResult: async ({ messages }) => messages }],
+        },
+        ...(initialState ? { initialState } : {}),
+      });
+    }
+
+    it('saves canceled text under the step message id announced before the state was saved', async () => {
+      const original = createOutput(
+        createChunkStream([
+          { type: 'step-start', runId, from: ChunkFrom.AGENT, payload: { messageId: 'step-msg-1' } } as ChunkType,
+          createTextDeltaChunk(runId, 'Partial reply'),
+        ]),
+      );
+      await original.consumeStream();
+
+      const restored = createOutput(
+        createChunkStream([
+          { type: 'abort', runId, from: ChunkFrom.AGENT, payload: {} } as ChunkType,
+          createFinishChunk(runId),
+        ]),
+        JSON.parse(JSON.stringify(original.serializeState())),
+      );
+      await restored.consumeStream();
+
+      const textMessages = restored.messageList.get.response
+        .db()
+        .filter(message => message.content.parts.some(part => part.type === 'text'));
+      expect(textMessages).toHaveLength(1);
+      expect(textMessages[0]!.id).toBe('step-msg-1');
+      expect(textMessages[0]!.content.parts).toContainEqual(
+        expect.objectContaining({ type: 'text', text: 'Partial reply' }),
+      );
     });
   });
 });

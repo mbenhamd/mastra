@@ -4,10 +4,14 @@ import { evaluateGoal } from '../../../../loop/shared/steps/goal-core';
 import type { ChunkType } from '../../../../stream/types';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { createStep } from '../../../../workflows/workflow';
-import { getRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getLiveRunRequestContext } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
+import type { DurableAgenticWorkflowInput } from '../../types';
+import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
+import { pipelineRequestContext, publishProcessedChunk, resolveOutputPipeline } from '../../utils/output-pipeline';
+import { DurableProcessorRebuildError, restoreCustomContext, restoreRequestContext } from '../../utils/resolve-runtime';
 import { createRunMessageList } from '../../utils/run-message-list';
-import { resolveDurableRequestContext } from '../shared';
+import { loadAccumulatedSteps } from '../shared/accumulated-steps';
 import { readMessageListState, storeMessageListState } from '../shared/message-list-state';
 
 /**
@@ -32,17 +36,20 @@ export function createDurableGoalStep() {
       const { inputData, mastra, getInitData } = params;
       const state = inputData as {
         runId: string;
+        runtimeBindingId?: string;
         iterationCount: number;
         /** Present only on runs that thread the transcript through step payloads. */
         messageListState?: any;
         messageId: string;
-        accumulatedSteps: Array<{
+        /** Present only on runs that thread step records through step payloads. */
+        accumulatedSteps?: Array<{
           text?: string;
           toolCalls?: Array<{ toolName?: string; args?: unknown }>;
           toolResults?: Array<{ toolName?: string; result?: unknown }>;
         }>;
         lastStepResult?: { isContinued?: boolean; reason?: string; signalPreempted?: boolean };
         options?: { maxSteps?: number };
+        state?: { scopeGrant?: unknown };
         backgroundTaskPending?: boolean;
         terminalToolResult?: unknown;
       };
@@ -57,7 +64,7 @@ export function createDurableGoalStep() {
 
       if (state.terminalToolResult) return state;
 
-      const registryEntry = getRunRegistryEntry(state.runId, mastra);
+      const registryEntry = getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
       // This is shared agent configuration (judge, scorer, tools, defaults), not per-goal state.
       // The objective and its progress are isolated by thread and loaded from storage in the core.
       let goalConfig = registryEntry?.goal;
@@ -65,13 +72,15 @@ export function createDurableGoalStep() {
         goalConfig = (mastra as any)?.getAgentById?.(initData.agentId)?.__getGoalConfig?.();
       }
 
-      // The live registry context preserves warm-run parity for dynamic goal
-      // resolvers and scorers. Cold recovery sees only the explicitly
-      // allowlisted entries serialized in workflow input.
-      const { requestContext, customContext } = resolveDurableRequestContext(
-        registryEntry?.requestContext,
+      const liveRunContext = getLiveRunRequestContext(registryEntry, state.runId, params.requestContext);
+      const currentRequestContext = liveRunContext ?? params.requestContext;
+      const requestContext = restoreRequestContext(
         initData.requestContextEntries,
+        params.requestContext,
+        liveRunContext,
+        state.state?.scopeGrant,
       );
+      const customContext = restoreCustomContext(initData.requestContextEntries, currentRequestContext);
 
       // No goal configured on the agent → nothing to judge.
       if (!goalConfig) return state;
@@ -89,7 +98,7 @@ export function createDurableGoalStep() {
         return messageList;
       };
 
-      const lastStep = state.accumulatedSteps[state.accumulatedSteps.length - 1];
+      const lastStep = (await loadAccumulatedSteps(params, state)).at(-1);
       const outcome = await evaluateGoal({
         goal: goalConfig,
         stepReason: state.lastStepResult?.reason,
@@ -109,14 +118,42 @@ export function createDurableGoalStep() {
         messageList: list,
         messageId: state.messageId,
         rotateMessageId: current => list().rotateResponseMessageId(current),
+        // Plain writes the goal's feedback signal through outputWriter, which runs the output processors.
+        // This step can run in a process that executed no other step of the run, so the processors are
+        // rebuilt here when missing; a failed rebuild fails the step.
         writeSignal: pubsub
           ? async data => {
-              await emitChunkEvent(pubsub, state.runId, data as ChunkType);
+              const pipeline = await resolveOutputPipeline({
+                mastra,
+                runId: state.runId,
+                input: getInitData() as DurableAgenticWorkflowInput,
+                requestContext: params.requestContext,
+                logger: mastra?.getLogger?.(),
+              });
+              await publishProcessedChunk(pubsub, state.runId, data as ChunkType, pipeline, {
+                requestContext: pipelineRequestContext(
+                  getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
+                  state.runId,
+                  params.requestContext,
+                ),
+                messageList: list(),
+                endSpansAfterProcessing: true,
+              });
             }
           : undefined,
+        // A failed rebuild fails the step; a failed publish stays best effort, as on plain.
+        isFatalSignalWriteError: error => error instanceof DurableProcessorRebuildError,
+        // Marked processed: plain enqueues the goal's status chunks past the output processors. A process
+        // without the call's own outputProcessors leaves every chunk to the reader, unmarked.
         emitChunk: chunk => {
           if (!pubsub) return;
-          return emitChunkEvent(pubsub, state.runId, chunk as any);
+          const leaves = leavesOutputProcessorsToCaller(
+            (getInitData() as DurableAgenticWorkflowInput).options,
+            getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
+            params.requestContext,
+            state.runId,
+          );
+          return emitChunkEvent(pubsub, state.runId, chunk as any, leaves ? undefined : true);
         },
       });
 

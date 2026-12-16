@@ -40,6 +40,11 @@ createDurableAgentTestSuite({
     const mastra = getSharedMastra();
     const testId = generateTestId();
 
+    // Every agent registers on the one shared Mastra, so a per-test store can't be honoured.
+    if (config.storage) {
+      throw new Error('The Inngest durable agent suite shares one Mastra storage; config.storage is not supported');
+    }
+
     // Create a regular Mastra Agent
     const agent = new Agent({
       // Honour exactId like the other legs: domains that assert on the agent id
@@ -50,6 +55,8 @@ createDurableAgentTestSuite({
       model: config.model,
       tools: config.tools,
       ...(config.agents ? { agents: config.agents } : {}),
+      ...(config.memory ? { memory: config.memory } : {}),
+      ...(config.outputProcessors ? { outputProcessors: config.outputProcessors } : {}),
       // Forward the schema like the other legs so the requestContextSchema domain
       // exercises the Inngest wrapper's validation instead of an unset schema.
       ...(config.requestContextSchema ? { requestContextSchema: config.requestContextSchema } : {}),

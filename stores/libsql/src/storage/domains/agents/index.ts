@@ -35,7 +35,12 @@ export class AgentsLibSQL extends AgentsStorage {
     super();
     const client = resolveClient(config);
     this.#client = client;
-    this.#db = new LibSQLDB({ client, maxRetries: config.maxRetries, initialBackoffMs: config.initialBackoffMs });
+    this.#db = new LibSQLDB({
+      client,
+      maxRetries: config.maxRetries,
+      initialBackoffMs: config.initialBackoffMs,
+      getLogger: () => this.logger,
+    });
   }
 
   async init(): Promise<void> {
@@ -63,6 +68,7 @@ export class AgentsLibSQL extends AgentsStorage {
         'durable',
         'browser',
         'toolProviders',
+        'modelList',
       ],
     });
 
@@ -680,8 +686,9 @@ export class AgentsLibSQL extends AgentsStorage {
           versionNumber: input.versionNumber,
           name: input.name ?? null,
           description: input.description ?? null,
-          instructions: this.serializeInstructions(input.instructions),
-          model: input.model,
+          instructions: this.serializeInstructions(input.instructions ?? ''),
+          model: input.model ?? {},
+          modelList: input.modelList ?? null,
           tools: input.tools ?? null,
           defaultOptions: input.defaultOptions ?? null,
           workflows: input.workflows ?? null,
@@ -770,6 +777,50 @@ export class AgentsLibSQL extends AgentsStorage {
           domain: ErrorDomain.STORAGE,
           category: ErrorCategory.THIRD_PARTY,
           details: { count: ids.length },
+        },
+        error,
+      );
+    }
+  }
+
+  /**
+   * One read of the latest version of every listed agent, keyed by agent id.
+   * `getVersions` batches by version id; this batches by agent, which is what a list of agents
+   * needs: one query for all the agents' versions instead of one `getLatestVersion` per agent.
+   * SQLite has no `DISTINCT ON`, so the rows arrive newest-first and the first seen for an agent
+   * is kept.
+   */
+  async getLatestVersions(agentIds: string[]): Promise<Map<string, AgentVersion>> {
+    const latestVersions = new Map<string, AgentVersion>();
+    const uniqueIds = [...new Set(agentIds)];
+    if (uniqueIds.length === 0) {
+      return latestVersions;
+    }
+    try {
+      const rows = await this.#db.selectMany<Record<string, any>>({
+        tableName: TABLE_AGENT_VERSIONS,
+        whereClause: {
+          sql: `WHERE agentId IN (${uniqueIds.map(() => '?').join(', ')})`,
+          args: uniqueIds,
+        },
+        orderBy: 'versionNumber DESC',
+      });
+
+      for (const row of rows ?? []) {
+        const version = this.parseVersionRow(row);
+        if (!latestVersions.has(version.agentId)) {
+          latestVersions.set(version.agentId, version);
+        }
+      }
+      return latestVersions;
+    } catch (error) {
+      if (error instanceof MastraError) throw error;
+      throw new MastraError(
+        {
+          id: createStorageErrorId('LIBSQL', 'GET_LATEST_VERSIONS', 'FAILED'),
+          domain: ErrorDomain.STORAGE,
+          category: ErrorCategory.THIRD_PARTY,
+          details: { count: uniqueIds.length },
         },
         error,
       );
@@ -1017,6 +1068,7 @@ export class AgentsLibSQL extends AgentsStorage {
       description: row.description as string | undefined,
       instructions: this.deserializeInstructions(row.instructions as string),
       model: this.parseJson(row.model, 'model'),
+      modelList: this.parseJson(row.modelList, 'modelList'),
       tools: this.parseJson(row.tools, 'tools'),
       defaultOptions: this.parseJson(row.defaultOptions, 'defaultOptions'),
       workflows: this.parseJson(row.workflows, 'workflows'),

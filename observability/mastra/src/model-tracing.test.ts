@@ -24,6 +24,8 @@ class TestExporter implements ObservabilityExporter {
     this.metricEvents.push(event);
   }
 
+  async flush(): Promise<void> {}
+
   async shutdown(): Promise<void> {
     this.events = [];
     this.metricEvents = [];
@@ -33,16 +35,16 @@ class TestExporter implements ObservabilityExporter {
     return this.metricEvents.filter(event => event.metric.name === name).map(event => event.metric);
   }
 
-  getSpansByName(name: string): ExportedSpan[] {
+  getSpansByName(name: string) {
     return this.events
       .filter(e => e.type === TracingEventType.SPAN_ENDED && e.exportedSpan.name === name)
       .map(e => e.exportedSpan);
   }
 
-  getSpansByType(type: SpanType): ExportedSpan[] {
+  getSpansByType<T extends SpanType>(type: T): ExportedSpan<T>[] {
     return this.events
       .filter(e => e.type === TracingEventType.SPAN_ENDED && e.exportedSpan.type === type)
-      .map(e => e.exportedSpan);
+      .map(e => e.exportedSpan as ExportedSpan<T>);
   }
 }
 
@@ -88,6 +90,116 @@ describe('ModelSpanTracker', () => {
       name: 'test-instance',
       sampling: { type: SamplingStrategyType.ALWAYS },
       exporters: [testExporter],
+    });
+  });
+
+  it.each(['total', 'step', 'firstChunk'] as const)('preserves the timeout scope on an open step (%s)', timeoutType => {
+    const model = tracing.startSpan({ type: SpanType.MODEL_GENERATION, name: 'generation', outcome: null });
+    const tracker = new ModelSpanTracker(model);
+    tracker.startStep();
+    tracker.startInference();
+    tracker.endGeneration({ outcome: 'limit', stopReason: 'timeout', stopReasonContext: { timeoutType } });
+    expect(testExporter.getSpansByType(SpanType.MODEL_STEP)).toMatchObject([
+      { outcome: timeoutType === 'total' ? 'interrupted' : 'limit', stopReason: 'timeout' },
+    ]);
+  });
+
+  it('applies a derived generation failure to the generation and its open children', () => {
+    const model = tracing.startSpan({ type: SpanType.MODEL_GENERATION, name: 'generation', outcome: null });
+    const tracker = new ModelSpanTracker(model);
+    tracker.startStep();
+    tracker.startInference();
+    tracker.recordChunk({
+      type: 'text-delta',
+      runId: 'run',
+      from: 'AGENT',
+      payload: { id: 'partial', text: 'partial reply' },
+    } as any);
+    tracker.reportGenerationError({ error: new Error('provider failed') });
+    const [chunk] = testExporter.getSpansByType(SpanType.MODEL_CHUNK);
+    const [step] = testExporter.getSpansByType(SpanType.MODEL_STEP);
+    expect(chunk?.output).toEqual({ text: 'partial reply' });
+    expect(chunk?.endTime!.getTime()).toBeLessThanOrEqual(step!.endTime!.getTime());
+    for (const type of [SpanType.MODEL_GENERATION, SpanType.MODEL_STEP, SpanType.MODEL_INFERENCE]) {
+      expect(testExporter.getSpansByType(type)).toMatchObject([
+        { outcome: 'error', stopReason: 'runtime_error', errorInfo: { message: 'provider failed' } },
+      ]);
+    }
+  });
+
+  it('provider lifecycle chunks leave the logical step to the downstream tracker', async () => {
+    const model = tracing.startSpan({ type: SpanType.MODEL_GENERATION, name: 'generation' });
+    const tracker = new ModelSpanTracker(model);
+    tracker.startStep({ request: {}, messageId: 'owner-message' });
+    const chunks = [
+      { type: 'step-start', payload: { messageId: 'provider-message' } },
+      { type: 'tripwire', payload: { reason: 'Provider extension', processorId: 'provider' } },
+    ];
+    expect(await consumeStream(tracker.wrapInferenceStream(createMockStream(chunks)))).toEqual(chunks);
+    expect(testExporter.getSpansByType(SpanType.MODEL_STEP)).toHaveLength(0);
+    expect(tracker.exportCurrentStep()?.attributes).toMatchObject({ messageId: 'owner-message' });
+    await consumeStream(tracker.wrapStream(createMockStream(chunks)));
+    expect(testExporter.getSpansByType(SpanType.MODEL_STEP)).toHaveLength(1);
+  });
+
+  it('keeps the response id when the first provider chunk opens the inference', async () => {
+    const model = tracing.startSpan({ type: SpanType.MODEL_GENERATION, name: 'generation' });
+    const tracker = new ModelSpanTracker(model);
+    tracker.startStep();
+    await consumeStream(
+      tracker.wrapInferenceStream(createMockStream([{ type: 'response-metadata', payload: { id: 'resp-1' } }])),
+    );
+    tracker.interruptInference();
+    expect(testExporter.getSpansByType(SpanType.MODEL_INFERENCE)[0]?.attributes?.responseId).toBe('resp-1');
+  });
+
+  it('forwards every chunk when tracing bookkeeping throws', async () => {
+    const model = tracing.startSpan({ type: SpanType.MODEL_GENERATION, name: 'generation' });
+    const tracker = new ModelSpanTracker(model);
+    tracker.startStep();
+    vi.spyOn(tracker, 'updateStep').mockImplementation(() => {
+      throw new Error('exporter failed');
+    });
+    const chunks = [
+      { type: 'step-start', payload: { messageId: 'message' } },
+      { type: 'text-delta', payload: { id: 'text', text: 'Still delivered' } },
+    ];
+    expect(await consumeStream(tracker.wrapStream(createMockStream(chunks)))).toEqual(chunks);
+  });
+
+  describe('gateway routing', () => {
+    it('exports which provider served each step when the model ran through Vercel AI Gateway', async () => {
+      const modelSpan = tracing.startSpan({
+        type: SpanType.MODEL_GENERATION,
+        name: 'test-generation',
+        attributes: { model: 'anthropic/claude-sonnet-5', provider: 'gateway' },
+      });
+      const tracker = new ModelSpanTracker(modelSpan);
+      const routing = { finalProvider: 'anthropic', resolvedProvider: 'bedrock' };
+
+      const chunks = [
+        { type: 'step-start', payload: { messageId: 'm1', request: {}, warnings: [] } },
+        { type: 'text-delta', payload: { id: 't1', text: 'hi' } },
+        {
+          type: 'step-finish',
+          payload: {
+            output: { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+            stepResult: { reason: 'stop', isContinued: false, warnings: [] },
+            metadata: {
+              providerMetadata: { gateway: { routing, cost: '0.001' }, anthropic: {} },
+              headers: { 'x-vercel-id': 'req_1' },
+            },
+          },
+        },
+      ];
+      await consumeStream(tracker.wrapStream(createMockStream(chunks)));
+      modelSpan.end();
+
+      const [stepSpan] = testExporter.getSpansByType(SpanType.MODEL_STEP);
+      expect(stepSpan?.metadata).toEqual({
+        headers: { 'x-vercel-id': 'req_1' },
+        providerMetadata: { gateway: { routing } },
+      });
     });
   });
 
@@ -1825,7 +1937,7 @@ describe('ModelSpanTracker', () => {
       coreFeatures.add('model-inference-span');
     });
 
-    it('creates a MODEL_INFERENCE span as a child of MODEL_STEP, with chunks parented under it', async () => {
+    it('creates a MODEL_INFERENCE span as a child of MODEL_STEP, with processed chunks parented under the step', async () => {
       const modelSpan = tracing.startSpan({
         type: SpanType.MODEL_GENERATION,
         name: 'test-generation',
@@ -1868,7 +1980,7 @@ describe('ModelSpanTracker', () => {
 
       expect(chunkSpans.length).toBeGreaterThan(0);
       for (const chunk of chunkSpans) {
-        expect(chunk.parentSpanId).toBe(inferenceSpan!.id);
+        expect(chunk.parentSpanId).toBe(testExporter.getSpansByType(SpanType.MODEL_STEP)[0]!.id);
       }
     });
 
@@ -1901,9 +2013,9 @@ describe('ModelSpanTracker', () => {
       const [inferenceSpan] = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
 
       expect(stepSpan!.attributes).toMatchObject({ finishReason: 'stop' });
-      expect(stepSpan!.attributes.usage).toBeDefined();
+      expect(stepSpan!.attributes!.usage).toBeDefined();
       expect(inferenceSpan!.attributes).toMatchObject({ finishReason: 'stop' });
-      expect(inferenceSpan!.attributes.usage).toBeDefined();
+      expect(inferenceSpan!.attributes!.usage).toBeDefined();
     });
 
     it('strips step-finish step history from MODEL_STEP and MODEL_INFERENCE outputs', async () => {
@@ -1975,8 +2087,8 @@ describe('ModelSpanTracker', () => {
 
       const [inferenceSpan] = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
       expect(inferenceSpan).toBeDefined();
-      expect(inferenceSpan!.attributes.model).toBe('requested-model');
-      expect(inferenceSpan!.attributes.responseModel).toBe('provider/selected-model');
+      expect(inferenceSpan!.attributes!.model).toBe('requested-model');
+      expect(inferenceSpan!.attributes!.responseModel).toBe('provider/selected-model');
 
       modelSpan.end();
     });
@@ -2111,7 +2223,12 @@ describe('ModelSpanTracker', () => {
         expect(inferenceSpan?.endTime).toEqual(providerFinishedAt);
 
         const [stepSpan] = testExporter.getSpansByType(SpanType.MODEL_STEP);
-        expect(stepSpan?.attributes).toMatchObject({ finishReason: 'tripwire' });
+        expect(inferenceSpan?.outcome).toBe('success');
+        expect(stepSpan).toMatchObject({
+          outcome: 'blocked',
+          stopReason: 'guardrail',
+          attributes: { finishReason: 'tripwire' },
+        });
         const [generationSpan] = testExporter.getSpansByType(SpanType.MODEL_GENERATION);
         expect(generationSpan?.attributes).toMatchObject({
           finishReason: 'tripwire',
@@ -2299,15 +2416,63 @@ describe('ModelSpanTracker', () => {
       const inferenceSpans = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
       expect(inferenceSpans).toHaveLength(2);
       for (const inferenceSpan of inferenceSpans) {
-        const completionStartTime = inferenceSpan.attributes.completionStartTime;
+        const completionStartTime = inferenceSpan.attributes!.completionStartTime;
         expect(completionStartTime).toBeInstanceOf(Date);
         expect((completionStartTime as Date).getTime()).toBeGreaterThanOrEqual(
           new Date(inferenceSpan.startTime).getTime(),
         );
       }
-      expect((inferenceSpans[1]!.attributes.completionStartTime as Date).getTime()).toBeGreaterThan(
-        (inferenceSpans[0]!.attributes.completionStartTime as Date).getTime(),
+      expect((inferenceSpans[1]!.attributes!.completionStartTime as Date).getTime()).toBeGreaterThan(
+        (inferenceSpans[0]!.attributes!.completionStartTime as Date).getTime(),
       );
+    });
+
+    it('keeps the provider response model when the model call comes through the raw provider stream', async () => {
+      const modelSpan = tracing.startSpan({
+        type: SpanType.MODEL_GENERATION,
+        name: 'test-generation',
+        attributes: { model: 'requested-model', provider: 'test', streaming: true },
+      });
+
+      const tracker = new ModelSpanTracker(modelSpan);
+      tracker.startStep();
+      tracker.startInference({ request: {}, modelId: 'requested-model', provider: 'gateway' });
+
+      // Core 1.82 wraps the raw provider stream: the serving model arrives in an
+      // earlier `response-metadata` chunk, while the raw `finish` chunk carries no
+      // model id, so the inference must remember the model it was told about.
+      const providerChunks = [
+        { type: 'response-metadata', payload: { id: 'resp-1', modelId: 'provider/served-model' } },
+        { type: 'text-delta', payload: { text: 'hi' } },
+        {
+          type: 'finish',
+          payload: {
+            output: { usage: { totalTokens: 5 } },
+            stepResult: { reason: 'stop' },
+            metadata: { providerMetadata: {} },
+          },
+        },
+      ];
+      await consumeStream(tracker.wrapInferenceStream(createMockStream(providerChunks)));
+
+      const processedChunks = [
+        {
+          type: 'step-finish',
+          payload: {
+            output: { usage: { totalTokens: 5 } },
+            stepResult: { reason: 'stop', warnings: [] },
+            metadata: { modelId: 'requested-model', provider: 'gateway' },
+          },
+        },
+      ];
+      await consumeStream(tracker.wrapStream(createMockStream(processedChunks)));
+
+      const [inferenceSpan] = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
+      expect(inferenceSpan).toBeDefined();
+      expect(inferenceSpan!.attributes!.model).toBe('requested-model');
+      expect(inferenceSpan!.attributes!.responseModel).toBe('provider/served-model');
+
+      modelSpan.end();
     });
 
     it('applies inference context (parameters / providerOptions / availableTools / tools / toolChoice / responseFormat) set via setInferenceContext', async () => {
@@ -2438,6 +2603,7 @@ describe('ModelSpanTracker', () => {
       });
       tracker.startInference();
       tracker.recordPreparedRequest({
+        providerAttempt: 1,
         measurementState: 'measured',
         providerBreakdownState: 'serialized_components_non_additive',
         providerMessageCount: 2,
@@ -2524,6 +2690,7 @@ describe('ModelSpanTracker', () => {
       tracker.startStep();
       tracker.startInference();
       tracker.recordPreparedRequest({
+        providerAttempt: 1,
         measurementState: 'measured',
         providerBreakdownState: 'serialized_components_non_additive',
         providerMessageCount: 1,
@@ -2566,6 +2733,7 @@ describe('ModelSpanTracker', () => {
       tracker.startStep();
       tracker.startInference();
       tracker.recordPreparedRequest({
+        providerAttempt: 1,
         measurementState: 'unknown',
         providerBreakdownState: 'serialized_components_non_additive',
         providerMessageCount: 3,
@@ -2651,8 +2819,8 @@ describe('ModelSpanTracker', () => {
         providerMeasurementMsTotal: 2,
         providerUsageState: 'provider_not_reported',
       });
-      expect(generationSpan!.attributes.providerToolSchemaBytesTotal).toBeUndefined();
-      expect(generationSpan!.attributes.providerRequestBytesTotal).toBeUndefined();
+      expect(generationSpan!.attributes!.providerToolSchemaBytesTotal).toBeUndefined();
+      expect(generationSpan!.attributes!.providerRequestBytesTotal).toBeUndefined();
     });
 
     it('keeps retry attempts as distinct provider inference spans', async () => {
@@ -2781,6 +2949,7 @@ describe('ModelSpanTracker', () => {
       tracker.startStep();
       tracker.startInference();
       tracker.recordPreparedRequest({
+        providerAttempt: 1,
         measurementState: 'measured',
         providerBreakdownState: 'serialized_components_non_additive',
         providerMessageCount: 3,
@@ -2894,7 +3063,7 @@ describe('ModelSpanTracker', () => {
       tracker.endGeneration();
 
       const [generationSpan] = testExporter.getSpansByType(SpanType.MODEL_GENERATION);
-      expect(generationSpan?.attributes.providerUsageState).toBe('provider_not_reported');
+      expect(generationSpan?.attributes!.providerUsageState).toBe('provider_not_reported');
     });
 
     it('retains prepared-request evidence and missing-usage state when provider inference errors', () => {
@@ -2907,6 +3076,7 @@ describe('ModelSpanTracker', () => {
       tracker.startStep();
       tracker.startInference();
       tracker.recordPreparedRequest({
+        providerAttempt: 1,
         measurementState: 'measured',
         providerBreakdownState: 'serialized_components_non_additive',
         providerMessageCount: 1,
@@ -3014,7 +3184,7 @@ describe('ModelSpanTracker', () => {
       tracker.reportGenerationError({ error: new Error('onFinish callback failed') });
 
       const [generationSpan] = testExporter.getSpansByType(SpanType.MODEL_GENERATION);
-      expect(generationSpan?.attributes.providerUsageState).toBe('reported');
+      expect(generationSpan?.attributes!.providerUsageState).toBe('reported');
     });
 
     it('startInference(payload) records the prompt the call received as the span input', async () => {
@@ -3024,13 +3194,13 @@ describe('ModelSpanTracker', () => {
         attributes: { model: 'gpt-test', provider: 'test' },
       });
       const tracker = new ModelSpanTracker(modelSpan);
-      const inputMessages = [
+      const inputMessages: NonNullable<Parameters<ModelSpanTracker['startInference']>[0]>['inputMessages'] = [
         { role: 'system', content: 'Be brief.' },
         { role: 'user', content: [{ type: 'text', text: 'Weather in Paris?' }] },
       ];
 
       tracker.startStep();
-      tracker.startInference({ inputMessages, messageId: 'msg-1' });
+      tracker.startInference({ request: {}, inputMessages, messageId: 'msg-1' });
 
       const chunks = [
         { type: 'text-delta', payload: { text: 'ok' } },
@@ -3099,7 +3269,7 @@ describe('ModelSpanTracker', () => {
 
       tracker.startStep();
       // Caller forgets startInference() — chunk handlers should auto-create it
-      // so chunks still parent under MODEL_INFERENCE rather than MODEL_STEP.
+      // while processed chunks remain children of MODEL_STEP.
       await consumeStream(
         tracker.wrapStream(
           createMockStream([
@@ -3118,7 +3288,7 @@ describe('ModelSpanTracker', () => {
       expect(inferenceSpan).toBeDefined();
       expect(chunkSpans.length).toBeGreaterThan(0);
       for (const chunk of chunkSpans) {
-        expect(chunk.parentSpanId).toBe(inferenceSpan!.id);
+        expect(chunk.parentSpanId).toBe(testExporter.getSpansByType(SpanType.MODEL_STEP)[0]!.id);
       }
     });
 
@@ -3158,6 +3328,62 @@ describe('ModelSpanTracker', () => {
       modelSpan.end();
     });
 
+    describe('Service tier costs', () => {
+      function outputCost(
+        provider: string,
+        model: string,
+        stepProviderMetadata: NonNullable<Parameters<ModelSpanTracker['endGeneration']>[0]>['stepProviderMetadata'],
+      ) {
+        onTestFinished(() => {
+          vi.restoreAllMocks();
+        });
+        vi.spyOn(PricingRegistry, 'getGlobal').mockReturnValue(
+          PricingRegistry.fromModelsDev({
+            anthropic: {
+              models: {
+                'claude-opus-5-5': {
+                  cost: { input: 4, output: 20 },
+                  experimental: { modes: { fast: { cost: { input: 8, output: 40 } } } },
+                },
+              },
+            },
+            openai: {
+              models: {
+                'gpt-5-mini': {
+                  cost: { input: 0.25, output: 2 },
+                  experimental: { modes: { flex: { cost: { input: 0.125, output: 1 } } } },
+                },
+              },
+            },
+          }),
+        );
+        const modelSpan = tracing.startSpan({ type: SpanType.MODEL_GENERATION, name: 'test-generation' });
+        new ModelSpanTracker(modelSpan).endGeneration({
+          attributes: { model, provider },
+          usage: { inputTokens: 1_000, outputTokens: 100 },
+          stepProviderMetadata,
+        });
+        return testExporter.getMetricsByName('mastra_model_total_output_tokens').at(-1)?.costContext?.estimatedCost;
+      }
+
+      it('prices the generation at the fast price when every call ran in Anthropic fast mode', () => {
+        const fast = { anthropic: { usage: { speed: 'fast' } } };
+        expect(outputCost('anthropic', 'claude-opus-5-5', [fast, fast])).toBeCloseTo(100 * 40e-6, 12);
+      });
+
+      it('prices the generation at the flex price when every call ran in the OpenAI flex tier', () => {
+        const flex = { openai: { serviceTier: 'flex' } };
+        expect(outputCost('openai', 'gpt-5-mini', [flex, flex])).toBeCloseTo(100 * 1e-6, 12);
+      });
+
+      it('keeps the standard price when the calls ran in different tiers', () => {
+        const speeds = [{ anthropic: { usage: { speed: 'fast' } } }, { anthropic: { usage: { speed: 'standard' } } }];
+        expect(outputCost('anthropic', 'claude-opus-5-5', speeds)).toBeCloseTo(100 * 20e-6, 12);
+        const tiers = [{ openai: { serviceTier: 'flex' } }, { openai: { serviceTier: 'default' } }];
+        expect(outputCost('openai', 'gpt-5-mini', tiers)).toBeCloseTo(100 * 2e-6, 12);
+      });
+    });
+
     describe('Gateway provider costs', () => {
       function endGeneration(options: Parameters<ModelSpanTracker['endGeneration']>[0]) {
         const modelSpan = tracing.startSpan({
@@ -3176,7 +3402,7 @@ describe('ModelSpanTracker', () => {
           stepProviderMetadata: [{ gateway: { cost: '0.0012' } }, { gateway: { cost: 0.0008 } }],
         });
 
-        expect(span.attributes.costContext).toEqual({
+        expect(span.attributes!.costContext).toEqual({
           estimatedCost: 0.002,
           costUnit: 'USD',
           costMetadata: {
@@ -3196,11 +3422,13 @@ describe('ModelSpanTracker', () => {
           stepProviderMetadata: [{ gateway: { cost: 0 } }],
         });
 
-        expect(span.attributes.costContext?.estimatedCost).toBe(0);
+        expect(span.attributes!.costContext?.estimatedCost).toBe(0);
       });
 
       it('falls back to pricing estimates when the aggregate Gateway cost is non-finite', () => {
-        onTestFinished(() => vi.restoreAllMocks());
+        onTestFinished(() => {
+          vi.restoreAllMocks();
+        });
         vi.spyOn(PricingRegistry, 'getGlobal').mockReturnValue(
           PricingRegistry.fromModelsDev({
             vercel: { models: { 'claude-haiku-4-5': { cost: { input: 1, output: 5 } } } },
@@ -3212,7 +3440,7 @@ describe('ModelSpanTracker', () => {
           stepProviderMetadata: [{ gateway: { cost: Number.MAX_VALUE } }, { gateway: { cost: Number.MAX_VALUE } }],
         });
 
-        expect(span.attributes.costContext).toBeUndefined();
+        expect(span.attributes!.costContext).toBeUndefined();
         expect(testExporter.getMetricsByName('mastra_model_total_input_tokens')[0]?.costContext).toMatchObject({
           provider: 'vercel',
           model: 'claude-haiku-4-5',
@@ -3230,7 +3458,7 @@ describe('ModelSpanTracker', () => {
             stepProviderMetadata: [{ gateway: { cost: '0.0012' } }, { gateway: { cost } }],
           });
 
-          expect(span.attributes.costContext).toBeUndefined();
+          expect(span.attributes!.costContext).toBeUndefined();
         },
       );
 
@@ -3241,7 +3469,7 @@ describe('ModelSpanTracker', () => {
           stepProviderMetadata: [{ gateway: { cost: '0.0012' } }, undefined],
         });
 
-        expect(span.attributes.costContext).toBeUndefined();
+        expect(span.attributes!.costContext).toBeUndefined();
       });
 
       it('does not use final-step provider metadata without per-step metadata', () => {
@@ -3251,7 +3479,7 @@ describe('ModelSpanTracker', () => {
           providerMetadata: { gateway: { cost: '0.0012' } },
         });
 
-        expect(span.attributes.costContext).toBeUndefined();
+        expect(span.attributes!.costContext).toBeUndefined();
       });
 
       it('does not overwrite caller-supplied cost context', () => {
@@ -3271,7 +3499,7 @@ describe('ModelSpanTracker', () => {
           stepProviderMetadata: [{ gateway: { cost: '0.9999' } }],
         });
 
-        expect(span.attributes.costContext).toEqual({
+        expect(span.attributes!.costContext).toEqual({
           provider: 'anthropic',
           model: 'claude-sonnet-4-6',
           estimatedCost: 0.0123,
@@ -3285,6 +3513,60 @@ describe('ModelSpanTracker', () => {
   describe('provider evidence trust boundary and double-wrapper dedupe', () => {
     // Regression coverage for three defects an earlier review reproduced by hand and that no
     // test detected. Each asserts the exact falsifier that review named.
+
+    it('keeps producer times but exports only accepted content when processors clone chunks', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      vi.setSystemTime(1000);
+      const model = tracing.startSpan({ type: SpanType.MODEL_GENERATION, name: 'generation' });
+      const tracker = new ModelSpanTracker(model);
+      tracker.startStep();
+      tracker.startInference({ request: {}, modelId: 'requested', provider: 'gateway' }, 1);
+      const chunks = [
+        { type: 'text-start', payload: { id: 'reply' } },
+        { type: 'text-delta', payload: { id: 'reply', text: 'private' } },
+        { type: 'text-end', payload: { id: 'reply' } },
+        { type: 'tool-result', payload: { toolCallId: 'lookup', toolName: 'search', providerExecuted: true } },
+        {
+          type: 'finish',
+          payload: { stepResult: { reason: 'stop' }, output: { usage: { inputTokens: 2 }, text: 'private' } },
+        },
+      ];
+      chunks.forEach((chunk, index) => tracker.recordInferenceChunkTimestamp(chunk, new Date(1010 + index)));
+      vi.setSystemTime(2000);
+      await consumeStream(tracker.wrapInferenceStream(createMockStream(chunks)));
+      expect(testExporter.getSpansByType(SpanType.MODEL_CHUNK)).toHaveLength(0);
+      const accepted = structuredClone(chunks.slice(0, 4));
+      accepted[1]!.payload.text = 'filtered';
+      await consumeStream(
+        tracker.wrapStream(
+          createMockStream([
+            ...accepted,
+            {
+              type: 'step-finish',
+              payload: { stepResult: { reason: 'stop' }, output: { usage: { inputTokens: 500 } } },
+            },
+          ]),
+        ),
+      );
+      tracker.endGeneration();
+
+      const [inference] = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
+      const [step] = testExporter.getSpansByType(SpanType.MODEL_STEP);
+      expect(inference).toMatchObject({
+        endTime: new Date(1014),
+        timeToFirstTokenMs: 10,
+        output: { text: 'filtered' },
+        attributes: { providerAttempt: 1, providerOutcome: 'success', usage: { inputTokens: 2 } },
+      });
+      expect(testExporter.getSpansByType(SpanType.MODEL_CHUNK)).toMatchObject([
+        { startTime: new Date(1010), endTime: new Date(1012), parentSpanId: step!.id, output: { text: 'filtered' } },
+        { startTime: new Date(1013), parentSpanId: step!.id, metadata: { toolCallId: 'lookup' } },
+      ]);
+      expect(JSON.stringify(testExporter.events)).not.toContain('private');
+    });
 
     it('emits one tool-result event when a processor replaces the chunk between wrappers', async () => {
       const modelSpan = tracing.startSpan({ type: SpanType.MODEL_GENERATION, name: 'test-generation' });
@@ -3572,9 +3854,349 @@ describe('ModelSpanTracker', () => {
         SpanType.MODEL_STEP,
         SpanType.MODEL_GENERATION,
         SpanType.AGENT_RUN,
-      ]) {
+      ] as const) {
         expect(clockOf(testExporter.getSpansByType(type)[0])).toBeUndefined();
       }
+    });
+
+    describe('time to first token', () => {
+      const ttftAttributeOf = (span: { attributes?: { timeToFirstTokenMs?: number } } | undefined) =>
+        span?.attributes?.timeToFirstTokenMs;
+      const ttftOf = (type: SpanType) => testExporter.getSpansByType(type).map(span => span.timeToFirstTokenMs);
+      const advance = (ms: number) => vi.setSystemTime((now += ms));
+
+      it('measures once on the inference and copies the first number up the chain', async () => {
+        const t0 = now;
+        const { agentSpan, modelSpan } = startRun();
+        const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+        tracker.startStep();
+        advance(50);
+        tracker.startInference(); // +50, after input processors
+
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [
+                { type: 'step-start', payload: {} }, // +150
+                { type: 'text-delta', payload: { text: 'a' } }, // +250 first chunk of step 0
+                stepFinish('tool-calls'), // +350
+                { type: 'step-start', payload: {} }, // +450 opens step 1 and its inference
+                { type: 'text-delta', payload: { text: 'b' } }, // +550 first chunk of step 1
+                stepFinish('stop'), // +650
+              ],
+              100,
+            ),
+          ),
+        );
+        tracker.endGeneration();
+        agentSpan.end();
+
+        const inferences = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
+        expect(inferences.map(span => span.startTime.getTime())).toEqual([t0 + 50, t0 + 450]);
+        expect(inferences.map(ttftAttributeOf)).toEqual([200, 100]);
+        expect(testExporter.getSpansByType(SpanType.MODEL_STEP).map(ttftAttributeOf)).toEqual([200, 100]);
+        expect(ttftAttributeOf(testExporter.getSpansByType(SpanType.MODEL_GENERATION)[0])).toBe(200);
+        expect(ttftAttributeOf(testExporter.getSpansByType(SpanType.AGENT_RUN)[0])).toBe(200);
+
+        expect(ttftOf(SpanType.MODEL_INFERENCE)).toEqual([200, 100]);
+        expect(ttftOf(SpanType.MODEL_STEP)).toEqual([200, 100]);
+        expect(ttftOf(SpanType.MODEL_GENERATION)).toEqual([200]);
+        expect(ttftOf(SpanType.AGENT_RUN)).toEqual([200]);
+        // Time to first chunk counts from each span's own start, so it is never shorter.
+        expect(testExporter.getSpansByType(SpanType.MODEL_STEP).map(clockOf)).toEqual([t0 + 250, t0 + 550]);
+        expect(clockOf(testExporter.getSpansByType(SpanType.AGENT_RUN)[0])! - t0).toBe(250);
+      });
+
+      it('measures from the inference that streamed the first chunk, not one interrupted before it', async () => {
+        const t0 = now;
+        const { agentSpan, modelSpan } = startRun();
+        const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+        tracker.startStep();
+        advance(50);
+        tracker.startInference(); // +50, preempted before any chunk
+        advance(50);
+        tracker.interruptInference(); // +100
+        advance(20);
+        tracker.startInference(); // +120, the replacement request
+
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [
+                { type: 'step-start', payload: {} }, // +220
+                { type: 'text-delta', payload: { text: 'a' } }, // +320 first chunk
+                stepFinish('stop'), // +420
+              ],
+              100,
+            ),
+          ),
+        );
+        tracker.endGeneration();
+        agentSpan.end();
+
+        expect(testExporter.getSpansByType(SpanType.MODEL_INFERENCE).map(span => span.startTime.getTime())).toEqual([
+          t0 + 50,
+          t0 + 120,
+        ]);
+        for (const type of [SpanType.MODEL_STEP, SpanType.MODEL_GENERATION, SpanType.AGENT_RUN] as const) {
+          expect(ttftAttributeOf(testExporter.getSpansByType(type)[0])).toBe(200);
+          expect(ttftOf(type)).toEqual([200]);
+        }
+        expect(ttftOf(SpanType.MODEL_INFERENCE)).toEqual([undefined, 200]);
+      });
+
+      it('takes neither clock from a chunk the agent emits outside the model response', async () => {
+        const { agentSpan, modelSpan } = startRun();
+        const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [
+                // A resumed leg reports a finished tool before any model call.
+                {
+                  type: 'tool-result',
+                  from: 'AGENT',
+                  payload: { toolCallId: 'c1', toolName: 'weather', result: { tempC: 21 } },
+                },
+              ],
+              100,
+            ),
+          ),
+        );
+        tracker.endGeneration();
+        agentSpan.end();
+
+        const chain = [SpanType.MODEL_STEP, SpanType.MODEL_GENERATION, SpanType.AGENT_RUN];
+        const events = testExporter.events.filter(event => chain.includes(event.exportedSpan.type));
+        expect(new Set(events.map(event => event.exportedSpan.type))).toEqual(new Set(chain));
+        for (const { exportedSpan } of events) {
+          expect(exportedSpan.attributes).not.toHaveProperty('timeToFirstTokenMs');
+          expect(exportedSpan.attributes).not.toHaveProperty('completionStartTime');
+        }
+      });
+
+      it('keeps the first generation clock on the agent run across generations', async () => {
+        const { agentSpan, modelSpan } = startRun();
+        const stream = () =>
+          tickingStream(
+            [{ type: 'step-start', payload: {} }, { type: 'text-delta', payload: { text: 'a' } }, stepFinish('stop')],
+            100,
+          );
+        const first = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+        await consumeStream(first.wrapStream(stream())); // inference +100, chunk +200
+        first.endGeneration();
+
+        const secondSpan = agentSpan.createChildSpan({
+          type: SpanType.MODEL_GENERATION,
+          name: 'generation 2',
+          attributes: { model: 'gpt-test', provider: 'test', streaming: true },
+        });
+        const second = new ModelSpanTracker(secondSpan, { agentRunSpan: agentSpan });
+        await consumeStream(second.wrapStream(stream())); // inference +400, chunk +500
+        second.endGeneration();
+        agentSpan.end();
+
+        expect(testExporter.getSpansByType(SpanType.MODEL_GENERATION).map(ttftAttributeOf)).toEqual([100, 100]);
+        expect(ttftAttributeOf(testExporter.getSpansByType(SpanType.AGENT_RUN)[0])).toBe(100);
+        expect(ttftOf(SpanType.AGENT_RUN)).toEqual([100]);
+      });
+
+      it('carries a value passed to endGeneration when a fresh tracker ends the generation', () => {
+        const t0 = now;
+        const { agentSpan, modelSpan } = startRun();
+        advance(300);
+        new ModelSpanTracker(modelSpan).endGeneration({
+          attributes: { timeToFirstTokenMs: 150, completionStartTime: new Date(t0 + 250) },
+        });
+        agentSpan.end();
+
+        expect(ttftOf(SpanType.MODEL_GENERATION)).toEqual([150]);
+      });
+
+      it('never writes to an agent run it was not given', async () => {
+        const { agentSpan, modelSpan } = startRun();
+        const tracker = new ModelSpanTracker(modelSpan);
+
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [{ type: 'step-start', payload: {} }, { type: 'text-delta', payload: { text: 'a' } }, stepFinish('stop')],
+              100,
+            ),
+          ),
+        );
+        tracker.endGeneration();
+        agentSpan.end();
+
+        expect(ttftOf(SpanType.MODEL_GENERATION)).toEqual([100]);
+        const agentRun = testExporter.getSpansByType(SpanType.AGENT_RUN)[0]!;
+        expect(agentRun.attributes).not.toHaveProperty('timeToFirstTokenMs');
+        expect(agentRun).not.toHaveProperty('timeToFirstTokenMs');
+      });
+
+      it('exports none when no chunk streamed or the installed core has no inference spans', async () => {
+        const run = async (chunks: Parameters<typeof tickingStream>[0]) => {
+          const { agentSpan, modelSpan } = startRun();
+          const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+          await consumeStream(tracker.wrapStream(tickingStream(chunks, 100)));
+          tracker.endGeneration();
+          agentSpan.end();
+        };
+        await run([{ type: 'step-start', payload: {} }, stepFinish('stop')]);
+        coreFeatures.delete('model-inference-span');
+        // A chunk still sets the first-chunk clock; only the token time needs an inference span.
+        await run([
+          { type: 'step-start', payload: {} },
+          { type: 'text-delta', payload: { text: 'a' } },
+          stepFinish('stop'),
+        ]);
+
+        expect(testExporter.getSpansByType(SpanType.MODEL_INFERENCE)).toHaveLength(1);
+        for (const type of [
+          SpanType.MODEL_INFERENCE,
+          SpanType.MODEL_STEP,
+          SpanType.MODEL_GENERATION,
+          SpanType.AGENT_RUN,
+        ]) {
+          for (const span of testExporter.getSpansByType(type)) {
+            expect(span.attributes).not.toHaveProperty('timeToFirstTokenMs');
+            expect(span).not.toHaveProperty('timeToFirstTokenMs');
+          }
+        }
+        expect(testExporter.getSpansByType(SpanType.MODEL_STEP).map(clockOf)).toEqual([undefined, expect.any(Number)]);
+      });
+
+      it("never pairs a span's earlier chunk clock with a later step's token time", async () => {
+        // A rebuilt generation saved before the number existed carries only the clock.
+        const { agentSpan, modelSpan } = startRun();
+        modelSpan.update({ attributes: { completionStartTime: new Date(now - 5_000) } });
+        const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [{ type: 'step-start', payload: {} }, { type: 'text-delta', payload: { text: 'a' } }, stepFinish('stop')],
+              100,
+            ),
+          ),
+        );
+        tracker.endGeneration();
+        agentSpan.end();
+
+        expect(ttftOf(SpanType.MODEL_STEP)).toEqual([100]);
+        expect(ttftOf(SpanType.AGENT_RUN)).toEqual([100]);
+        expect(ttftOf(SpanType.MODEL_GENERATION)).toEqual([undefined]);
+      });
+
+      it("keeps the inference's own values when it is interrupted after its first chunk", async () => {
+        const { agentSpan, modelSpan } = startRun();
+        const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+        tracker.startStep();
+        tracker.startInference();
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [
+                { type: 'step-start', payload: {} },
+                { type: 'text-delta', payload: { text: 'a' } },
+              ],
+              100,
+            ),
+          ),
+        );
+        tracker.interruptInference();
+        tracker.endGeneration();
+        agentSpan.end();
+
+        const [inference] = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
+        expect(inference?.attributes?.finishReason).toBe('interrupted');
+        expect(inference?.timeToFirstTokenMs).toBe(200);
+        expect(clockOf(inference)).toBe(now);
+      });
+
+      it("keeps the inference's own values when the generation fails after its first chunk", async () => {
+        const { agentSpan, modelSpan } = startRun();
+        const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+        tracker.startStep();
+        tracker.startInference();
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [
+                { type: 'step-start', payload: {} },
+                { type: 'text-delta', payload: { text: 'a' } },
+              ],
+              100,
+            ),
+          ),
+        );
+        tracker.reportGenerationError({ error: new Error('provider closed the stream') });
+        agentSpan.end();
+
+        const [inference] = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
+        expect(inference?.errorInfo?.message).toBe('provider closed the stream');
+        expect(inference?.timeToFirstTokenMs).toBe(200);
+        expect(clockOf(inference)).toBe(now);
+        expect(ttftOf(SpanType.MODEL_GENERATION)).toEqual([200]);
+      });
+
+      it('gives a fallback attempt its own inference, model label and value', async () => {
+        const { agentSpan, modelSpan } = startRun();
+        const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+        tracker.startStep();
+        tracker.startInference({ request: {}, modelId: 'acme-large', provider: 'acme' });
+        advance(500);
+        tracker.failInference(new Error('acme-large is unavailable')); // +500 fails, no chunk
+        tracker.startInference({ request: {}, modelId: 'globex-mini', provider: 'globex' }); // takes over
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [{ type: 'step-start', payload: {} }, { type: 'text-delta', payload: { text: 'a' } }, stepFinish('stop')],
+              100,
+            ),
+          ),
+        );
+        tracker.endGeneration();
+        agentSpan.end();
+
+        const inferences = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
+        expect(
+          inferences.map(span => [span.attributes?.model, span.errorInfo?.message, span.timeToFirstTokenMs]),
+        ).toEqual([
+          ['acme-large', 'acme-large is unavailable', undefined],
+          ['globex-mini', undefined, 200],
+        ]);
+        expect(inferences[0]).toMatchObject({ outcome: 'error', stopReason: 'model_error' });
+        expect(inferences[1]).toMatchObject({ outcome: 'success' });
+        for (const type of [SpanType.MODEL_STEP, SpanType.MODEL_GENERATION, SpanType.AGENT_RUN]) {
+          expect(ttftOf(type)).toEqual([200]);
+        }
+        expect(testExporter.getSpansByType(SpanType.MODEL_STEP)[0]?.attributes?.model).toBe('globex-mini');
+      });
+
+      it('closes an attempt its caller left open before the next model takes over', async () => {
+        const { agentSpan, modelSpan } = startRun();
+        const tracker = new ModelSpanTracker(modelSpan, { agentRunSpan: agentSpan });
+        tracker.startStep();
+        tracker.startInference({ request: {}, modelId: 'acme-large', provider: 'acme' });
+        tracker.startInference({ request: {}, modelId: 'globex-mini', provider: 'globex' });
+        await consumeStream(
+          tracker.wrapStream(
+            tickingStream(
+              [{ type: 'step-start', payload: {} }, { type: 'text-delta', payload: { text: 'a' } }, stepFinish('stop')],
+              100,
+            ),
+          ),
+        );
+        tracker.endGeneration();
+        agentSpan.end();
+
+        const inferences = testExporter.getSpansByType(SpanType.MODEL_INFERENCE);
+        expect(inferences.map(span => [span.attributes?.model, span.errorInfo?.message])).toEqual([
+          ['acme-large', 'Model call ended without a result before the next attempt started'],
+          ['globex-mini', undefined],
+        ]);
+      });
     });
   });
 });

@@ -1,21 +1,22 @@
 {
   "__structure__": [
     "agent_run: \"agent run: 'workflow-agent'\"",
-    "\u2514\u2500\u2500 model_generation: \"llm: 'mock-model-id'\"",
-    "    \u251c\u2500\u2500 model_step: \"step: 0\"",
-    "    \u2502   \u251c\u2500\u2500 processor_run: \"llm request processor: provider-history-compat\"",
-    "    \u2502   \u251c\u2500\u2500 processor_run: \"llm request processor: unsupported-file-handler\"",
-    "    \u2502   \u251c\u2500\u2500 model_inference: \"inference: 0\"",
-    "    \u2502   \u2502   \u251c\u2500\u2500 model_chunk: \"chunk: 'tool-call'\"",
-    "    \u2502   \u2502   \u2514\u2500\u2500 model_chunk: \"chunk: 'tool-result'\"",
-    "    \u2502   \u2514\u2500\u2500 tool_call: \"tool: 'workflowExecutor'\"",
-    "    \u2502       \u2514\u2500\u2500 workflow_run: \"workflow run: 'simple-workflow'\"",
-    "    \u2502           \u2514\u2500\u2500 workflow_step: \"workflow step: 'simple-step'\"",
-    "    \u2514\u2500\u2500 model_step: \"step: 1\"",
-    "        \u251c\u2500\u2500 processor_run: \"llm request processor: provider-history-compat\"",
-    "        \u251c\u2500\u2500 processor_run: \"llm request processor: unsupported-file-handler\"",
-    "        \u2514\u2500\u2500 model_inference: \"inference: 1\"",
-    "            \u2514\u2500\u2500 model_chunk: \"chunk: 'text'\""
+    "├── generic: \"agent:prepare-tools\"",
+    "└── model_generation: \"llm: 'mock-model-id'\"",
+    "    ├── model_step: \"step: 0\"",
+    "    │   ├── processor_run: \"llm request processor: provider-history-compat\"",
+    "    │   ├── processor_run: \"llm request processor: unsupported-file-handler\"",
+    "    │   ├── model_inference: \"inference: 0\"",
+    "    │   ├── model_chunk: \"chunk: 'tool-call'\"",
+    "    │   ├── tool_call: \"tool: 'workflowExecutor'\"",
+    "    │   │   └── workflow_run: \"workflow run: 'simple-workflow'\"",
+    "    │   │       └── workflow_step: \"workflow step: 'simple-step'\"",
+    "    │   └── model_chunk: \"chunk: 'tool-result'\"",
+    "    └── model_step: \"step: 1\"",
+    "        ├── processor_run: \"llm request processor: provider-history-compat\"",
+    "        ├── processor_run: \"llm request processor: unsupported-file-handler\"",
+    "        ├── model_inference: \"inference: 1\"",
+    "        └── model_chunk: \"chunk: 'text'\""
   ],
   "spans": [
     {
@@ -31,8 +32,13 @@
         "entityId": "workflow-agent",
         "attributes": {
           "instructions": "You can execute workflows using the workflow executor tool",
-          "availableTools": ["workflowExecutor"],
-          "completionStartTime": "<date>"
+          "model": "mock-model-id",
+          "provider": "mock-provider",
+          "availableTools": [
+            "workflowExecutor"
+          ],
+          "completionStartTime": "<date>",
+          "timeToFirstTokenMs": "<ms>"
         },
         "metadata": {
           "runId": "<runId-1>",
@@ -50,6 +56,29 @@
         {
           "span": {
             "id": "<span-2>",
+            "traceId": "<trace-1>",
+            "name": "agent:prepare-tools",
+            "type": "generic",
+            "completed": true,
+            "isEvent": false,
+            "isRootSpan": false,
+            "parentId": "<span-1>",
+            "entityType": "agent",
+            "entityId": "workflow-agent",
+            "metadata": {
+              "runId": "<runId-1>",
+              "id1": 123,
+              "id2": "tacos",
+              "environment": "test"
+            },
+            "output": {
+              "toolCount": 1
+            }
+          }
+        },
+        {
+          "span": {
+            "id": "<span-3>",
             "traceId": "<trace-1>",
             "name": "llm: 'mock-model-id'",
             "type": "model_generation",
@@ -77,7 +106,14 @@
                         "type": "string"
                       },
                       "input": {
-                        "type": ["string", "number", "integer", "boolean", "object", "null"]
+                        "type": [
+                          "string",
+                          "number",
+                          "integer",
+                          "boolean",
+                          "object",
+                          "null"
+                        ]
                       },
                       "suspendedToolCallId": {
                         "anyOf": [
@@ -103,14 +139,39 @@
                       },
                       "resumeData": {
                         "description": "The resumeData object created from the resumeSchema of suspended tool",
-                        "type": ["string", "number", "integer", "boolean", "object", "null"]
+                        "type": [
+                          "string",
+                          "number",
+                          "integer",
+                          "boolean",
+                          "object",
+                          "null"
+                        ]
                       }
                     },
-                    "required": ["workflowId", "input"],
+                    "required": [
+                      "workflowId",
+                      "input"
+                    ],
                     "additionalProperties": false
                   }
                 }
               ],
+              "completionStartTime": "<date>",
+              "timeToFirstTokenMs": "<ms>",
+              "finishReason": "stop",
+              "responseId": "<responseId-1>",
+              "responseModel": "mock-model-id",
+              "usage": {
+                "inputTokens": 30,
+                "outputTokens": 35,
+                "inputDetails": {
+                  "text": 30
+                },
+                "outputDetails": {
+                  "text": 35
+                }
+              },
               "providerAggregateMeasurementState": "measured",
               "providerBreakdownState": "serialized_components_non_additive",
               "providerInferenceCount": 2,
@@ -135,24 +196,10 @@
               "providerRequestBytesTotal": 2599,
               "providerPreparationMsTotal": "<providerPreparationMsTotal>",
               "providerMeasurementMsTotal": "<providerMeasurementMsTotal>",
-              "completionStartTime": "<date>",
               "providerSucceededInferenceCount": 2,
               "providerErrorInferenceCount": 0,
               "providerAbortedInferenceCount": 0,
-              "providerUsageState": "reported",
-              "finishReason": "stop",
-              "responseId": "<responseId-1>",
-              "responseModel": "mock-model-id",
-              "usage": {
-                "inputTokens": 30,
-                "outputTokens": 35,
-                "inputDetails": {
-                  "text": 30
-                },
-                "outputDetails": {
-                  "text": 35
-                }
-              }
+              "providerUsageState": "reported"
             },
             "metadata": {
               "runId": "<runId-1>",
@@ -200,20 +247,23 @@
           "children": [
             {
               "span": {
-                "id": "<span-3>",
+                "id": "<span-4>",
                 "traceId": "<trace-1>",
                 "name": "step: 0",
                 "type": "model_step",
                 "completed": true,
                 "isEvent": false,
                 "isRootSpan": false,
-                "parentId": "<span-2>",
+                "parentId": "<span-3>",
                 "entityType": "agent",
                 "entityId": "workflow-agent",
                 "attributes": {
                   "stepIndex": 0,
+                  "model": "mock-model-id",
+                  "provider": "mock-provider",
                   "messageId": "<messageId-1>",
                   "completionStartTime": "<date>",
+                  "timeToFirstTokenMs": "<ms>",
                   "usage": {
                     "inputTokens": 15,
                     "outputTokens": 10,
@@ -267,14 +317,14 @@
               "children": [
                 {
                   "span": {
-                    "id": "<span-4>",
+                    "id": "<span-5>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: provider-history-compat",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "input_step_processor",
                     "entityId": "provider-history-compat",
                     "attributes": {
@@ -328,14 +378,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-5>",
+                    "id": "<span-6>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: unsupported-file-handler",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "input_step_processor",
                     "entityId": "unsupported-file-handler",
                     "attributes": {
@@ -389,14 +439,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-6>",
+                    "id": "<span-7>",
                     "traceId": "<trace-1>",
                     "name": "inference: 0",
                     "type": "model_inference",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "agent",
                     "entityId": "workflow-agent",
                     "attributes": {
@@ -404,11 +454,12 @@
                       "model": "mock-model-id",
                       "provider": "mock-provider",
                       "streaming": true,
-                      "providerAttempt": 1,
                       "parameters": {
                         "maxRetries": 0
                       },
-                      "availableTools": ["workflowExecutor"],
+                      "availableTools": [
+                        "workflowExecutor"
+                      ],
                       "tools": [
                         {
                           "type": "function",
@@ -422,7 +473,14 @@
                                 "type": "string"
                               },
                               "input": {
-                                "type": ["string", "number", "integer", "boolean", "object", "null"]
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "integer",
+                                  "boolean",
+                                  "object",
+                                  "null"
+                                ]
                               },
                               "suspendedToolCallId": {
                                 "anyOf": [
@@ -448,15 +506,41 @@
                               },
                               "resumeData": {
                                 "description": "The resumeData object created from the resumeSchema of suspended tool",
-                                "type": ["string", "number", "integer", "boolean", "object", "null"]
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "integer",
+                                  "boolean",
+                                  "object",
+                                  "null"
+                                ]
                               }
                             },
-                            "required": ["workflowId", "input"],
+                            "required": [
+                              "workflowId",
+                              "input"
+                            ],
                             "additionalProperties": false
                           }
                         }
                       ],
                       "toolChoice": "auto",
+                      "usage": {
+                        "inputTokens": 15,
+                        "outputTokens": 10,
+                        "inputDetails": {
+                          "text": 15
+                        },
+                        "outputDetails": {
+                          "text": 10
+                        }
+                      },
+                      "finishReason": "tool-calls",
+                      "completionStartTime": "<date>",
+                      "timeToFirstTokenMs": "<ms>",
+                      "responseModel": "mock-model-id",
+                      "responseId": "<responseId-2>",
+                      "providerAttempt": 1,
                       "measurementState": "measured",
                       "providerBreakdownState": "serialized_components_non_additive",
                       "providerMessageCount": 2,
@@ -481,20 +565,6 @@
                       "providerMeasurementMs": "<providerMeasurementMs>",
                       "providerDispatchTimestampMs": "<providerDispatchTimestampMs>",
                       "providerPreparationMs": "<providerPreparationMs>",
-                      "responseId": "<responseId-2>",
-                      "responseModel": "mock-model-id",
-                      "usage": {
-                        "inputTokens": 15,
-                        "outputTokens": 10,
-                        "inputDetails": {
-                          "text": 15
-                        },
-                        "outputDetails": {
-                          "text": 10
-                        }
-                      },
-                      "finishReason": "tool-calls",
-                      "completionStartTime": "<date>",
                       "providerUsageState": "reported",
                       "providerCacheReadUsageState": "provider_not_reported",
                       "providerCacheWriteUsageState": "provider_not_reported",
@@ -532,69 +602,41 @@
                         }
                       ]
                     }
-                  },
-                  "children": [
-                    {
-                      "span": {
-                        "id": "<span-7>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'tool-call'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": false,
-                        "isRootSpan": false,
-                        "parentId": "<span-6>",
-                        "entityType": "agent",
-                        "entityId": "workflow-agent",
-                        "attributes": {
-                          "chunkType": "tool-call",
-                          "sequenceNumber": 0
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "id1": 123,
-                          "id2": "tacos",
-                          "environment": "test"
-                        },
-                        "output": {
-                          "toolName": "workflowExecutor",
-                          "toolCallId": "call-workflow-1",
-                          "toolInput": {
-                            "workflowId": "simpleWorkflow",
-                            "input": {
-                              "input": "test input"
-                            }
-                          }
-                        }
-                      }
+                  }
+                },
+                {
+                  "span": {
+                    "id": "<span-8>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'tool-call'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": false,
+                    "isRootSpan": false,
+                    "parentId": "<span-4>",
+                    "entityType": "agent",
+                    "entityId": "workflow-agent",
+                    "attributes": {
+                      "chunkType": "tool-call",
+                      "sequenceNumber": 0
                     },
-                    {
-                      "span": {
-                        "id": "<span-8>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'tool-result'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": true,
-                        "isRootSpan": false,
-                        "parentId": "<span-6>",
-                        "entityType": "agent",
-                        "entityId": "workflow-agent",
-                        "attributes": {
-                          "chunkType": "tool-result",
-                          "sequenceNumber": 1
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "id1": 123,
-                          "id2": "tacos",
-                          "environment": "test",
-                          "toolCallId": "call-workflow-1",
-                          "toolName": "workflowExecutor"
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "id1": 123,
+                      "id2": "tacos",
+                      "environment": "test"
+                    },
+                    "output": {
+                      "toolName": "workflowExecutor",
+                      "toolCallId": "call-workflow-1",
+                      "toolInput": {
+                        "workflowId": "simpleWorkflow",
+                        "input": {
+                          "input": "test input"
                         }
                       }
                     }
-                  ]
+                  }
                 },
                 {
                   "span": {
@@ -605,7 +647,7 @@
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "tool",
                     "entityId": "workflowExecutor",
                     "attributes": {
@@ -694,25 +736,54 @@
                       ]
                     }
                   ]
+                },
+                {
+                  "span": {
+                    "id": "<span-12>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'tool-result'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": true,
+                    "isRootSpan": false,
+                    "parentId": "<span-4>",
+                    "entityType": "agent",
+                    "entityId": "workflow-agent",
+                    "attributes": {
+                      "chunkType": "tool-result",
+                      "sequenceNumber": 1
+                    },
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "id1": 123,
+                      "id2": "tacos",
+                      "environment": "test",
+                      "toolCallId": "call-workflow-1",
+                      "toolName": "workflowExecutor"
+                    }
+                  }
                 }
               ]
             },
             {
               "span": {
-                "id": "<span-12>",
+                "id": "<span-13>",
                 "traceId": "<trace-1>",
                 "name": "step: 1",
                 "type": "model_step",
                 "completed": true,
                 "isEvent": false,
                 "isRootSpan": false,
-                "parentId": "<span-2>",
+                "parentId": "<span-3>",
                 "entityType": "agent",
                 "entityId": "workflow-agent",
                 "attributes": {
                   "stepIndex": 1,
+                  "model": "mock-model-id",
+                  "provider": "mock-provider",
                   "messageId": "<messageId-1>",
                   "completionStartTime": "<date>",
+                  "timeToFirstTokenMs": "<ms>",
                   "usage": {
                     "inputTokens": 15,
                     "outputTokens": 25,
@@ -763,14 +834,14 @@
               "children": [
                 {
                   "span": {
-                    "id": "<span-13>",
+                    "id": "<span-14>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: provider-history-compat",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-12>",
+                    "parentId": "<span-13>",
                     "entityType": "input_step_processor",
                     "entityId": "provider-history-compat",
                     "attributes": {
@@ -824,14 +895,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-14>",
+                    "id": "<span-15>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: unsupported-file-handler",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-12>",
+                    "parentId": "<span-13>",
                     "entityType": "input_step_processor",
                     "entityId": "unsupported-file-handler",
                     "attributes": {
@@ -885,14 +956,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-15>",
+                    "id": "<span-16>",
                     "traceId": "<trace-1>",
                     "name": "inference: 1",
                     "type": "model_inference",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-12>",
+                    "parentId": "<span-13>",
                     "entityType": "agent",
                     "entityId": "workflow-agent",
                     "attributes": {
@@ -900,11 +971,12 @@
                       "model": "mock-model-id",
                       "provider": "mock-provider",
                       "streaming": true,
-                      "providerAttempt": 1,
                       "parameters": {
                         "maxRetries": 0
                       },
-                      "availableTools": ["workflowExecutor"],
+                      "availableTools": [
+                        "workflowExecutor"
+                      ],
                       "tools": [
                         {
                           "type": "function",
@@ -918,7 +990,14 @@
                                 "type": "string"
                               },
                               "input": {
-                                "type": ["string", "number", "integer", "boolean", "object", "null"]
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "integer",
+                                  "boolean",
+                                  "object",
+                                  "null"
+                                ]
                               },
                               "suspendedToolCallId": {
                                 "anyOf": [
@@ -944,15 +1023,41 @@
                               },
                               "resumeData": {
                                 "description": "The resumeData object created from the resumeSchema of suspended tool",
-                                "type": ["string", "number", "integer", "boolean", "object", "null"]
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "integer",
+                                  "boolean",
+                                  "object",
+                                  "null"
+                                ]
                               }
                             },
-                            "required": ["workflowId", "input"],
+                            "required": [
+                              "workflowId",
+                              "input"
+                            ],
                             "additionalProperties": false
                           }
                         }
                       ],
                       "toolChoice": "auto",
+                      "usage": {
+                        "inputTokens": 15,
+                        "outputTokens": 25,
+                        "inputDetails": {
+                          "text": 15
+                        },
+                        "outputDetails": {
+                          "text": 25
+                        }
+                      },
+                      "finishReason": "stop",
+                      "completionStartTime": "<date>",
+                      "timeToFirstTokenMs": "<ms>",
+                      "responseModel": "mock-model-id",
+                      "responseId": "<responseId-1>",
+                      "providerAttempt": 1,
                       "measurementState": "measured",
                       "providerBreakdownState": "serialized_components_non_additive",
                       "providerMessageCount": 4,
@@ -977,20 +1082,6 @@
                       "providerMeasurementMs": "<providerMeasurementMs>",
                       "providerDispatchTimestampMs": "<providerDispatchTimestampMs>",
                       "providerPreparationMs": "<providerPreparationMs>",
-                      "responseId": "<responseId-1>",
-                      "responseModel": "mock-model-id",
-                      "usage": {
-                        "inputTokens": 15,
-                        "outputTokens": 25,
-                        "inputDetails": {
-                          "text": 15
-                        },
-                        "outputDetails": {
-                          "text": 25
-                        }
-                      },
-                      "finishReason": "stop",
-                      "completionStartTime": "<date>",
                       "providerUsageState": "reported",
                       "providerCacheReadUsageState": "provider_not_reported",
                       "providerCacheWriteUsageState": "provider_not_reported",
@@ -1025,36 +1116,34 @@
                       "text": "Mock V2 stream response",
                       "toolCalls": []
                     }
-                  },
-                  "children": [
-                    {
-                      "span": {
-                        "id": "<span-16>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'text'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": false,
-                        "isRootSpan": false,
-                        "parentId": "<span-15>",
-                        "entityType": "agent",
-                        "entityId": "workflow-agent",
-                        "attributes": {
-                          "chunkType": "text",
-                          "sequenceNumber": 0
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "id1": 123,
-                          "id2": "tacos",
-                          "environment": "test"
-                        },
-                        "output": {
-                          "text": "Mock V2 stream response"
-                        }
-                      }
+                  }
+                },
+                {
+                  "span": {
+                    "id": "<span-17>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'text'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": false,
+                    "isRootSpan": false,
+                    "parentId": "<span-13>",
+                    "entityType": "agent",
+                    "entityId": "workflow-agent",
+                    "attributes": {
+                      "chunkType": "text",
+                      "sequenceNumber": 0
+                    },
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "id1": 123,
+                      "id2": "tacos",
+                      "environment": "test"
+                    },
+                    "output": {
+                      "text": "Mock V2 stream response"
                     }
-                  ]
+                  }
                 }
               ]
             }

@@ -21,8 +21,8 @@ import type {
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { PostgresStore } from '../..';
 import { EXPORTED_FENCE_AUTHORITY, EXPORTED_FENCE_EXPIRES_AT } from '../../exported-fence';
+import { PostgresStore } from '../../index';
 import { TEST_CONFIG } from '../../test-utils';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });

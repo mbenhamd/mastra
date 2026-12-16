@@ -7,7 +7,7 @@ import {
 } from '@mastra/core/storage';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { WorkflowsPG } from '.';
+import { WorkflowsPG } from './index';
 
 // PF-4385 tombstone reopen: a delayed result write from a deleted execution
 // lifetime must not merge into the snapshot a reopened lifetime installed

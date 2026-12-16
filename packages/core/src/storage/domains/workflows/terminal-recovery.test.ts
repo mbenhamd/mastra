@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { runInRunFenceScope } from '../../../agent/durable/run-fence-scope';
 import type { WorkflowRunState, WorkflowTerminalRecoveryAncestryV1 } from '../../../workflows';
 import { createWorkflowTerminalGraphFingerprint } from '../../../workflows/terminal-continuation';
+import { RunFenceConflictError } from '../../run-fencing';
 import { createEmptyWorkflowSnapshot } from '../../workflow-snapshot';
 import { InMemoryDB } from '../inmemory-db';
 import { WorkflowsInMemory } from './inmemory';
@@ -760,5 +762,54 @@ describe('WorkflowsInMemory terminal recovery storage', () => {
         each: { metadata: { __workflow_meta: { iterationRunIds: { '0': 'child-a', '1': 'child-b' } } } },
       },
     });
+  });
+
+  it('rejects nested admission and ownership binding under a superseded execution fence with no stale writes', async () => {
+    const db = new InMemoryDB();
+    const workflows = new WorkflowsInMemory({ db });
+    const parent = { workflowName: 'parent', runId: 'parent-fenced' };
+    const child = { workflowName: 'nested', runId: 'child-fenced' };
+    await workflows.persistWorkflowSnapshot({ ...parent, snapshot: createParentSnapshot(parent.runId) });
+
+    const firstClaim = await workflows.claimRunOwnership({ runId: parent.runId, ownerId: 'exec-1', leaseMs: 60_000 });
+    await workflows.claimRunOwnership({ runId: parent.runId, ownerId: 'exec-2', leaseMs: 60_000, force: true });
+    const staleFence = {
+      runId: parent.runId,
+      generation: firstClaim.record!.generation,
+      ownerId: 'exec-1',
+    };
+    const scope = {
+      fenceFor: (store: object, targetRunId?: string) =>
+        store === workflows && (targetRunId === parent.runId || targetRunId === child.runId) ? staleFence : undefined,
+    };
+
+    await expect(
+      runInRunFenceScope(scope, () =>
+        workflows.admitWorkflowNestedRun({
+          ...nestedAdmission(parent, child),
+          initialChildSnapshot: {
+            snapshot: createEmptyWorkflowSnapshot(child.runId),
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(RunFenceConflictError);
+
+    expect(await workflows.loadWorkflowSnapshot(child)).toBeNull();
+    await expect(workflows.getWorkflowTerminalRecoveryAncestry(child)).resolves.toEqual({ status: 'missing_ancestry' });
+    expect((await workflows.loadWorkflowSnapshot(parent))?.context?.nested).toBeUndefined();
+
+    await expect(
+      runInRunFenceScope(scope, () =>
+        workflows.bindWorkflowNestedRunOwnership({
+          workflowName: parent.workflowName,
+          runId: parent.runId,
+          stepId: 'nested',
+          nestedRunId: child.runId,
+          result: { status: 'running', payload: {} },
+          requestContext: {},
+        }),
+      ),
+    ).rejects.toBeInstanceOf(RunFenceConflictError);
+    expect((await workflows.loadWorkflowSnapshot(parent))?.context?.nested).toBeUndefined();
   });
 });

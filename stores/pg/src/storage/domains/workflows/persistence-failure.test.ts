@@ -8,7 +8,7 @@ import { Pool } from 'pg';
 import type { PoolClient, QueryResult } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 
 const config = {
   host: process.env.POSTGRES_HOST || '127.0.0.1',

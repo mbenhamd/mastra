@@ -24,6 +24,7 @@ vi.mock('../../utils/resolve-runtime', async () => ({
   ).restoreRequestContext,
   resolveTool: vi.fn(),
   rebuildRunToolsFromMastra: vi.fn().mockResolvedValue(undefined),
+  restoreWorkerApprovalPolicy: vi.fn().mockResolvedValue(undefined),
   toolApprovalRequirement: vi.fn().mockResolvedValue({ required: false, reasons: [] }),
 }));
 
@@ -106,6 +107,7 @@ function executeStep(options: {
     resumeData: options.resumeData,
     suspendData: options.suspendData,
     requestContext: options.requestContext ?? new RequestContext(),
+    getState: async () => ({}),
     getInitData: () =>
       initData({
         permissionPolicyRequired: options.permissionPolicyRequired,
@@ -324,7 +326,7 @@ describe('durable tool-call per-tool permission policy', () => {
 
     const result = await executeStep({
       resumeData: undefined,
-      suspendData: { ...toolSuspensionEnvelope(), toolCallId: 'different-call' },
+      suspendData: { ...toolSuspensionEnvelope(), runId: 'different-run' },
       resolveToolPermission,
     });
 
@@ -335,6 +337,21 @@ describe('durable tool-call per-tool permission policy', () => {
     });
     expect(resolveToolPermission).not.toHaveBeenCalled();
     expect(toolExecute).not.toHaveBeenCalled();
+  });
+
+  it('ignores sibling suspendData from another toolCallId and evaluates the call as fresh', async () => {
+    const toolExecute = installTool();
+    const resolveToolPermission = vi.fn().mockResolvedValue('allow');
+
+    const result = await executeStep({
+      resumeData: undefined,
+      suspendData: { ...toolSuspensionEnvelope(), toolCallId: 'different-call' },
+      resolveToolPermission,
+    });
+
+    expect(result.result).toEqual({ ok: true });
+    expect(toolExecute).toHaveBeenCalledOnce();
+    expect(resolveToolPermission).toHaveBeenCalledWith(expect.objectContaining({ isResume: false }));
   });
 
   it('fails closed when an in-tool suspension resume newly requires approval', async () => {

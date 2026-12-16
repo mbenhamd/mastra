@@ -81,7 +81,7 @@ describe('tool approval: standalone Agent (no Mastra) vs Agent with Mastra', () 
               },
             ]),
           };
-        } else {
+        }
           // After approval: model returns text response
           return {
             rawCall: { rawPrompt: null, rawSettings: {} },
@@ -99,7 +99,7 @@ describe('tool approval: standalone Agent (no Mastra) vs Agent with Mastra', () 
               },
             ]),
           };
-        }
+
       },
     });
   }
@@ -321,7 +321,7 @@ describe('resumeStream with input processors', () => {
               },
             ]),
           };
-        } else {
+        }
           return {
             rawCall: { rawPrompt: null, rawSettings: {} },
             warnings: [],
@@ -338,7 +338,7 @@ describe('resumeStream with input processors', () => {
               },
             ]),
           };
-        }
+
       },
     });
   }

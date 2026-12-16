@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { InMemoryDB, WorkflowsInMemory, createEmptyWorkflowSnapshot } from '@mastra/core/storage';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { WorkflowsPG } from '.';
+import { WorkflowsPG } from './index';
 
 describe('WorkflowsPG terminal final state', () => {
   const pool = new Pool({

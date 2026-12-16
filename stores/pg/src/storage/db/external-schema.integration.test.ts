@@ -9,7 +9,7 @@ import {
 import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { PostgresStore, WorkflowsPG } from '..';
+import { PostgresStore, WorkflowsPG } from '../index';
 import { TEST_CONFIG, connectionString } from '../test-utils';
 import { truncateIdentifierWithHash } from './constraint-utils';
 
@@ -283,7 +283,8 @@ describe('PostgresStore externally managed schema mode', () => {
         expect.objectContaining({ domain: 'memory', table: 'mastra_threads', done: true }),
       ]);
       expect(workflowPruneResults).toEqual([
-        expect.objectContaining({ domain: 'workflows', table: 'mastra_workflow_snapshot', done: true }),
+        { domain: 'workflows', table: 'mastra_workflow_snapshot', deleted: 0, done: true },
+        { domain: 'workflows', table: 'mastra_workflow_runs', deleted: 0, done: true },
       ]);
 
       const repeatedEnsureStatements = await captureStatements(async () => {

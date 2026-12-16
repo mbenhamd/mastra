@@ -1,3 +1,5 @@
+/** Docs for this @mastra/core version are bundled at node_modules/@mastra/core/dist/docs/SKILL.md. Read it before guessing APIs from these types. */
+
 import type { ModelMessage, ToolChoice } from '@internal/ai-sdk-v5';
 import type { ActorSignal } from '../auth/ee';
 import type { WaitUntilFn } from '../channels/wait-until';
@@ -19,10 +21,12 @@ import type { ObservabilityContext, TracingOptions } from '../observability';
 import type { ErrorProcessorOrWorkflow, InputProcessorOrWorkflow, OutputProcessorOrWorkflow } from '../processors';
 import type { RequestContext } from '../request-context';
 import type { ObservationalMemorySourceWriteGuard } from '../storage';
+import type { MastraModelOutput } from '../stream/base/output';
 import type { LanguageModelUsage, MastraStreamTransformOptions } from '../stream/types';
 import type { MCPToolExecutionContext, RequireToolApproval, ToolHooks, ToolPayloadTransformPolicy } from '../tools';
 import type { DynamicArgument } from '../types';
 import type { OutputWriter, WorkflowRunState } from '../workflows/types';
+import type { DurableAgentStreamResult } from './durable/types';
 import type { AGENT_RESPONSE_RECOVERY_CONTINUATION } from './merge-execution-options';
 import type { LogicalMessageIdentity, MessageListInput } from './message-list';
 import type { AgentSignalType, CreatedAgentSignal } from './signals';
@@ -37,6 +41,10 @@ import type {
   AgentMethodType,
   MastraDBMessage,
 } from './types';
+
+/** Native streams retain model output APIs and expose lifecycle controls when durable execution is selected. */
+export type AgentStreamOutput<OUTPUT = undefined> = MastraModelOutput<OUTPUT> &
+  Partial<Pick<DurableAgentStreamResult<OUTPUT>, 'abort' | 'cleanup' | 'threadId' | 'resourceId'>>;
 
 // Re-export types for convenience
 export type { CompletionConfig, CompletionRunResult } from '../loop/network/validation';
@@ -140,7 +148,11 @@ export interface DelegationStartResult {
   modifiedPrompt?: string;
   /** Modified instructions for the sub-agent (optional) */
   modifiedInstructions?: string;
-  /** Modified maxSteps for the sub-agent (optional) */
+  /**
+   * The sub-agent's maxSteps budget. Overrides the cap on the model-supplied
+   * `maxSteps` (capped at the sub-agent's `defaultOptions.maxSteps`), so this
+   * can raise the budget as well as lower it.
+   */
   modifiedMaxSteps?: number;
   /**
    * Metadata to attach to the sub-agent thread when it is created for this delegation (optional).
@@ -587,6 +599,26 @@ export type MultiPrimitiveExecutionOptions<OUTPUT = undefined> = NetworkOptions<
  */
 export type PublicNetworkOptions<OUTPUT = undefined> = NetworkOptions<OUTPUT>;
 
+/**
+ * Per-call options for `agent.generate(messages, options)` and `agent.stream(messages, options)`.
+ * Merged over the agent's `defaultOptions`; per-call values win.
+ *
+ * Most used: `maxSteps` (tool-call loop limit, 5 when unset), `memory` (`{ thread, resource }`),
+ * `requestContext`, `instructions` (override), `modelSettings` (`temperature`, `maxOutputTokens`, ...),
+ * `toolChoice`, `activeTools`, `abortSignal`, `onStepFinish`, `onFinish`. `structuredOutput` is
+ * accepted alongside these by `generate()` / `stream()`.
+ *
+ * @example
+ * ```ts
+ * await agent.generate('Plan my day', {
+ *   maxSteps: 10,
+ *   memory: { thread: 'thread-1', resource: 'user-1' },
+ *   modelSettings: { temperature: 0.2 },
+ * });
+ * ```
+ *
+ * @see [Agent.generate() reference](https://mastra.ai/reference/agents/generate)
+ */
 export type AgentExecutionOptionsBase<OUTPUT> = {
   /**
    * Prepared OM source-write fence for this execution. The durable preparation
@@ -681,13 +713,21 @@ export type AgentExecutionOptionsBase<OUTPUT> = {
    */
   versions?: VersionOverrides;
 
-  /** Maximum number of ordinary steps to run */
+  /**
+   * Maximum number of model steps in this run. A step is one model call plus the tools it
+   * calls, so this bounds the tool-call loop. Overrides the agent's `defaultOptions.maxSteps`.
+   * When neither `maxSteps` nor `stopWhen` is set, the run stops after 5 steps. When both are
+   * set, the run stops at whichever is reached first.
+   */
   maxSteps?: number;
 
   /** @internal Framework-owned calls available only after ordinary maxSteps is reached. */
   recoveryMaxSteps?: number;
 
-  /** Conditions for stopping execution (e.g., step count, token limit) */
+  /**
+   * Custom stop condition(s): a function (or array of functions) of `{ steps }` returning
+   * whether to stop. Combined with `maxSteps` when both are set.
+   */
   stopWhen?: LoopOptions['stopWhen'];
 
   /** Provider-specific options passed to the language model */
@@ -710,6 +750,12 @@ export type AgentExecutionOptionsBase<OUTPUT> = {
    * Signal to abort the streaming operation
    */
   abortSignal?: LoopConfig<OUTPUT>['abortSignal'];
+  /**
+   * @internal The object this run's steps report themselves as running under: the signal the thread runtime prepared
+   * for the run. Carried so the loop can keep step bookkeeping on that object even after `abortSignal` is replaced by
+   * a signal derived from it.
+   */
+  stepOwner?: LoopConfig<OUTPUT>['stepOwner'];
 
   /** Input processors to use for this execution (overrides agent's default) */
   inputProcessors?: InputProcessorOrWorkflow[];
@@ -719,8 +765,9 @@ export type AgentExecutionOptionsBase<OUTPUT> = {
   errorProcessors?: ErrorProcessorOrWorkflow[];
   /**
    * Maximum number of times processors can trigger a retry for this generation.
-   * Overrides agent's default maxProcessorRetries.
-   * If not set, defaults to the agent's maxProcessorRetries (which defaults to no retries if also unset).
+   * Overrides the agent's default maxProcessorRetries. Input and output processor
+   * retries require an explicit cap; error processors default to a cap of 3 when
+   * they resolve to a non-empty list and no cap is set.
    */
   maxProcessorRetries?: number;
 
@@ -958,7 +1005,7 @@ export type AgentExecutionOptions<OUTPUT = unknown> = AgentExecutionOptionsBase<
  * Options that may be reused as Agent defaults. Logical message identity is
  * deliberately per execution and cannot be carried by a reusable default.
  */
-export type AgentDefaultOptions<OUTPUT = unknown> = Omit<AgentExecutionOptions<OUTPUT>, 'logicalMessageIdentity'>;
+export type AgentDefaultOptions<OUTPUT = unknown> = Omit<PublicAgentExecutionOptions<OUTPUT>, 'logicalMessageIdentity'>;
 
 export type InnerAgentExecutionOptions<OUTPUT = unknown> = AgentExecutionOptionsBase<OUTPUT> & {
   outputWriter?: OutputWriter;

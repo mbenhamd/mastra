@@ -286,12 +286,10 @@ export class TokenLimiterProcessor implements Processor<'token-limiter', TokenLi
       if (currentTokens + messageTokens <= remainingBudget) {
         messagesToKeep.unshift(message);
         currentTokens += messageTokens;
-      } else {
-        if (this.trimMode === 'contiguous') {
-          break;
-        }
-        // best-fit → continue (existing behavior)
+      } else if (this.trimMode === 'contiguous') {
+        break;
       }
+      // best-fit → continue (existing behavior)
     }
 
     if (messagesToKeep.length === 0) {
@@ -468,7 +466,7 @@ export class TokenLimiterProcessor implements Processor<'token-limiter', TokenLi
         } else if (part.output.type === 'json' || part.output.type === 'error-json') {
           tokenString += JSON.stringify(part.output.value);
           overhead -= 12;
-        } else {
+        } else if (part.output.type === 'content' && Array.isArray(part.output.value)) {
           for (const entry of part.output.value) {
             if (entry.type === 'text') {
               tokenString += entry.text;
@@ -479,6 +477,17 @@ export class TokenLimiterProcessor implements Processor<'token-limiter', TokenLi
             }
           }
           overhead -= 12;
+        } else {
+          // A custom `toModelOutput` or hook can put shapes the prompt type does
+          // not describe here (an untyped object, `execution-denied`). Count them
+          // instead of assuming a content array, which aborted the run (#32867).
+          const output = part.output as { type?: unknown; reason?: unknown } | null;
+          if (output?.type === 'execution-denied' && typeof output.reason === 'string') {
+            tokenString += output.reason;
+          } else {
+            tokenString += JSON.stringify(output) ?? '';
+            overhead -= 12;
+          }
         }
       } else if (part.type === 'file') {
         mediaTokens += estimateMediaTokens(part.data, part.mediaType);
@@ -712,20 +721,18 @@ export class TokenLimiterProcessor implements Processor<'token-limiter', TokenLi
           if (cumulativeTokens + tokens <= limit) {
             cumulativeTokens += tokens;
             return part;
+          } else if (this.strategy === 'abort') {
+            abort(`Token limit of ${limit} exceeded (current: ${cumulativeTokens + tokens})`);
           } else {
-            if (this.strategy === 'abort') {
-              abort(`Token limit of ${limit} exceeded (current: ${cumulativeTokens + tokens})`);
-            } else {
-              // Truncate the text to fit within the remaining token limit
-              const remainingTokens = Math.max(0, limit - cumulativeTokens);
-              const truncatedText = remainingTokens > 0 ? sliceByTokensSafe(textContent, 0, remainingTokens) : '';
-              cumulativeTokens += this.countTokens(truncatedText);
+            // Truncate the text to fit within the remaining token limit
+            const remainingTokens = Math.max(0, limit - cumulativeTokens);
+            const truncatedText = remainingTokens > 0 ? sliceByTokensSafe(textContent, 0, remainingTokens) : '';
+            cumulativeTokens += this.countTokens(truncatedText);
 
-              return {
-                ...part,
-                text: truncatedText,
-              };
-            }
+            return {
+              ...part,
+              text: truncatedText,
+            };
           }
         }
 

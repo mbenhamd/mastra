@@ -3,12 +3,14 @@ import { SpanPayloadTool } from './span-payload-tool';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/ds/components/Collapsible';
 import { DisclosureChevron } from '@/ds/components/DisclosureChevron';
 import { MarkdownRenderer } from '@/ds/components/MarkdownRenderer';
+import { ScrollArea } from '@/ds/components/ScrollArea';
 import { Txt } from '@/ds/components/Txt';
+import { cn } from '@/lib/utils';
 
 /** Small-caps label above a field of a rich payload. */
 export function SpanPayloadLabel({ children }: { children: ReactNode }) {
   return (
-    <Txt as="span" variant="meta" tone="faint" className="block uppercase">
+    <Txt as="span" variant="eyebrow" tone="faint" className="block">
       {children}
     </Txt>
   );
@@ -43,12 +45,53 @@ export function SpanPayloadCollapsible({
 }) {
   return (
     <Collapsible defaultOpen={defaultOpen}>
-      <CollapsibleTrigger className="flex items-center gap-1 text-meta text-placeholder uppercase">
+      <CollapsibleTrigger variant="eyebrow" tone="muted">
         <DisclosureChevron direction="right" className="size-3" />
         {label}
       </CollapsibleTrigger>
-      <CollapsibleContent className="pt-1.5">{children}</CollapsibleContent>
+      <CollapsibleContent gap="field">{children}</CollapsibleContent>
     </Collapsible>
+  );
+}
+
+export interface SpanPayloadListItem {
+  key: string;
+  /** The item name, a link when it has a page to open. */
+  name: ReactNode;
+  description?: string;
+}
+
+/**
+ * A scrollable list of named items with an optional description (tools, skills…). The scrollbar
+ * stays visible while the list overflows, so readers can tell there are more items below.
+ * `card` frames it on its own surface, for a list that stands alone in a section.
+ */
+export function SpanPayloadList({ items, slot, card }: { items: SpanPayloadListItem[]; slot: string; card?: boolean }) {
+  return (
+    <ScrollArea maxHeight="12rem" alwaysShowScrollbar frame={card ? 'raised' : undefined}>
+      <ul data-slot={slot} className={cn('flex flex-col gap-2', card ? 'p-3 pr-4' : 'pr-3')}>
+        {items.map(item => (
+          <li key={item.key} className="flex min-w-0 flex-col">
+            {item.name}
+            {item.description && (
+              // Payload content reads in ink like the messages around it; grey is kept for the labels.
+              <Txt as="span" variant="body-sm" lines={2} title={item.description}>
+                {item.description}
+              </Txt>
+            )}
+          </li>
+        ))}
+      </ul>
+    </ScrollArea>
+  );
+}
+
+/** A list item name rendered as plain text. */
+export function SpanPayloadListName({ children }: { children: string }) {
+  return (
+    <Txt as="span" variant="label" tone="ink" truncate>
+      {children}
+    </Txt>
   );
 }
 
@@ -58,7 +101,7 @@ export function SpanPayloadToolCalls({ toolCalls }: { toolCalls: unknown[] }) {
     <ul data-slot="span-payload-tool-calls" className="flex flex-col gap-2">
       {toolCalls.map((call, index) => (
         <li key={index}>
-          <SpanPayloadTool value={call} showLabel={false} />
+          <SpanPayloadTool value={call} />
         </li>
       ))}
     </ul>

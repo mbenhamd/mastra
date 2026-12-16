@@ -317,9 +317,9 @@ export class HarnessWakeupWorker extends MastraWorker {
         failClosed('Harness wakeup channel binding no longer matches the persisted channel snapshot');
       }
       return;
-    } else {
-      failClosed('Harness wakeup channel binding is unavailable');
     }
+      failClosed('Harness wakeup channel binding is unavailable');
+
   }
 
   async #markWakeupQueued(

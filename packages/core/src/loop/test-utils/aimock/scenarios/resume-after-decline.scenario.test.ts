@@ -219,17 +219,18 @@ describeForAllEngines(
       for await (const chunk of declineResult.fullStream) {
         declineChunks.push(chunk);
       }
-      // Persisted history uses the approval-specific `output-denied` state, while the public
-      // stream/toolResults contract retains one denial result for compatibility (issue #17218).
+      // A declined tool no longer emits a tool-result chunk: it is persisted as `output-denied`
+      // with the not-approved reason on its approval metadata (#17218 / #20880) and surfaces as
+      // a `tool-output-denied` chunk on the stream.
       const toolResults = await declineResult.toolResults;
       const sensResult = toolResults?.find((r: any) => r.payload.toolName === 'sensitive-op');
-      expect(sensResult?.payload.result).toBe('Tool call was not approved by the user');
+      expect(sensResult).toBeUndefined();
       expect(
         declineChunks.filter(
           chunk =>
-            chunk.type === 'tool-result' &&
+            chunk.type === 'tool-output-denied' &&
             chunk.payload.toolName === 'sensitive-op' &&
-            chunk.payload.result === 'Tool call was not approved by the user',
+            chunk.payload.approval?.approved === false,
         ),
       ).toHaveLength(1);
 

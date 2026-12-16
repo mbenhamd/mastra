@@ -65,6 +65,7 @@ async function runGoalStep(
     requestContext?: RequestContext;
     judge?: any;
     tools?: any;
+    inputProcessors?: any[];
     outputWriter?: (data: any, options: any) => Promise<void>;
     /** Mutates the stored objective right after the step's first read, i.e. while the judge runs. */
     mutateDuringJudge?: (states: Map<string, GoalObjectiveRecord>) => void;
@@ -106,6 +107,7 @@ async function runGoalStep(
             getWorkflowRunById: vi.fn().mockResolvedValue(null),
             deleteWorkflowRunById: vi.fn().mockResolvedValue(undefined),
             persistWorkflowSnapshot: vi.fn().mockResolvedValue(undefined),
+            supportsRunJournal: () => false,
           };
         }
         return store;
@@ -185,6 +187,7 @@ async function runGoalStep(
         : opts?.tools
           ? { tools: opts.tools }
           : {}),
+      ...(opts?.inputProcessors ? { inputProcessors: opts.inputProcessors } : {}),
     },
     messageList,
     rotateResponseMessageId: (sealMessageId?: string) => {
@@ -489,6 +492,23 @@ describe('goal step waiting semantics', () => {
     expect(record.status).toBe('done');
     expect(stepResult.isContinued).toBe(false);
     expect(chunk.payload.passed).toBe(true);
+  });
+
+  it("runs the goal config's input processors on the default judge's model call", async () => {
+    const seen: string[] = [];
+    const processor = {
+      id: 'judge-spy',
+      processLLMRequest: ({ prompt }: { prompt: unknown[] }) => {
+        seen.push(JSON.stringify(prompt));
+        return { prompt };
+      },
+    };
+
+    const { record } = await runGoalStep('done', makeRecord(), { inputProcessors: [processor] });
+
+    expect(record.status).toBe('done');
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain('implement X');
   });
 
   it('completes the judged step when the feedback signal transport write rejects', async () => {

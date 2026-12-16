@@ -1,13 +1,22 @@
-import type { StepFlowEntry, StepResult } from '../..';
 import { RequestContext } from '../../../di';
+import { getErrorFromUnknown } from '../../../error';
 import type { PubSub } from '../../../events';
-import type { Mastra } from '../../../mastra';
 import { isStaleExecutionResult } from '../../../storage/types';
 import type { UpdateWorkflowResultsResult } from '../../../storage/types';
+import { isFrameworkCondition } from '../../framework-condition';
+import type { StepFlowEntry, StepResult } from '../../index';
+import type { RunStorage } from '../../run-storage';
 import { getEntryId, getEntryWorkflow } from '../../step-entry';
 import { WORKFLOW_TERMINAL_FOREACH_RUN_KEY } from '../../terminal-continuation/types';
 import { resolveForeachConcurrency } from '../../utils';
-import { getPersistedRequestContext, resolveCurrentState, runExpectsPersistedRow } from '../helpers';
+import {
+  getPersistedRequestContext,
+  isNonRedeliverable,
+  markNonRedeliverable,
+  resolveCurrentState,
+  runExpectsPersistedRow,
+  RunFailure,
+} from '../helpers';
 import type { StepExecutor } from '../step-executor';
 import { createPendingMarker } from '../types';
 import {
@@ -16,7 +25,8 @@ import {
   isEventedForeachSuspensionResult,
   restoreEventedForeachSuspensionPayloads,
 } from './foreach-suspension';
-import type { ProcessorArgs } from '.';
+import { currentStorageVersion } from './storage-scope';
+import type { ProcessorArgs } from './index';
 
 const FOREACH_QUEUED = '__mastra_foreach_queued__';
 
@@ -62,11 +72,13 @@ export async function evaluateLoopCondition(
   stepExecutor: StepExecutor,
   stepResult: StepResult<any, any, any, any>,
 ) {
-  return stepExecutor.evaluateCondition({
+  const evaluation = stepExecutor.evaluateCondition({
     workflowId: args.workflowId,
     condition: step.condition,
     runId: args.runId,
-    stepResults: args.stepResults,
+    // The body's latest result only arrives as stepResult, so expose it to the condition's
+    // getStepResult(body) the way the default engine does (handlers/control-flow.ts).
+    stepResults: { ...args.stepResults, [getEntryId(step.step)]: stepResult },
     state: resolveCurrentState({ stepResult, stepResults: args.stepResults, state: args.state }),
     requestContext: new RequestContext(Object.entries(args.requestContext ?? {}) as any),
     actor: args.actor,
@@ -76,6 +88,34 @@ export async function evaluateLoopCondition(
     retryCount: args.retryCount ?? 0,
     iterationCount: (args.stepResults[getEntryId(step.step)]?.metadata?.iterationCount ?? 0) + 1,
   });
+  return evaluation.catch(error => {
+    if (isFrameworkCondition(step.condition)) throw error;
+    // Redelivery would run the user condition again, and a step body before it.
+    throw userCallbackError(error);
+  });
+}
+
+/** A user callback's error, marked so its delivery is not retried. */
+function userCallbackError(error: unknown): Error {
+  // A frozen error cannot take the marker, so wrap it.
+  const markable =
+    typeof error === 'object' && error !== null && !Object.isExtensible(error)
+      ? new Error(String((error as { message?: unknown }).message ?? error), { cause: error })
+      : error;
+  return markNonRedeliverable(getErrorFromUnknown(markable, { serializeStack: false }));
+}
+
+/** The loop step's result when its condition throws. */
+export function failedLoopStep(result: StepResult<any, any, any, any>, error: Error): StepResult<any, any, any, any> {
+  return {
+    status: 'failed',
+    error,
+    payload: result.payload,
+    startedAt: result.startedAt ?? Date.now(),
+    endedAt: Date.now(),
+    nonRetryable: true,
+    metadata: result.metadata,
+  };
 }
 
 export async function processWorkflowLoop(
@@ -99,18 +139,20 @@ export async function processWorkflowLoop(
     perStep,
     state,
     outputOptions,
+    guardedOnlySnapshotId,
   }: ProcessorArgs,
   {
     pubsub,
-    mastra,
+    runStorage,
     stepExecutor,
     step,
     stepResult,
     ownerWorkflow,
     savedCondition,
+    replayedIterationCount,
   }: {
     pubsub: PubSub;
-    mastra: Mastra;
+    runStorage: RunStorage;
     stepExecutor: StepExecutor;
     step: Extract<StepFlowEntry, { type: 'loop' }>;
     stepResult: StepResult<any, any, any, any>;
@@ -121,6 +163,11 @@ export async function processWorkflowLoop(
      */
     ownerWorkflow?: ProcessorArgs['workflow'];
     savedCondition?: boolean;
+    /**
+     * The count already stored for this completion by an earlier delivery's `loopAgain`. A replay
+     * must report the same count instead of advancing it a second time.
+     */
+    replayedIterationCount?: number;
   },
 ) {
   const lifecycleExecution = { executionGeneration, lifecycleResumeAttempt, lifecycleStepStates };
@@ -129,7 +176,7 @@ export async function processWorkflowLoop(
   const currentState = resolveCurrentState({ stepResult, stepResults, state });
 
   const prevIterationCount = stepResults[getEntryId(step.step)]?.metadata?.iterationCount ?? 0;
-  const iterationCount = prevIterationCount + 1;
+  const iterationCount = replayedIterationCount ?? prevIterationCount + 1;
   const loopCondition =
     savedCondition ??
     (await evaluateLoopCondition(
@@ -162,6 +209,31 @@ export async function processWorkflowLoop(
     ...previousLoopResult,
     metadata: { ...nextIterationMetadata, ...completedBodyMetadata, iterationCount },
   };
+  const loopAgain = async () => {
+    // On storage v2 the body's dispatch loads step results from the stored run, not this message.
+    // (Before the body's first result is stored this is only the count, as on the v1 message.)
+    if (currentStorageVersion() === 2) {
+      await runStorage.writeStepResult({
+        stepId: getEntryId(step.step),
+        // Unguarded stores have no committed body result here; record the next iteration as
+        // started with its input, so a restart re-runs it instead of a body with no input.
+        result:
+          savedCondition === undefined
+            ? {
+                status: 'running',
+                payload: stepResult.status === 'success' ? stepResult.output : undefined,
+                startedAt: Date.now(),
+                metadata: nextIterationResult.metadata,
+              }
+            : (nextIterationResult as StepResult<any, any, any, any>),
+        requestContext: getPersistedRequestContext(requestContext, ownerWorkflow ?? workflow),
+        // The body's state as of this iteration, next to its next input: a restart then resumes
+        // from the state its input belongs to instead of the previous iteration's.
+        state: currentState,
+      });
+    } else if (await persistNextIteration()) return;
+    await pubsub.publish('workflows', { type: 'workflow.step.run', runId, data: loopAgainData });
+  };
 
   // When the loop body runs again, it's a fresh iteration — not a resume — so drop any
   // resume metadata. Otherwise the body would keep receiving the same resumeData on every
@@ -180,23 +252,18 @@ export async function processWorkflowLoop(
     // condition is always evaluated with iterationCount === 1 (an infinite loop when
     // termination depends on the count). Mirrors the default engine, which stamps
     // metadata.iterationCount onto the step result. See handlers/step.ts.
-    stepResults: {
-      ...stepResults,
-      // A nested workflow owner belongs only to the iteration that just
-      // completed. Clear it at the same boundary that advances the iteration
-      // counter so the next delivery derives and atomically binds a new child
-      // run id instead of reusing the completed child.
-      [getEntryId(step.step)]: nextIterationResult,
-    },
+    stepResults: { ...stepResults, [getEntryId(step.step)]: nextIterationResult },
     prevResult: stepResult,
     resumeData: undefined,
     activeStepsPath,
     requestContext,
     actor,
-    retryCount,
+    // Each iteration gets the body's full retry budget, as on the default engine.
+    retryCount: 0,
     perStep,
     state: currentState,
     outputOptions,
+    guardedOnlySnapshotId,
   };
   const loopEndData = {
     ...lifecycleExecution,
@@ -214,6 +281,7 @@ export async function processWorkflowLoop(
     perStep,
     state: currentState,
     outputOptions,
+    guardedOnlySnapshotId,
   };
   // Upstream #28054: when the loop decision was committed under a completion
   // guard (`savedCondition`), the stored body result must stay the completed,
@@ -223,55 +291,79 @@ export async function processWorkflowLoop(
   // child run id at this boundary (nested ownership) and still fences the
   // write to this lifetime. Unguarded stores keep the fork's next-iteration row.
   const persistedNextIteration: StepResult<any, any, any, any> =
-    savedCondition !== undefined ? { ...stepResult, metadata: completedBodyMetadata } : nextIterationResult;
+    savedCondition !== undefined
+      ? { ...stepResult, metadata: completedBodyMetadata }
+      : {
+          status: 'running',
+          payload: previousLoopResult.payload,
+          startedAt: previousLoopResult.startedAt ?? Date.now(),
+          metadata: nextIterationResult.metadata,
+        };
   const persistNextIteration = async () => {
-    const workflowsStore = await mastra.getStorage()?.getStore('workflows');
-    const write = await workflowsStore?.updateWorkflowResults({
-      workflowName: workflowId,
-      runId,
-      stepId: getEntryId(step.step),
-      result: persistedNextIteration,
-      requestContext: getPersistedRequestContext(requestContext, ownerWorkflow ?? workflow),
-      executionGeneration: lifecycleExecution.executionGeneration,
-    });
+    const write = (
+      await runStorage.writeStepResult({
+        stepId: getEntryId(step.step),
+        result: persistedNextIteration,
+        requestContext: getPersistedRequestContext(requestContext, ownerWorkflow ?? workflow),
+      })
+    )?.results;
     return isStaleExecutionResult(write) || isDeletedRunResultWrite(write, workflow, parentWorkflow, stepResults);
   };
-
-  // A fenced (stale-lifetime) write means this loop's run moved to a different
-  // execution generation: stop before publishing the next iteration event.
-  const logStaleWrite = () =>
-    mastra
-      .getLogger()
-      ?.debug?.('WorkflowEventProcessor: stopping stale-lifetime loop handler after fenced result write', {
-        workflowId,
-        runId,
-        stepId: getEntryId(step.step),
-      });
 
   if (step.loopType === 'dountil') {
     if (loopCondition) {
       await pubsub.publish('workflows', { type: 'workflow.step.end', runId, data: loopEndData });
     } else {
-      if (await persistNextIteration()) {
-        logStaleWrite();
-        return;
-      }
-      await pubsub.publish('workflows', { type: 'workflow.step.run', runId, data: loopAgainData });
+      await loopAgain();
     }
+  } else if (loopCondition) {
+    await loopAgain();
   } else {
-    if (loopCondition) {
-      if (await persistNextIteration()) {
-        logStaleWrite();
-        return;
-      }
-      await pubsub.publish('workflows', { type: 'workflow.step.run', runId, data: loopAgainData });
-    } else {
-      await pubsub.publish('workflows', { type: 'workflow.step.end', runId, data: loopEndData });
-    }
+    await pubsub.publish('workflows', { type: 'workflow.step.end', runId, data: loopEndData });
   }
 }
 
 export async function processWorkflowForEach(
+  args: ProcessorArgs,
+  deps: {
+    pubsub: PubSub;
+    runStorage: RunStorage;
+    step: Extract<StepFlowEntry, { type: 'foreach' }>;
+  },
+) {
+  try {
+    return await advanceForEach(args, deps);
+  } catch (error) {
+    if (!isNonRedeliverable(error)) throw error;
+    // The concurrency function threw. Fail the run at the foreach step, so the failed step
+    // is recorded and streamed.
+    const stepId = getEntryId(deps.step.step);
+    const failed: StepResult<any, any, any, any> = {
+      status: 'failed',
+      error: error as Error,
+      payload: (args.prevResult as any)?.output,
+      startedAt: Date.now(),
+      endedAt: Date.now(),
+      nonRetryable: true,
+    };
+    const { workflow: _workflow, ...run } = args;
+    const failRun = {
+      ...run,
+      executionPath: [args.executionPath[0]!],
+      stepResults: { ...args.stepResults, [stepId]: failed },
+      prevResult: failed,
+      state: resolveCurrentState({ stepResults: args.stepResults, state: args.state }),
+    };
+    try {
+      await deps.pubsub.publish('workflows', { type: 'workflow.fail', runId: args.runId, data: failRun });
+    } catch {
+      // A plain throw here would be redelivered and call the concurrency function again.
+      throw markNonRedeliverable(new RunFailure(error as Error, failRun));
+    }
+  }
+}
+
+async function advanceForEach(
   {
     workflow,
     workflowId,
@@ -294,15 +386,16 @@ export async function processWorkflowForEach(
     perStep,
     state,
     outputOptions,
+    guardedOnlySnapshotId,
     forEachIndex,
   }: ProcessorArgs,
   {
     pubsub,
-    mastra,
+    runStorage,
     step,
   }: {
     pubsub: PubSub;
-    mastra: Mastra;
+    runStorage: RunStorage;
     step: Extract<StepFlowEntry, { type: 'foreach' }>;
   },
 ) {
@@ -314,16 +407,9 @@ export async function processWorkflowForEach(
   // publishing further iteration events. A `{}` missing-record write means
   // the row was deleted mid-flight — also terminal unless the run's own
   // persistence decision opted out (a transient nested execution).
-  const stopOnStaleWrite = (write: UpdateWorkflowResultsResult | undefined, stepId: string): boolean => {
+  const stopOnStaleWrite = (write: UpdateWorkflowResultsResult | undefined, _stepId: string): boolean => {
     if (!isStaleExecutionResult(write) && !isDeletedRunResultWrite(write, workflow, parentWorkflow, stepResults))
       return false;
-    mastra
-      .getLogger()
-      ?.debug?.('WorkflowEventProcessor: stopping stale-lifetime foreach handler after fenced result write', {
-        workflowId,
-        runId,
-        stepId,
-      });
     return true;
   };
 
@@ -332,6 +418,17 @@ export async function processWorkflowForEach(
 
   // Get current state from stepResults or passed state
   const currentState = resolveCurrentState({ stepResults, state });
+  const resolveConcurrency = () => {
+    try {
+      return resolveForeachConcurrency(step.opts, {
+        inputData: (prevResult as any)?.output,
+        getInitData: () => (stepResults as any)?.input,
+        requestContext: reqContext,
+      });
+    } catch (error) {
+      throw userCallbackError(error);
+    }
+  };
   const currentResult: Extract<StepResult<any, any, any, any>, { status: 'success' }> = stepResults[
     getEntryId(step.step)
   ] as any;
@@ -460,6 +557,7 @@ export async function processWorkflowForEach(
         actor,
         state: currentState,
         outputOptions,
+        guardedOnlySnapshotId,
       },
     });
   };
@@ -491,6 +589,7 @@ export async function processWorkflowForEach(
           actor,
           state: currentState,
           outputOptions,
+          guardedOnlySnapshotId,
         },
       });
       return;
@@ -529,6 +628,7 @@ export async function processWorkflowForEach(
           perStep,
           state: currentState,
           outputOptions,
+          guardedOnlySnapshotId,
         },
       });
       return;
@@ -569,11 +669,7 @@ export async function processWorkflowForEach(
 
     if (suspendedIndices.length > 0) {
       // Limit resumption to concurrency value (like initial execution)
-      const concurrency = resolveForeachConcurrency(step.opts, {
-        inputData: (prevResult as any)?.output,
-        getInitData: () => (stepResults as any)?.input,
-        requestContext: reqContext,
-      });
+      const concurrency = resolveConcurrency();
       const indicesToResume = suspendedIndices.slice(0, concurrency);
 
       // Reset suspended iterations to "pending" state before re-running them.
@@ -587,23 +683,21 @@ export async function processWorkflowForEach(
       // PendingMarker ({ __mastra_pending__: true }) tells the storage layer
       // "force this to null, don't preserve the existing suspended result."
       // See inmemory.ts updateWorkflowResults for the merge logic.
-      const workflowsStore = await mastra.getStorage()?.getStore('workflows');
       const updatedOutput = [...currentResult.output];
       for (const suspIdx of indicesToResume) {
         updatedOutput[suspIdx] = createPendingMarker() as any;
       }
 
-      const resumeWrite = await workflowsStore?.updateWorkflowResults({
-        workflowName: workflowId,
-        runId,
-        stepId: getEntryId(step.step),
-        result: {
-          ...currentResult,
-          output: updatedOutput,
-        } as any,
-        requestContext: getPersistedRequestContext(requestContext, workflow),
-        executionGeneration: lifecycleExecution.executionGeneration,
-      });
+      const resumeWrite = (
+        await runStorage.mergeStepResult({
+          stepId: getEntryId(step.step),
+          result: {
+            ...currentResult,
+            output: updatedOutput,
+          } as any,
+          requestContext: getPersistedRequestContext(requestContext, workflow),
+        })
+      )?.results;
       if (stopOnStaleWrite(resumeWrite, getEntryId(step.step))) return;
 
       // Check if inner step is a nested workflow
@@ -640,6 +734,7 @@ export async function processWorkflowForEach(
               perStep,
               state: currentState,
               outputOptions,
+              guardedOnlySnapshotId,
             },
           });
         } catch {
@@ -650,8 +745,6 @@ export async function processWorkflowForEach(
       return;
     }
   }
-
-  const workflowsStore = await mastra.getStorage()?.getStore('workflows');
   const stepId = getEntryId(step.step);
   const preservedForeachOutput = currentResult?.suspendPayload?.__workflow_meta?.foreachOutput;
   const preservedForeachEntries = Array.isArray(preservedForeachOutput)
@@ -703,14 +796,13 @@ export async function processWorkflowForEach(
       },
     };
 
-    const restoreWrite = await workflowsStore?.updateWorkflowResults({
-      workflowName: workflowId,
-      runId,
-      stepId,
-      result: currentResult,
-      requestContext: getPersistedRequestContext(requestContext, workflow),
-      executionGeneration: lifecycleExecution.executionGeneration,
-    });
+    const restoreWrite = (
+      await runStorage.mergeStepResult({
+        stepId,
+        result: currentResult,
+        requestContext: getPersistedRequestContext(requestContext, workflow),
+      })
+    )?.results;
     if (stopOnStaleWrite(restoreWrite, stepId)) return;
     stepResults[stepId] = currentResult;
   }
@@ -736,14 +828,13 @@ export async function processWorkflowForEach(
       return { [FOREACH_QUEUED]: true, ...(nestedRunId ? { nestedRunId } : {}) };
     });
 
-    const restoreWrite = await workflowsStore?.updateWorkflowResults({
-      workflowName: workflowId,
-      runId,
-      stepId,
-      result: currentResult,
-      requestContext: getPersistedRequestContext(requestContext, workflow),
-      executionGeneration: lifecycleExecution.executionGeneration,
-    });
+    const restoreWrite = (
+      await runStorage.mergeStepResult({
+        stepId,
+        result: currentResult,
+        requestContext: getPersistedRequestContext(requestContext, workflow),
+      })
+    )?.results;
     if (stopOnStaleWrite(restoreWrite, stepId)) return;
     stepResults[stepId] = currentResult;
   }
@@ -752,11 +843,7 @@ export async function processWorkflowForEach(
     ? currentResult.output.flatMap((result: any, index: number) => (isQueuedForeachIteration(result) ? [index] : []))
     : [];
   if (queuedIndices.length > 0) {
-    const concurrency = resolveForeachConcurrency(step.opts, {
-      inputData: (prevResult as any)?.output,
-      getInitData: () => (stepResults as any)?.input,
-      requestContext: reqContext,
-    });
+    const concurrency = resolveConcurrency();
     const runningCount = currentResult.output.filter((result: any) => result === null).length;
     // Fork: only an engine suspension envelope is a suspended iteration; a user output may carry `status`.
     const suspendedIndices = currentResult.output.flatMap((result: any, index: number) =>
@@ -773,14 +860,13 @@ export async function processWorkflowForEach(
       for (const index of indicesToRun) {
         updatedOutput[index] = createPendingMarker() as any;
       }
-      const queueWrite = await workflowsStore?.updateWorkflowResults({
-        workflowName: workflowId,
-        runId,
-        stepId,
-        result: { ...currentResult, output: updatedOutput } as any,
-        requestContext: getPersistedRequestContext(requestContext, workflow),
-        executionGeneration: lifecycleExecution.executionGeneration,
-      });
+      const queueWrite = (
+        await runStorage.mergeStepResult({
+          stepId,
+          result: { ...currentResult, output: updatedOutput } as any,
+          requestContext: getPersistedRequestContext(requestContext, workflow),
+        })
+      )?.results;
       if (stopOnStaleWrite(queueWrite, stepId)) return;
 
       const isNestedWorkflow = getEntryWorkflow(step.step) !== null;
@@ -822,6 +908,7 @@ export async function processWorkflowForEach(
             perStep,
             state: currentState,
             outputOptions,
+            guardedOnlySnapshotId,
           },
         });
       }
@@ -829,14 +916,7 @@ export async function processWorkflowForEach(
     return;
   }
 
-  const concurrency =
-    idx === 0
-      ? undefined
-      : resolveForeachConcurrency(step.opts, {
-          inputData: (prevResult as any)?.output,
-          getInitData: () => (stepResults as any)?.input,
-          requestContext: reqContext,
-        });
+  const concurrency = idx === 0 ? undefined : resolveConcurrency();
   const runningIterations = currentResult?.output?.filter((result: any) => result === null).length ?? 0;
   // Fork: only an engine suspension envelope is a suspended iteration; a user output may carry `status`.
   const suspendedIndices =
@@ -872,14 +952,13 @@ export async function processWorkflowForEach(
         endedAt: Date.now(),
         payload: (prevResult as any)?.output,
       };
-      const emptyWrite = await workflowsStore?.updateWorkflowResults({
-        workflowName: workflowId,
-        runId,
-        stepId: getEntryId(step.step),
-        result,
-        requestContext: getPersistedRequestContext(requestContext, workflow),
-        executionGeneration: lifecycleExecution.executionGeneration,
-      });
+      const emptyWrite = (
+        await runStorage.mergeStepResult({
+          stepId: getEntryId(step.step),
+          result,
+          requestContext: getPersistedRequestContext(requestContext, workflow),
+        })
+      )?.results;
       if (stopOnStaleWrite(emptyWrite, getEntryId(step.step))) return;
       stepResults[getEntryId(step.step)] = result as StepResult<any, any, any, any>;
     } else if (result) {
@@ -896,16 +975,19 @@ export async function processWorkflowForEach(
         startedAt: completedResult.startedAt ?? Date.now(),
         endedAt: completedResult.status === 'success' && completedResult.endedAt ? completedResult.endedAt : Date.now(),
       };
-      const completedWrite = await workflowsStore?.updateWorkflowResults({
-        workflowName: workflowId,
-        runId,
+      const merged = await runStorage.mergeStepResult({
         stepId: getEntryId(step.step),
         result: { ...result, suspendPayload: undefined, suspendOutput: undefined } as any,
         requestContext: getPersistedRequestContext(requestContext, workflow),
-        executionGeneration: lifecycleExecution.executionGeneration,
       });
-      if (stopOnStaleWrite(completedWrite, getEntryId(step.step))) return;
-      stepResults[getEntryId(step.step)] = result as any;
+      if (stopOnStaleWrite(merged?.results, getEntryId(step.step))) return;
+      stepResults[getEntryId(step.step)] = (merged?.results[getEntryId(step.step)] ?? result) as StepResult<
+        any,
+        any,
+        any,
+        any
+      >;
+      result = stepResults[getEntryId(step.step)] as typeof result;
     }
 
     await pubsub.publish('workflows', {
@@ -929,6 +1011,7 @@ export async function processWorkflowForEach(
         perStep,
         state: currentState,
         outputOptions,
+        guardedOnlySnapshotId,
       },
     });
 
@@ -940,28 +1023,22 @@ export async function processWorkflowForEach(
 
   if (executionPath.length === 1 && idx === 0) {
     // on first iteratation we need to kick off up to the set concurrency
-    const resolvedConcurrency = resolveForeachConcurrency(step.opts, {
-      inputData: (prevResult as any)?.output,
-      getInitData: () => (stepResults as any)?.input,
-      requestContext: reqContext,
-    });
-    const concurrency = Math.min(resolvedConcurrency, targetLen);
+    const concurrency = Math.min(resolveConcurrency(), targetLen);
     const dummyResult = Array.from({ length: concurrency }, () => null);
 
-    const kickoffWrite = await workflowsStore?.updateWorkflowResults({
-      workflowName: workflowId,
-      runId,
-      stepId: getEntryId(step.step),
-      result: {
-        // Iterations are still running; the completion branch above writes success.
-        status: 'running',
-        output: dummyResult as any,
-        startedAt: Date.now(),
-        payload: (prevResult as any)?.output,
-      } as any,
-      requestContext: getPersistedRequestContext(requestContext, workflow),
-      executionGeneration: lifecycleExecution.executionGeneration,
-    });
+    const kickoffWrite = (
+      await runStorage.mergeStepResult({
+        stepId: getEntryId(step.step),
+        result: {
+          // Iterations are still running; the completion branch above writes success.
+          status: 'running',
+          output: dummyResult as any,
+          startedAt: Date.now(),
+          payload: (prevResult as any)?.output,
+        } as any,
+        requestContext: getPersistedRequestContext(requestContext, workflow),
+      })
+    )?.results;
     if (stopOnStaleWrite(kickoffWrite, getEntryId(step.step))) return;
 
     // Check if inner step is a nested workflow - only then extract individual items
@@ -996,6 +1073,7 @@ export async function processWorkflowForEach(
           perStep,
           state: currentState,
           outputOptions,
+          guardedOnlySnapshotId,
         },
       });
     }
@@ -1008,19 +1086,18 @@ export async function processWorkflowForEach(
   }
 
   (currentResult as any).output.push(null);
-  const iterWrite = await workflowsStore?.updateWorkflowResults({
-    workflowName: workflowId,
-    runId,
-    stepId: getEntryId(step.step),
-    result: {
-      status: 'running',
-      output: (currentResult as any).output,
-      startedAt: currentResult?.startedAt ?? Date.now(),
-      payload: (prevResult as any)?.output,
-    } as any,
-    requestContext: getPersistedRequestContext(requestContext, workflow),
-    executionGeneration: lifecycleExecution.executionGeneration,
-  });
+  const iterWrite = (
+    await runStorage.mergeStepResult({
+      stepId: getEntryId(step.step),
+      result: {
+        status: 'running',
+        output: (currentResult as any).output,
+        startedAt: currentResult?.startedAt ?? Date.now(),
+        payload: (prevResult as any)?.output,
+      } as any,
+      requestContext: getPersistedRequestContext(requestContext, workflow),
+    })
+  )?.results;
   if (stopOnStaleWrite(iterWrite, getEntryId(step.step))) return;
 
   // For nested workflows, extract individual item since they receive prevResult directly
@@ -1052,6 +1129,7 @@ export async function processWorkflowForEach(
       perStep,
       state: currentState,
       outputOptions,
+      guardedOnlySnapshotId,
     },
   });
 }

@@ -56,7 +56,18 @@ export function createWorkflow<
   TStateSchema extends PublicSchema<any> | undefined = undefined,
   TSteps extends Step<string, any, any, any, any, any, DefaultEngineType>[] = Step[],
   TRequestContextSchema extends PublicSchema<any> | undefined = undefined,
->(params: CreateWorkflowParams<TWorkflowId, TStateSchema, TInputSchema, TOutputSchema, TSteps, TRequestContextSchema>) {
+  TStorageVersion extends 1 | 2 = 1,
+>(
+  params: CreateWorkflowParams<
+    TWorkflowId,
+    TStateSchema,
+    TInputSchema,
+    TOutputSchema,
+    TSteps,
+    TRequestContextSchema,
+    TStorageVersion
+  >,
+) {
   // Any non-empty MASTRA_WORKERS, including `false` on the API process, marks a
   // split-worker deployment, where every process must pick the same engine.
   if (params.schedule !== undefined && process.env.MASTRA_WORKERS?.trim()) {
@@ -74,6 +85,7 @@ export function createWorkflow<
     InferPublicSchema<TOutputSchema>,
     InferPublicSchema<TInputSchema>,
     InferWorkflowRequestContext<TRequestContextSchema>,
+    TStorageVersion,
     InferPublicSchemaInput<TInputSchema>
   >(params as any);
 }
@@ -91,7 +103,18 @@ export function createEventedWorkflow<
   TStateSchema extends PublicSchema<any> | undefined = undefined,
   TSteps extends Step<string, any, any, any, any, any, DefaultEngineType>[] = Step[],
   TRequestContextSchema extends PublicSchema<any> | undefined = undefined,
->(params: CreateWorkflowParams<TWorkflowId, TStateSchema, TInputSchema, TOutputSchema, TSteps, TRequestContextSchema>) {
+  TStorageVersion extends 1 | 2 = 1,
+>(
+  params: CreateWorkflowParams<
+    TWorkflowId,
+    TStateSchema,
+    TInputSchema,
+    TOutputSchema,
+    TSteps,
+    TRequestContextSchema,
+    TStorageVersion
+  >,
+) {
   return createEventedWorkflowImpl(params as any) as unknown as Workflow<
     DefaultEngineType,
     TSteps,
@@ -101,6 +124,7 @@ export function createEventedWorkflow<
     InferPublicSchema<TOutputSchema>,
     InferPublicSchema<TInputSchema>,
     InferWorkflowRequestContext<TRequestContextSchema>,
+    TStorageVersion,
     InferPublicSchemaInput<TInputSchema>
   >;
 }
@@ -120,20 +144,53 @@ export function cloneWorkflow<
     DefaultEngineType
   >[],
   TPrevSchema = TInput,
+  TStorageVersion extends 1 | 2 = any,
   TRawInput = TInput,
 >(
-  workflow: Workflow<DefaultEngineType, TSteps, string, TState, TInput, TOutput, TPrevSchema, unknown, TRawInput>,
+  workflow: Workflow<
+    DefaultEngineType,
+    TSteps,
+    string,
+    TState,
+    TInput,
+    TOutput,
+    TPrevSchema,
+    unknown,
+    TStorageVersion,
+    TRawInput
+  >,
   opts: { id: TWorkflowId },
-): Workflow<DefaultEngineType, TSteps, TWorkflowId, TState, TInput, TOutput, TPrevSchema, unknown, TRawInput> {
-  const wf: Workflow<DefaultEngineType, TSteps, TWorkflowId, TState, TInput, TOutput, TPrevSchema, unknown, TRawInput> =
-    new Workflow({
-      id: opts.id,
-      inputSchema: workflow.inputSchema,
-      outputSchema: workflow.outputSchema,
-      steps: workflow.stepDefs,
-      mastra: workflow.mastra,
-      options: workflow.options,
-    });
+): Workflow<
+  DefaultEngineType,
+  TSteps,
+  TWorkflowId,
+  TState,
+  TInput,
+  TOutput,
+  TPrevSchema,
+  unknown,
+  TStorageVersion,
+  TRawInput
+> {
+  const wf: Workflow<
+    DefaultEngineType,
+    TSteps,
+    TWorkflowId,
+    TState,
+    TInput,
+    TOutput,
+    TPrevSchema,
+    unknown,
+    TStorageVersion,
+    TRawInput
+  > = new Workflow({
+    id: opts.id,
+    inputSchema: workflow.inputSchema,
+    outputSchema: workflow.outputSchema,
+    steps: workflow.stepDefs,
+    mastra: workflow.mastra,
+    options: workflow.options,
+  });
 
   wf.setStepFlow(workflow.stepGraph);
   wf.commit();

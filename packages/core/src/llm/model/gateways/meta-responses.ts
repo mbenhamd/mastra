@@ -1,4 +1,5 @@
 import type { JSONObject, LanguageModelV3, LanguageModelV3CallOptions } from '@ai-sdk/provider-v6';
+import type { LanguageModelV4, LanguageModelV4CallOptions } from '@ai-sdk/provider-v7';
 
 const ENCRYPTED_REASONING = 'reasoning.encrypted_content';
 
@@ -6,8 +7,8 @@ const ENCRYPTED_REASONING = 'reasoning.encrypted_content';
 // models, so it drops reasoningEffort and skips encrypted reasoning unless
 // forceReasoning is enabled per call. Keep systemMessageMode at 'system' so
 // Meta's Responses endpoint receives system messages rather than developer ones.
-function applyMetaReasoningOptions(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
-  const openai = options.providerOptions?.openai;
+function applyMetaReasoningOptions<T extends LanguageModelV3CallOptions | LanguageModelV4CallOptions>(options: T): T {
+  const openai = options.providerOptions?.openai as JSONObject | undefined;
   if (!openai) return options;
 
   const hasReasoningOption =
@@ -44,13 +45,22 @@ function applyMetaReasoningOptions(options: LanguageModelV3CallOptions): Languag
   };
 }
 
-export function withMetaReasoning(model: LanguageModelV3): LanguageModelV3 {
-  return {
+export function withMetaReasoning<T extends LanguageModelV3 | LanguageModelV4>(model: T): T {
+  const wrapped = {
     specificationVersion: model.specificationVersion,
     provider: model.provider,
     modelId: model.modelId,
-    supportedUrls: model.supportedUrls,
-    doGenerate: options => model.doGenerate(applyMetaReasoningOptions(options)),
-    doStream: options => model.doStream(applyMetaReasoningOptions(options)),
+    get supportedUrls() {
+      return model.supportedUrls;
+    },
+    doGenerate: (options: Parameters<T['doGenerate']>[0]) =>
+      (model.doGenerate as (opts: Parameters<T['doGenerate']>[0]) => ReturnType<T['doGenerate']>)(
+        applyMetaReasoningOptions(options),
+      ),
+    doStream: (options: Parameters<T['doStream']>[0]) =>
+      (model.doStream as (opts: Parameters<T['doStream']>[0]) => ReturnType<T['doStream']>)(
+        applyMetaReasoningOptions(options),
+      ),
   };
+  return wrapped as unknown as T;
 }

@@ -10,7 +10,7 @@ import type { WorkflowRunState } from '@mastra/core/workflows';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTerminalRecoveryEnvelope } from './terminalization-test-utils';
-import { WorkflowsPG } from '.';
+import { WorkflowsPG } from './index';
 
 describe('WorkflowsPG terminal destination receipts', () => {
   const pool = new Pool({

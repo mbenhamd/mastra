@@ -3,10 +3,13 @@ import { link, mkdir, mkdtemp, readFile, rm, stat, unlink, utimes, writeFile } f
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { encode } from './codec';
+import { PublisherQueueLimitError } from './publisher-queue-limit-error';
 import type { Event } from './types';
 import { UnixSocketPubSub } from './unix-socket-pubsub';
 
@@ -48,6 +51,100 @@ describe('UnixSocketPubSub', () => {
     if (tempDir) {
       await rm(tempDir, { recursive: true, force: true });
       tempDir = undefined;
+    }
+  });
+
+  it('rejects an oversized publisher frame rather than buffering it against a paused broker', async () => {
+    const path = await socketPath();
+    const connections: net.Socket[] = [];
+    const server = net.createServer(socket => {
+      connections.push(socket);
+      socket.pause();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(path, resolve);
+    });
+    try {
+      const client = new UnixSocketPubSub(path, { maxPublisherQueuedBytes: 64 * 1024 });
+      pubsubs.push(client);
+      await expect(client.publish('topic-a', makeEvent({ data: { payload: 'x'.repeat(128 * 1024) } }))).rejects.toThrow(
+        /publisher.*(limit|cap|large)/i,
+      );
+    } finally {
+      await Promise.allSettled(pubsubs.splice(0).map(pubsub => pubsub.close()));
+      connections.forEach(socket => socket.destroy());
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects an oversized membership frame while the broker is not reading', async () => {
+    const path = await socketPath();
+    const connections: net.Socket[] = [];
+    const server = net.createServer(socket => {
+      connections.push(socket);
+      socket.pause();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(path, resolve);
+    });
+    try {
+      const client = new UnixSocketPubSub(path, { maxPublisherQueuedBytes: 64 * 1024 });
+      pubsubs.push(client);
+      await expect(client.subscribe('topic-' + 'x'.repeat(128 * 1024), () => {})).rejects.toThrow(
+        /publisher queue limit exceeded/,
+      );
+    } finally {
+      await Promise.allSettled(pubsubs.splice(0).map(pubsub => pubsub.close()));
+      connections.forEach(socket => socket.destroy());
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('caps concurrent publisher writes while the broker is not reading', async () => {
+    const path = await socketPath();
+    const connections: net.Socket[] = [];
+    const server = net.createServer(socket => {
+      connections.push(socket);
+      socket.pause();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(path, resolve);
+    });
+    try {
+      const client = new UnixSocketPubSub(path, { maxPublisherQueuedBytes: 256 * 1024 });
+      pubsubs.push(client);
+      const results: Array<PromiseSettledResult<void>> = [];
+      const writes = Array.from({ length: 48 }, () =>
+        client.publish('topic-a', makeEvent({ data: { payload: 'x'.repeat(128 * 1024) } })).then(
+          () => results.push({ status: 'fulfilled', value: undefined }),
+          reason => results.push({ status: 'rejected', reason }),
+        ),
+      );
+      await waitFor(() => {
+        expect(
+          results.some(result => result.status === 'rejected' && /publisher queue limit/.test(String(result.reason))),
+        ).toBe(true);
+      });
+      const rejection = results.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === 'rejected' &&
+          result.reason instanceof PublisherQueueLimitError &&
+          !!result.reason.waitForCapacity,
+      );
+      expect(rejection).toBeDefined();
+      const capacity = rejection!.reason.waitForCapacity();
+      connections.forEach(socket => socket.resume());
+      await capacity;
+      await client.publish('topic-a', makeEvent({ type: 'small-notification' }));
+      await Promise.all(writes);
+      expect(results.some(result => result.status === 'fulfilled')).toBe(true);
+      await client.close();
+    } finally {
+      connections.forEach(socket => socket.destroy());
+      await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
 
@@ -735,6 +832,9 @@ describe('UnixSocketPubSub', () => {
         const bytes = Buffer.from(frame, 'utf8');
         expect(bytes.length).toBeLessThanOrEqual(limit);
 
+        // Collect before both samples: the loop below leaves several MiB of short-lived garbage, and
+        // whether a GC has run by the second sample would otherwise decide the result.
+        collectGarbage();
         const heapBefore = process.memoryUsage().heapUsed;
         for (let i = 0; i < bytes.length - 1; i++) {
           // Flush each byte and yield so the broker observes a separate `data` event per byte.
@@ -742,6 +842,7 @@ describe('UnixSocketPubSub', () => {
           await new Promise(resolve => setImmediate(resolve));
         }
         // With the frame still unterminated, retained memory must stay near the payload size.
+        collectGarbage();
         expect(process.memoryUsage().heapUsed - heapBefore).toBeLessThan(16 * 1024 * 1024);
 
         await write(raw.socket, bytes.subarray(bytes.length - 1));
@@ -1634,6 +1735,22 @@ describe('UnixSocketPubSub', () => {
       expect(release).toMatchObject({ status: 'rejected', reason: new Error('UnixSocketPubSub is closed') });
     });
 
+    it('keeps a live lease after a temp cleaner deletes the process marker', async () => {
+      const pubsub = new UnixSocketPubSub(await socketPath('first.sock'));
+      pubsubs.push(pubsub);
+      await pubsub.acquireLease('thread-key', 'owner', 10_000);
+
+      // macOS removes /tmp files left unmodified for days, under a process that has run that long.
+      const processDirectory = join(tempDir!, 'leases', 'processes');
+      await rm(processDirectory, { recursive: true });
+
+      await expect(pubsub.renewLease('thread-key', 'owner', 10_000)).resolves.toBe(true);
+      await expect(pubsub.getLeaseOwner('thread-key')).resolves.toBe('owner');
+      await expect(readFile(join(processDirectory, `${process.pid}.json`), 'utf8')).resolves.toContain(
+        `"pid":${process.pid}`,
+      );
+    });
+
     it('renews, transfers, and owner-guards release without an unowned gap', async () => {
       const first = new UnixSocketPubSub(await socketPath('first.sock'));
       const second = new UnixSocketPubSub(await socketPath('second.sock'));
@@ -1782,3 +1899,9 @@ describe('UnixSocketPubSub', () => {
     });
   });
 });
+
+function collectGarbage() {
+  const gc =
+    (globalThis as { gc?: () => void }).gc ?? (setFlagsFromString('--expose-gc'), runInNewContext('gc') as () => void);
+  gc();
+}

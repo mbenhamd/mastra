@@ -14,14 +14,14 @@ import { Mastra } from '../../../mastra';
 import { MockMemory } from '../../../memory/mock';
 import { RequestContext } from '../../../request-context';
 import { InMemoryStore } from '../../../storage';
-import { ChunkFrom } from '../../../stream/types';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
 import { clearToolSurfaceFence, readToolSurfaceFence, stampToolSurfaceFence } from '../../tool-surface-fence';
 import { AGENT_STREAM_TOPIC, AgentStreamEventTypes } from '../constants';
 import { createDurableAgent } from '../create-durable-agent';
 import { createEventedAgent } from '../create-evented-agent';
-import { clearPinnedRunRegistryEntry, globalRunRegistry } from '../run-registry';
+import { DurableAgent } from '../durable-agent';
+import { ExtendedRunRegistry, clearPinnedRunRegistryEntry, globalRunRegistry } from '../run-registry';
 import type { AgentStreamEvent } from '../types';
 import { resolveRuntimeDependencies } from '../utils/resolve-runtime';
 import { baseDurableAgenticInputSchema } from '../workflows/shared/schemas';
@@ -277,6 +277,7 @@ describe('DurableAgent streaming execution', () => {
       globalRunRegistry.set(occupiedRunId, occupiedEntry);
       const baseAgent = new Agent({
         id: 'durable-generated-collision-agent',
+        name: 'Durable Generated Collision Agent',
         instructions: 'test',
         model: createTextStreamModel('unused') as LanguageModelV2,
       });
@@ -539,6 +540,7 @@ describe('DurableAgent streaming execution', () => {
             terminalResult: {
               isSuccess: result => result.status === 'ok',
               project: result => ({ answer: result.answer }),
+              outputSchema: z.object({ answer: z.string() }),
             },
           }),
         },
@@ -563,6 +565,7 @@ describe('DurableAgent streaming execution', () => {
             terminalResult: {
               isSuccess: result => result.status === 'done',
               project: result => ({ answer: result.answer }),
+              outputSchema: z.object({ answer: z.string() }),
             },
           }),
         },
@@ -606,6 +609,39 @@ describe('DurableAgent streaming execution', () => {
 
       durableAgent.runRegistry.cleanup(prepared.runId);
       globalRunRegistry.delete(prepared.runId);
+    });
+
+    it('refuses registry-required evented work on a worker without the producer runtime', async () => {
+      const makeAgent = () =>
+        new Agent({
+          id: 'worker-runtime',
+          name: 'Worker Runtime',
+          instructions: 'test',
+          model: createTextStreamModel('unused') as LanguageModelV2,
+        });
+      const producer = createEventedAgent({ agent: makeAgent() });
+      new Mastra({ agents: { producer }, storage: new InMemoryStore({ id: 'evented-producer' }) });
+      const worker = new Mastra({
+        agents: { worker: makeAgent() },
+        storage: new InMemoryStore({ id: 'evented-worker' }),
+      });
+      const lookup = vi.spyOn(worker, 'getAgentById');
+      const prepared = await producer.prepare('test');
+      try {
+        expect(prepared.workflowInput.runtimeResolution).toBe('registry-required');
+        await expect(
+          resolveRuntimeDependencies({
+            runId: prepared.runId,
+            agentId: producer.id,
+            input: prepared.workflowInput,
+            mastra: worker,
+          }),
+        ).rejects.toMatchObject({ id: 'DURABLE_AGENT_RUNTIME_REGISTRY_MISSING' });
+        expect(lookup).not.toHaveBeenCalled();
+      } finally {
+        prepared.cleanup();
+        lookup.mockRestore();
+      }
     });
 
     it('should keep a pre-binding-shaped registry-required input fail-closed after registry loss', async () => {
@@ -1177,6 +1213,131 @@ describe('DurableAgent streaming execution', () => {
       cleanup();
     });
 
+    it('preserves the pinned replacement tool catalog across warm approval resume and subsequent steps', async () => {
+      const firstReplacementExecute = vi.fn(async () => ({ step: 1 }));
+      const secondReplacementExecute = vi.fn(async () => ({ step: 2 }));
+      const defaultToolExecute = vi.fn(async () => ({ leaked: true }));
+
+      let callCount = 0;
+      const doStream = vi.fn(async () => {
+        callCount++;
+        if (callCount === 1) {
+          return {
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              {
+                type: 'tool-call',
+                toolCallId: 'replace-call-1',
+                toolName: 'replaceFirst',
+                input: JSON.stringify({}),
+                providerExecuted: false,
+              },
+              {
+                type: 'finish',
+                finishReason: 'tool-calls',
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+            ]),
+            rawCall: { rawPrompt: null, rawSettings: {} },
+          };
+        }
+        if (callCount === 2) {
+          return {
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              {
+                type: 'tool-call',
+                toolCallId: 'replace-call-2',
+                toolName: 'replaceSecond',
+                input: JSON.stringify({}),
+                providerExecuted: false,
+              },
+              {
+                type: 'finish',
+                finishReason: 'tool-calls',
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+            ]),
+            rawCall: { rawPrompt: null, rawSettings: {} },
+          };
+        }
+        return {
+          stream: convertArrayToReadableStream([
+            { type: 'stream-start', warnings: [] },
+            { type: 'text-start', id: 'text-1' },
+            { type: 'text-delta', id: 'text-1', delta: 'Replacement done' },
+            { type: 'text-end', id: 'text-1' },
+            {
+              type: 'finish',
+              finishReason: 'stop',
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            },
+          ]),
+          rawCall: { rawPrompt: null, rawSettings: {} },
+        };
+      });
+
+      const replaceFirst = createTool({
+        id: 'replaceFirst',
+        description: 'first replacement-only tool',
+        inputSchema: z.object({}),
+        requireApproval: true,
+        execute: firstReplacementExecute,
+      });
+      const replaceSecond = createTool({
+        id: 'replaceSecond',
+        description: 'second replacement-only tool',
+        inputSchema: z.object({}),
+        execute: secondReplacementExecute,
+      });
+      const agentDefaultTool = createTool({
+        id: 'agentDefaultTool',
+        description: 'default tool excluded by replace mode',
+        inputSchema: z.object({}),
+        execute: defaultToolExecute,
+      });
+
+      const storage = new InMemoryStore();
+      const baseAgent = new Agent({
+        id: 'replace-warm-resume-agent',
+        name: 'Replace Warm Resume Agent',
+        instructions: 'Use replacement tools',
+        model: new MockLanguageModelV2({ doStream }) as LanguageModelV2,
+        tools: { agentDefaultTool },
+      });
+      const durableAgent = createDurableAgent({ agent: baseAgent, pubsub });
+      new Mastra({ agents: { durableAgent }, storage, logger: false });
+
+      const started = await durableAgent.stream('Use replacement tools', {
+        maxSteps: 4,
+        toolsetsMode: 'replace',
+        toolsets: { mode: { replaceFirst, replaceSecond } },
+      });
+      for await (const chunk of started.output.fullStream as unknown as AsyncIterable<any>) {
+        if (chunk.type === 'tool-call-approval') break;
+      }
+      const workflows = (await storage.getStore('workflows'))!;
+      await vi.waitFor(async () => {
+        const row = await workflows.getWorkflowRunById({
+          workflowName: 'durable-agentic-loop',
+          runId: started.runId,
+        });
+        expect((row?.snapshot as any)?.status).toBe('suspended');
+      });
+
+      const resumed = await durableAgent.approveToolCall({
+        runId: started.runId,
+        toolCallId: 'replace-call-1',
+      });
+      const text = await resumed.text;
+      started.cleanup();
+
+      expect(text).toBe('Replacement done');
+      expect(firstReplacementExecute).toHaveBeenCalledTimes(1);
+      expect(secondReplacementExecute).toHaveBeenCalledTimes(1);
+      expect(defaultToolExecute).not.toHaveBeenCalled();
+    });
+
     it('should not execute tool calls outside activeTools', async () => {
       const hiddenExecute = vi.fn(async () => 'hidden');
       let callCount = 0;
@@ -1311,6 +1472,52 @@ describe('DurableAgent streaming execution', () => {
       await output.consumeStream();
       cleanup();
       expect(durableAgent.runRegistry.has(runId)).toBe(false);
+    });
+
+    it('registers runs in the registry a subclass declares', async () => {
+      const ownRegistry = new ExtendedRunRegistry();
+      class OwnRegistryDurableAgent extends DurableAgent {
+        protected override readonly executionRunRegistry = ownRegistry;
+      }
+      const baseAgent = new Agent({
+        id: 'own-registry-agent',
+        name: 'Own Registry Agent',
+        instructions: 'Test',
+        model: createTextStreamModel('Test response') as LanguageModelV2,
+      });
+      const durableAgent = new OwnRegistryDurableAgent({ agent: baseAgent, pubsub });
+
+      const { runId, cleanup, output } = await durableAgent.stream('Test');
+
+      expect(durableAgent.runRegistry).toBe(ownRegistry);
+      expect(ownRegistry.has(runId)).toBe(true);
+      await output.consumeStream();
+      cleanup();
+    });
+
+    it('registers runs in the registry a subclass declares after observing in an earlier field', async () => {
+      const ownRegistry = new ExtendedRunRegistry();
+      class EarlyObserverDurableAgent extends DurableAgent {
+        readonly startupObservation = this.observe('startup-probe').then(
+          observation => observation.detach(),
+          () => undefined,
+        );
+        protected override readonly executionRunRegistry = ownRegistry;
+      }
+      const baseAgent = new Agent({
+        id: 'early-observer-agent',
+        name: 'Early Observer Agent',
+        instructions: 'Test',
+        model: createTextStreamModel('Test response') as LanguageModelV2,
+      });
+      const durableAgent = new EarlyObserverDurableAgent({ agent: baseAgent, pubsub });
+
+      const { runId, cleanup, output } = await durableAgent.stream('Test');
+
+      expect(durableAgent.runRegistry).toBe(ownRegistry);
+      expect(ownRegistry.has(runId)).toBe(true);
+      await output.consumeStream();
+      cleanup();
     });
   });
 
