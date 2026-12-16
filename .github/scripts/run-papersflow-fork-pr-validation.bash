@@ -350,9 +350,12 @@ pf11637_config() {
   PF11637_FORK_PARENT="${PAPERSFLOW_PF11637_FORK_PARENT:-ce0c22c061a3528abb07c158b7eb4db799892eb8}"
   PF11637_UPSTREAM_PARENT="${PAPERSFLOW_PF11637_UPSTREAM_PARENT:-a8c2f95baadc92c4d2832993ecd99a2c50a78278}"
   PF11637_REVIEWED_TREE="${PAPERSFLOW_PF11637_REVIEWED_TREE:-553b908eef76b6ade805b98fc1eb99d9c3ecb313}"
+  PF11637_CORRECTION_HEAD="${PAPERSFLOW_PF11637_CORRECTION_HEAD:-ccb6925847729efc3ad5958b2541919d7dc92d11}"
+  PF11637_CORRECTION_TREE="${PAPERSFLOW_PF11637_CORRECTION_TREE:-d82973a550da35a787529e804d5bd7391b33ff47}"
   readonly \
     PF11637_HEAD_REPOSITORY PF11637_HEAD_REF PF11637_BASE_REF PF11637_MERGE_COMMIT \
-    PF11637_FORK_PARENT PF11637_UPSTREAM_PARENT PF11637_REVIEWED_TREE
+    PF11637_FORK_PARENT PF11637_UPSTREAM_PARENT PF11637_REVIEWED_TREE \
+    PF11637_CORRECTION_HEAD PF11637_CORRECTION_TREE
 }
 
 pf5928_config() {
@@ -874,26 +877,42 @@ verify_pf11637_reviewed_merge() (
   : "${BASE_SHA:?BASE_SHA is required}"
   : "${HEAD_SHA:?HEAD_SHA is required}"
 
-  local merge_topology actual_tree protected_merge_base
+  local correction_topology merge_topology actual_tree protected_merge_base
 
-  if [[ "$HEAD_SHA" != "$PF11637_MERGE_COMMIT" ]]; then
-    echo 'PF-11637 head is not the exact reviewed merge commit.' >&2
-    echo "expected: $PF11637_MERGE_COMMIT" >&2
+  if [[ "$HEAD_SHA" != "$PF11637_CORRECTION_HEAD" ]]; then
+    echo 'PF-11637 head is not the exact reviewed docs correction.' >&2
+    echo "expected: $PF11637_CORRECTION_HEAD" >&2
     echo "actual:   $HEAD_SHA" >&2
     return 1
   fi
 
-  merge_topology="$(git rev-list --parents -n 1 "$HEAD_SHA")"
-  if [[ "$merge_topology" != "$HEAD_SHA $PF11637_FORK_PARENT $PF11637_UPSTREAM_PARENT" ]]; then
-    echo 'PF-11637 head is not the exact reviewed two-parent upstream merge topology.' >&2
-    echo "expected: $HEAD_SHA $PF11637_FORK_PARENT $PF11637_UPSTREAM_PARENT" >&2
-    echo "actual:   $merge_topology" >&2
+  correction_topology="$(git rev-list --parents -n 1 "$HEAD_SHA")"
+  if [[ "$correction_topology" != "$HEAD_SHA $PF11637_MERGE_COMMIT" ]]; then
+    echo 'PF-11637 docs correction must have the reviewed merge as its only parent.' >&2
+    echo "expected: $HEAD_SHA $PF11637_MERGE_COMMIT" >&2
+    echo "actual:   $correction_topology" >&2
     return 1
   fi
 
   actual_tree="$(git rev-parse "$HEAD_SHA^{tree}")"
+  if [[ "$actual_tree" != "$PF11637_CORRECTION_TREE" ]]; then
+    echo 'PF-11637 docs correction tree does not match the reviewed tree.' >&2
+    echo "expected: $PF11637_CORRECTION_TREE" >&2
+    echo "actual:   $actual_tree" >&2
+    return 1
+  fi
+
+  merge_topology="$(git rev-list --parents -n 1 "$PF11637_MERGE_COMMIT")"
+  if [[ "$merge_topology" != "$PF11637_MERGE_COMMIT $PF11637_FORK_PARENT $PF11637_UPSTREAM_PARENT" ]]; then
+    echo 'PF-11637 source merge is not the exact reviewed two-parent upstream merge topology.' >&2
+    echo "expected: $PF11637_MERGE_COMMIT $PF11637_FORK_PARENT $PF11637_UPSTREAM_PARENT" >&2
+    echo "actual:   $merge_topology" >&2
+    return 1
+  fi
+
+  actual_tree="$(git rev-parse "$PF11637_MERGE_COMMIT^{tree}")"
   if [[ "$actual_tree" != "$PF11637_REVIEWED_TREE" ]]; then
-    echo 'PF-11637 head tree does not match the reviewed merge tree.' >&2
+    echo 'PF-11637 source tree does not match the reviewed merge tree.' >&2
     echo "expected: $PF11637_REVIEWED_TREE" >&2
     echo "actual:   $actual_tree" >&2
     return 1
@@ -2200,8 +2219,8 @@ classify_install_lane() (
     return
   fi
 
-  # PF-11637 is frozen to one reviewed merge commit, tree, branch, repository,
-  # and parent pair. The policy PR advances protected main after that merge was
+  # PF-11637 admits only the pinned docs correction on the reviewed merge.
+  # The policy PR advances protected main after that merge was
   # constructed, so the checked PR base may descend from (but must meet the
   # feature head exactly at) the reviewed fork parent.
   pf11637_config
@@ -2214,7 +2233,7 @@ classify_install_lane() (
       return 1
     fi
     verify_pf11637_reviewed_merge
-    echo 'PF-11637 exact two-parent upstream merge and reviewed tree accepted from trusted base policy.'
+    echo 'PF-11637 reviewed docs correction and two-parent upstream merge accepted from trusted base policy.'
     emit_validation_lane pf11637-upstream-sync
     return
   fi
@@ -4500,7 +4519,8 @@ run_pf6640_admission_self_tests() (
 
 run_pf11637_admission_self_tests() (
   local script_path test_root fixture_repo common_sha fork_parent upstream_parent
-  local reviewed_head reviewed_tree protected_base forged_tree forged_head
+  local reviewed_merge reviewed_tree reviewed_head correction_tree protected_base forged_tree forged_head
+  local wrong_parent extra_parent_head wrong_tree_head
   local reversed_head extra_parent octopus_head non_merge_head output
 
   script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -4540,8 +4560,13 @@ run_pf11637_admission_self_tests() (
   git -C "$fixture_repo" commit -q -m fork
   fork_parent="$(git -C "$fixture_repo" rev-parse HEAD)"
   git -C "$fixture_repo" merge -q --no-ff upstream -m 'reviewed upstream merge'
+  reviewed_merge="$(git -C "$fixture_repo" rev-parse HEAD)"
+  reviewed_tree="$(git -C "$fixture_repo" rev-parse "$reviewed_merge^{tree}")"
+  printf 'Corrected docs.\n' > "$fixture_repo/guide.mdx"
+  git -C "$fixture_repo" add guide.mdx
+  git -C "$fixture_repo" commit -q -m 'reviewed docs correction'
   reviewed_head="$(git -C "$fixture_repo" rev-parse HEAD)"
-  reviewed_tree="$(git -C "$fixture_repo" rev-parse "$reviewed_head^{tree}")"
+  correction_tree="$(git -C "$fixture_repo" rev-parse "$reviewed_head^{tree}")"
 
   git -C "$fixture_repo" switch -q -c protected-base "$fork_parent"
   mkdir -p "$fixture_repo/.github"
@@ -4550,11 +4575,11 @@ run_pf11637_admission_self_tests() (
   git -C "$fixture_repo" commit -q -m 'advance protected policy'
   protected_base="$(git -C "$fixture_repo" rev-parse HEAD)"
 
-  git -C "$fixture_repo" switch -q --detach "$reviewed_head"
+  git -C "$fixture_repo" switch -q --detach "$reviewed_merge"
   printf 'not reviewed\n' > "$fixture_repo/forged.txt"
   git -C "$fixture_repo" add forged.txt
   forged_tree="$(git -C "$fixture_repo" write-tree)"
-  git -C "$fixture_repo" reset -q --hard "$reviewed_head"
+  git -C "$fixture_repo" reset -q --hard "$reviewed_merge"
   forged_head="$(printf 'forged tree\n' | git -C "$fixture_repo" commit-tree \
     "$forged_tree" -p "$fork_parent" -p "$upstream_parent")"
   reversed_head="$(printf 'reversed parents\n' | git -C "$fixture_repo" commit-tree \
@@ -4579,7 +4604,9 @@ run_pf11637_admission_self_tests() (
         HEAD_REF=sync/pf-11637-upstream-a8c2f95 \
         BASE_REF=main \
         PF11637_WORKFLOW_CONTRACT=restricted-install-and-pg-validation-v1 \
-        PAPERSFLOW_PF11637_MERGE_COMMIT="$reviewed_head" \
+        PAPERSFLOW_PF11637_CORRECTION_HEAD="$reviewed_head" \
+        PAPERSFLOW_PF11637_CORRECTION_TREE="$correction_tree" \
+        PAPERSFLOW_PF11637_MERGE_COMMIT="$reviewed_merge" \
         PAPERSFLOW_PF11637_FORK_PARENT="$fork_parent" \
         PAPERSFLOW_PF11637_UPSTREAM_PARENT="$upstream_parent" \
         PAPERSFLOW_PF11637_REVIEWED_TREE="$reviewed_tree" \
@@ -4605,45 +4632,69 @@ run_pf11637_admission_self_tests() (
     fi
   done
 
+  # Pin the synthetic correction above each malformed source merge so
+  # these cases still exercise the source tree and topology checks.
+  run_fixture_with_merge() {
+    local merge="$1" correction
+    correction="$(git -C "$fixture_repo" commit-tree "$correction_tree" -p "$merge" -m correction)" || return
+    run_fixture_admission "$correction" "$2" \
+      PAPERSFLOW_PF11637_CORRECTION_HEAD="$correction" PAPERSFLOW_PF11637_MERGE_COMMIT="$merge"
+  }
+
   output="$test_root/forged-tree.log"
-  if run_fixture_admission "$forged_head" "$output" \
-    PAPERSFLOW_PF11637_MERGE_COMMIT="$forged_head"; then
+  if run_fixture_with_merge "$forged_head" "$output"; then
     echo 'PF-11637 forged tree with the reviewed parents unexpectedly passed admission.' >&2
     return 1
   fi
-  grep -Fq 'head tree does not match the reviewed merge tree' "$output"
+  grep -Fq 'source tree does not match the reviewed merge tree' "$output"
 
   output="$test_root/reversed-parents.log"
-  if run_fixture_admission "$reversed_head" "$output" \
-    PAPERSFLOW_PF11637_MERGE_COMMIT="$reversed_head"; then
+  if run_fixture_with_merge "$reversed_head" "$output"; then
     echo 'PF-11637 reversed parent order unexpectedly passed admission.' >&2
     return 1
   fi
   grep -Fq 'not the exact reviewed two-parent upstream merge topology' "$output"
 
   output="$test_root/octopus.log"
-  if run_fixture_admission "$octopus_head" "$output" \
-    PAPERSFLOW_PF11637_MERGE_COMMIT="$octopus_head"; then
+  if run_fixture_with_merge "$octopus_head" "$output"; then
     echo 'PF-11637 octopus merge unexpectedly passed admission.' >&2
     return 1
   fi
   grep -Fq 'not the exact reviewed two-parent upstream merge topology' "$output"
 
   output="$test_root/non-merge.log"
-  if run_fixture_admission "$non_merge_head" "$output" \
-    PAPERSFLOW_PF11637_MERGE_COMMIT="$non_merge_head"; then
+  if run_fixture_with_merge "$non_merge_head" "$output"; then
     echo 'PF-11637 non-merge head unexpectedly passed admission.' >&2
     return 1
   fi
   grep -Fq 'not the exact reviewed two-parent upstream merge topology' "$output"
 
-  output="$test_root/wrong-head.log"
-  if run_fixture_admission "$reviewed_head" "$output" \
-    PAPERSFLOW_PF11637_MERGE_COMMIT="$fork_parent"; then
-    echo 'PF-11637 head that differs from the reviewed commit unexpectedly passed admission.' >&2
+  output="$test_root/uncorrected-merge.log"
+  if run_fixture_admission "$reviewed_merge" "$output"; then
+    echo 'PF-11637 admitted the source merge without its docs correction.' >&2
     return 1
   fi
-  grep -Fq 'head is not the exact reviewed merge commit' "$output"
+  grep -Fq 'head is not the exact reviewed docs correction' "$output"
+
+  wrong_parent="$(git -C "$fixture_repo" commit-tree "$correction_tree" -p "$fork_parent" -m unrelated)"
+  extra_parent_head="$(git -C "$fixture_repo" commit-tree "$correction_tree" -p "$reviewed_merge" -p "$extra_parent" -m extra)"
+  local candidate
+  for candidate in "$wrong_parent" "$extra_parent_head"; do
+    output="$test_root/correction-parent-$candidate.log"
+    if run_fixture_admission "$candidate" "$output" PAPERSFLOW_PF11637_CORRECTION_HEAD="$candidate"; then
+      echo 'PF-11637 admitted a correction with the wrong parent set.' >&2
+      return 1
+    fi
+    grep -Fq 'must have the reviewed merge as its only parent' "$output"
+  done
+
+  wrong_tree_head="$(git -C "$fixture_repo" commit-tree "$forged_tree" -p "$reviewed_merge" -m unreviewed)"
+  output="$test_root/correction-tree.log"
+  if run_fixture_admission "$wrong_tree_head" "$output" PAPERSFLOW_PF11637_CORRECTION_HEAD="$wrong_tree_head"; then
+    echo 'PF-11637 admitted an unreviewed correction tree.' >&2
+    return 1
+  fi
+  grep -Fq 'docs correction tree does not match the reviewed tree' "$output"
 
   output="$test_root/untrusted-base.log"
   if run_fixture_admission "$reviewed_head" "$output" BASE_SHA="$common_sha"; then
@@ -4669,7 +4720,7 @@ run_pf11637_admission_self_tests() (
     grep -Fq 'do not match a reviewed upstream-sync lane' "$output"
   done
 
-  echo 'PF-11637 exact-commit, topology, tree, ancestry, and metadata admission fixtures passed.'
+  echo 'PF-11637 correction, merge topology, tree, ancestry, and metadata admission fixtures passed.'
 )
 
 run_pf5928_admission_self_tests() (
@@ -13664,9 +13715,9 @@ run_upstream_sync_validation() {
     # reviewed merge adds on top of its official upstream parent.
     merge_base_sha="$(git rev-parse "$HEAD_SHA^2")"
   elif [[ "$expected_lane" == pf11637-upstream-sync ]]; then
-    # PF-11637's reviewed upstream parent is the clean source boundary. Check
-    # only the reviewed merge's fork-side reconciliation for whitespace.
-    merge_base_sha="$(git rev-parse "$HEAD_SHA^2")"
+    # The correction's only parent is the reviewed merge. Its second parent
+    # is official upstream, so this covers both reconciliation and docs.
+    merge_base_sha="$(git rev-parse "$HEAD_SHA^1^2")"
   else
     merge_base_sha="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
   fi
@@ -13703,6 +13754,11 @@ EOF
   run_with_validation_budget 900 pnpm run build:core
   run_with_validation_budget 900 pnpm --filter @mastra/core --fail-if-no-match check
   run_with_validation_budget 900 pnpm run build:server
+  if [[ "$expected_lane" == pf11637-upstream-sync ]]; then
+    # The JS and React clients import Factory's built exports. The server
+    # build doesn't include this workspace or its icons dependency.
+    run_with_validation_budget 600 pnpm turbo build --filter @internal/factory-contract
+  fi
   run_with_validation_budget 900 pnpm --filter @mastra/client-js --fail-if-no-match build:lib
   run_with_validation_budget 600 pnpm --filter @mastra/react --fail-if-no-match build:js
   # The split SDK imports workspace packages through their built exports.
