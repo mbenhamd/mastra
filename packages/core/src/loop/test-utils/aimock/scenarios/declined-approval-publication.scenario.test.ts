@@ -219,6 +219,14 @@ describe('AIMock loop scenario: declined approval publication', () => {
     llm.on({ endpoint: 'chat', hasToolResult: true }, { content: followUp });
   };
 
+  // Resolves once the run's resumed segment has ended without suspending: its terminal path
+  // releases the run-scoped loop registration, which a suspended run keeps for the next resume.
+  const settled = (mastra: Mastra, runId: string) =>
+    vi.waitFor(() => expect(mastra.__hasInternalWorkflow('agentic-loop', runId)).toBe(false), {
+      timeout: 5_000,
+      interval: 10,
+    });
+
   const recalledCalls = async (memory: MockMemory, threadId: string, resourceId: string) => {
     const { messages } = await memory.recall({ threadId, resourceId });
     return {
@@ -279,9 +287,10 @@ describe('AIMock loop scenario: declined approval publication', () => {
         expect(indexesOf(declined, 'tool-output-denied', 'call_delete_1')).toEqual([]);
         expect(indexesOf(declined, 'tool-call-approval', 'call_rename_1')).toEqual([]);
 
-        // A run that went on past the tripwire parks the rename after the stream closed; this is
-        // long enough for it to be stored.
-        await new Promise(resolve => setTimeout(resolve, 300));
+        // A run that went on past the tripwire would park the rename after the stream closed, and
+        // keep its loop registration for that resume. The run that ends releases the registration
+        // on its terminal path, after its snapshots are settled.
+        await settled(mastra, output.runId);
         const workflows = (await mastra.getStorage()!.getStore('workflows'))!;
         const stored = await Promise.all(
           (await workflows.listWorkflowRuns({})).runs.map(run =>
