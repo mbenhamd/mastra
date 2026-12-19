@@ -250,7 +250,7 @@ export function createWorkflowStreamToAISDKTransformer<UI_CHUNK>(
     }
   >();
   return new TransformStream<
-    ChunkType<any>,
+    ChunkType<any> | DataChunkType,
     | {
         data?: string;
         type?: 'start' | 'finish';
@@ -482,7 +482,7 @@ export function createAgentStreamToAISDKTransformer<OUTPUT>(
           if (workflowChunk) {
             if (Array.isArray(workflowChunk)) {
               for (const item of workflowChunk) {
-                controller.enqueue(item);
+                if (item) controller.enqueue(item);
               }
             } else {
               controller.enqueue(workflowChunk);
@@ -1149,7 +1149,7 @@ export function transformAgent<OUTPUT>(
 }
 
 export function transformWorkflow<OUTPUT>(
-  payload: ChunkType<OUTPUT>,
+  payload: ChunkType<OUTPUT> | DataChunkType,
   bufferedWorkflows: Map<string, BufferedWorkflowState>,
   isNested?: boolean,
   includeTextStreamParts?: boolean,

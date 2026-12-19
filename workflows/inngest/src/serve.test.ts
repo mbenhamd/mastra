@@ -172,7 +172,7 @@ describe('Multi-framework serve', () => {
       const ownedFunctionIds = durableAgent
         .getDurableWorkflows()
         .flatMap((workflow: any) => workflow.getFunctions().map((fn: any) => fn.id()));
-      expect(ownedFunctionIds).toHaveLength(2);
+      expect(ownedFunctionIds).toHaveLength(3);
       expect(getFunctionIds(serveOptions.functions)).toEqual(ownedFunctionIds);
       expect(getFunctionIds(connectOptions.apps[0].functions)).toEqual(getFunctionIds(serveOptions.functions));
     });

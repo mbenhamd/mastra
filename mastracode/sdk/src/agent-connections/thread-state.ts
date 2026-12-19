@@ -14,8 +14,8 @@ export const AGENT_CONNECTIONS_REQUEST_CONTEXT_KEY = 'mastracode.agentConnection
 const stateWriteQueues = new WeakMap<object, Map<string, Promise<void>>>();
 
 export type ResolvedAgentConnectionStore = {
-  getState<T = unknown>(args: { threadId: string; type: string }): Promise<T | undefined>;
-  setState<T = unknown>(args: { threadId: string; type: string; value: T }): Promise<void>;
+  getState<T = unknown>(args: { resourceId: string; threadId: string; type: string }): Promise<T | undefined>;
+  setState<T = unknown>(args: { resourceId: string; threadId: string; type: string; value: T }): Promise<void>;
 };
 
 export interface AgentConnectionContext {
@@ -138,9 +138,14 @@ export function normalizeSentAgentSignals(signals: unknown[]): SentAgentSignal[]
 
 async function readAgentConnectionsState(context: AgentConnectionContext): Promise<AgentConnectionsState> {
   const store = await resolveAgentConnectionStore(context);
+  const resourceId = context.agent?.resourceId;
   const threadId = context.agent?.threadId;
-  if (!store || !threadId) return { peers: [] };
-  const state = await store.getState<AgentConnectionsState>({ threadId, type: AGENT_CONNECTIONS_STATE_TYPE });
+  if (!store || !resourceId || !threadId) return { peers: [] };
+  const state = await store.getState<AgentConnectionsState>({
+    resourceId,
+    threadId,
+    type: AGENT_CONNECTIONS_STATE_TYPE,
+  });
   return normalizeAgentConnectionsState(state);
 }
 
@@ -183,8 +188,9 @@ async function updateAgentConnectionsState(
   update: (current: AgentConnectionsState) => AgentConnectionsState,
 ): Promise<AgentConnectionsState> {
   const store = await resolveAgentConnectionStore(context);
+  const resourceId = context.agent?.resourceId;
   const threadId = context.agent?.threadId;
-  if (!store || !threadId) return update({ peers: [] });
+  if (!store || !resourceId || !threadId) return update({ peers: [] });
 
   const queueOwner = context.mastra ?? store;
   let queues = stateWriteQueues.get(queueOwner);
@@ -192,13 +198,19 @@ async function updateAgentConnectionsState(
     queues = new Map();
     stateWriteQueues.set(queueOwner, queues);
   }
-  const previous = queues.get(threadId) ?? Promise.resolve();
+  const queueKey = `${resourceId}:${threadId}`;
+  const previous = queues.get(queueKey) ?? Promise.resolve();
   const pending = previous
     .catch(() => {})
     .then(async () => {
-      const state = await store.getState<AgentConnectionsState>({ threadId, type: AGENT_CONNECTIONS_STATE_TYPE });
+      const state = await store.getState<AgentConnectionsState>({
+        resourceId,
+        threadId,
+        type: AGENT_CONNECTIONS_STATE_TYPE,
+      });
       const next = update(normalizeAgentConnectionsState(state));
       await store.setState({
+        resourceId,
         threadId,
         type: AGENT_CONNECTIONS_STATE_TYPE,
         value: next,
@@ -209,11 +221,11 @@ async function updateAgentConnectionsState(
     () => {},
     () => {},
   );
-  queues.set(threadId, queued);
+  queues.set(queueKey, queued);
   try {
     return await pending;
   } finally {
-    if (queues.get(threadId) === queued) queues.delete(threadId);
+    if (queues.get(queueKey) === queued) queues.delete(queueKey);
   }
 }
 

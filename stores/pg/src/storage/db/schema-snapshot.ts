@@ -68,17 +68,22 @@ export interface SchemaSnapshot {
    * excluded so init rebuilds them instead of treating them as present.
    */
   indexes: Set<string>;
-  /** Invalid index names, which init drops and rebuilds. */
-  invalidIndexes: Set<string>;
   /** Names of indexes that are the replica identity of their table. */
   replicaIdentityIndexes: Set<string>;
   /**
-   * Lowercased names of PRIMARY KEY indexes. A primary key is always backed by
-   * an index of the same name, so this answers "does constraint X exist?" for
-   * primary keys without a `pg_constraint` probe. Lowercased because the
-   * queries it replaces compare `conname = lower($1)`.
+   * Lowercased PRIMARY KEY index name -> owning table name. A primary key is
+   * backed by an index of the same name, but the owning table must also match.
+   * Lowercased because the live query compares `conname = lower($1)`.
    */
-  primaryKeyIndexes: Set<string>;
+  primaryKeyIndexes: Map<string, string>;
+  /**
+   * Tables this init created because they were absent when the snapshot was
+   * read. They are empty, so their indexes are built without CONCURRENTLY:
+   * concurrent builds from processes cold-booting together wait on each other
+   * until the deadlock detector runs (`deadlock_timeout`, 1s by default), once
+   * per index.
+   */
+  createdTables: Set<string>;
 }
 
 /**
@@ -254,18 +259,16 @@ export async function loadSchemaSnapshot(client: DbClient, schemaName: string | 
 
   const indexes = new Set<string>();
   const replicaIdentityIndexes = new Set<string>();
-  const primaryKeyIndexes = new Set<string>();
+  const primaryKeyIndexes = new Map<string, string>();
   const primaryKeyColumns = new Map<string, string[]>();
   const immediatePrimaryKeyTables = new Set<string>();
-  const invalidIndexes = new Set<string>();
   for (const row of indexRows) {
     if (row.is_valid) indexes.add(row.indexname);
-    else invalidIndexes.add(row.indexname);
     if (row.is_replica_identity) {
       replicaIdentityIndexes.add(row.indexname);
     }
     if (row.is_primary) {
-      primaryKeyIndexes.add(row.indexname.toLowerCase());
+      primaryKeyIndexes.set(row.indexname.toLowerCase(), row.table_name);
       primaryKeyColumns.set(row.table_name, row.key_columns);
       if (row.is_immediate) immediatePrimaryKeyTables.add(row.table_name);
     }
@@ -288,6 +291,6 @@ export async function loadSchemaSnapshot(client: DbClient, schemaName: string | 
     indexes,
     replicaIdentityIndexes,
     primaryKeyIndexes,
-    invalidIndexes,
+    createdTables: new Set(),
   };
 }

@@ -1377,7 +1377,7 @@ export function emitPendingEvent(port: PendingInteractionsSessionPort, pending: 
         ...base,
         question: p.sandboxAccess?.reason ?? `Allow ${p.sandboxAccess?.semanticType ?? 'sandbox'} access?`,
       } as EmitInput);
-      return;
+      break;
   }
 }
 

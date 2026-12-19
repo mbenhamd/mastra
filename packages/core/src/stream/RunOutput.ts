@@ -7,7 +7,7 @@ import { DelayedPromise } from './aisdk/v5/compat';
 import type { MastraBaseStream } from './base/base';
 import { consumeStream } from './base/consume-stream';
 import { ChunkFrom } from './types';
-import type { StepTripwireData, WorkflowStreamEvent } from './types';
+import type { StepTripwireData, WorkflowRunOutputChunk, WorkflowStreamEvent } from './types';
 
 type AggregatedLanguageModelUsage = Omit<LanguageModelUsage, 'inputTokens' | 'outputTokens' | 'totalTokens'> & {
   inputTokens: number | undefined;
@@ -45,16 +45,16 @@ function getErrorMessage(error: unknown): string | undefined {
 }
 
 export class WorkflowRunOutput<
-  TResult extends WorkflowResult<any, any, any, any> = WorkflowResult<any, any, any, any>,
-> implements MastraBaseStream<WorkflowStreamEvent> {
+  TResult extends WorkflowResult<any, any, any, any, 1 | 2> = WorkflowResult<any, any, any, any>,
+> implements MastraBaseStream<WorkflowRunOutputChunk> {
   #status: WorkflowRunStatus = 'running';
   #tripwireData: StepTripwireData | undefined;
   #usageCount = createUsageCount();
   #usageCountMissing = new Set<(typeof primaryUsageKeys)[number]>();
   #consumptionStarted = false;
-  #baseStream!: ReadableStream<WorkflowStreamEvent>;
+  #baseStream!: ReadableStream<WorkflowRunOutputChunk>;
   #emitter = new EventEmitter();
-  #bufferedChunks: WorkflowStreamEvent[] = [];
+  #bufferedChunks: WorkflowRunOutputChunk[] = [];
 
   #streamFinished = false;
   #terminalDelivered = false;
@@ -82,14 +82,14 @@ export class WorkflowRunOutput<
   }: {
     runId: string;
     workflowId: string;
-    stream: ReadableStream<WorkflowStreamEvent>;
+    stream: ReadableStream<WorkflowRunOutputChunk>;
   }) {
     this.runId = runId;
     this.workflowId = workflowId;
     this.#attachStream(stream);
   }
 
-  #attachStream(stream: ReadableStream<WorkflowStreamEvent>) {
+  #attachStream(stream: ReadableStream<WorkflowRunOutputChunk>) {
     const generation = ++this.#streamGeneration;
 
     this.#baseStream = stream;
@@ -135,12 +135,12 @@ export class WorkflowRunOutput<
       });
   }
 
-  #emitChunk(chunk: WorkflowStreamEvent) {
+  #emitChunk(chunk: WorkflowRunOutputChunk) {
     this.#bufferedChunks.push(chunk);
     this.#emitter.emit('chunk', chunk);
   }
 
-  #acceptChunk(chunk: WorkflowStreamEvent) {
+  #acceptChunk(chunk: WorkflowRunOutputChunk) {
     if (this.#terminalDelivered) return;
 
     if (chunk.type === 'workflow-finish') {
@@ -385,7 +385,7 @@ export class WorkflowRunOutput<
   /**
    * @internal
    */
-  resume(stream: ReadableStream<WorkflowStreamEvent>) {
+  resume(stream: ReadableStream<WorkflowRunOutputChunk>) {
     this.#attachStream(stream);
   }
 
@@ -406,7 +406,7 @@ export class WorkflowRunOutput<
     }
   }
 
-  get fullStream(): ReadableStream<WorkflowStreamEvent> {
+  get fullStream(): ReadableStream<WorkflowRunOutputChunk> {
     const self = this;
     // Holds this subscriber's own detach function once start() registers its
     // listeners. cancel() must only remove this subscriber's handlers — the
@@ -414,7 +414,7 @@ export class WorkflowRunOutput<
     // the same run, so removeAllListeners() here would silently kill every
     // other subscriber (see #19743).
     let detach: (() => void) | undefined;
-    return new ReadableStream<WorkflowStreamEvent>({
+    return new ReadableStream<WorkflowRunOutputChunk>({
       start(controller) {
         // Replay existing buffered chunks
         self.#bufferedChunks.forEach(chunk => {
@@ -428,7 +428,7 @@ export class WorkflowRunOutput<
         }
 
         // Listen for new chunks and stream finish
-        const chunkHandler = (chunk: WorkflowStreamEvent) => {
+        const chunkHandler = (chunk: WorkflowRunOutputChunk) => {
           controller.enqueue(chunk);
         };
 
@@ -494,7 +494,7 @@ export class WorkflowRunOutput<
    */
   getReader(
     options?: ReadableStreamGetReaderOptions,
-  ): ReadableStreamDefaultReader<WorkflowStreamEvent> | ReadableStreamBYOBReader {
+  ): ReadableStreamDefaultReader<WorkflowRunOutputChunk> | ReadableStreamBYOBReader {
     console.warn('WorkflowRunOutput.getReader() is deprecated. Use fullStream.getReader() instead.');
     return this.fullStream.getReader(options as any) as any;
   }
@@ -503,7 +503,7 @@ export class WorkflowRunOutput<
    * @deprecated Use `fullStream.pipeThrough()` instead
    */
   pipeThrough<T>(
-    transform: ReadableWritablePair<T, WorkflowStreamEvent>,
+    transform: ReadableWritablePair<T, WorkflowRunOutputChunk>,
     options?: StreamPipeOptions,
   ): ReadableStream<T> {
     console.warn('WorkflowRunOutput.pipeThrough() is deprecated. Use fullStream.pipeThrough() instead.');
@@ -513,7 +513,7 @@ export class WorkflowRunOutput<
   /**
    * @deprecated Use `fullStream.pipeTo()` instead
    */
-  pipeTo(destination: WritableStream<WorkflowStreamEvent>, options?: StreamPipeOptions): Promise<void> {
+  pipeTo(destination: WritableStream<WorkflowRunOutputChunk>, options?: StreamPipeOptions): Promise<void> {
     console.warn('WorkflowRunOutput.pipeTo() is deprecated. Use fullStream.pipeTo() instead.');
     return this.fullStream.pipeTo(destination, options);
   }
@@ -521,7 +521,7 @@ export class WorkflowRunOutput<
   /**
    * @deprecated Use `fullStream.tee()` instead
    */
-  tee(): [ReadableStream<WorkflowStreamEvent>, ReadableStream<WorkflowStreamEvent>] {
+  tee(): [ReadableStream<WorkflowRunOutputChunk>, ReadableStream<WorkflowRunOutputChunk>] {
     console.warn('WorkflowRunOutput.tee() is deprecated. Use fullStream.tee() instead.');
     return this.fullStream.tee();
   }
@@ -529,7 +529,7 @@ export class WorkflowRunOutput<
   /**
    * @deprecated Use `fullStream[Symbol.asyncIterator]()` instead
    */
-  [Symbol.asyncIterator](): AsyncIterableIterator<WorkflowStreamEvent> {
+  [Symbol.asyncIterator](): AsyncIterableIterator<WorkflowRunOutputChunk> {
     console.warn(
       'WorkflowRunOutput[Symbol.asyncIterator]() is deprecated. Use fullStream[Symbol.asyncIterator]() instead.',
     );
@@ -540,7 +540,7 @@ export class WorkflowRunOutput<
    * Helper method to treat this object as a ReadableStream
    * @deprecated Use `fullStream` directly instead
    */
-  toReadableStream(): ReadableStream<WorkflowStreamEvent> {
+  toReadableStream(): ReadableStream<WorkflowRunOutputChunk> {
     console.warn('WorkflowRunOutput.toReadableStream() is deprecated. Use fullStream directly instead.');
     return this.fullStream;
   }

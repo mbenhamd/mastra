@@ -15,7 +15,7 @@ import { InMemoryStore } from '@mastra/core/storage';
 import type { HarnessTerminalFinalizer, HarnessTerminalFinalizerInput } from '@mastra/core/storage';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
@@ -375,7 +375,14 @@ describe('PF-5566 provider result recovery (PostgreSQL)', () => {
     // No memory holds a reply that recovery could not find; the turn is a
     // visible failure, never a silent completion or loss.
     expect(memoryWrites).toEqual([]);
-    expect(outcome).toMatchObject({ full: { finishReason: 'error', error: { message: 'storage unavailable' } } });
+    expect(outcome).toMatchObject({
+      error: {
+        name: 'HarnessExecutionError',
+        code: 'harness.internal',
+        message: 'An internal harness error occurred',
+        cause: { message: 'storage unavailable' },
+      },
+    });
     await expect(
       live.storage.loadTerminalAdmission({
         harnessName: 'default',
@@ -550,7 +557,14 @@ describe('PF-5566 provider result recovery (PostgreSQL)', () => {
       );
 
     expect(memoryWrites).toEqual([]);
-    expect(outcome).toMatchObject({ full: { finishReason: 'error' } });
+    expect(outcome).toMatchObject({
+      error: {
+        name: 'HarnessExecutionError',
+        code: 'harness.internal',
+        message: 'An internal harness error occurred',
+        cause: { message: 'connection reset after commit' },
+      },
+    });
     await expect(
       live.storage.loadTerminalAdmission({
         harnessName: 'default',

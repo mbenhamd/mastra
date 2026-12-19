@@ -12,8 +12,8 @@ import {
   resolveNestedWorkflowDispatchRunId,
   resolveNestedWorkflowLoopIteration,
   resolveNestedWorkflowOwnedRunId,
-} from '.';
-import type { ProcessorArgs } from '.';
+} from './index';
+import type { ProcessorArgs } from './index';
 
 function withLifecycleExecution(args: ProcessorArgs): ProcessorArgs {
   return {

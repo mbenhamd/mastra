@@ -11,6 +11,9 @@ vi.mock('../../utils/resolve-runtime', async () => ({
   resolveTool: vi.fn(),
   toolApprovalRequirement: vi.fn().mockResolvedValue({ required: false, reasons: [] }),
   rebuildRunToolsFromMastra: vi.fn().mockResolvedValue(undefined),
+  restoreWorkerApprovalPolicy: (
+    await vi.importActual<typeof import('../../utils/resolve-runtime')>('../../utils/resolve-runtime')
+  ).restoreWorkerApprovalPolicy,
 }));
 
 const RUNTIME_BINDING_ID = 'durable-tool-context-binding';
@@ -25,6 +28,7 @@ describe('durable tool-call context forwarding', () => {
 
     try {
       await (createDurableToolCallStep() as any).execute({
+        getState: async () => ({}),
         inputData: {
           toolCallId: 'call-1',
           toolName: 'secureTool',
@@ -121,6 +125,7 @@ describe('durable tool-call context forwarding', () => {
 
       try {
         await (createDurableToolCallStep() as any).execute({
+          getState: async () => ({}),
           inputData: {
             toolCallId: 'resume-call',
             toolName: 'workflow-sub',
@@ -202,6 +207,7 @@ describe('durable tool-call context forwarding', () => {
 
     try {
       await (createDurableToolCallStep() as any).execute({
+        getState: async () => ({}),
         inputData: {
           toolCallId: 'call-a',
           toolName: 'workflow-sub',
@@ -274,6 +280,7 @@ describe('durable tool-call context forwarding', () => {
 
     try {
       await (createDurableToolCallStep() as any).execute({
+        getState: async () => ({}),
         inputData: {
           toolCallId: 'call-1',
           toolName: 'secureTool',

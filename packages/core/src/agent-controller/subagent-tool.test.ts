@@ -589,6 +589,15 @@ describe('createSubagentTool processor propagation', () => {
     expect(streamOpts.outputProcessors).toBeUndefined();
     expect(mockStream).not.toHaveBeenCalled();
   });
+
+  it('adds no input processors when the definition has none', async () => {
+    mockStream.mockResolvedValue(createMockStreamResponse('result'));
+    const tool = createSubagentTool({ subagents, resolveModel, fallbackModelId: 'test-model' });
+
+    await (tool as any).execute({ agentType: 'explore', task: 'Find stuff' }, { agent: { toolCallId: 'tc-ip-2' } });
+
+    expect(MockAgent.lastConstructorOpts.inputProcessors).toBeUndefined();
+  });
 });
 
 describe('createSubagentTool allowedWorkspaceTools filtering', () => {

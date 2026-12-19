@@ -6,7 +6,7 @@ import type { WorkflowsStorage } from '../../../storage/domains/workflows/base';
 import { MockStore } from '../../../storage/mock';
 import { STALE_EXECUTION_RESULT } from '../../../storage/types';
 import { createStep, createWorkflow } from '../../evented';
-import { WorkflowEventProcessor } from '.';
+import { WorkflowEventProcessor } from './index';
 
 /**
  * PF-4387: every `updateWorkflowResults` callsite must forward the run's

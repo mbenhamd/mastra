@@ -4,11 +4,12 @@ import { isAbortError } from '@ai-sdk/provider-utils-v6';
 import type { LanguageModelV2Usage } from '@ai-sdk/provider-v5';
 import { APICallError } from '@internal/ai-sdk-v5';
 import type { StepResult, ToolChoice, ToolSet } from '@internal/ai-sdk-v5';
-import type { StructuredOutputOptions } from '../../../agent';
+import type { Agent, StructuredOutputOptions } from '../../../agent';
 import { enforceChannelToolFence, readChannelToolFence } from '../../../agent/channel-tool-fence';
 import { AGENT_RESPONSE_RECOVERY_STEP } from '../../../agent/merge-execution-options';
 import type { MessageList } from '../../../agent/message-list';
 import { isDownloadAssetsError } from '../../../agent/message-list/prompt/download-assets';
+import { startRunStep } from '../../../agent/run-lease-fence';
 import { createSignal } from '../../../agent/signals';
 
 import type { CreatedAgentSignal } from '../../../agent/signals';
@@ -28,6 +29,7 @@ import {
 import { TripWire } from '../../../agent/trip-wire';
 import { isSupportedLanguageModel, supportedLanguageModelSpecifications } from '../../../agent/utils';
 import { ErrorCategory, ErrorDomain, MastraError } from '../../../error';
+import { providerErrorLogLine, providerModelId, singleLineLogText } from '../../../error/provider-error';
 import { getErrorFromUnknown } from '../../../error/utils.js';
 import type { MastraModelSettings } from '../../../llm/model/model-settings';
 import { validateModelTimeoutSettings } from '../../../llm/model/model-settings';
@@ -47,6 +49,7 @@ import type {
   TracingContext,
 } from '../../../observability';
 import { createExactJsonMeasurementSnapshot } from '../../../observability/content-free-measurement';
+import type { SpanTermination } from '../../../observability/types/outcome';
 import { executeWithContextSync, getRootExportSpan } from '../../../observability/utils';
 import type {
   CachedLLMStepResponse,
@@ -55,7 +58,7 @@ import type {
   OutputProcessorOrWorkflow,
   ProcessorStreamWriter,
 } from '../../../processors/index';
-import { isProcessorWorkflow } from '../../../processors/index';
+import { isProcessorWorkflow } from '../../../processors/is-processor-workflow';
 import { PrepareStepProcessor } from '../../../processors/processors/prepare-step';
 import { resolveMaxProcessorRetries } from '../../../processors/retry-budget';
 import type { ProcessorState } from '../../../processors/runner';
@@ -70,6 +73,7 @@ import { execute, sendsNativeResponseFormat } from '../../../stream/aisdk/v5/exe
 import { DefaultStepResult } from '../../../stream/aisdk/v5/output-helpers';
 import { safeEnqueue } from '../../../stream/base';
 import { MastraModelOutput } from '../../../stream/base/output';
+import { isStructuredOutputError } from '../../../stream/base/output-format-handlers';
 import type {
   ChunkType,
   ExecuteStreamModelManager,
@@ -79,7 +83,7 @@ import type {
   StreamTransport,
   StreamTransportRef,
 } from '../../../stream/types';
-import { ChunkFrom, readModelStreamTransport } from '../../../stream/types';
+import { ChunkFrom, isDataChunk, readModelStreamTransport } from '../../../stream/types';
 import {
   transformToolPayloadForTargets,
   withToolPayloadTransformMetadata,
@@ -92,6 +96,7 @@ import { withToolTitle } from '../../../tools/tool-title';
 import { getNeedsApprovalFn, getProviderToolName, isMastraTool, isProviderTool } from '../../../tools/toolchecks';
 import type { CoreTool } from '../../../tools/types';
 import { createMastraProxy, makeProcessorCoreTool } from '../../../utils';
+import { deepEqual } from '../../../utils/deep-equal';
 import { createStep } from '../../../workflows/workflow';
 import type { Workspace } from '../../../workspace/workspace';
 import type { RunScopeContext } from '../../run-scope-access';
@@ -106,10 +111,12 @@ import {
   MEMORY_CONFIG_KEY,
   MEMORY_KEY,
   RESOURCE_ID_KEY,
+  SKIP_BG_TASK_WAIT_KEY,
   SUBSCRIBE_PENDING_SIGNALS_KEY,
   STEP_ACTIVE_TOOLS_KEY,
   STEP_CONTENT_KEY,
   STEP_MODEL_MESSAGES_KEY,
+  STEP_RESPONSE_MESSAGE_ID_KEY,
   STEP_TOOLS_KEY,
   STEP_USAGE_KEY,
   STEP_WORKSPACE_KEY,
@@ -117,23 +124,29 @@ import {
   TOOL_HOOKS_KEY,
   TOOL_PAYLOAD_TRANSFORM_KEY,
   TRANSPORT_REF_KEY,
+  UPSTREAM_ERROR_MODEL_KEY,
 } from '../../run-scope-keys';
 import { applyAutoResumeSystemMessage } from '../../shared/auto-resume-system-message';
+import { backgroundOutcomesInPrompt, snapshotBackgroundOutcomes } from '../../shared/background-outcomes';
 import { buildLlmPromptArgs } from '../../shared/build-llm-prompt-args';
 import { composeStepInput } from '../../shared/compose-step-input';
 import { injectBackgroundTaskPrompt } from '../../shared/inject-background-task-prompt';
 import { trackOpenReasoning, watchInterruptibleStream } from '../../shared/interruptible-stream';
 import { buildMemoryHeaders, mergeLlmCallHeaders } from '../../shared/merge-llm-call-headers';
+import { describeNonSuccessFinishReason } from '../../shared/non-success-finish-reason';
 import { persistUnavailableAttachments } from '../../shared/persist-unavailable-attachments';
 import { recordTerminalErrorMessage } from '../../shared/record-terminal-error-message';
 import {
   boundResponseRecoveryToolSelection,
   narrowRecoveryToolCeiling,
 } from '../../shared/response-recovery-tool-choice';
+import { snapshotSignalOutcome } from '../../shared/signal-outcome';
 import { readStepContent, stepWasRolledBack } from '../../shared/step-content';
 import type { LocatedStepContent } from '../../shared/step-content';
 import { STEP_CONTENT_CHUNK_TYPES } from '../../shared/step-content-chunk-types';
-import { TERMINAL_FINISH_REASONS } from '../../shared/terminal-finish-reasons';
+import { processAndEmitChunk } from '../../shared/steps/process-chunk-core';
+import { TERMINAL_FINISH_REASONS, TOOL_CALL_TERMINAL_FINISH_REASONS } from '../../shared/terminal-finish-reasons';
+import { TOOL_ABORT_NOTICE } from '../../shared/tool-abort-grace';
 import type { TranscriptStep } from '../../shared/transcript-step';
 import { isMastraTimeoutError } from '../../timeout';
 import type { LoopConfig, OuterLLMRun } from '../../types';
@@ -152,6 +165,7 @@ import type { EagerToolBailout, EagerToolExecutionCoordinator } from './eager-to
 import { getToolResultInvocationState } from './provider-tool-result-state';
 import type { PendingProviderToolCall } from './provider-tool-spans';
 import { endPendingProviderToolSpan } from './provider-tool-spans';
+import { resolveRunToolApprovalPolicy } from './tool-approval-verdict';
 import { resolveConfiguredToolCallConcurrency, updateToolCallForeachConcurrency } from './tool-call-concurrency';
 import type { ToolCallForeachOptions } from './tool-call-concurrency';
 import { notifyToolDenied } from './tool-permission-notify';
@@ -285,6 +299,7 @@ type ProcessOutputStreamOptions<OUTPUT = undefined> = {
   outputProcessors?: OutputProcessorOrWorkflow[];
   processorStates?: Map<string, ProcessorState>;
   agentId?: string;
+  agent?: Agent<any, any, any, any>;
   processorRetryCount?: number;
   outputWriter?: (chunk: ChunkType, options?: { messageId?: string }) => Promise<void> | void;
   requestContext?: RequestContext;
@@ -656,6 +671,7 @@ async function processOutputStream<OUTPUT = undefined>({
   outputProcessors,
   processorStates,
   agentId,
+  agent,
   processorRetryCount,
   outputWriter,
   requestContext,
@@ -674,6 +690,8 @@ async function processOutputStream<OUTPUT = undefined>({
 }: ProcessOutputStreamOptions<OUTPUT>): Promise<ProcessOutputStreamResult> {
   let transportSet = false;
   let hasStepContent = false;
+  // Like hasStepContent, but reasoning alone does not count: it is not an answer.
+  let hasAnswerContent = false;
   let toolResultTripwire: TripWire | null = null;
   let toolChunkSuppressed = false;
   let toolResultProcessorRunner: ProcessorRunner | null = null;
@@ -684,6 +702,7 @@ async function processOutputStream<OUTPUT = undefined>({
       outputProcessors: outputProcessors ?? [],
       logger: logger || new ConsoleLogger({ level: 'error' }),
       agentName: agentId || 'unknown',
+      agent,
       processorStates,
     });
     return toolResultProcessorRunner;
@@ -855,6 +874,11 @@ async function processOutputStream<OUTPUT = undefined>({
     });
   };
 
+  // The structured-output transformer emits its error before the model's `finish` chunk. After
+  // such an error we read on, without handling chunks, only until `finish` so the output records
+  // that chunk's usage.
+  let awaitingFinishAfterStructuredOutputError = false;
+
   for await (let chunk of outputStream._getBaseStream()) {
     // Stop processing chunks if the abort signal has fired.
     // Some LLM providers continue streaming data after abort (e.g. due to buffering),
@@ -867,6 +891,12 @@ async function processOutputStream<OUTPUT = undefined>({
     if (!chunk) {
       continue;
     }
+
+    if (awaitingFinishAfterStructuredOutputError) {
+      if (chunk.type === 'finish') break;
+      continue;
+    }
+
     if (openReasoningIds) trackOpenReasoning(chunk, openReasoningIds);
 
     if (!transportSet && transportRef && transportResolver) {
@@ -879,6 +909,7 @@ async function processOutputStream<OUTPUT = undefined>({
 
     if (chunk.type == 'object' || chunk.type == 'object-result') {
       hasStepContent = true;
+      hasAnswerContent = true;
       controller.enqueue(chunk);
       continue;
     }
@@ -965,6 +996,10 @@ async function processOutputStream<OUTPUT = undefined>({
 
     if (STEP_CONTENT_CHUNK_TYPES.has(chunk.type)) {
       hasStepContent = true;
+      // An empty text-delta can still arrive to carry provider metadata (e.g. a Gemini
+      // thought signature), and a source is a citation; neither is part of an answer.
+      const isEmptyTextDelta = chunk.type === 'text-delta' && !chunk.payload.text;
+      if (chunk.type !== 'reasoning-delta' && chunk.type !== 'source' && !isEmptyTextDelta) hasAnswerContent = true;
     }
 
     // Collect every chunk for post-stream message building
@@ -982,11 +1017,15 @@ async function processOutputStream<OUTPUT = undefined>({
     }
 
     switch (chunk.type) {
-      case 'response-metadata':
+      case 'response-metadata': {
+        // Providers may split metadata across several chunks (e.g. id first, modelId later),
+        // so keep earlier values for fields a chunk omits.
+        const previous = runState.state.responseMetadata;
         runState.setState({
-          responseMetadata: descriptorSafeResponseMetadata(chunk.payload, runState.state.responseMetadata),
+          responseMetadata: descriptorSafeResponseMetadata(chunk.payload, previous),
         });
         break;
+      }
 
       case 'tool-call-input-streaming-start': {
         const tool = toolInputStartToolDef || resolveDirectOrIdTool(chunk.payload.toolName);
@@ -1137,6 +1176,34 @@ async function processOutputStream<OUTPUT = undefined>({
             },
           });
         }
+
+        // A model that spends its whole output budget before answering (typically all of it
+        // on reasoning) stops with finishReason 'length' and no text. Truncated text is a
+        // usable result, but an empty one is not: without an error the caller just gets ''.
+        // Report it the way AgentController does, through the deferred-error path.
+        if (chunk.payload.stepResult.reason === 'length' && !hasAnswerContent && !runState.state.hasErrored) {
+          const syntheticError = new MastraError({
+            id: 'AGENT_STREAM_ERROR',
+            text: `${describeNonSuccessFinishReason('length', chunk.payload.metadata?.providerMetadata ?? chunk.payload.providerMetadata)} The step produced no text or tool calls; increase maxOutputTokens to leave room for the answer.`,
+            domain: ErrorDomain.AGENT,
+            category: ErrorCategory.USER,
+            details: {
+              runId: chunk.runId,
+              finishReason: 'length',
+            },
+          });
+
+          runState.setState({
+            hasErrored: true,
+            apiError: syntheticError,
+            deferredErrorChunk: {
+              type: 'error',
+              runId: chunk.runId,
+              from: chunk.from,
+              payload: { error: syntheticError },
+            },
+          });
+        }
         break;
       }
 
@@ -1166,6 +1233,12 @@ async function processOutputStream<OUTPUT = undefined>({
         break;
 
       case 'tool-result': {
+        // Partial provider results (e.g. OpenAI image_generation partial images) are
+        // streamed as-is; only the final result is processed, saved and ends the span.
+        if (chunk.payload.preliminary) {
+          safeEnqueue(controller, chunk);
+          break;
+        }
         // Patch deferred provider-executed tool results inline.
         // When a provider tool is deferred (e.g., Anthropic web_search called alongside
         // a client tool), the tool-call arrives in step N and is added to messageList as
@@ -1298,6 +1371,10 @@ async function processOutputStream<OUTPUT = undefined>({
     }
 
     if (runState.state.hasErrored) {
+      if (chunk.type === 'error' && isStructuredOutputError(chunk.payload.error)) {
+        awaitingFinishAfterStructuredOutputError = true;
+        continue;
+      }
       break;
     }
 
@@ -1315,31 +1392,64 @@ async function processOutputStream<OUTPUT = undefined>({
   return { collectedChunks, interjectedSignals: [], toolResultTripwire, toolChunkSuppressed };
 }
 
+/**
+ * What the next step needs to stay on the model serving this generation. A resumed run
+ * resolves its models again, and the list can come back in another order: the id finds the
+ * model again when the caller named it, the first one included.
+ */
+function carriedFallbackModel(models: ModelManagerModelConfig[], index: number, triesEarlierEntries: boolean) {
+  if (models.length < 2) return {};
+  return {
+    ...(index > 0 ? { fallbackModelIndex: index } : {}),
+    fallbackModelId: models[index]?.id,
+    ...(triesEarlierEntries ? { fallbackModelTriesEarlierEntries: true } : {}),
+  };
+}
+
+function carriedFallbackModelIndex(
+  models: ModelManagerModelConfig[],
+  carried: { fallbackModelIndex?: number; fallbackModelId?: string },
+): number {
+  const saved = carried.fallbackModelIndex ?? 0;
+  // Two models can share an id: the saved position tells them apart.
+  if (models[saved]?.id === carried.fallbackModelId) return saved;
+  const byId = models.findIndex(candidate => candidate.id === carried.fallbackModelId);
+  // An unnamed model gets a new random id each time the models resolve: its position is all there is.
+  return byId >= 0 ? byId : carried.fallbackModelIndex || 0;
+}
+
+/**
+ * True when a resumed run found its model by id at another position than the one it saved: the
+ * list came back in another order, so the entries now ahead of that model were not tried yet.
+ */
+function resumedInAnotherOrder(
+  models: ModelManagerModelConfig[],
+  carried: { fallbackModelIndex?: number; fallbackModelId?: string },
+): boolean {
+  const saved = carried.fallbackModelIndex ?? 0;
+  if (carried.fallbackModelId === undefined || models[saved]?.id === carried.fallbackModelId) return false;
+  return models.some(candidate => candidate.id === carried.fallbackModelId);
+}
+
 function executeStreamWithFallbackModels<T>(
   models: ModelManagerModelConfig[],
   logger?: IMastraLogger,
   startIndex = 0,
   stopFallbackOnError?: () => boolean,
   throwIfInterrupted?: () => void,
+  tryEntriesBeforeStart = false,
+  // prepareStep/processInputStep can replace modelConfig.model for an attempt; name the model that ran.
+  executedModel?: () => MastraLanguageModel | undefined,
 ): ExecuteStreamModelManager<T> {
   return async callback => {
-    let index = startIndex;
+    const order = [...models.slice(startIndex), ...(tryEntriesBeforeStart ? models.slice(0, startIndex) : [])];
     let finalResult: T | undefined;
-
-    let done = false;
     let lastError: unknown;
-    for (const modelConfig of models.slice(startIndex)) {
-      index++;
-
-      if (done) {
-        break;
-      }
-
+    for (const [attempt, modelConfig] of order.entries()) {
       try {
-        const isLastModel = index === models.length;
-        const result = await callback(modelConfig, isLastModel);
-        finalResult = result;
-        done = true;
+        const isLastModel = attempt === order.length - 1;
+        finalResult = await callback(modelConfig, isLastModel);
+        break;
       } catch (err) {
         throwIfInterrupted?.();
         // TripWire errors should be re-thrown immediately - they are intentional aborts
@@ -1357,31 +1467,51 @@ function executeStreamWithFallbackModels<T>(
 
         lastError = err;
 
-        if (stopFallbackOnError?.()) {
-          logger?.error(`Error executing model ${modelConfig.model.modelId}`, err);
-          throw err;
-        }
-        const nextModel = models[index];
-        if (nextModel) {
-          logger?.warn(`Model ${modelConfig.model.modelId} failed; falling back to ${nextModel.model.modelId}`, {
+        const nextModel = stopFallbackOnError?.() ? undefined : order[attempt + 1];
+        const failedModel = executedModel?.() ?? modelConfig.model;
+        if (APICallError.isInstance(err)) {
+          const modelId = modelLogLabel(failedModel);
+          if (nextModel) {
+            const nextModelId = modelLogLabel(nextModel.model);
+            logger?.warn(
+              providerErrorLogLine(
+                `Model ${modelId} failed; falling back to ${nextModelId} (attempt ${attempt + 1}/${order.length})`,
+                err,
+              ),
+            );
+          } else {
+            logger?.error(providerErrorLogLine(`Error executing model ${modelId}`, err));
+          }
+          logger?.debug('Upstream LLM API error details', { error: err });
+        } else if (nextModel) {
+          logger?.warn(`Model ${failedModel.modelId} failed; falling back to ${nextModel.model.modelId}`, {
             error: err,
-            modelId: modelConfig.model.modelId,
+            modelId: failedModel.modelId,
             nextModelId: nextModel.model.modelId,
-            attempt: index,
-            totalModels: models.length,
+            attempt: attempt + 1,
+            totalModels: order.length,
           });
         } else {
-          logger?.error(`Error executing model ${modelConfig.model.modelId}`, err);
+          logger?.error(`Error executing model ${failedModel.modelId}`, err);
         }
+        if (stopFallbackOnError?.()) throw err;
       }
     }
     if (typeof finalResult === 'undefined') {
       const fatalError = lastError ?? new Error('Exhausted all fallback models without receiving a result.');
-      logger?.error('Exhausted all fallback models.', fatalError);
+      // The last attempt already logged an upstream API error at ERROR.
+      if (!APICallError.isInstance(fatalError)) {
+        logger?.error('Exhausted all fallback models.', fatalError);
+      }
       throw fatalError;
     }
     return finalResult;
   };
+}
+
+function modelLogLabel(model: { provider?: string; modelId: string }): string {
+  const modelId = singleLineLogText(model.modelId, 100);
+  return model.provider ? `${singleLineLogText(model.provider, 100)}/${modelId}` : modelId;
 }
 
 export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT = undefined>({
@@ -1408,6 +1538,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
   logger,
   agentId,
   agentName,
+  agent,
   downloadRetries,
   downloadConcurrency,
   processorStates,
@@ -1422,6 +1553,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
   workspace,
   outputWriter,
   mastra,
+  tracingScope,
   _toolContextMastra,
   // `loop.ts` is the only production caller and always supplies this, so its own
   // `currentResponseMessageId` follows the rotation. Callers that build an `OuterLLMRun`
@@ -1449,6 +1581,19 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
   // Each accepted step's content is located through the fork's StepContentLocation
   // (openStepContent/readStepContent, PF-5364), which is message-id independent, so a
   // queued signal rotating the response message mid-run does not misplace it.
+  const apiErrorRows: Array<{ messageId: string; part: { type: `data-${string}`; data: unknown } }> = [];
+  const restoreApiErrorRows = (messageId: string) => {
+    const parts = messageList.get.all.db().find(message => message.id === messageId)?.content.parts ?? [];
+    const missing = apiErrorRows
+      .filter(row => row.messageId === messageId)
+      .filter(row => !parts.some(part => part.type === row.part.type && deepEqual(part.data, row.part.data)))
+      .map(row => row.part);
+    if (missing.length === 0) return;
+    messageList.add(
+      { id: messageId, role: 'assistant', content: { format: 2, parts: missing }, createdAt: new Date() },
+      'response',
+    );
+  };
   const pendingProviderToolCallsByToolCallId = new Map<string, PendingProviderToolCall>();
 
   const cleanupProviderToolSpans = (terminal: boolean) => {
@@ -1477,10 +1622,17 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
       // (not the run), and the step returns so the loop asks again with that input.
       const subscribePendingSignals = readScoped(scopeCtx, SUBSCRIBE_PENDING_SIGNALS_KEY, 'subscribePendingSignals');
       const interruption = new AbortController();
+      let interruptionOutcome: SpanTermination = { outcome: 'interrupted', stopReason: 'signal_received' };
       let interruptible = false;
-      const stopListening = subscribePendingSignals?.(runId, () => {
-        if (interruptible && !options?.abortSignal?.aborted)
+      const stopListening = subscribePendingSignals?.(runId, signals => {
+        if (interruptible && !options?.abortSignal?.aborted && !interruption.signal.aborted) {
+          interruptionOutcome = {
+            outcome: 'interrupted',
+            stopReason: 'signal_received',
+            stopReasonContext: snapshotSignalOutcome(signals),
+          };
           interruption.abort(new Error('Interrupted by a queued signal'));
+        }
       });
       const throwIfInterrupted = () => {
         if (interruption.signal.aborted) throw interruption.signal.reason;
@@ -1529,6 +1681,20 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         await commitCarriedEagerWork(currentMessageId);
       };
 
+      const recoveryProcessorRunner = outputProcessors?.length
+        ? new ProcessorRunner({
+            inputProcessors: [],
+            outputProcessors,
+            logger: logger || new ConsoleLogger({ level: 'error' }),
+            agentName: agentId,
+            processorStates,
+          })
+        : undefined;
+      const recoveryObservability = createObservabilityContext(modelSpanTracker?.getTracingContext());
+      const recoveryWriter = outputWriter
+        ? { custom: async (data: { type: string }) => outputWriter(data as ChunkType<OUTPUT>) }
+        : undefined;
+
       const commitCarriedEagerWork = async (messageId: string) => {
         const completed = eagerCoordinator?.takeCarriedWork() ?? [];
         if (!completed.length) return [];
@@ -1561,34 +1727,51 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             type: 'tool-call',
             payload: { toolCallId: work.toolCallId, toolName: work.toolName, args: work.args },
           };
-          // An incomplete call is written as the call alone, left in history as incomplete.
-          for (const chunk of work.incomplete
-            ? [call]
-            : [
-                call,
-                'error' in work
-                  ? {
-                      type: 'tool-error',
-                      payload: {
-                        toolCallId: work.toolCallId,
-                        toolName: work.toolName,
-                        args: work.args,
-                        error: work.error,
-                      },
-                    }
-                  : {
-                      type: 'tool-result',
-                      payload: {
-                        toolCallId: work.toolCallId,
-                        toolName: work.toolName,
-                        args: work.args,
-                        result: work.result,
-                      },
-                    },
-              ]) {
-            chunks.push(
-              (await addToolPayloadTransformToChunk(chunk as ChunkType<OUTPUT>, transformOptions)) as CollectedChunk,
-            );
+          // A started call without an outcome gets an explicit cancellation notice.
+          for (const chunk of [
+            call,
+            'error' in work
+              ? {
+                  type: 'tool-error',
+                  payload: {
+                    toolCallId: work.toolCallId,
+                    toolName: work.toolName,
+                    args: work.args,
+                    error: work.error,
+                  },
+                }
+              : {
+                  type: 'tool-result',
+                  payload: {
+                    toolCallId: work.toolCallId,
+                    toolName: work.toolName,
+                    args: work.args,
+                    result: work.incomplete ? TOOL_ABORT_NOTICE : work.result,
+                  },
+                },
+          ]) {
+            const transformed = await addToolPayloadTransformToChunk(chunk as ChunkType<OUTPUT>, transformOptions);
+            if (transformed.type === 'tool-result' && recoveryProcessorRunner) {
+              await recoveryProcessorRunner.runProcessToolResult({
+                steps: inputData.output?.steps ?? [],
+                messages: messageList.get.all.db(),
+                messageList,
+                stepNumber: inputData.output?.steps?.length ?? 0,
+                toolName: work.toolName,
+                toolCallId: work.toolCallId,
+                toolArgs: work.args,
+                result: transformed.payload.result,
+                providerExecuted: false,
+                ...recoveryObservability,
+                requestContext,
+                retryCount: 0,
+                writer: recoveryWriter,
+                abortSignal: options?.abortSignal,
+              });
+              const processedResult = readToolResultFromMessageList(messageList, work.toolCallId);
+              if (processedResult !== undefined) transformed.payload.result = processedResult;
+            }
+            chunks.push(transformed as CollectedChunk);
           }
         }
         const messages = buildMessagesFromChunks({
@@ -1604,35 +1787,75 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
       };
 
       /**
-       * The run was aborted. Like the default pipeline, which waits for a started tool
-       * before it emits `abort`, every eager call that has started is waited out,
-       * whether or not it observes its signal: abort is cooperative, and a tool that
-       * ignores it still does its side effect. Each outcome is then committed and
-       * streamed, so the aborted run records it. Work that never started is dropped.
+       * Keep outcomes returned during the run's bounded cancellation window.
+       * Calls still running at the deadline get a cancellation notice; work that
+       * never started is dropped.
        */
       const settleEagerWorkOnAbort = async (controller: ReadableStreamDefaultController<ChunkType<OUTPUT>>) => {
         if (!eagerCoordinator) return;
-        eagerCoordinator.stop({ permanent: true });
-        await eagerCoordinator.settleRunning();
-        const completed = eagerCoordinator.stop({ permanent: true, cancelRunning: true });
-        if (completed.length) eagerCoordinator.carryDiscardedWork(completed);
+        await eagerCoordinator.settleOnAbort();
         for (const chunk of await commitCarriedEagerWork(currentMessageId)) {
           if (chunk.type === 'tool-call') continue;
-          safeEnqueue(controller, { ...chunk, runId, from: ChunkFrom.AGENT } as ChunkType<OUTPUT>);
+          await processAndEmitChunk({ ...chunk, runId, from: ChunkFrom.AGENT } as ChunkType<OUTPUT>, {
+            runner: recoveryProcessorRunner,
+            processorStates,
+            observabilityContext: recoveryObservability,
+            requestContext,
+            messageList,
+            streamWriter: recoveryWriter,
+            emitChunk: processed => {
+              safeEnqueue(controller, processed);
+            },
+          });
         }
+      };
+
+      /**
+       * Ends a step that never reached the model as aborted, like every other abort exit (#32324):
+       * a run aborted before the step starts, or a processor that trips after the abort (memory
+       * refusing to prepare a stopped run). The processor's message is the abort's `reason`.
+       */
+      const bailOnAbortBeforeModel = async (
+        model: MastraLanguageModel,
+        messageId: string,
+        stepTools?: TOOLS,
+        reason?: string,
+      ) => {
+        cleanupProviderToolSpans(true);
+        await options?.onAbort?.({ steps: inputData?.output?.steps ?? [], text: '' });
+        await settleEagerWorkOnAbort(controller);
+        safeEnqueue(controller, {
+          type: 'abort',
+          runId,
+          from: ChunkFrom.AGENT,
+          payload: reason === undefined ? {} : { reason },
+        });
+        return {
+          callBail: true,
+          bailReason: 'abort' as const,
+          outputStream: new MastraModelOutput<OUTPUT>({
+            model: { modelId: model.modelId, provider: model.provider, version: model.specificationVersion },
+            stream: new ReadableStream({ start: c => c.close() }),
+            messageList,
+            messageId,
+            options: { runId },
+          }),
+          runState: new AgenticRunState({ _internal, model }),
+          stepTools,
+        };
       };
 
       if (eagerCoordinator) {
         writeScoped(scopeCtx, EAGER_TOOL_EXECUTION_KEY, 'eagerToolExecutionCoordinator', eagerCoordinator);
         // A caller abort stops further eager dispatch permanently. Work already running is
-        // left to finish: the abort exit waits it out and commits it. Registered once for
+        // given a bounded window to finish and be committed. Registered once for
         // the whole run rather than per iteration, so long loops do not pile up listeners.
         if (!eagerAbortListenerRegistered && runAbortSignal) {
           eagerAbortListenerRegistered = true;
           // `runAbortSignal` is owned by this run (see `workflows/stream.ts`), which unlinks
           // it from the caller's signal when the run ends, so this listener cannot outlive
           // the run even when the caller reuses one signal across many runs.
-          runAbortSignal.addEventListener('abort', () => eagerCoordinator.stop({ permanent: true }), { once: true });
+          runAbortSignal.addEventListener('abort', () => void eagerCoordinator.settleOnAbort(), { once: true });
         }
         // A stop caused by one bad turn (tripwire, model error, retry) must not disable
         // eager dispatch for the rest of the run: the next turn is a fresh model call.
@@ -1643,6 +1866,21 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
       let currentMessageId = inputData.isTaskCompleteCheckFailed
         ? `${messageIdPassed}-${currentIteration}`
         : inputData.messageId || messageIdPassed;
+
+      // A signal sent while a tool was running seals the message holding that tool call, but
+      // this step's id was carried over from before the tool ran. Streaming into the sealed
+      // message would place the reply ahead of the signal it answers.
+      const carriedMessageSealed =
+        !inputData.isTaskCompleteCheckFailed &&
+        !inputData.processorRetryFeedback &&
+        (
+          messageList.get.all.db().find(message => message.id === currentMessageId)?.content.metadata?.mastra as
+            | { responseBoundary?: boolean }
+            | undefined
+        )?.responseBoundary === true;
+      if (carriedMessageSealed) {
+        currentMessageId = rotateLoopResponseMessageId(currentMessageId);
+      }
 
       // The abort reason from a processor-requested retry goes at the end of the conversation,
       // verbatim, as a reminder signal, so the retry reuses the cached prompt prefix. A system message would
@@ -1709,6 +1947,19 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         start: messageList.get.response.aiV5.ui().find(message => message.id === currentMessageId)?.parts.length ?? 0,
         end: 0,
       };
+      const apiErrorWriter: ProcessorStreamWriter | undefined = outputWriter
+        ? {
+            custom: async (
+              data: { type: string; data?: unknown; transient?: boolean },
+              options?: { messageId?: string },
+            ) => {
+              if (isDataChunk(data) && !data.transient) {
+                apiErrorRows.push({ messageId: currentMessageId, part: { type: data.type, data: data.data } });
+              }
+              return outputWriter(data as ChunkType, { ...options, messageId: currentMessageId });
+            },
+          }
+        : undefined;
 
       try {
         // Open MODEL_STEP before any step-owned processor work. The outer
@@ -1729,7 +1980,10 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
       let warnings: any;
       let request: any;
       let rawResponse: any;
-      let activeFallbackModelIndex = inputData.fallbackModelIndex || 0;
+      let activeFallbackModelIndex = carriedFallbackModelIndex(models, inputData);
+      // Once a resume finds its model in another order, the run keeps the entries ahead of it eligible.
+      const triesEarlierEntries =
+        inputData.fallbackModelTriesEarlierEntries === true || resumedInAnotherOrder(models, inputData);
       let executedStepModel: string | undefined;
       let hadInterjectedSignals = false;
       let responseRecoveryStep = false;
@@ -1771,6 +2025,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           step.toolChoice,
         );
       };
+      let executedStepLanguageModel: MastraLanguageModel | undefined;
       // Set when the last model's input step processors throw. The turn ends in that
       // error instead of failing the run, so it is saved like any other failed turn.
       let terminalInputStepFailure: { error: unknown; attemptMessageId: string } | undefined;
@@ -1784,6 +2039,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         agentId,
         logger,
       });
+      // A run that loses its thread lease while a request streams lets the request finish before it stops.
+      let settleRequest = () => {};
       const execution = await executeStreamWithFallbackModels<{
         outputStream: MastraModelOutput<OUTPUT>;
         runState: AgenticRunState;
@@ -1799,6 +2056,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         activeFallbackModelIndex,
         () => responseRecoveryStep,
         throwIfInterrupted,
+        triesEarlierEntries,
+        () => executedStepLanguageModel,
       )(async (modelConfig, isLastModel) => {
         if (responseRecoveryStep) {
           throw new Error('Response-only recovery has already admitted its one provider attempt');
@@ -1806,8 +2065,12 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         hadInterjectedSignals = false;
         toolExecutionDisabled = false;
         providerToolChunkSuppressed = false;
-        activeFallbackModelIndex = models.findIndex(candidate => candidate.id === modelConfig.id);
+        // The entry itself, not its id: two entries can share an id.
+        activeFallbackModelIndex = models.indexOf(modelConfig);
         materializeFailedAttempt = undefined;
+        executedStepLanguageModel = undefined;
+        settleRequest();
+        settleRequest = startRunStep(options?.stepOwner ?? options?.abortSignal);
         const model = modelConfig.model;
         const modelHeaders = modelConfig.headers;
 
@@ -1916,6 +2179,12 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           }
         }
 
+        // A run aborted during the previous step (an aborted delegation returns normally) takes no
+        // further step: its input processors would prepare a stopped run (#32324).
+        if (options?.abortSignal?.aborted) {
+          return bailOnAbortBeforeModel(model, currentStep.messageId, tools);
+        }
+
         // Captured before processors can rotate the active response id.
         const inputStepAttemptMessageId = currentMessageId;
         const inputStepProcessors = [
@@ -1928,6 +2197,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             outputProcessors: [],
             logger: logger || new ConsoleLogger({ level: 'error' }),
             agentName: agentId || 'unknown',
+            agent,
             processorStates,
           });
 
@@ -1952,6 +2222,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                 getRequestInputProcessors({ inputProcessors, llmRequestInputProcessors }),
               ),
               messageList,
+              runId,
               stepNumber: inputData.output?.steps?.length || 0,
               ...createObservabilityContext(currentModelStepTracingContext()),
               requestContext,
@@ -2022,6 +2293,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
               currentStep.model.provider && currentStep.model.modelId
                 ? `${currentStep.model.provider}/${currentStep.model.modelId}`
                 : undefined;
+            executedStepLanguageModel = currentStep.model;
 
             // Update MODEL_GENERATION span if processor actually changed model or modelSettings
             const modelChanged = processInputStepResult.model && processInputStepResult.model !== model;
@@ -2098,6 +2370,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                       requestContext: toolRequestContext,
                       outputWriter,
                       workspace: currentStep.workspace,
+                      model: currentStep.model,
                       requireApproval: (tool as any).requireApproval,
                       backgroundConfig: (tool as any).background,
                       agentBackgroundConfig: readScoped(scopeCtx, AGENT_BACKGROUND_CONFIG_KEY, 'agentBackgroundConfig'),
@@ -2113,6 +2386,9 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             }
           } catch (error) {
             // Handle TripWire from processInputStep - emit tripwire chunk and signal abort
+            if (error instanceof TripWire && options?.abortSignal?.aborted) {
+              return bailOnAbortBeforeModel(model, currentStep.messageId, tools, error.message);
+            }
             if (error instanceof TripWire) {
               logger?.warn('Streaming input processor tripwire triggered', {
                 reason: error.message,
@@ -2249,6 +2525,11 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           currentStep.activeTools as string[] | undefined,
         );
 
+        // Publish the response message this step writes into. A processor can rotate
+        // it (task-state signals) well after the run-level id was chosen, and a tool
+        // data chunk persisted under the stale id replaces the sealed earlier row.
+        writeScoped(scopeCtx, STEP_RESPONSE_MESSAGE_ID_KEY, 'stepResponseMessageId', currentStep.messageId);
+
         if (toolCallForeachOptions) {
           updateToolCallForeachConcurrency(toolCallForeachOptions, {
             requireToolApproval,
@@ -2276,6 +2557,11 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             : currentStep.model?.specificationVersion === 'v3'
               ? messageList.get.all.aiV6.llmPrompt
               : messageList.get.all.aiV5.llmPrompt;
+        // `skipBgTaskWait` marks an `untilIdle` inner run, the only reader of these outcomes. Taken
+        // before the prompt is built so an outcome that lands meanwhile is never counted as sent.
+        const backgroundOutcomes = readScoped(scopeCtx, SKIP_BG_TASK_WAIT_KEY, 'skipBgTaskWait')
+          ? snapshotBackgroundOutcomes(messageList)
+          : undefined;
         let downloadError: MastraError | undefined;
         let inputMessages = await llmPromptForModel(messageListPromptArgs).catch(error => {
           if (!isDownloadAssetsError(error)) {
@@ -2284,6 +2570,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           downloadError = error;
           return [];
         });
+        const builtPrompt = inputMessages;
         removeTrailingAssistantGuardContinuations(messageList);
         await persistUnavailableAttachments({
           messageList,
@@ -2297,6 +2584,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           outputProcessors: [],
           logger: logger || new ConsoleLogger({ level: 'error' }),
           agentName: agentId || 'unknown',
+          agent,
           processorStates,
         });
         const requestStepWriter: ProcessorStreamWriter | undefined = outputWriter
@@ -2331,6 +2619,23 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
               apiProviderId: await resolveApiProviderId(currentStep.model),
               messageList,
               workspace: currentStep.workspace,
+              // A native structured-output request under toolChoice 'none' sends no tools (see prepareToolsAndToolChoice).
+              tools:
+                currentStep.toolChoice === 'none' &&
+                sendsNativeResponseFormat(
+                  currentStep.structuredOutput,
+                  currentStep.model,
+                  currentStep.providerOptions,
+                  {
+                    tools: currentStep.tools,
+                    activeTools: currentStep.activeTools as string[] | undefined,
+                    toolChoice: currentStep.toolChoice,
+                  },
+                )
+                  ? {}
+                  : currentStep.tools,
+              activeTools: currentStep.activeTools as string[] | undefined,
+              providerOptions: currentStep.providerOptions,
               stepNumber: inputData.output?.steps?.length || 0,
               steps: inputData.output?.steps || [],
               retryCount: inputData.processorRetryCount || 0,
@@ -2344,6 +2649,9 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           } catch (error) {
             // A request processor may have narrowed the selection before failing.
             narrowRecoveryCeilingToStep(currentStep);
+            if (error instanceof TripWire && options?.abortSignal?.aborted) {
+              return bailOnAbortBeforeModel(currentStep.model, currentStep.messageId, currentStep.tools, error.message);
+            }
             if (error instanceof TripWire) {
               logger?.warn('Streaming request processor tripwire triggered', {
                 reason: error.message,
@@ -2361,7 +2669,10 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                 _internal: _internal,
               });
             }
-            logger?.error('Error in processLLMRequest processors:', error);
+            // The fallback runner logs upstream API errors once, with the model and provider.
+            if (!APICallError.isInstance(error)) {
+              logger?.error('Error in processLLMRequest processors:', error);
+            }
             throw error;
           }
 
@@ -2382,6 +2693,12 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             : inputMessages;
           writeScoped(scopeCtx, STEP_MODEL_MESSAGES_KEY, 'stepModelMessages', delegationMessages);
         }
+        // A cached reply may come from a different prompt under a custom cache key, so it never
+        // counts as having answered a background result.
+        const backgroundResultTaskIds =
+          backgroundOutcomes && !cachedResponse
+            ? backgroundOutcomesInPrompt(backgroundOutcomes, builtPrompt, inputMessages)
+            : [];
 
         if (responseRecoveryStep) {
           // Recovery owns one freshly fenced provider attempt. A cached response
@@ -2459,10 +2776,15 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
               for (const chunk of replayChunks) {
                 // Reattach per-run metadata that was stripped at cache time. A cached
                 // step-start timestamp belongs to the original provider call, so omit it
-                // rather than reporting stale inference timing for the replay.
+                // rather than reporting stale inference timing for the replay. Cached background
+                // task ids belong to the original run.
                 let replayChunk = chunk;
                 if (chunk.type === 'step-start' && chunk.payload && typeof chunk.payload === 'object') {
-                  const { startedAt: _startedAt, ...payload } = chunk.payload as Record<string, unknown>;
+                  const {
+                    startedAt: _startedAt,
+                    backgroundResultTaskIds: _cachedTaskIds,
+                    ...payload
+                  } = chunk.payload as Record<string, unknown>;
                   replayChunk = { ...chunk, payload };
                 }
                 controller.enqueue({
@@ -2520,6 +2842,12 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             fn: () =>
               execute({
                 runId,
+                // The request failed: a run that lost its lease meanwhile stops now instead of retrying it. Nothing
+                // runs while the retry waits, so a lease lost during that wait stops the run too.
+                onRequestFailed: () => settleRequest(),
+                onRequestRetry: () => {
+                  settleRequest = startRunStep(options?.stepOwner ?? options?.abortSignal);
+                },
                 model: currentStep.model,
                 providerOptions: currentStep.providerOptions,
                 inputMessages,
@@ -2554,7 +2882,13 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                   providerAttemptCount = providerAttempt;
                   // Upstream #26995: the inference span records the prompt this attempt sent.
                   modelSpanTracker?.startInference?.(
-                    { request: {}, inputMessages, messageId: currentStep.messageId },
+                    {
+                      request: {},
+                      inputMessages,
+                      messageId: currentStep.messageId,
+                      modelId: currentStep.model.modelId,
+                      provider: currentStep.model.provider,
+                    },
                     providerAttempt,
                   );
                 },
@@ -2601,6 +2935,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                       startedAt: inferenceStartedAt,
                       modelId: currentStep.model.modelId,
                       provider: currentStep.model.provider,
+                      ...(backgroundResultTaskIds.length > 0 ? { backgroundResultTaskIds } : {}),
                     },
                   };
                 },
@@ -2633,18 +2968,21 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             )
           : modelResult;
 
-        // Observe provider chunks before they enter the workflow queue. The
-        // outer wrapper owns only MODEL_STEP closure; this inner boundary owns
-        // MODEL_INFERENCE/chunk timing and is not subject to consumer backpressure.
-        let trackedModelResult = guardedModelResult;
-        try {
-          trackedModelResult = modelSpanTracker?.wrapStream(guardedModelResult) ?? guardedModelResult;
-        } catch {
-          // Tracing must never affect provider stream behavior.
-        }
-
         if (transcriptStep.messageId !== currentStep.messageId) {
           transcriptStep = { messageId: currentStep.messageId, start: 0, end: 0 };
+        }
+        // Capture the provider boundary before processors can hold its finish chunk
+        // or replace the logical result with a guardrail. A rejected buffered reply
+        // does not retroactively reject the completed physical request.
+        let providerStream = guardedModelResult as ReadableStream<ChunkType<OUTPUT>>;
+        try {
+          providerStream =
+            modelSpanTracker?.wrapInferenceStream?.(providerStream) ??
+            (modelSpanTracker?.recordChunk
+              ? providerStream
+              : (modelSpanTracker?.wrapStream(providerStream) ?? providerStream));
+        } catch {
+          // Optional tracing must not interrupt provider output.
         }
         const outputStream = new MastraModelOutput<OUTPUT>({
           model: {
@@ -2653,12 +2991,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             version: currentStep.model.specificationVersion,
           },
           stream: subscribePendingSignals
-            ? watchInterruptibleStream(
-                trackedModelResult as ReadableStream<ChunkType<OUTPUT>>,
-                interruption.signal,
-                () => (interruptible = false),
-              )
-            : (trackedModelResult as ReadableStream<ChunkType<OUTPUT>>),
+            ? watchInterruptibleStream(providerStream, interruption.signal, () => (interruptible = false))
+            : providerStream,
           messageList,
           messageId: currentStep.messageId,
           options: {
@@ -2679,6 +3013,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             // Stream processors run per step, so their spans belong under the step span.
             tracingContext: modelSpanTracker?.getTracingContext() ?? tracingContext,
             processorStates,
+            agent,
             requestContext,
             abortSignal: options?.abortSignal,
           },
@@ -2752,6 +3087,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             outputProcessors,
             processorStates,
             agentId,
+            agent,
             processorRetryCount: inputData.processorRetryCount,
             outputWriter,
             requestContext,
@@ -2782,7 +3118,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                         activeTools: readScoped(scopeCtx, STEP_ACTIVE_TOOLS_KEY, 'stepActiveTools') as
                           | string[]
                           | undefined,
-                        requireToolApproval: requireToolApproval ?? requestContext?.get('__mastra_requireToolApproval'),
+                        requireToolApproval: resolveRunToolApprovalPolicy(requireToolApproval, requestContext),
                         autoResumeSuspendedTools,
                         permissionPolicy: requestContext?.get(TOOL_PERMISSION_POLICY_KEY),
                         hasBeforeToolExecutionHook:
@@ -3083,7 +3419,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           // After the abort branch, which waits running work out itself.
           await eagerCoordinator?.settleRunning(runAbortSignal);
           // The wait ends early when the run aborts; that abort wins over any retry or fallback.
-          if (runAbortSignal?.aborted) {
+          if (runAbortSignal?.aborted || options?.abortSignal?.aborted) {
             await options?.onAbort?.({
               steps: inputData?.output?.steps ?? [],
               text: runState.state.partialText,
@@ -3104,14 +3440,12 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
 
           // Non-terminal failures are rethrown and logged once as a failover warning by the fallback runner.
           if (isTerminalAttempt && isUpstreamError) {
-            const providerInfo = provider ? ` from ${provider}` : '';
-            const modelInfo = modelIdStr ? ` (model: ${modelIdStr})` : '';
-            logger?.error(`Upstream LLM API error${providerInfo}${modelInfo}`, {
-              error,
-              runId,
-              ...(provider && { provider }),
-              ...(modelIdStr && { modelId: modelIdStr }),
-            });
+            const activeProvider = currentStep.model.provider;
+            const providerInfo = activeProvider ? ` from ${singleLineLogText(activeProvider, 100)}` : '';
+            const requestedModelId = providerModelId(error) ?? currentStep.model.modelId;
+            const modelInfo = requestedModelId ? ` (model: ${singleLineLogText(requestedModelId, 100)})` : '';
+            logger?.error(providerErrorLogLine(`Upstream LLM API error${providerInfo}${modelInfo}`, error, runId));
+            logger?.debug('Upstream LLM API error details', { error, runId });
           } else if (isTerminalAttempt) {
             logger?.error('Error in LLM execution', {
               error,
@@ -3144,12 +3478,15 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           } else {
             // For non-last models, try processAPIError before falling through to next model
             // This allows error processors to fix the request and retry with the SAME model
+            // The attempt is over either way: the retry or the next model opens its own inference span.
+            modelSpanTracker?.failInference?.(error instanceof Error ? error : new Error(String(error)));
             const processorRunner = new ProcessorRunner({
               inputProcessors: inputProcessors || [],
               outputProcessors: outputProcessors || [],
               errorProcessors: errorProcessors || [],
               logger: logger || new ConsoleLogger({ level: 'error' }),
               agentName: agentId || 'unknown',
+              agent,
               processorStates,
             });
 
@@ -3158,12 +3495,6 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
               !responseRecoveryStep &&
               maxErrorProcessorRetries !== undefined &&
               currentRetryCount < maxErrorProcessorRetries;
-            const apiErrorWriter: ProcessorStreamWriter | undefined = outputWriter
-              ? {
-                  custom: async (data: { type: string }, options?: { messageId?: string }) =>
-                    outputWriter(data as ChunkType, { ...options, messageId: currentMessageId }),
-                }
-              : undefined;
 
             const errorResult = await processorRunner.runProcessAPIError({
               error,
@@ -3189,7 +3520,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
 
             // Retried or failed over: this attempt's calls are dropped either way.
             await discardAttemptEagerWork();
-            if (runAbortSignal?.aborted) {
+            if (runAbortSignal?.aborted || options?.abortSignal?.aborted) {
+              cleanupProviderToolSpans(true);
               await options?.onAbort?.({
                 steps: inputData?.output?.steps ?? [],
                 text: runState.state.partialText,
@@ -3230,6 +3562,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           }
         }
 
+        // The response has streamed: a run whose lease was lost meanwhile stops here, before another step.
+        settleRequest();
         // Handle abort detected via signal check in processOutputStream (loop broke early).
         // The model may not have thrown an AbortError (e.g. it continued streaming despite abort),
         // so this handles the case where processOutputStream completed normally via `break`.
@@ -3247,6 +3581,16 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           return { callBail: true, bailReason: 'abort' as const, outputStream, runState, stepTools: currentStep.tools };
         }
 
+        // An upstream failure may reach onFinish as a streamed error instead of a throw.
+        const attemptError = runState.state.apiError;
+        if (APICallError.isInstance(attemptError)) {
+          tracingScope?.set(UPSTREAM_ERROR_MODEL_KEY, {
+            error: attemptError,
+            provider: currentStep.model.provider,
+            modelId: currentStep.model.modelId,
+          });
+        }
+
         return {
           outputStream,
           callBail: false,
@@ -3260,7 +3604,10 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           if (terminalInputStepFailure && error === terminalInputStepFailure.error) return;
           if (!interruption.signal.aborted) throw error;
         })
-        .finally(() => stopListening?.());
+        .finally(() => {
+          settleRequest();
+          stopListening?.();
+        });
 
       if (!execution && terminalInputStepFailure) {
         const error = getErrorFromUnknown(terminalInputStepFailure.error, {
@@ -3306,7 +3653,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         for (const id of openReasoningIds) {
           safeEnqueue(controller, { type: 'reasoning-end', runId, from: ChunkFrom.AGENT, payload: { id } });
         }
-        modelSpanTracker?.interruptInference?.();
+        modelSpanTracker?.interruptInference?.(interruptionOutcome);
         const steps = inputData.output?.steps ?? [];
         const aborted = options?.abortSignal?.aborted === true;
         const result = {
@@ -3321,7 +3668,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           output: { text: '', toolCalls: [], usage: {}, steps },
           messages: { all: messageList.get.all.aiV5.model(), user: messageList.get.input.aiV5.model(), nonUser: [] },
           processorRetryCount: inputData.processorRetryCount,
-          ...(activeFallbackModelIndex > 0 ? { fallbackModelIndex: activeFallbackModelIndex } : {}),
+          ...carriedFallbackModel(models, activeFallbackModelIndex, triesEarlierEntries),
           ...(inputData.skipUnavailableAttachments ? { skipUnavailableAttachments: true } : {}),
           // Fork: a replacement request is a later iteration of the same run, so the
           // tool-surface fence and the PF-5349 recovery ceiling must survive it.
@@ -3411,11 +3758,12 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
       // 1. Non-last model: processAPIError was already run in the catch block, result passed via processAPIErrorRetry
       // 2. Last model: error came as a stream chunk, run processAPIError now
       let apiErrorRetryResult: { retry: boolean } | undefined = processAPIErrorRetry;
+      const attemptError = runState.state.apiError;
 
       if (!apiErrorRetryResult && runState.state.hasErrored && runState.state.apiError) {
         // Settled first so the suspension gate below sees calls still running.
-        await eagerCoordinator?.settleRunning(runAbortSignal);
-        if (runAbortSignal?.aborted) {
+        await eagerCoordinator?.settleRunning(runAbortSignal ?? options?.abortSignal);
+        if (runAbortSignal?.aborted || options?.abortSignal?.aborted) {
           cleanupProviderToolSpans(true);
           await options?.onAbort?.({
             steps: inputData?.output?.steps ?? [],
@@ -3438,15 +3786,9 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           errorProcessors: errorProcessors || [],
           logger: logger || new ConsoleLogger({ level: 'error' }),
           agentName: agentId || 'unknown',
+          agent,
           processorStates,
         });
-
-        const apiErrorWriter2: ProcessorStreamWriter | undefined = outputWriter
-          ? {
-              custom: async (data: { type: string }, options?: { messageId?: string }) =>
-                outputWriter(data as ChunkType, { ...options, messageId: currentMessageId }),
-            }
-          : undefined;
 
         const errorResult = await processorRunner.runProcessAPIError({
           error: runState.state.apiError,
@@ -3457,7 +3799,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           retryCount: currentRetryCount,
           requestContext,
           tracingContext: modelSpanTracker?.getTracingContext() ?? tracingContext,
-          writer: apiErrorWriter2,
+          writer: apiErrorWriter,
           abortSignal: options?.abortSignal,
           messageId: currentMessageId,
           rotateResponseMessageId: () => {
@@ -3468,6 +3810,18 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             return currentMessageId;
           },
         });
+
+        // A processor cancelled by the run's abort rejects, which the runner reports as no retry.
+        if (options?.abortSignal?.aborted) {
+          cleanupProviderToolSpans(true);
+          await options.onAbort?.({
+            steps: inputData?.output?.steps ?? [],
+            text: runState.state.partialText,
+          });
+          await settleEagerWorkOnAbort(controller);
+          safeEnqueue(controller, { type: 'abort', runId, from: ChunkFrom.AGENT, payload: {} });
+          return bailFromExecution('abort');
+        }
 
         if (errorResult.retry && canRetryError) {
           apiErrorRetryResult = errorResult;
@@ -3516,6 +3870,11 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
 
       // If processAPIError signaled retry, return early with retry metadata
       if (apiErrorRetryResult?.retry) {
+        // The retry opens its own inference span within this step, so close the failed one with its error.
+        if (attemptError) {
+          const failure = attemptError instanceof Error ? attemptError : new Error(String(attemptError));
+          modelSpanTracker?.failInference?.(failure);
+        }
         cleanupProviderToolSpans(true);
         // The failed attempt already streamed its partial output into the messageList.
         // Roll it back to this iteration's boundary, as a retrying tripwire does, so the
@@ -3526,10 +3885,11 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         // written again by the discard below.
         eagerCoordinator?.recarryCommittedWork(transcriptStep.messageId);
         messageList.rollbackToStepBoundary(transcriptStep.messageId, iterationBoundary);
+        restoreApiErrorRows(transcriptStep.messageId);
         // Same discard as the thrown-error path: this attempt's tool calls are dropped
         // (the step returns `toolCalls: []`), so its eager work must not survive either.
         await discardAttemptEagerWork();
-        if (runAbortSignal?.aborted) {
+        if (runAbortSignal?.aborted || options?.abortSignal?.aborted) {
           await options?.onAbort?.({
             steps: inputData?.output?.steps ?? [],
             text: runState.state.partialText,
@@ -3557,6 +3917,9 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             reason: 'retry',
             warnings,
             isContinued: true,
+            // The failed request is re-attempted within the same logical step, as durable does:
+            // no step, no step-finish, and nothing counted against maxSteps (COR-1554).
+            signalPreempted: true,
           },
           metadata: {
             providerMetadata: runState.state.providerOptions,
@@ -3573,7 +3936,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           },
           messages,
           processorRetryCount: nextProcessorRetryCount,
-          ...(activeFallbackModelIndex > 0 ? { fallbackModelIndex: activeFallbackModelIndex } : {}),
+          ...carriedFallbackModel(models, activeFallbackModelIndex, triesEarlierEntries),
           ...toolSurfaceFencePassthrough,
           ...(recoveryToolCeiling === undefined ? {} : { recoveryToolCeiling }),
           ...(skipUnavailableAttachments ? { skipUnavailableAttachments } : {}),
@@ -3611,6 +3974,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
               errorProcessors: errorProcessors || [],
               logger: logger || new ConsoleLogger({ level: 'error' }),
               agentName: agentId || 'unknown',
+              agent,
               processorStates,
             });
 
@@ -3709,6 +4073,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
           outputProcessors,
           logger: logger || new ConsoleLogger({ level: 'error' }),
           agentName: agentId || 'unknown',
+          agent,
           processorStates,
         });
 
@@ -3813,9 +4178,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         localToolCalls.length > 0 && localToolCalls.every(tc => localToolCallPayloadIsComplete(tc));
       const hasPendingToolCalls =
         localToolCalls.length > 0 &&
-        finishReason !== 'error' &&
-        finishReason !== 'content-filter' &&
-        (finishReason !== 'length' || hasCompleteLocalToolCalls);
+        (!TOOL_CALL_TERMINAL_FINISH_REASONS.has(finishReason) ||
+          (finishReason === 'length' && hasCompleteLocalToolCalls));
       // A non-terminal finish reason only re-enters the loop when the step produced tool calls
       // (matching the durable engine). Without tool calls (e.g. openai-compatible reports 'other'
       // when the stream omits finish_reason) re-sending the same request would duplicate the
@@ -3926,7 +4290,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         // two lines are therefore insurance against that arrangement changing, not a live
         // path: cheap, and the thing they prevent is a second real side effect.
         await discardAttemptEagerWork();
-        if (runAbortSignal?.aborted) {
+        if (runAbortSignal?.aborted || options?.abortSignal?.aborted) {
           await options?.onAbort?.({
             steps: inputData?.output?.steps ?? [],
             text: runState.state.partialText,
@@ -3955,7 +4319,6 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
       // than restarting at a primary that already failed. Ordinary successful
       // iterations may also start there; their normal fallback chain remains
       // available if it subsequently fails.
-      const nextFallbackModelIndex = activeFallbackModelIndex;
       // isContinued should be true if:
       // - shouldRetry is true (processor requested retry)
       // - OR there are non-provider-executed tool calls to process (some LLMs return finishReason 'stop' even with tool calls)
@@ -3999,7 +4362,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         },
         output: {
           text,
-          toolCalls: shouldRetry ? [] : toolCalls, // Clear tool calls on retry
+          toolCalls: processOutputStepTripwire ? [] : toolCalls, // Rejected tool calls must never execute
           usage: usage ?? inputData.output?.usage,
           steps,
           ...(object ? { object } : {}),
@@ -4008,7 +4371,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         // Track processor retry count for next iteration
         processorRetryCount: nextProcessorRetryCount,
         processorRetryFeedback: retryFeedbackText,
-        ...(nextFallbackModelIndex > 0 ? { fallbackModelIndex: nextFallbackModelIndex } : {}),
+        // A run that ends here never resumes, so it carries no model.
+        ...(shouldContinue ? carriedFallbackModel(models, activeFallbackModelIndex, triesEarlierEntries) : {}),
         ...toolSurfaceFencePassthrough,
         ...(recoveryToolCeiling === undefined ? {} : { recoveryToolCeiling }),
       };

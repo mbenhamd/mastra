@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod/v4';
 import { Mastra } from '../mastra';
 import { MastraCompositeStore } from '../storage/base';
+import { applyNotificationRoutingRequirement } from './routing';
 import { InMemoryNotificationsStorage, NotificationsStorage } from './storage';
-import type { UpdateNotificationInput } from './types';
+import type { CreateNotificationInput, UpdateNotificationInput } from './types';
 import {
   buildNotificationDispatchSchedule,
   createNotificationDispatchWorkflow,
@@ -18,7 +19,7 @@ import {
   MAX_NOTIFICATION_DELIVERY_ATTEMPTS,
   resolveNotificationDeliveryDecision,
   summarizeNotifications,
-} from '.';
+} from './index';
 
 describe('notification inbox', () => {
   it('stores thread-scoped notifications and filters inbox queries', async () => {
@@ -190,6 +191,31 @@ describe('notification inbox', () => {
     expect(updated.every(notification => notification.status === 'dismissed')).toBe(true);
   });
 
+  // An adapter published before createNotificationOnce: its unique key rejects the second of two
+  // racing inserts, and the default must answer with the row the other sender stored.
+  it('returns the row another sender stored when an old adapter rejects the racing insert', async () => {
+    class RacedLegacyStorage extends InMemoryNotificationsStorage {
+      override createNotificationOnce = NotificationsStorage.prototype.createNotificationOnce;
+      rivalWritesFirst = true;
+      override async createNotification(input: CreateNotificationInput) {
+        if (this.rivalWritesFirst) await super.createNotification({ ...input, summary: 'Stored by the rival' });
+        throw new Error('duplicate key value violates unique constraint');
+      }
+    }
+    const storage = new RacedLegacyStorage();
+    const input = { id: 'idem-1', threadId: 'thread-1', source: 'jobs', kind: 'finished', summary: 'Mine' };
+
+    const raced = await storage.createNotificationOnce(input);
+
+    expect(raced).toMatchObject({ created: false, record: { id: 'idem-1', summary: 'Stored by the rival' } });
+
+    storage.rivalWritesFirst = false;
+    await expect(storage.createNotificationOnce({ ...input, id: 'idem-2' })).rejects.toThrow(
+      'duplicate key value violates unique constraint',
+    );
+    await expect(storage.getNotification({ threadId: 'thread-1', id: 'idem-2' })).resolves.toBeNull();
+  });
+
   it('fallback bulk update bounds how many per-record writes are in flight at once', async () => {
     let inFlight = 0;
     let maxInFlight = 0;
@@ -278,6 +304,44 @@ describe('notification inbox', () => {
       notificationIds: ['n1'],
       bySource: { github: 1 },
     });
+  });
+
+  it('gives a notification the same signal ID regardless of attribute key order', async () => {
+    const storage = new InMemoryNotificationsStorage();
+    const base = { threadId: 'thread-1', source: 'github', kind: 'review', priority: 'high' as const };
+    const record = await storage.createNotification({
+      ...base,
+      id: 'n1',
+      summary: 'Review verdict: approved',
+      attributes: { pr: '42', repo: 'mastra' },
+    });
+    // Stores such as PostgreSQL JSONB can hand the attributes back in another order.
+    const reread = { ...record, attributes: { repo: 'mastra', pr: '42' } };
+
+    expect(createNotificationSignal(reread).id).toBe(createNotificationSignal(record).id);
+    expect(createNotificationSignal({ ...record, attributes: { pr: '43', repo: 'mastra' } }).id).not.toBe(
+      createNotificationSignal(record).id,
+    );
+  });
+
+  it('gives a notification the same signal ID when a store reads an omitted attribute back as null', async () => {
+    const storage = new InMemoryNotificationsStorage();
+    const record = await storage.createNotification({
+      threadId: 'thread-1',
+      source: 'github',
+      kind: 'review',
+      priority: 'high',
+      id: 'n1',
+      summary: 'Review verdict: approved',
+      attributes: { pr: '42', reviewer: undefined },
+    });
+    // MongoDB stores an `undefined` attribute as `null`.
+    const reread = { ...record, attributes: { pr: '42', reviewer: null } };
+
+    expect(createNotificationSignal(reread).id).toBe(createNotificationSignal(record).id);
+    expect(createNotificationSignal({ ...record, attributes: { pr: '42', reviewer: 'arthur' } }).id).not.toBe(
+      createNotificationSignal(record).id,
+    );
   });
 
   it('uses one inbox tool to list, read, search, and update notifications', async () => {
@@ -697,6 +761,45 @@ describe('notification inbox', () => {
     });
   });
 
+  it('starts a deferred delivery with the scopes it was sent with, queueing it when the active run holds others', async () => {
+    const storage = new InMemoryNotificationsStorage();
+    const now = new Date('2026-05-30T12:00:00Z');
+    const sent: any[] = [];
+    const queued: any[] = [];
+    const sendSignal = vi.fn((signal, target) => {
+      sent.push(target);
+      return {
+        accepted: Promise.resolve({ action: 'blocked', reason: 'scope-mismatch', runId: 'run-r1' }),
+        signal,
+      };
+    });
+    const queueSignal = vi.fn((signal, target) => {
+      queued.push(target);
+      return { accepted: Promise.resolve({ action: 'deliver', runId: 'run-r2' }), signal };
+    });
+    const mastra = { getAgentById: vi.fn(async () => ({ sendSignal, queueSignal })) } as any;
+    await storage.createNotification({
+      id: 'n1',
+      agentId: 'agent-1',
+      resourceId: 'resource-1',
+      threadId: 'thread-1',
+      source: 'github',
+      kind: 'ci-status',
+      priority: 'high',
+      summary: 'CI failed',
+      deliverAt: now,
+      metadata: applyNotificationRoutingRequirement(undefined, { scopes: ['request:r2'] }),
+    });
+
+    const result = await dispatchDueNotifications({ mastra, storage, now });
+
+    expect(result.failed).toEqual([]);
+    expect(result.delivered).toMatchObject([{ id: 'n1', status: 'delivered' }]);
+    expect(sent).toEqual([{ resourceId: 'resource-1', threadId: 'thread-1', scopes: ['request:r2'] }]);
+    expect(queued).toEqual(sent);
+    expect(result.signals[0]?.metadata).not.toHaveProperty('__mastraNotificationRouting');
+  });
+
   it('resolves stream options for deferred deliveries so a woken idle thread has a request context', async () => {
     const storage = new InMemoryNotificationsStorage();
     const now = new Date('2026-05-30T12:00:00Z');
@@ -735,6 +838,79 @@ describe('notification inbox', () => {
       threadId: 'thread-1',
       ifIdle: { streamOptions },
     });
+  });
+
+  it('delivers a deferred persist-only notification without waking the idle thread', async () => {
+    const storage = new InMemoryNotificationsStorage();
+    const now = new Date('2026-05-30T12:00:00Z');
+    const sent: any[] = [];
+    const sendSignal = vi.fn((signal, target) => {
+      sent.push({ signal, target });
+      return { accepted: Promise.resolve({ action: 'persist' }), signal };
+    });
+    const mastra = { getAgentById: vi.fn(async () => ({ sendSignal })) } as any;
+    await storage.createNotification({
+      id: 'n1',
+      agentId: 'agent-1',
+      resourceId: 'resource-1',
+      threadId: 'thread-1',
+      source: 'factory',
+      kind: 'rule-message',
+      priority: 'high',
+      summary: 'New commits on pull request #17.',
+      deliverAt: now,
+      metadata: { __mastraNotificationRouting: { idleBehavior: 'persist' } },
+    });
+
+    const result = await dispatchDueNotifications({ mastra, storage, now });
+
+    expect(result.failed).toEqual([]);
+    expect(sent[0]?.target).toEqual({
+      resourceId: 'resource-1',
+      threadId: 'thread-1',
+      ifIdle: { behavior: 'persist' },
+    });
+  });
+
+  it('summarizes a batch asleep only when every record asked to persist', async () => {
+    const storage = new InMemoryNotificationsStorage();
+    const now = new Date('2026-05-30T12:00:00Z');
+    const record = (id: string, threadId: string, persist: boolean) =>
+      storage.createNotification({
+        id,
+        agentId: 'agent-1',
+        resourceId: 'resource-1',
+        threadId,
+        source: 'factory',
+        kind: 'rule-message',
+        priority: 'high',
+        summary: `${id} summary`,
+        summaryAt: now,
+        ...(persist ? { metadata: { __mastraNotificationRouting: { idleBehavior: 'persist' as const } } } : {}),
+      });
+    await record('p1', 'thread-sleeping', true);
+    await record('p2', 'thread-sleeping', true);
+    await record('m1', 'thread-waking', true);
+    await record('m2', 'thread-waking', false);
+    const sent: any[] = [];
+    const sendSignal = vi.fn((signal, target) => {
+      sent.push({ signal, target });
+      return { accepted: Promise.resolve({ action: 'persist' }), signal };
+    });
+    const mastra = { getAgentById: vi.fn(async () => ({ sendSignal })) } as any;
+
+    const result = await dispatchDueNotifications({ mastra, storage, now });
+
+    expect(result.failed).toEqual([]);
+    const targetFor = (threadId: string) => sent.find(entry => entry.target.threadId === threadId)?.target;
+    // Every record of the batch persisted: the summary keeps the thread asleep too.
+    expect(targetFor('thread-sleeping')).toEqual({
+      resourceId: 'resource-1',
+      threadId: 'thread-sleeping',
+      ifIdle: { behavior: 'persist' },
+    });
+    // One record wanted a wake: the mixed summary still wakes.
+    expect(targetFor('thread-waking')).toEqual({ resourceId: 'resource-1', threadId: 'thread-waking' });
   });
 
   it('resolves stream options for deferred summary deliveries with non-low priorities', async () => {
@@ -1134,6 +1310,68 @@ describe('notification inbox', () => {
       summaryAt: undefined,
       summarySignalId: result.signals[0]?.id,
     });
+  });
+
+  it('leaves a due notification pending without counting an attempt when its signal is blocked', async () => {
+    const storage = new InMemoryNotificationsStorage();
+    const now = new Date('2026-05-30T12:00:00Z');
+    const sendSignal = vi.fn((signal, _target) => ({
+      accepted: Promise.resolve({ action: 'blocked', reason: 'thread-blocked', runId: 'other-run' }),
+      signal,
+    }));
+    const mastra = { getAgentById: vi.fn(async () => ({ sendSignal })) } as any;
+    await storage.createNotification({
+      id: 'n1',
+      agentId: 'agent-1',
+      resourceId: 'resource-1',
+      threadId: 'thread-1',
+      source: 'github',
+      kind: 'mention',
+      summary: 'blocked',
+      deliverAt: now,
+    });
+
+    const result = await dispatchDueNotifications({ mastra, storage, now });
+
+    expect(sendSignal).toHaveBeenCalledTimes(1);
+    expect(result.delivered).toEqual([]);
+    expect(result.failed).toEqual([]);
+    const stored = await storage.getNotification({ threadId: 'thread-1', id: 'n1' });
+    expect(stored).toMatchObject({ status: 'pending', lastDeliveryAttemptAt: now });
+    expect(stored?.deliveredSignalId).toBeUndefined();
+    expect(stored?.deliveryAttempts ?? 0).toBe(0);
+    await expect(storage.listDueNotifications({ now })).resolves.toMatchObject([{ id: 'n1' }]);
+  });
+
+  it('keeps a due summary due without counting an attempt when its signal is blocked', async () => {
+    const storage = new InMemoryNotificationsStorage();
+    const now = new Date('2026-05-30T12:00:00Z');
+    const sendSignal = vi.fn((signal, _target) => ({
+      accepted: Promise.resolve({ action: 'blocked', reason: 'thread-blocked', runId: 'other-run' }),
+      signal,
+    }));
+    const mastra = { getAgentById: vi.fn(async () => ({ sendSignal })) } as any;
+    await storage.createNotification({
+      id: 'n1',
+      agentId: 'agent-1',
+      resourceId: 'resource-1',
+      threadId: 'thread-1',
+      source: 'github',
+      kind: 'mention',
+      summary: 'blocked summary',
+      summaryAt: now,
+    });
+
+    const result = await dispatchDueNotifications({ mastra, storage, now });
+
+    expect(sendSignal).toHaveBeenCalledTimes(1);
+    expect(result.delivered).toEqual([]);
+    expect(result.failed).toEqual([]);
+    const stored = await storage.getNotification({ threadId: 'thread-1', id: 'n1' });
+    expect(stored).toMatchObject({ status: 'pending', summaryAt: now, lastDeliveryAttemptAt: now });
+    expect(stored?.summarySignalId).toBeUndefined();
+    expect(stored?.deliveryAttempts ?? 0).toBe(0);
+    await expect(storage.listDueNotifications({ now })).resolves.toMatchObject([{ id: 'n1' }]);
   });
 
   it('keeps the persist behavior for all-low-priority summaries and passes only the policy request context', async () => {

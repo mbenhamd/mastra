@@ -80,6 +80,7 @@ describe('createDurableAgenticWorkflow response recovery arbitration', () => {
     try {
       await expect(
         loopEntry.condition({
+          getState: async () => ({}),
           inputData: state,
           getInitData: () => state,
           mastra: undefined,
@@ -121,7 +122,12 @@ describe('createDurableAgenticWorkflow response recovery arbitration', () => {
 
     try {
       await expect(
-        loopEntry.condition({ inputData: state, getInitData: () => state, mastra: undefined }),
+        loopEntry.condition({
+          getState: async () => ({}),
+          inputData: state,
+          getInitData: () => state,
+          mastra: undefined,
+        }),
       ).resolves.toBe(true);
       expect(state.responseRecovery).toEqual({ phase: 'reserved', reservedAtIteration: 1 });
       expect(state.lastStepResult.isContinued).toBe(true);
@@ -165,6 +171,7 @@ describe('createDurableAgenticWorkflow response recovery arbitration', () => {
     try {
       await expect(
         loopEntry.condition({
+          getState: async () => ({}),
           inputData: state,
           getInitData: () => state,
           mastra: undefined,

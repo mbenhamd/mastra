@@ -12,6 +12,8 @@ import { ASK_USER_TOOL_ID, askUserOptionSchema, askUserSelectionModeSchema } fro
 export interface AskUserOption {
   label: string;
   description?: string;
+  /** A display hint for the host, not a default answer. */
+  recommended?: boolean;
 }
 
 /**
@@ -58,6 +60,12 @@ export interface AskUserSuspendPayload {
 const optionSchema = z.object({
   label: z.string().describe('Short display text for this option (1-5 words)'),
   description: z.string().optional().describe('Explanation of what this option means'),
+  recommended: z
+    .boolean()
+    .optional()
+    .describe(
+      'Set true on at most one option, the one you would pick, so the host can highlight it. Leave it unset on every option when you have no preference. A display hint only; it does not answer for the user.',
+    ),
 });
 
 /**

@@ -1,5 +1,6 @@
 import type { IMastraLogger } from '../../logger';
 import type { MemoryConfigInternal } from '../../memory';
+import { persistGeneratedMessages } from '../../memory/internal';
 import type { MastraMemory } from '../../memory/memory';
 import type { ObservationalMemorySourceWriteGuard } from '../../storage';
 import { isRunFenceConflictError } from '../../storage/run-fencing';
@@ -195,14 +196,18 @@ export class SaveQueueManager {
     const snapshot = messageList.snapshotUnsavedMessages({ detached: true });
     const newMessages = filterMessagesForPersistence(snapshot.messages);
     if (newMessages.length > 0 && this.memory) {
-      // Fork: the snapshot is acknowledged only after storage confirms the write
-      // (below), so a failed save leaves these messages unsaved for a later retry
-      // (the same guarantee upstream #27549 gets from drainUnsavedMessagesForSave().restore).
-      const saved = await this.memory.saveMessages({
+      const compactedIds = new Set(newMessages.map(message => message.id));
+      const input = {
         messages: newMessages,
         memoryConfig,
+        embeddedMessages: messageList.getEmbeddedMessages(),
         observationalMemorySourceWriteGuard: messageList.serialize().memoryInfo?.observationalMemorySourceWriteGuard,
-      });
+      };
+      const saved = await persistGeneratedMessages(
+        this.memory,
+        input,
+        snapshot.generatedMessageIds.filter(id => compactedIds.has(id)),
+      );
       this.notifySaved(saved);
       noteThreadMessagesSaved({ threadId, resourceId: newMessages.find(m => m.resourceId)?.resourceId, savedAt });
     }
@@ -228,11 +233,13 @@ export class SaveQueueManager {
     if (!this.memory) {
       throw new Error('Cannot strictly persist messages without a memory backend');
     }
-    const saved = await this.memory.saveMessages({
-      messages: newMessages,
-      memoryConfig,
-      observationalMemorySourceWriteGuard,
-    });
+    const compactedIds = new Set(newMessages.map(message => message.id));
+    const input = { messages: newMessages, memoryConfig, observationalMemorySourceWriteGuard };
+    const saved = await persistGeneratedMessages(
+      this.memory,
+      input,
+      snapshot.generatedMessageIds.filter(id => compactedIds.has(id)),
+    );
     snapshot.commit();
     this.notifySaved(saved);
     // Strict snapshots are captured before waiting in the queue. Their write time
@@ -255,9 +262,8 @@ export class SaveQueueManager {
 
     if (earliest && now - earliest > SaveQueueManager.MAX_STALENESS_MS) {
       return this.flushMessages(messageList, threadId, memoryConfig);
-    } else {
-      return this.debounceSave(threadId, messageList, memoryConfig);
     }
+    return this.debounceSave(threadId, messageList, memoryConfig);
   }
 
   /**

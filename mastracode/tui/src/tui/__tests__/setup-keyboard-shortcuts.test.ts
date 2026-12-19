@@ -58,6 +58,9 @@ vi.mock('../status-line.js', () => ({
   updateStatusLine: vi.fn(),
 }));
 
+const flags = vi.hoisted(() => ({ knowledgeOn: false }));
+vi.mock('../utils/experimental-features.js', () => ({ isKnowledgeEnabled: () => flags.knowledgeOn }));
+
 vi.mock('../model-packs/apply.js', () => ({
   switchModeWithPack: vi.fn(),
 }));
@@ -75,7 +78,7 @@ function setPlatform(platform: NodeJS.Platform) {
 
 afterEach(() => {
   Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
-  delete process.env.MASTRACODE_EXPERIMENTAL_SUBCONSCIOUS;
+  flags.knowledgeOn = false;
   vi.mocked(execFileSync).mockReset();
   vi.restoreAllMocks();
 });
@@ -108,6 +111,7 @@ function createState(isRunning: boolean) {
       activeInlinePlanApproval: undefined,
       activeInlineQuestion: undefined,
       pendingInlineQuestions: [],
+      inlinePromptChoices: new Map(),
       userInitiatedAbort: false,
       lastCtrlCTime: 0,
       lastClearedText: '',
@@ -251,7 +255,7 @@ describe('setupKeyboardShortcuts', () => {
   });
 
   it('defaults slash-command autocomplete to the first visible built-in command before custom commands', () => {
-    process.env.MASTRACODE_EXPERIMENTAL_SUBCONSCIOUS = '1';
+    flags.knowledgeOn = true;
     autocompleteProviders.length = 0;
     const { state, editor } = createState(false);
     state.customSlashCommands = [
@@ -341,7 +345,7 @@ describe('setupKeyboardShortcuts', () => {
       'Alias for /memory',
     );
     expect(autocompleteProviders[0]?.commands.find(command => command.name === 'knowledge')?.description).toBe(
-      'Browse scoped Subconscious knowledge',
+      'Browse scoped knowledge',
     );
     expect(commandNames).not.toContain('memory-gateway');
     expect(commandNames.indexOf('/deploy')).toBeGreaterThan(commandNames.indexOf('help'));
@@ -351,7 +355,7 @@ describe('setupKeyboardShortcuts', () => {
     expect(commandNames.slice(-5)).toEqual(['/deploy', 'goal/deploy', '/ship', 'skill/lint-fix', 'goal/review']);
   });
 
-  it('hides experimental knowledge autocomplete unless Subconscious is enabled', () => {
+  it('hides experimental knowledge autocomplete unless Knowledge is enabled', () => {
     autocompleteProviders.length = 0;
     const { state } = createState(false);
 
@@ -727,6 +731,8 @@ describe('setupKeyboardShortcuts', () => {
   it('suspends the process with Ctrl+Z and restarts rendering on SIGCONT', () => {
     setPlatform('darwin');
     const { state, actions } = createState(false);
+    const themeSync = { pause: vi.fn(), resume: vi.fn(async () => {}), dispose: vi.fn() };
+    Object.assign(state, { themeSync });
     const onceSpy = vi
       .spyOn(process, 'once')
       .mockImplementation((_event: string | symbol, _listener: (...args: any[]) => void) => {
@@ -743,21 +749,26 @@ describe('setupKeyboardShortcuts', () => {
     actions.get('suspend')?.();
 
     expect(state.ui.stop).toHaveBeenCalledTimes(1);
+    expect(themeSync.pause.mock.invocationCallOrder[0]).toBeLessThan(state.ui.stop.mock.invocationCallOrder[0]!);
     expect(onceSpy).toHaveBeenCalledWith('SIGCONT', expect.any(Function));
     expect(killSpy).toHaveBeenCalledWith(process.pid, 'SIGTSTP');
     expect(state.ui.start).not.toHaveBeenCalled();
+    expect(themeSync.resume).not.toHaveBeenCalled();
 
     const onContinue = onceSpy.mock.calls[0]?.[1] as (() => void) | undefined;
     onContinue?.();
 
     expect(state.ui.start).toHaveBeenCalledTimes(1);
     expect(state.ui.requestRender).toHaveBeenCalledTimes(1);
+    expect(themeSync.resume).toHaveBeenCalledTimes(1);
   });
 
   it('restores the TUI and shows an error when process suspension fails', () => {
     setPlatform('darwin');
     vi.mocked(showError).mockClear();
     const { state, actions } = createState(false);
+    const themeSync = { pause: vi.fn(), resume: vi.fn(async () => {}), dispose: vi.fn() };
+    Object.assign(state, { themeSync });
     const onceSpy = vi.spyOn(process, 'once').mockImplementation(() => process);
     const offSpy = vi.spyOn(process, 'off').mockImplementation(() => process);
     vi.spyOn(process, 'kill').mockImplementation(() => {
@@ -777,6 +788,7 @@ describe('setupKeyboardShortcuts', () => {
     expect(offSpy).toHaveBeenCalledWith('SIGCONT', onContinue);
     expect(state.ui.start).toHaveBeenCalledTimes(1);
     expect(state.ui.requestRender).toHaveBeenCalledTimes(1);
+    expect(themeSync.resume).toHaveBeenCalledTimes(1);
     expect(showError).toHaveBeenCalledWith(state, 'Unable to suspend in the current terminal');
   });
 

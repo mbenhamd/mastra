@@ -18,7 +18,6 @@ import type {
   InferPublicSchema,
   InferPublicSchemaInput,
   PublicSchema,
-  StandardSchemaWithJSON,
 } from '@mastra/core/schema';
 import { toStandardSchema } from '@mastra/core/schema';
 import type { ChunkType, LanguageModelUsage } from '@mastra/core/stream';
@@ -163,7 +162,7 @@ export function createStep<
 export function createStep<TStepId extends string, TStepOutput>(
   agent: InngestSubAgent<TStepId> | Agent<TStepId, any>,
   agentOptions: AgentStepOptions<TStepOutput> & {
-    structuredOutput: { schema: StandardSchemaWithJSON<TStepOutput> };
+    structuredOutput: { schema: PublicSchema<TStepOutput> };
     retries?: number;
     scorers?: DynamicArgument<MastraScorers>;
     metadata?: StepMetadata;
@@ -1095,9 +1094,9 @@ export function init<TDefaultRequestContext = unknown>(inngest: Inngest) {
       TRequestContext extends Record<string, any> | unknown = unknown,
       TRawInput = TInput,
     >(
-      workflow: Workflow<InngestEngineType, TSteps, string, TState, TInput, TOutput, TPrev, TRequestContext, TRawInput>,
+      workflow: Workflow<InngestEngineType, TSteps, string, TState, TInput, TOutput, TPrev, TRequestContext, 1, TRawInput>,
       opts: { id: TWorkflowId },
-    ): Workflow<InngestEngineType, TSteps, TWorkflowId, TState, TInput, TOutput, TPrev, TRequestContext, TRawInput> {
+    ): Workflow<InngestEngineType, TSteps, TWorkflowId, TState, TInput, TOutput, TPrev, TRequestContext, 1, TRawInput> {
       const wf: Workflow<
         InngestEngineType,
         TSteps,
@@ -1107,6 +1106,7 @@ export function init<TDefaultRequestContext = unknown>(inngest: Inngest) {
         TOutput,
         TPrev,
         TRequestContext,
+        1,
         TRawInput
       > = new Workflow({
         id: opts.id,

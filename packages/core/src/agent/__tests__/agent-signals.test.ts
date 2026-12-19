@@ -4715,7 +4715,7 @@ describe('Agent signals', () => {
       await expect(queuedSignal.accepted).resolves.toMatchObject({ action: 'deliver' });
       expect(getStreamCount()).toBe(1);
 
-      const cancelled = ownerRuntime.cancelQueuedMessages(
+      const cancelled = await ownerRuntime.cancelQueuedMessages(
         ownerAgent,
         { ...target, signalIds: [queuedSignal.signal.id] },
         pubsub,
@@ -5156,7 +5156,7 @@ describe('Agent signals', () => {
       // start and then loses the lease. Only a SYNCHRONOUS throw reaches the
       // drain's catch, so the cancellation must land synchronously with it.
       vi.spyOn(pubsub, 'transferLease').mockImplementationOnce(() => {
-        ownerRuntime.cancelQueuedMessages(
+        void ownerRuntime.cancelQueuedMessages(
           ownerAgent,
           { resourceId: target.resourceId, threadId: target.threadId, signalIds: [queuedSignal.signal.id] },
           pubsub,
@@ -5322,7 +5322,7 @@ describe('Agent signals', () => {
       });
       await pubsub.flush();
       await nextTick();
-      expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
+      expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
         cancelledSignalIds: [],
       });
       release();
@@ -5365,7 +5365,7 @@ describe('Agent signals', () => {
       });
       await pubsub.flush();
       await nextTick();
-      expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
+      expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
         cancelledSignalIds: [],
       });
       releaseFirst();
@@ -6978,9 +6978,11 @@ describe('Agent signals', () => {
         observer ??= await follower.subscribeToThread(agent, scope, pubsub);
         await pubsub.flush();
         await nextTick();
-        expect(follower.cancelQueuedMessages(agent, { ...scope, signalIds: [signal.signal.id] }, pubsub)).toEqual({
-          cancelledSignalIds: [],
-        });
+        expect(await follower.cancelQueuedMessages(agent, { ...scope, signalIds: [signal.signal.id] }, pubsub)).toEqual(
+          {
+            cancelledSignalIds: [],
+          },
+        );
         expect(pubsub.publishedData.filter(data => data.type === 'signals-cancelled')).toEqual([
           { type: 'signals-cancelled', signalIds: [signal.signal.id] },
         ]);
@@ -7100,7 +7102,9 @@ describe('Agent signals', () => {
           await pubsub.flush();
           release();
           await nextTick();
-          expect(agent.cancelQueuedMessages({ ...scope, signalIds: [signal.id] })).toEqual({ cancelledSignalIds: [] });
+          expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [signal.id] })).toEqual({
+            cancelledSignalIds: [],
+          });
           await agent.queueMessage('surviving retry input', scope).accepted;
           releaseFirst();
           await first.text;
@@ -7229,7 +7233,7 @@ describe('Agent signals', () => {
         });
         await pubsub.flush();
         await nextTick();
-        expect(agent.cancelQueuedMessages({ ...scope, signalIds: [cancelled.id] }).cancelledSignalIds).toEqual([
+        expect((await agent.cancelQueuedMessages({ ...scope, signalIds: [cancelled.id] })).cancelledSignalIds).toEqual([
           cancelled.id,
         ]);
         releaseFirst();
@@ -7291,7 +7295,8 @@ describe('Agent signals', () => {
           await nextTick();
           if (cancel)
             expect(
-              runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [signal.id] }, pubsub).cancelledSignalIds,
+              (await runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [signal.id] }, pubsub))
+                .cancelledSignalIds,
             ).toEqual([signal.id]);
           else expect(runtime.drainPendingSignals(runId, pubsub).map(entry => entry.id)).toEqual([signal.id]);
           await pubsub.publish(topic, event);
@@ -7381,7 +7386,7 @@ describe('Agent signals', () => {
           });
           await pubsub.flush();
           await nextTick();
-          expect(agent.cancelQueuedMessages({ ...scope, signalIds: [pending.signal.id] })).toEqual({
+          expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [pending.signal.id] })).toEqual({
             cancelledSignalIds: [],
           });
           release();
@@ -7444,7 +7449,7 @@ describe('Agent signals', () => {
       });
       await pubsub.flush();
       await nextTick();
-      expect(runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [pending.signal.id] }, pubsub)).toEqual({
+      expect(await runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [pending.signal.id] }, pubsub)).toEqual({
         cancelledSignalIds: [],
       });
       expect(pubsub.subscriberCount(topic)).toBe(1);
@@ -7549,7 +7554,7 @@ describe('Agent signals', () => {
           if (observer === 'disconnected') owner?.unsubscribe();
           // Requested remote-only IDs are published but never included in the local result.
           expect(
-            followerRuntime.cancelQueuedMessages(
+            await followerRuntime.cancelQueuedMessages(
               agent,
               { ...scope, signalIds: [removed.signal.id, removed.signal.id, ownerOnly.signal.id, 'missing'] },
               pubsub,
@@ -7560,11 +7565,11 @@ describe('Agent signals', () => {
           expect(pubsub.publishedData.filter(data => data.type === 'signals-cancelled')).toEqual([
             { type: 'signals-cancelled', signalIds: [removed.signal.id, ownerOnly.signal.id, 'missing'] },
           ]);
-          expect(agent.cancelQueuedMessages({ ...scope, signalIds: [removed.signal.id, ownerOnly.signal.id] })).toEqual(
-            {
-              cancelledSignalIds: [],
-            },
-          );
+          expect(
+            await agent.cancelQueuedMessages({ ...scope, signalIds: [removed.signal.id, ownerOnly.signal.id] }),
+          ).toEqual({
+            cancelledSignalIds: [],
+          });
           releaseFirst();
           await first.text;
           await vi.waitFor(() => expect(getStreamCount()).toBe(2));
@@ -7641,14 +7646,14 @@ describe('Agent signals', () => {
           if (replay) await subscribe();
           await nextTick();
           expect(
-            runtime.cancelQueuedMessages(
+            await runtime.cancelQueuedMessages(
               agent,
               { ...scope, signalIds: ['cancel-replay-true', 'cancel-replay-false'] },
               pubsub,
             ),
           ).toEqual({ cancelledSignalIds: [] });
           expect(pubsub.publishedData.filter(data => data.type === 'signals-cancelled')).toHaveLength(3);
-          expect(runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [marker.id] }, pubsub)).toEqual({
+          expect(await runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [marker.id] }, pubsub)).toEqual({
             cancelledSignalIds: [marker.id],
           });
         } finally {
@@ -7704,7 +7709,7 @@ describe('Agent signals', () => {
         await nextTick();
         expect(counts).toEqual([0, 1, 0]);
         expect(pubsub.publishedData.filter(data => data.type === 'signals-cancelled')).toHaveLength(2);
-        expect(runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [queued.signal.id] }, pubsub)).toEqual({
+        expect(await runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [queued.signal.id] }, pubsub)).toEqual({
           cancelledSignalIds: [],
         });
       } finally {
@@ -7804,7 +7809,7 @@ describe('Agent signals', () => {
             });
             await pubsub.flush();
             await nextTick();
-            expect(agent.cancelQueuedMessages({ ...scope, signalIds: [pending.signal.id] })).toEqual({
+            expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [pending.signal.id] })).toEqual({
               cancelledSignalIds: [],
             });
           }
@@ -7927,12 +7932,12 @@ describe('Agent signals', () => {
         });
         await pubsub.flush();
         await nextTick();
-        expect(owner.cancelQueuedMessages(agent, { ...scope, signalIds: [marker.id] }, pubsub)).toEqual({
+        expect(await owner.cancelQueuedMessages(agent, { ...scope, signalIds: [marker.id] }, pubsub)).toEqual({
           cancelledSignalIds: [marker.id],
         });
         expect(owner.isRunAborted('new-clear-run', pubsub)).toBe(false);
         expect(owner.isRunAborted('old-clear-run', pubsub)).toBe(false);
-        expect(owner.cancelQueuedMessages(agent, { ...scope, signalIds: [survivor.signal.id] }, pubsub)).toEqual({
+        expect(await owner.cancelQueuedMessages(agent, { ...scope, signalIds: [survivor.signal.id] }, pubsub)).toEqual({
           cancelledSignalIds: [survivor.signal.id],
         });
         expect(decodeLeaseOwnerRunId(pubsub.owners.get(key))).toBe('new-clear-run');
@@ -8082,7 +8087,7 @@ describe('Agent signals', () => {
           await prepared;
           if (cancelById) {
             // Handoff prevents local success; deliver the request before testing preparation cleanup.
-            expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
+            expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
               cancelledSignalIds: [],
             });
             await pubsub.flush();
@@ -8210,24 +8215,26 @@ describe('Agent signals', () => {
         const idle = other.queueMessage('remove other idle', { ...scope, queueOwnerId: 'group' });
         await idle.accepted;
         await other.queueMessage('keep other idle', { ...scope, queueOwnerId: 'keep' }).accepted;
-        expect(agent.cancelQueuedMessages({ ...scope, queueOwnerId: 'group' })).toEqual({ cancelledSignalIds: [] });
+        expect(await agent.cancelQueuedMessages({ ...scope, queueOwnerId: 'group' })).toEqual({
+          cancelledSignalIds: [],
+        });
         expect(
-          agent.cancelQueuedMessages({
+          await agent.cancelQueuedMessages({
             ...scope,
             threadId: 'wrong-thread',
             signalIds: [preRun.signal.id, idle.signal.id],
           }),
         ).toEqual({ cancelledSignalIds: [] });
         expect(
-          agent.cancelQueuedMessages({ ...scope, resourceId: 'wrong-user', signalIds: [preRun.signal.id] }),
+          await agent.cancelQueuedMessages({ ...scope, resourceId: 'wrong-user', signalIds: [preRun.signal.id] }),
         ).toEqual({ cancelledSignalIds: [] });
         expect(
-          other.cancelQueuedMessages({
+          await other.cancelQueuedMessages({
             ...scope,
             signalIds: [preRun.signal.id, idle.signal.id, preRun.signal.id, 'missing'],
           }),
         ).toEqual({ cancelledSignalIds: [preRun.signal.id, idle.signal.id] });
-        expect(other.cancelQueuedMessages({ ...scope, signalIds: [preRun.signal.id] })).toEqual({
+        expect(await other.cancelQueuedMessages({ ...scope, signalIds: [preRun.signal.id] })).toEqual({
           cancelledSignalIds: [],
         });
         expect(counts.at(-1)).toBe(1);
@@ -8293,7 +8300,7 @@ describe('Agent signals', () => {
         releaseFirst();
         await output.text;
         await forwarded;
-        expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
+        expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
           cancelledSignalIds: [],
         });
         release();
@@ -8373,11 +8380,13 @@ describe('Agent signals', () => {
             await pubsub.flush();
             await nextTick();
           } else {
-            expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id, queued.signal.id] })).toEqual({
+            expect(
+              await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id, queued.signal.id] }),
+            ).toEqual({
               cancelledSignalIds: [queued.signal.id],
             });
           }
-          expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
+          expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
             cancelledSignalIds: [],
           });
           if (outcome === 'lost') pubsub.owners.set(key, 'new-owner');
@@ -8967,11 +8976,15 @@ describe('Agent signals', () => {
       releaseFirst();
       const output = await winning;
       await output.text;
+      // Upstream (#32093), PF-11637 sync: pending input joins the winner's turn; queued input waits for that run
+      // to end and then gets its own turn.
+      await vi.waitFor(() => expect(model.doStreamCalls).toHaveLength(3));
       await vi.waitFor(() => expect(agentThreadStreamRuntime.getActiveThreadRunId(scope, pubsub)).toBeUndefined());
-      expect(model.doStreamCalls).toHaveLength(2);
+      expect(model.doStreamCalls).toHaveLength(3);
       const prompt = JSON.stringify(model.doStreamCalls[1]?.prompt);
       expect(prompt.match(/pending A/g)).toHaveLength(1);
-      expect(prompt.match(/idle B/g)).toHaveLength(1);
+      expect(prompt).not.toContain('idle B');
+      expect(JSON.stringify(model.doStreamCalls[2]?.prompt).match(/idle B/g)).toHaveLength(1);
       const { messages } = await memory.recall(scope);
       const delivered = messages.flatMap(message =>
         message.content.parts.flatMap(part =>
@@ -8979,13 +8992,13 @@ describe('Agent signals', () => {
         ),
       );
       expect(delivered).toEqual(['pending A', 'idle B']);
-      expect(messages.filter(message => message.role === 'assistant')).toHaveLength(2);
+      expect(messages.filter(message => message.role === 'assistant')).toHaveLength(3);
       await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
       const next = await agent.stream('after handoff', {
         memory: { resource: scope.resourceId, thread: scope.threadId },
       });
       await next.text;
-      expect(model.doStreamCalls).toHaveLength(3);
+      expect(model.doStreamCalls).toHaveLength(4);
       await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
     } finally {
       finishOwner();
@@ -9160,10 +9173,19 @@ describe('Agent signals', () => {
           ),
         ).toEqual(texts);
       });
-      const promptHaystack = model.doStreamCalls.map(call => JSON.stringify(call?.prompt)).join('\n');
-      for (const text of texts) {
-        expect(promptHaystack.match(new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))).toHaveLength(1);
-      }
+      // Upstream (#32093), PF-11637 sync: queued input gets its own turn after the winner's run, and each later
+      // prompt carries earlier input as history. Each input therefore appears once in every prompt from the
+      // turn that ran it, never twice in one prompt, and turns pick inputs up in order.
+      const prompts = model.doStreamCalls.map(call => JSON.stringify(call?.prompt));
+      const firstTurns = texts.map(text => {
+        const pattern = new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
+        const counts = prompts.map(prompt => prompt.match(pattern)?.length ?? 0);
+        const first = counts.findIndex(count => count > 0);
+        expect(first).toBeGreaterThanOrEqual(0);
+        expect(counts.slice(first)).toEqual(counts.slice(first).map(() => 1));
+        return first;
+      });
+      expect(firstTurns).toEqual([...firstTurns].sort((a, b) => a - b));
       const { messages } = await memory.recall(fixture.scope);
       for (const text of texts) {
         expect(
@@ -9240,10 +9262,19 @@ describe('Agent signals', () => {
           ),
         ).toEqual(texts);
       });
-      const promptHaystack = model.doStreamCalls.map(call => JSON.stringify(call?.prompt)).join('\n');
-      for (const text of texts) {
-        expect(promptHaystack.match(new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))).toHaveLength(1);
-      }
+      // Upstream (#32093), PF-11637 sync: queued input gets its own turn after the winner's run, and each later
+      // prompt carries earlier input as history. Each input therefore appears once in every prompt from the
+      // turn that ran it, never twice in one prompt, and turns pick inputs up in order.
+      const prompts = model.doStreamCalls.map(call => JSON.stringify(call?.prompt));
+      const firstTurns = texts.map(text => {
+        const pattern = new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
+        const counts = prompts.map(prompt => prompt.match(pattern)?.length ?? 0);
+        const first = counts.findIndex(count => count > 0);
+        expect(first).toBeGreaterThanOrEqual(0);
+        expect(counts.slice(first)).toEqual(counts.slice(first).map(() => 1));
+        return first;
+      });
+      expect(firstTurns).toEqual([...firstTurns].sort((a, b) => a - b));
       await vi.waitFor(() => expect(pubsub.owners.get(fixture.key)).toBeUndefined());
     } finally {
       fixture.finishOwner();
@@ -9368,7 +9399,7 @@ describe('Agent signals', () => {
       fixture.finishOwner();
       await new Promise(resolve => setTimeout(resolve, 30));
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub)
+        (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub))
           .cancelledSignalIds,
       ).toEqual([pendingA.signal.id]);
       // Fail the parked verification read: the entry check must drop the
@@ -9378,7 +9409,7 @@ describe('Agent signals', () => {
       await new Promise(resolve => setTimeout(resolve, 50));
       // Repeated cancellation is once-only and A was never published.
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub)
+        (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub))
           .cancelledSignalIds,
       ).toEqual([]);
       expect(
@@ -9391,7 +9422,7 @@ describe('Agent signals', () => {
       ).toBe(false);
       // The surviving tail stays retained for the next natural trigger.
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingB.signal.id] }, pubsub)
+        (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingB.signal.id] }, pubsub))
           .cancelledSignalIds,
       ).toEqual([pendingB.signal.id]);
       fixture.releaseFirst();
@@ -9459,7 +9490,7 @@ describe('Agent signals', () => {
       fixture.finishOwner();
       await new Promise(resolve => setTimeout(resolve, 30));
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub)
+        (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub))
           .cancelledSignalIds,
       ).toEqual([pendingA.signal.id]);
       releaseRead();
@@ -9473,7 +9504,7 @@ describe('Agent signals', () => {
       // Repeated cancellation is once-only: the dropped item settles once
       // and is never published or executed.
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub)
+        (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub))
           .cancelledSignalIds,
       ).toEqual([]);
       expect(
@@ -9637,8 +9668,13 @@ describe('Agent signals', () => {
       handoff.releaseTransfer();
       await new Promise(resolve => setTimeout(resolve, 30));
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [handoff.pendingA.signal.id] }, pubsub)
-          .cancelledSignalIds,
+        (
+          await owner.cancelQueuedMessages(
+            fixture.agent,
+            { ...fixture.scope, signalIds: [handoff.pendingA.signal.id] },
+            pubsub,
+          )
+        ).cancelledSignalIds,
       ).toEqual([handoff.pendingA.signal.id]);
       releaseRead();
       await vi.waitFor(() =>
@@ -9649,8 +9685,13 @@ describe('Agent signals', () => {
         ).toEqual([handoff.pendingB.signal.id, handoff.idleC.signal.id]),
       );
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [handoff.pendingA.signal.id] }, pubsub)
-          .cancelledSignalIds,
+        (
+          await owner.cancelQueuedMessages(
+            fixture.agent,
+            { ...fixture.scope, signalIds: [handoff.pendingA.signal.id] },
+            pubsub,
+          )
+        ).cancelledSignalIds,
       ).toEqual([]);
       expect(
         pubsub.publishedData.some(
@@ -9663,6 +9704,10 @@ describe('Agent signals', () => {
       fixture.releaseFirst();
       const output = await handoff.winning;
       await output.text;
+      // Upstream (#32093), PF-11637 sync: queued input waits for the winner's run to end and then gets its own turn.
+      await vi.waitFor(() =>
+        expect(model.doStreamCalls.map(call => JSON.stringify(call?.prompt)).join('\n')).toContain('drain idle C'),
+      );
       const promptHaystack = model.doStreamCalls.map(call => JSON.stringify(call?.prompt)).join('\n');
       expect(promptHaystack).toContain('drain pending B');
       expect(promptHaystack).toContain('drain idle C');
@@ -9819,7 +9864,7 @@ describe('Agent signals', () => {
       ).toHaveLength(0);
       // The unhanded-off work is retained, not lost: still cancellable.
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub)
+        (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub))
           .cancelledSignalIds,
       ).toEqual([pendingA.signal.id]);
       fixture.releaseFirst();
@@ -9865,7 +9910,7 @@ describe('Agent signals', () => {
         pubsub.publishedData.filter(data => data.type === 'signal-enqueued' && data.runId === fixture.winnerRunId),
       ).toHaveLength(0);
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub)
+        (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub))
           .cancelledSignalIds,
       ).toEqual([pendingA.signal.id]);
       pubsub.ownerReadFailures = 0;
@@ -9944,7 +9989,7 @@ describe('Agent signals', () => {
         pubsub.publishedData.filter(data => data.type === 'signal-enqueued' && data.runId === fixture.winnerRunId),
       ).toHaveLength(0);
       expect(
-        owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub)
+        (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [pendingA.signal.id] }, pubsub))
           .cancelledSignalIds,
       ).toEqual([pendingA.signal.id]);
       fixture.releaseFirst();
@@ -10029,12 +10074,22 @@ describe('Agent signals', () => {
         // normal completion would pull it into the unrelated
         // remote-completion idle drain and race every later assertion.
         expect(
-          owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [handoff.idleC.signal.id] }, pubsub)
-            .cancelledSignalIds,
+          (
+            await owner.cancelQueuedMessages(
+              fixture.agent,
+              { ...fixture.scope, signalIds: [handoff.idleC.signal.id] },
+              pubsub,
+            )
+          ).cancelledSignalIds,
         ).toEqual([handoff.idleC.signal.id]);
         expect(
-          owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [handoff.idleC.signal.id] }, pubsub)
-            .cancelledSignalIds,
+          (
+            await owner.cancelQueuedMessages(
+              fixture.agent,
+              { ...fixture.scope, signalIds: [handoff.idleC.signal.id] },
+              pubsub,
+            )
+          ).cancelledSignalIds,
         ).toEqual([]);
         // The first winner executes exactly the delivered prefix, proving
         // actual recipient admission for the delivered copies, then finishes
@@ -10144,13 +10199,13 @@ describe('Agent signals', () => {
         // tail was settled above; only pending B can remain.)
         const expectedTail = item === 'A' ? [handoff.pendingB.signal.id] : [];
         expect(
-          owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: expectedTail }, pubsub)
+          (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: expectedTail }, pubsub))
             .cancelledSignalIds,
         ).toEqual(expectedTail);
         // Once-only: the settled tail never cancels twice.
         if (expectedTail.length > 0) {
           expect(
-            owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: expectedTail }, pubsub)
+            (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: expectedTail }, pubsub))
               .cancelledSignalIds,
           ).toEqual([]);
         }
@@ -10159,7 +10214,7 @@ describe('Agent signals', () => {
         // cancelled nor resurrected — the probe returns [] while the
         // provenance stays fenced with its original error receipt.
         expect(
-          owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [targetId] }, pubsub)
+          (await owner.cancelQueuedMessages(fixture.agent, { ...fixture.scope, signalIds: [targetId] }, pubsub))
             .cancelledSignalIds,
         ).toEqual([]);
         if (mode === 'before') {
@@ -10210,8 +10265,19 @@ describe('Agent signals', () => {
         pubsub,
       });
       const subscription = await agent.subscribeToThread(scope);
-      const winner = new AgentThreadStreamRuntime();
-      const winnerSubscription = await winner.subscribeToThread(agent, scope, pubsub);
+      // Fork (PF-11637 sync): the winner runs the queued input's own turn (#32093), so it gets an isolated Agent +
+      // runtime pair (see loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the winner
+      // holds.
+      const { Agent: WinnerAgent, runtime: winner } = await loadIsolatedFollowerGraph();
+      const winnerAgent = new WinnerAgent({
+        id: 'abort-handoff-winner',
+        name: 'Abort handoff winner',
+        instructions: 'Test',
+        model,
+        memory,
+        pubsub,
+      });
+      const winnerSubscription = await winner.subscribeToThread(winnerAgent, scope, pubsub);
       const stream = await agent.stream('first', { memory: { resource: scope.resourceId, thread: scope.threadId } });
       let releaseTransfer!: () => void;
       const transferGate = new Promise<void>(resolve => {
@@ -10253,7 +10319,7 @@ describe('Agent signals', () => {
           // genuine attempt token instead of a seeded raw run id.
           pubsub.owners.delete(key);
           const winnerRegistration = winner.registerRun(
-            agent,
+            winnerAgent,
             {
               runId: winnerRunId,
               status: 'running',
@@ -10297,19 +10363,22 @@ describe('Agent signals', () => {
             ).toHaveLength(1),
           );
           await pubsub.flush();
-          expect(winner.drainPendingSignals(winnerRunId, pubsub).map(signal => signal.id)).toEqual([
-            pending.signal.id,
-            idle.signal.id,
-          ]);
+          // Pending input joins the winner's turn; queued input waits for it to end.
+          expect(winner.drainPendingSignals(winnerRunId, pubsub).map(signal => signal.id)).toEqual([pending.signal.id]);
           expect(winner.drainPendingSignals(winnerRunId, pubsub)).toEqual([]);
           expect(getStreamCount()).toBe(1);
           expect(pubsub.owners.get(key)).toBe(winnerLeaseOwner);
           finishWinner();
         }
         await stream.text;
-        await vi.waitFor(() => expect(getStreamCount()).toBe(ownership === 'lose' ? 1 : 3));
+        await vi.waitFor(() => expect(getStreamCount()).toBe(ownership === 'lose' ? 2 : 3));
         await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
         const prompts = model.doStreamCalls.slice(1).map(call => JSON.stringify(call.prompt));
+        if (ownership === 'lose') {
+          // "idle B" gets its own turn once the winner ends.
+          expect(prompts.at(-1)).toContain('idle B');
+          expect(prompts.at(-1)).not.toContain('pending A');
+        }
         if (ownership === 'retain') {
           expect(prompts[0]).toContain('pending A');
           expect(prompts[0]).not.toContain('idle B');
@@ -12127,7 +12196,7 @@ describe('Agent signals', () => {
       await Promise.all([wrongResource.accepted, wrongThread.accepted]);
       const queued = runtime.queueMessage(agent, 'idle only', target, pubsub);
       await queued.accepted;
-      runtime.cancelQueuedMessages(agent, { ...target, signalIds: [queued.signal.id] }, pubsub);
+      await runtime.cancelQueuedMessages(agent, { ...target, signalIds: [queued.signal.id] }, pubsub);
       expect(admitted).toHaveLength(1);
       unsubscribe();
       const next = runtime.sendMessage(agent, 'after unsubscribe', target, pubsub);
@@ -13078,7 +13147,7 @@ describe('Agent signals', () => {
         await transferStarted;
         // Cancel the in-flight drained signal while its transfer is gated.
         expect(
-          runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [pending.signal.id] }, pubsub),
+          await runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [pending.signal.id] }, pubsub),
         ).toEqual({ cancelledSignalIds: [pending.signal.id] });
         // The post-failure reconciliation read fails: ownership is unreadable.
         pubsub.ownerReadFailures = 1;
@@ -13392,7 +13461,11 @@ describe('Agent signals', () => {
           // Cancellation arrives after the original item was captured: the
           // drain that captured it owns the once-only settlement.
           expect(
-            runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [cancelled.signal.id] }, pubsub),
+            await runtime.cancelQueuedMessages(
+              agent,
+              { resourceId, threadId, signalIds: [cancelled.signal.id] },
+              pubsub,
+            ),
           ).toEqual({ cancelledSignalIds: [cancelled.signal.id] });
           if (outcome === 'lost') pubsub.owners.set(key, 'new-owner');
           releaseGate();
@@ -13853,7 +13926,7 @@ describe('Agent signals', () => {
     expect(secondRun.value.runId).toBe(queuedRunId);
     expect(secondRun.value.text).toBe('queued response');
     expect(
-      agent.cancelQueuedMessages({
+      await agent.cancelQueuedMessages({
         resourceId: 'queue-message-user',
         threadId: 'queue-message-thread',
         signalIds: [result.signal.id],
@@ -13998,7 +14071,7 @@ describe('Agent signals', () => {
     await result.accepted;
 
     expect(
-      agent.cancelQueuedMessages({
+      await agent.cancelQueuedMessages({
         resourceId: 'cancel-user',
         threadId: 'cancel-signal-thread',
         signalIds: [result.signal.id],
@@ -14094,20 +14167,22 @@ describe('Agent signals', () => {
 
     expect(counts).toEqual([0, 1]);
     expect(sharedCounts).toEqual([0, 1, 2, 3]);
-    expect(runtime.cancelQueuedMessages(otherAgent, { resourceId, threadId, queueOwnerId: ownerId }, pubsub)).toEqual({
+    expect(
+      await runtime.cancelQueuedMessages(otherAgent, { resourceId, threadId, queueOwnerId: ownerId }, pubsub),
+    ).toEqual({
       cancelledSignalIds: [other.signal.id],
     });
     expect(counts).toEqual([0, 1]);
-    expect(runtime.cancelQueuedMessages(agent, { resourceId, threadId, queueOwnerId: ownerId }, pubsub)).toEqual({
+    expect(await runtime.cancelQueuedMessages(agent, { resourceId, threadId, queueOwnerId: ownerId }, pubsub)).toEqual({
       cancelledSignalIds: [owned.signal.id],
     });
     expect(
-      runtime.cancelQueuedMessages(otherAgent, { resourceId, threadId, signalIds: [untagged.signal.id] }, pubsub),
+      await runtime.cancelQueuedMessages(otherAgent, { resourceId, threadId, signalIds: [untagged.signal.id] }, pubsub),
     ).toEqual({
       cancelledSignalIds: [untagged.signal.id],
     });
     expect(
-      runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [untagged.signal.id] }, pubsub),
+      await runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [untagged.signal.id] }, pubsub),
     ).toEqual({
       cancelledSignalIds: [],
     });
@@ -14117,7 +14192,7 @@ describe('Agent signals', () => {
       { type: 'queue-count-changed', count: 1 },
       { type: 'queue-count-changed', count: 0 },
     ]);
-    expect(() => runtime.cancelQueuedMessages(agent, { resourceId, threadId } as any, pubsub)).toThrow(
+    await expect(runtime.cancelQueuedMessages(agent, { resourceId, threadId } as any, pubsub)).rejects.toThrow(
       'exactly one of signalIds or queueOwnerId',
     );
 
@@ -14131,7 +14206,7 @@ describe('Agent signals', () => {
     expect(sharedCounts).toEqual([0, 1, 2, 3, 2, 1, 0]);
   });
 
-  it('isolates listener errors and permits reentrant owner cancellation', () => {
+  it('isolates listener errors and permits reentrant owner cancellation', async () => {
     const runtime = new AgentThreadStreamRuntime();
     const pubsub = new ControlledLeasePubSub();
     const resourceId = 'reentrant-queue-resource';
@@ -14156,7 +14231,7 @@ describe('Agent signals', () => {
         if (event.type === 'queue-count-changed') {
           counts.push(event.count);
           if (event.count > 0) {
-            runtime.cancelQueuedMessages(agent, { resourceId, threadId, queueOwnerId }, pubsub);
+            void runtime.cancelQueuedMessages(agent, { resourceId, threadId, queueOwnerId }, pubsub);
           }
         }
       },
@@ -14174,7 +14249,7 @@ describe('Agent signals', () => {
     const queued = runtime.queueMessage(agent, 'cancel from listener', { resourceId, threadId, queueOwnerId }, pubsub);
     expect(counts).toEqual([0, 1, 0]);
     expect(
-      runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [queued.signal.id] }, pubsub),
+      await runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [queued.signal.id] }, pubsub),
     ).toEqual({
       cancelledSignalIds: [],
     });
@@ -14234,7 +14309,7 @@ describe('Agent signals', () => {
     handoff.resolve();
     await waitForCondition(() => (agent.stream as any).mock.calls.length === 1);
     expect(counts).toEqual([0, 1, 0]);
-    expect(runtime.cancelQueuedMessages(agent, { resourceId, threadId, queueOwnerId }, pubsub)).toEqual({
+    expect(await runtime.cancelQueuedMessages(agent, { resourceId, threadId, queueOwnerId }, pubsub)).toEqual({
       cancelledSignalIds: [],
     });
     expect(queued.signal.id).toBeDefined();
@@ -14283,17 +14358,25 @@ describe('Agent signals', () => {
       const queued = runtime.queueMessage(agent, `queued ${outcome}`, { resourceId, threadId, queueOwnerId }, pubsub);
       finishActiveRun();
 
-      await waitForCondition(() => counts.at(-1) === 0);
-      expect(counts).toEqual([0, 1, 0]);
       if (outcome === 'forward') {
+        await waitForCondition(() =>
+          pubsub.publishedData.some(data => data.type === 'signal-enqueued' && data.runId === 'remote-winner'),
+        );
         expect(stream).not.toHaveBeenCalled();
         expect(pubsub.publishedData).toContainEqual(
           expect.objectContaining({
             type: 'signal-enqueued',
+            runId: 'remote-winner',
+            queued: true,
             signal: expect.objectContaining({ id: queued.signal.id }),
           }),
         );
+        // Upstream (#29142), PF-11637 sync: the forwarded message still counts until the owner accepts it, which
+        // this owner never does.
+        expect(counts).toEqual([0, 1]);
       } else {
+        await waitForCondition(() => counts.at(-1) === 0);
+        expect(counts).toEqual([0, 1, 0]);
         expect(stream).toHaveBeenCalledTimes(1);
       }
     }
@@ -14386,7 +14469,7 @@ describe('Agent signals', () => {
     finishActiveRun();
     await transferStartedPromise;
 
-    expect(runtime.cancelQueuedMessages(agent, { resourceId, threadId, queueOwnerId }, pubsub)).toEqual({
+    expect(await runtime.cancelQueuedMessages(agent, { resourceId, threadId, queueOwnerId }, pubsub)).toEqual({
       cancelledSignalIds: [queued.signal.id],
     });
     pubsub.owners.set(`${resourceId}\u0000${threadId}`, 'remote-winner');
@@ -14439,7 +14522,7 @@ describe('Agent signals', () => {
     finishActiveRun();
     await waitForCondition(() => handoffStarted);
     expect(
-      runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [queued.signal.id] }, pubsub),
+      await runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [queued.signal.id] }, pubsub),
     ).toEqual({
       cancelledSignalIds: [queued.signal.id],
     });
@@ -14591,7 +14674,7 @@ describe('Agent signals', () => {
 
     const queued = runtime.queueMessage(agent, 'separate queued message', { resourceId, threadId });
     await expect(queued.accepted).resolves.toMatchObject({ action: 'deliver' });
-    expect(runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [queued.signal.id] })).toEqual({
+    expect(await runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [queued.signal.id] })).toEqual({
       cancelledSignalIds: [queued.signal.id],
     });
 
@@ -15850,7 +15933,7 @@ describe('Agent signals', () => {
     expect(options.abortSignal?.aborted).toBe(false);
     expect(runtime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe(successorRunId);
     expect(
-      runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [pending.signal.id] }, pubsub),
+      await runtime.cancelQueuedMessages(agent, { resourceId, threadId, signalIds: [pending.signal.id] }, pubsub),
     ).toEqual({ cancelledSignalIds: [pending.signal.id] });
 
     expect(runtime.abortThread({ resourceId, threadId, expectedRunId: successorRunId }, pubsub)).toBe(true);
@@ -20415,6 +20498,8 @@ describe('Agent signals', () => {
           runId: 'other-run',
           memory: { resource: 'queued-deferred-user', thread: 'queued-deferred-thread' },
         } as any,
+        undefined,
+        false,
       )
       .then(() => {
         waiterResolved = true;
@@ -20687,6 +20772,8 @@ describe('Agent signals', () => {
           runId: 'other-run',
           memory: { resource: 'immediate-waiter-user', thread: 'immediate-waiter-thread' },
         } as any,
+        undefined,
+        false,
       )
       .then(() => {
         waiterResolved = true;
@@ -20778,6 +20865,7 @@ describe('Agent signals', () => {
           memory: { resource: 'reserved-setup-user', thread: 'reserved-setup-thread' },
         } as any,
         pubsub,
+        false,
       )
       .then(() => {
         waiterResolved = true;
@@ -21448,6 +21536,7 @@ describe('Agent signals', () => {
           memory: { resource: 'queued-active-failure-user', thread: 'queued-active-failure-thread' },
         } as any,
         pubsub,
+        false,
       )
       .then(() => {
         waiterResolved = true;
@@ -21652,6 +21741,7 @@ describe('Agent signals', () => {
           memory: { resource: 'same-wait-user', thread: 'same-wait-thread' },
         } as any,
         pubsub,
+        false,
       )
       .then(() => {
         waiterResolved = true;
@@ -22006,6 +22096,7 @@ describe('Agent signals', () => {
           memory: { resource: 'run-id-collision-user', thread: 'run-id-collision-thread' },
         } as any,
         pubsub,
+        false,
       )
       .then(() => {
         waiterResolved = true;
@@ -22040,6 +22131,7 @@ describe('Agent signals', () => {
           memory: { resource: 'same-agent-collision-user', thread: 'same-agent-collision-thread' },
         } as any,
         pubsub,
+        false,
       )
       .then(() => {
         waiterResolved = true;
@@ -22938,7 +23030,8 @@ describe('Agent signals', () => {
       await vi.waitFor(async () => expect(await countStored(followUpText)).toBe(1));
       // ... and A holds no second copy of it for T's run.
       expect(
-        sender.cancelQueuedMessages(agent, { ...scope, signalIds: [followUpSignal.id] }, pubsub).cancelledSignalIds,
+        (await sender.cancelQueuedMessages(agent, { ...scope, signalIds: [followUpSignal.id] }, pubsub))
+          .cancelledSignalIds,
       ).toEqual([]);
       await new Promise(resolve => setTimeout(resolve, 30));
       expect(await countStored(followUpText)).toBe(1);

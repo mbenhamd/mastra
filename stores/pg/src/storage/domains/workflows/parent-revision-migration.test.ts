@@ -3,11 +3,11 @@ import { createEmptyWorkflowSnapshot } from '@mastra/core/storage';
 import type { WorkflowRunState } from '@mastra/core/workflows';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportSchemas, PostgresStore } from '../..';
 import { PoolAdapter, RoutingDbClient } from '../../client';
 import { loadSchemaSnapshot } from '../../db/schema-snapshot';
+import { exportSchemas, PostgresStore } from '../../index';
 import { TEST_CONFIG } from '../../test-utils';
-import { WorkflowsPG } from '.';
+import { WorkflowsPG } from './index';
 
 const MARKER_TABLE = 'mastra_workflow_schema_migrations';
 const REVISION_TABLE = 'mastra_workflow_parent_revisions';

@@ -49,11 +49,18 @@ describe('PostgresStore Domain Performance Indexes', () => {
 
       const indexes = memory.getDefaultIndexDefinitions();
 
-      expect(indexes.length).toBe(2);
+      expect(indexes.length).toBe(3);
       expect(indexes).toContainEqual({
         name: 'test_schema_mastra_threads_resourceid_createdat_idx',
         table: TABLE_THREADS,
         columns: ['resourceId', 'createdAt DESC'],
+      });
+      expect(indexes).toContainEqual({
+        name: 'test_schema_mastra_threads_metadata_gin_idx',
+        table: 'mastra_threads',
+        columns: ['metadata'],
+        method: 'gin',
+        opclass: 'jsonb_path_ops',
       });
       expect(indexes).toContainEqual({
         name: 'test_schema_mastra_messages_thread_id_createdat_idx',
@@ -106,7 +113,7 @@ describe('PostgresStore Domain Performance Indexes', () => {
 
       const indexes = observability.getDefaultIndexDefinitions();
 
-      expect(indexes.length).toBe(10);
+      expect(indexes.length).toBe(11);
       expect(indexes).toContainEqual({
         name: 'test_schema_mastra_ai_spans_traceid_startedat_idx',
         table: TABLE_SPANS,
@@ -250,13 +257,36 @@ describe('PostgresStore Domain Performance Indexes', () => {
       const indexes = workflows.getDefaultIndexDefinitions();
 
       // 1 snapshot index + 1 handoff recovery index + 6 terminalization recovery/retention indexes
-      // + 3 run-closure resource indexes (snapshot, handoff, terminal snapshot).
-      expect(indexes.length).toBe(11);
+      // + 3 run-closure resource indexes (snapshot, handoff, terminal snapshot)
+      // + 3 storage v2 run indexes and 1 entries index.
+      expect(indexes.length).toBe(15);
       expect(indexes).toContainEqual({
         name: 'test_schema_mastra_workflow_snapshot_name_createdat_idx',
         table: 'mastra_workflow_snapshot',
         columns: ['workflow_name', 'createdAt DESC'],
       });
+      expect(indexes).toContainEqual({
+        name: 'test_schema_mastra_workflow_runs_name_status_createdat_idx',
+        table: 'mastra_workflow_runs',
+        columns: ['workflow_name', 'status', 'createdAt DESC'],
+      });
+    });
+
+    it('should keep storage v2 index names distinct and within the identifier limit for long schemas', () => {
+      const workflows = new WorkflowsPG({
+        client: mockClient as any,
+        schemaName: 'a_rather_long_deployment_specific_schema',
+      });
+
+      const names = workflows
+        .getDefaultIndexDefinitions()
+        .filter(idx => idx.table !== 'mastra_workflow_snapshot')
+        .map(idx => idx.name);
+
+      expect(new Set(names).size).toBe(names.length);
+      for (const name of names) {
+        expect(Buffer.byteLength(name, 'utf-8')).toBeLessThanOrEqual(63);
+      }
     });
 
     it('should work with default schema (public)', () => {
@@ -271,6 +301,20 @@ describe('PostgresStore Domain Performance Indexes', () => {
         table: 'mastra_workflow_snapshot',
         columns: ['workflow_name', 'createdAt DESC'],
       });
+    });
+
+    it('should export the storage v2 tables and their indexes in the schema DDL', () => {
+      const ddl = WorkflowsPG.getExportDDL('test_schema').join('\n');
+
+      expect(ddl).toContain('CREATE TABLE IF NOT EXISTS "test_schema"."mastra_workflow_runs"');
+      expect(ddl).toContain('PRIMARY KEY ("workflow_name", "run_id")');
+      expect(ddl).toContain('CREATE TABLE IF NOT EXISTS "test_schema"."mastra_workflow_run_entries"');
+      expect(ddl).toContain('PRIMARY KEY ("workflow_name", "run_id", "seq")');
+      for (const idx of new WorkflowsPG({ client: mockClient as any, schemaName: 'test_schema' })
+        .getDefaultIndexDefinitions()
+        .filter(idx => idx.table !== 'mastra_workflow_snapshot')) {
+        expect(ddl).toContain(`CREATE INDEX IF NOT EXISTS "${idx.name}" ON "test_schema"."${idx.table}"`);
+      }
     });
 
     it('should export the status expression index in the schema DDL', () => {
@@ -313,7 +357,7 @@ describe('PostgresStore Domain Performance Indexes', () => {
         observability.getDefaultIndexDefinitions().length +
         harness.getDefaultIndexDefinitions().length;
 
-      expect(totalIndexes).toBe(63);
+      expect(totalIndexes).toBe(65);
     });
   });
 });

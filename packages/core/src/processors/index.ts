@@ -155,6 +155,10 @@ export interface OutputResult {
   finishReason: string;
   /** All LLM step results (each contains text, toolCalls, toolResults, usage, sources, files, reasoning, etc.) */
   steps: LLMStepResult[];
+  /**
+   * @deprecated No longer set. `MessageHistory` no longer drops failed turns it receives; check `finishReason === 'error'` to detect failed runs.
+   */
+  inputAccepted?: boolean;
 }
 
 /**
@@ -371,6 +375,15 @@ export interface ProcessLLMRequestArgs<TTripwireMetadata = unknown> extends Proc
   messageList?: MessageList;
   /** The workspace of this step, the one the agent's tools use. Undefined when the agent has none. */
   workspace?: AnyWorkspace;
+  /**
+   * The tools of this call, after every `processInputStep` and `prepareStep` change. Empty when native structured
+   * output drops the tools under `toolChoice: 'none'`.
+   */
+  tools?: Record<string, unknown>;
+  /** The names of the tools this call sends, after every `processInputStep` and `prepareStep` change. Undefined means all of `tools`. */
+  activeTools?: string[];
+  /** The provider options of this call, after every `processInputStep` and `prepareStep` change. */
+  providerOptions?: SharedProviderOptions;
   /** The current step number (0-indexed) within the agentic loop. */
   stepNumber: number;
   /** All completed steps so far. */
@@ -560,6 +573,18 @@ export interface ProcessToolResultArgs<TTripwireMetadata = unknown> extends Proc
    * from the provider stream, which is not run through `ensureSerializable`.
    */
   result: unknown;
+  /**
+   * The tool's `toModelOutput` mapping of `result`: what the next model call
+   * and stored history read in place of the raw result. `undefined` when the
+   * tool has no `toModelOutput` or it returned nothing.
+   *
+   * To replace it (e.g. resize or remove images), commit a `result`-state
+   * part with `messageList.updateToolInvocation` that carries the new value in
+   * `providerMetadata.mastra.modelOutput`; `null` there drops the mapping so
+   * the model reads the raw result. Replacing only `result` re-runs
+   * `toModelOutput` on the new value.
+   */
+  modelOutput?: unknown;
   /** Whether this result came from a provider-executed tool (e.g. Anthropic web_search) */
   providerExecuted?: boolean;
   /** All system messages */
@@ -983,6 +1008,12 @@ export type ProcessorWorkflow = Workflow<any, any, string, any, ProcessorStepOut
   terminalToolResultPolicy?: Processor['terminalToolResultPolicy'];
   /** Preserved when the combined workflow has one final persistence owner. */
   terminalToolResultPersistence?: Processor['terminalToolResultPersistence'];
+  /**
+   * @internal Whether any wrapped processor implements `processInput`. Lets the initial
+   * input phase skip a generated chain whose processors only run per step. Unknown
+   * workflows leave it undefined and always execute.
+   */
+  __processInput?: boolean;
   /** @internal Whether a framework-generated workflow needs per-chunk execution. Unknown workflows always execute. */
   __processOutputStream?: boolean;
   /**
@@ -1087,6 +1118,7 @@ export {
 } from './stream-error-retry-processor';
 export type { CompatRule } from './provider-history-compat';
 export { ProcessorState, ProcessorRunner } from './runner';
+export { REPROCESS_PART_KEY } from './stream-reprocess';
 export { createProcessorSendSignal } from './send-signal';
 export { createBackgroundWorkSignalProcessor } from './background-work-signals';
 export type {

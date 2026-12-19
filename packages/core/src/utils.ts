@@ -4,6 +4,7 @@ import { jsonSchemaToZod } from '@mastra/schema-compat/json-to-zod';
 import { z } from 'zod/v4';
 import type { MastraPrimitives } from './action';
 import type { ToolsInput } from './agent';
+import type { FGACheckContext, MastraFGAPermissionInput } from './auth/ee';
 import type { AgentBackgroundConfig, ToolBackgroundConfig } from './background-tasks';
 import type { MastraBrowser } from './browser/browser';
 import { ErrorCategory, ErrorDomain, MastraError } from './error';
@@ -28,6 +29,7 @@ export type { FetchWithRetryOptions } from './utils/fetchWithRetry';
 
 export { boundedStringify, ensureSerializable, isBoundedSerializable, safeStringify } from './utils/safe-stringify';
 export { deepEqual } from './utils/deep-equal';
+export { getRequestUser, resolveDynamicArgument } from './utils/dynamic-argument';
 
 /** Resolves after `ms`, or as soon as `signal` aborts. */
 export const delay = (ms: number, signal?: AbortSignal) =>
@@ -321,6 +323,26 @@ export interface ToolOptions extends Partial<ObservabilityContext> {
    * browser capabilities for web automation, screenshots, and data extraction.
    */
   browser?: MastraBrowser;
+  /**
+   * Resolves what this tool's `tools:execute` check authorizes against, when the tool's owner has its
+   * own rule (`MCPServer` checks its tools against its own resource and `fga` mapping). Without it,
+   * the check uses the standalone or agent tool resource.
+   * @internal
+   */
+  resolveExecuteFGA?: (ctx: { user: unknown; requestContext?: RequestContext }) => Promise<ToolExecuteFGACheck>;
+}
+
+/**
+ * The FGA check a tool runs before each execution, as returned by `ToolOptions.resolveExecuteFGA`.
+ * @internal
+ */
+export interface ToolExecuteFGACheck {
+  resource: { type: string; id: string };
+  permission: MastraFGAPermissionInput;
+  /** Merged into the check context the FGA provider receives. */
+  context?: FGACheckContext;
+  /** Merged into the check metadata the FGA provider receives. */
+  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -474,6 +496,28 @@ export function rebindProcessorTools<T extends Record<string, unknown>>(tools: T
   return rebound as T;
 }
 
+/**
+ * Rebuilds a suspended step's tools for the caller resuming it, so nothing built for an earlier
+ * caller runs for this one. Tools a processor added are rebuilt for `requestContext` (#27544).
+ * Every other tool is replaced by the caller's own, or dropped when the caller's build lacks it.
+ * Tools the step did not offer stay out: the model already chose its call.
+ */
+export function refreshStepToolsForCaller<T extends Record<string, unknown>>(
+  stepTools: T,
+  callerTools: Record<string, unknown>,
+  requestContext: RequestContext,
+): T {
+  const next: Record<string, unknown> = {};
+  for (const [name, tool] of Object.entries(stepTools)) {
+    const rebind = (tool as { [rebindToRequestContext]?: (rc: RequestContext) => unknown } | undefined)?.[
+      rebindToRequestContext
+    ];
+    if (rebind) next[name] = rebind(requestContext);
+    else if (name in callerTools) next[name] = callerTools[name];
+  }
+  return next as T;
+}
+
 export function makeCoreToolV5(
   originalTool: ToolToConvert,
   options: ToolOptions,
@@ -607,9 +651,8 @@ function detectSingleMessageCharacteristics(
     ['system', 'user', 'assistant', 'tool'].includes(message.role)
   ) {
     return 'message';
-  } else {
-    return 'other';
   }
+  return 'other';
 }
 
 export function isUiMessage(message: CoreMessage | AiMessageType): message is AiMessageType {

@@ -111,15 +111,25 @@ async function gateSuspendedPersists(storage: InMemoryStore) {
     release = resolve;
   });
   let held = 0;
+  const hold = async (status: unknown) => {
+    if (status !== 'suspended') return;
+    held += 1;
+    await gate;
+  };
   const persist = workflows.persistWorkflowSnapshot.bind(workflows);
   vi.spyOn(workflows, 'persistWorkflowSnapshot').mockImplementation(async (state: any) => {
     const snapshot = typeof state?.snapshot === 'string' ? JSON.parse(state.snapshot) : state?.snapshot;
-    if (snapshot?.status === 'suspended') {
-      held += 1;
-      await gate;
-    }
+    await hold(snapshot?.status);
     return persist(state);
   });
+  // Storage v2 stores the suspended run as a header plus entries instead.
+  for (const method of ['writeWorkflowRunCheckpoint', 'appendWorkflowRunEntries', 'updateWorkflowRunHeader'] as const) {
+    const write = (workflows[method] as (args: any) => Promise<unknown>).bind(workflows);
+    (workflows[method] as (args: any) => Promise<unknown>) = async (args: any) => {
+      await hold(args?.header?.status ?? args?.opts?.status);
+      return write(args);
+    };
+  }
   return { release, held: () => held };
 }
 

@@ -6,14 +6,15 @@ import type {
   AiMessageType,
   UIMessageWithMetadata,
 } from '../../agent';
-import { isSupportedLanguageModel } from '../../agent';
+import { isSupportedLanguageModel } from '../../agent/utils';
 import { MastraError } from '../../error';
 import { validateAndSaveScore } from '../../mastra/hooks';
 import type { ObservabilityContext } from '../../observability';
 import { EntityType, resolveObservabilityContext } from '../../observability';
 import type { RequestContext } from '../../request-context';
 import type { MastraCompositeStore } from '../../storage';
-import type { WorkflowResult, WorkflowRunStartOptions, StepResult } from '../../workflows/types';
+import { loadStepResults } from '../../workflows/run-journal';
+import type { WorkflowResult, WorkflowRunStartOptions } from '../../workflows/types';
 import type { AnyWorkflow } from '../../workflows/workflow';
 import { Workflow } from '../../workflows/workflow';
 import type { MastraScorer } from '../base';
@@ -339,6 +340,22 @@ export function runEvals<TWorkflow extends AnyWorkflow>(config: {
   concurrency?: number;
   /** When `false`, a failed target call is reported in `failures` instead of rejecting the run. Default `true`. */
   stopOnError?: boolean;
+}): Promise<RunEvalsResult>;
+
+// Agent with per-turn assertions only: every item uses `turns`, so top-level gates and scorers are optional
+export function runEvals<TAgent extends Agent>(config: {
+  data: (RunEvalsDataItem<TAgent> & { turns: EvalTurn[] })[];
+  /** Gates: scorers that must score 1.0 for the run to pass. */
+  gates?: MastraScorer<any, any, any, any>[];
+  scorers?: ScorerEntry[];
+  target: TAgent;
+  targetOptions?: RunEvalsAgentOptions;
+  onItemComplete?: (params: {
+    item: RunEvalsDataItem<TAgent>;
+    targetResult: Awaited<ReturnType<Agent['generate']>>;
+    scorerResults: Record<string, any>; // Flat structure: { scorerName: result }
+  }) => void | Promise<void>;
+  concurrency?: number;
 }): Promise<RunEvalsResult>;
 
 // Agent with agent scorer configuration (agent-level + trajectory scorers)
@@ -1235,9 +1252,8 @@ async function executeTarget(
       return await executeAgentTurns(target, item, targetOptions as RunEvalsAgentOptions);
     } else if (item.inputs && Array.isArray(item.inputs) && item.inputs.length > 0) {
       return await executeAgentMultiTurn(target, item, targetOptions as RunEvalsAgentOptions);
-    } else {
-      return await executeAgent(target, item, targetOptions as RunEvalsAgentOptions);
     }
+    return await executeAgent(target, item, targetOptions as RunEvalsAgentOptions);
   } catch (error) {
     throw new MastraError(
       {
@@ -1272,7 +1288,7 @@ async function executeWorkflow(target: Workflow, item: RunEvalsDataItem<any>, ta
     scoringData: {
       input: item.input,
       output: workflowResult.status === 'success' ? workflowResult.result : undefined,
-      stepResults: workflowResult.steps as Record<string, StepResult<any, any, any, any>>,
+      stepResults: await loadStepResults(workflowResult.steps),
       stepExecutionPath: workflowResult.stepExecutionPath,
     },
   };
@@ -1302,18 +1318,17 @@ async function executeAgent(agent: Agent, item: RunEvalsDataItem<any>, targetOpt
       ...result,
       entityType: EntityType.AGENT,
     };
-  } else {
-    const result = await agent.generateLegacy(item.input, {
-      scorers: {},
-      returnScorerData: true,
-      requestContext: item.requestContext,
-      ...observabilityContext,
-    });
-    return {
-      ...result,
-      entityType: EntityType.AGENT,
-    };
   }
+  const result = await agent.generateLegacy(item.input, {
+    scorers: {},
+    returnScorerData: true,
+    requestContext: item.requestContext,
+    ...observabilityContext,
+  });
+  return {
+    ...result,
+    entityType: EntityType.AGENT,
+  };
 }
 
 /** Per-turn execution record: the turn's input, its own output, and trace metadata. */

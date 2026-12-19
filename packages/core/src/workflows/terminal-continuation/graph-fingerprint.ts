@@ -302,7 +302,7 @@ function normalizeSerializedStepOptions(value: unknown, field: string, state: Gr
     normalized += `#${hashCanonicalData(
       'mastra.workflow-terminal-parent-graph.step-options.v1',
       passthrough,
-      `${field}`,
+      field,
       state,
     )}`;
   }

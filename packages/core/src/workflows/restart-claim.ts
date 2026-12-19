@@ -2,6 +2,7 @@ import { ErrorCategory, ErrorDomain, MastraError } from '../error';
 import type { WorkflowsStorage } from '../storage/domains/workflows/base';
 import type { WorkflowClaimErrorId } from './lifecycle-errors';
 import type { WorkflowExecutionGeneration, WorkflowStepLifecycleStateMap } from './lifecycle-events';
+import type { RunStorage } from './run-storage';
 import type { WorkflowResumeIntentV1, WorkflowRunState } from './types';
 
 /**
@@ -19,6 +20,7 @@ import type { WorkflowResumeIntentV1, WorkflowRunState } from './types';
  * engine for a lifetime it does not own.
  */
 export async function claimWorkflowRestart({
+  runStorage,
   workflowsStore,
   snapshot,
   lifecycleExecution,
@@ -26,6 +28,7 @@ export async function claimWorkflowRestart({
   runId,
   resumeIntent,
 }: {
+  runStorage?: RunStorage;
   workflowsStore: WorkflowsStorage | undefined;
   snapshot: WorkflowRunState;
   lifecycleExecution: {
@@ -61,17 +64,20 @@ export async function claimWorkflowRestart({
     // declare they do not implement `updateWorkflowState` (Cloudflare D1/KV/DO, ClickHouse,
     // LanceDB) get the adopted lineage through the snapshot instead, so restart()/timeTravel()
     // keep working there (upstream #27313 skips the claim).
-    if (supportsWorkflowStateUpdate(workflowsStore)) {
+    const nonCasOpts = {
+      status: 'running' as const,
+      executionGeneration: lifecycleExecution.executionGeneration,
+      lifecycleResumeAttempt: lifecycleExecution.lifecycleResumeAttempt,
+      lifecycleStepStates: lifecycleExecution.lifecycleStepStates,
+      ...carriedIntent,
+    };
+    if (runStorage) {
+      await runStorage.updateHeader(nonCasOpts);
+    } else if (supportsWorkflowStateUpdate(workflowsStore)) {
       await workflowsStore.updateWorkflowState({
         workflowName: workflowId,
         runId,
-        opts: {
-          status: 'running',
-          executionGeneration: lifecycleExecution.executionGeneration,
-          lifecycleResumeAttempt: lifecycleExecution.lifecycleResumeAttempt,
-          lifecycleStepStates: lifecycleExecution.lifecycleStepStates,
-          ...carriedIntent,
-        },
+        opts: nonCasOpts,
       });
     } else {
       await workflowsStore.persistWorkflowSnapshot({
@@ -89,27 +95,32 @@ export async function claimWorkflowRestart({
     }
     return;
   }
-  const claimed = await workflowsStore.updateWorkflowState({
-    workflowName: workflowId,
-    runId,
-    opts: {
-      status: 'running',
-      executionGeneration: lifecycleExecution.executionGeneration,
-      lifecycleResumeAttempt: lifecycleExecution.lifecycleResumeAttempt,
-      lifecycleStepStates: lifecycleExecution.lifecycleStepStates,
-      ...carriedIntent,
-      expectedStatus: snapshot.status,
-      // A pre-upgrade `running` snapshot carries no lineage fields, so
-      // name the absent generation explicitly: the guard then fails for a
-      // second claimant that loaded the same legacy row after the winner
-      // installed its generation, instead of degrading to status alone.
-      expectedExecutionGeneration: snapshot.executionGeneration ?? null,
-      expectedLifecycleResumeAttempt: snapshot.lifecycleResumeAttempt ?? 0,
-    },
-  });
+  const casOpts = {
+    status: 'running' as const,
+    executionGeneration: lifecycleExecution.executionGeneration,
+    lifecycleResumeAttempt: lifecycleExecution.lifecycleResumeAttempt,
+    lifecycleStepStates: lifecycleExecution.lifecycleStepStates,
+    ...carriedIntent,
+    expectedStatus: snapshot.status,
+    // A pre-upgrade `running` snapshot carries no lineage fields, so
+    // name the absent generation explicitly: the guard then fails for a
+    // second claimant that loaded the same legacy row after the winner
+    // installed its generation, instead of degrading to status alone.
+    expectedExecutionGeneration: snapshot.executionGeneration ?? null,
+    expectedLifecycleResumeAttempt: snapshot.lifecycleResumeAttempt ?? 0,
+  };
+  const claimed = runStorage
+    ? await runStorage.updateHeader(casOpts)
+    : await workflowsStore.updateWorkflowState({
+        workflowName: workflowId,
+        runId,
+        opts: casOpts,
+      });
   if (claimed) return;
 
-  const current = await workflowsStore.loadWorkflowSnapshot({ workflowName: workflowId, runId });
+  const current = runStorage
+    ? await runStorage.loadHeader()
+    : await workflowsStore.loadWorkflowSnapshot({ workflowName: workflowId, runId });
   throw workflowRestartNotClaimedError({
     workflowId,
     runId,

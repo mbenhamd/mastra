@@ -2,9 +2,9 @@ import { TABLE_SCHEMAS } from '@mastra/core/storage';
 import type { TABLE_NAMES } from '@mastra/core/storage';
 import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { PostgresStore } from '..';
+import { PostgresStore } from '../index';
 import { TEST_CONFIG, connectionString } from '../test-utils';
-import { PgDB } from '.';
+import { PgDB } from './index';
 
 /**
  * Covers the init-window catalog snapshot: on an already-converged schema,
@@ -203,7 +203,7 @@ describe('init catalog snapshot', () => {
     // init. Reset the module graph so the registry starts empty, like a fresh
     // process would.
     vi.resetModules();
-    const { PostgresStore: FreshPostgresStore } = await import('..');
+    const { PostgresStore: FreshPostgresStore } = await import('../index');
     const warm = new FreshPostgresStore({ ...TEST_CONFIG, id: `snapshot-fresh-${schema}`, schemaName: schema });
 
     const statements = await captureStatements(() => warm.init());
@@ -216,7 +216,7 @@ describe('init catalog snapshot', () => {
 
     // A cold schema in a fresh process still probes and creates it.
     vi.resetModules();
-    const { PostgresStore: ColdFreshStore } = await import('..');
+    const { PostgresStore: ColdFreshStore } = await import('../index');
     const coldSchema = uniqueSchema('snapshot_fresh_cold');
     const coldFresh = new ColdFreshStore({
       ...TEST_CONFIG,
@@ -259,6 +259,53 @@ describe('init catalog snapshot', () => {
         }
       }
     }
+  }, 90000);
+
+  it('reconciles timing columns when an older process creates the schedules table after the snapshot', async () => {
+    const schema = uniqueSchema('snapshot_schedule_race');
+    await admin(`CREATE SCHEMA "${schema}"`);
+
+    const original = Client.prototype.query;
+    let raced = false;
+    (Client.prototype as any).query = async function (this: any, ...args: any[]) {
+      const first = args[0];
+      const text = typeof first === 'string' ? first : first?.text;
+      if (
+        !raced &&
+        typeof text === 'string' &&
+        text.includes(`CREATE TABLE IF NOT EXISTS "${schema}"."mastra_schedules"`)
+      ) {
+        raced = true;
+        await admin(`CREATE TABLE "${schema}"."mastra_schedules" (
+          "id" TEXT PRIMARY KEY,
+          "target" JSONB NOT NULL,
+          "cron" TEXT NOT NULL,
+          "timezone" TEXT,
+          "status" TEXT NOT NULL,
+          "next_fire_at" BIGINT NOT NULL,
+          "last_fire_at" BIGINT,
+          "last_run_id" TEXT,
+          "created_at" BIGINT NOT NULL,
+          "updated_at" BIGINT NOT NULL,
+          "metadata" JSONB,
+          "owner_type" TEXT,
+          "owner_id" TEXT
+        )`);
+      }
+      return (original as any).apply(this, args);
+    };
+
+    try {
+      const store = await newStore(schema);
+      await store.init();
+    } finally {
+      (Client.prototype as any).query = original;
+    }
+
+    expect(raced).toBe(true);
+    const columns = await columnsIn(schema, 'mastra_schedules');
+    expect(columns.has('run_at')).toBe(true);
+    expect(columns.has('end_at')).toBe(true);
   }, 90000);
 
   it('heals a dropped column and a dropped table on the next init', async () => {
@@ -497,6 +544,23 @@ describe('init catalog snapshot', () => {
     expect(versions).toHaveLength(1);
     expect(versions[0].agentId).toBe('legacy-agent-1');
     expect(versions[0].name).toBe('Legacy Agent');
+  }, 60000);
+
+  it('adds modelList to existing agent version tables', async () => {
+    const schema = uniqueSchema('agent_versions_model_list');
+    await admin(`CREATE SCHEMA "${schema}"`);
+
+    const first = await newStore(schema);
+    await first.init();
+    await first.close();
+
+    await admin(`ALTER TABLE "${schema}".mastra_agent_versions DROP COLUMN "modelList"`);
+
+    const second = await newStore(schema);
+    await second.init();
+
+    const versionColumns = await columnsIn(schema, 'mastra_agent_versions');
+    expect(versionColumns.has('modelList')).toBe(true);
   }, 60000);
 
   it('migrates a snapshot-column agent_versions schema with the snapshot live', async () => {

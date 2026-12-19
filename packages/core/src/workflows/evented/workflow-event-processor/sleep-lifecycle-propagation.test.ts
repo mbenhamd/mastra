@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { processWorkflowSleep, processWorkflowSleepUntil, processWorkflowWaitForEvent } from './sleep';
 
 const lifecycleExecution = {
@@ -40,10 +40,6 @@ function capturingPubsub() {
   };
 }
 
-afterEach(() => {
-  vi.useRealTimers();
-});
-
 describe('evented delayed transition lifecycle propagation', () => {
   it('carries the exact lifecycle tuple through wait-for-event dispatch', async () => {
     const { events, pubsub } = capturingPubsub();
@@ -78,22 +74,29 @@ describe('evented delayed transition lifecycle propagation', () => {
     ['sleep', processWorkflowSleep, 'resolveSleep'],
     ['sleepUntil', processWorkflowSleepUntil, 'resolveSleepUntil'],
   ] as const)('carries the exact lifecycle tuple through %s timers', async (_name, process, resolver) => {
-    vi.useFakeTimers();
+    // Real timers: the resolver returns a 0ms delay. This project shares workers across files
+    // (isolate: false), and fake timers would also drive timer loops leaked by earlier files.
     const { events, pubsub } = capturingPubsub();
     const stepExecutor = { [resolver]: vi.fn(async () => 0) } as any;
 
     await process(baseArgs(), {
       pubsub,
       stepExecutor,
+      runStorage: {
+        writeStepResult: vi.fn(async () => ({})),
+        updateHeader: vi.fn(async () => ({ status: 'running' })),
+        loadHeader: vi.fn(async () => null),
+      } as any,
+      onPublishError: vi.fn(async () => {}),
       step: { type: resolver === 'resolveSleep' ? 'sleep' : 'sleepUntil', id: 'delay' } as any,
     });
-    await vi.runAllTimersAsync();
-
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: 'workflow.step.run',
-        data: expect.objectContaining(lifecycleExecution),
-      }),
+    await vi.waitFor(() =>
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: 'workflow.step.end',
+          data: expect.objectContaining(lifecycleExecution),
+        }),
+      ),
     );
   });
 });

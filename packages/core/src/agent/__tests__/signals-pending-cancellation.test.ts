@@ -1,10 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { EventEmitterPubSub } from '../../events/event-emitter';
 import { MockMemory } from '../../memory/mock';
 import { Agent } from '../agent';
+import { AGENT_LEASE_RENEW_INTERVAL_MS } from '../run-ownership';
 import { createSignal } from '../signals';
 import { AgentThreadStreamRuntime, agentThreadStreamRuntime } from '../thread-stream-runtime';
+import { agentThreadStreamTopicForKey } from '../thread-stream-topic';
 import {
   createTextStreamModel,
   createBlockingFirstTextStreamModel,
@@ -30,6 +32,13 @@ async function loadIsolatedFollowerGraph(): Promise<{
   ]);
   return { Agent: FollowerAgent, runtime: followerRuntime };
 }
+// Turn ordering here relies on message-history's 10ms pause after each save; keep real waits.
+beforeAll(() => {
+  vi.stubEnv('MASTRA_TEST_FAST_WAITS', '0');
+});
+afterAll(() => {
+  vi.unstubAllEnvs();
+});
 
 describe('Agent signals: pending cancellation', () => {
   beforeEach(() => {
@@ -56,9 +65,11 @@ describe('Agent signals: pending cancellation', () => {
         observer ??= await follower.subscribeToThread(agent, scope, pubsub);
         await pubsub.flush();
         await nextTick();
-        expect(follower.cancelQueuedMessages(agent, { ...scope, signalIds: [signal.signal.id] }, pubsub)).toEqual({
-          cancelledSignalIds: [],
-        });
+        expect(await follower.cancelQueuedMessages(agent, { ...scope, signalIds: [signal.signal.id] }, pubsub)).toEqual(
+          {
+            cancelledSignalIds: [],
+          },
+        );
         expect(pubsub.publishedData.filter(data => data.type === 'signals-cancelled')).toEqual([
           { type: 'signals-cancelled', signalIds: [signal.signal.id] },
         ]);
@@ -180,7 +191,9 @@ describe('Agent signals: pending cancellation', () => {
           await pubsub.flush();
           release();
           await nextTick();
-          expect(agent.cancelQueuedMessages({ ...scope, signalIds: [signal.id] })).toEqual({ cancelledSignalIds: [] });
+          expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [signal.id] })).toEqual({
+            cancelledSignalIds: [],
+          });
           await agent.queueMessage('surviving retry input', scope).accepted;
           releaseFirst();
           await first.text;
@@ -309,7 +322,7 @@ describe('Agent signals: pending cancellation', () => {
         });
         await pubsub.flush();
         await nextTick();
-        expect(agent.cancelQueuedMessages({ ...scope, signalIds: [cancelled.id] }).cancelledSignalIds).toEqual([
+        expect((await agent.cancelQueuedMessages({ ...scope, signalIds: [cancelled.id] })).cancelledSignalIds).toEqual([
           cancelled.id,
         ]);
         releaseFirst();
@@ -373,7 +386,8 @@ describe('Agent signals: pending cancellation', () => {
           await nextTick();
           if (cancel)
             expect(
-              runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [signal.id] }, pubsub).cancelledSignalIds,
+              (await runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [signal.id] }, pubsub))
+                .cancelledSignalIds,
             ).toEqual([signal.id]);
           else expect(runtime.drainPendingSignals(runId, pubsub).map(entry => entry.id)).toEqual([signal.id]);
           await pubsub.publish(topic, event);
@@ -463,7 +477,7 @@ describe('Agent signals: pending cancellation', () => {
           });
           await pubsub.flush();
           await nextTick();
-          expect(agent.cancelQueuedMessages({ ...scope, signalIds: [pending.signal.id] })).toEqual({
+          expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [pending.signal.id] })).toEqual({
             cancelledSignalIds: [],
           });
           release();
@@ -528,7 +542,7 @@ describe('Agent signals: pending cancellation', () => {
       });
       await pubsub.flush();
       await nextTick();
-      expect(runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [pending.signal.id] }, pubsub)).toEqual({
+      expect(await runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [pending.signal.id] }, pubsub)).toEqual({
         cancelledSignalIds: [],
       });
       expect(pubsub.subscriberCount(topic)).toBe(1);
@@ -633,7 +647,7 @@ describe('Agent signals: pending cancellation', () => {
           if (observer === 'disconnected') owner?.unsubscribe();
           // Requested remote-only IDs are published but never included in the local result.
           expect(
-            followerRuntime.cancelQueuedMessages(
+            await followerRuntime.cancelQueuedMessages(
               agent,
               { ...scope, signalIds: [removed.signal.id, removed.signal.id, ownerOnly.signal.id, 'missing'] },
               pubsub,
@@ -644,11 +658,11 @@ describe('Agent signals: pending cancellation', () => {
           expect(pubsub.publishedData.filter(data => data.type === 'signals-cancelled')).toEqual([
             { type: 'signals-cancelled', signalIds: [removed.signal.id, ownerOnly.signal.id, 'missing'] },
           ]);
-          expect(agent.cancelQueuedMessages({ ...scope, signalIds: [removed.signal.id, ownerOnly.signal.id] })).toEqual(
-            {
-              cancelledSignalIds: [],
-            },
-          );
+          expect(
+            await agent.cancelQueuedMessages({ ...scope, signalIds: [removed.signal.id, ownerOnly.signal.id] }),
+          ).toEqual({
+            cancelledSignalIds: [],
+          });
           releaseFirst();
           await first.text;
           await vi.waitFor(() => expect(getStreamCount()).toBe(2));
@@ -727,14 +741,14 @@ describe('Agent signals: pending cancellation', () => {
           if (replay) await subscribe();
           await nextTick();
           expect(
-            runtime.cancelQueuedMessages(
+            await runtime.cancelQueuedMessages(
               agent,
               { ...scope, signalIds: ['cancel-replay-true', 'cancel-replay-false'] },
               pubsub,
             ),
           ).toEqual({ cancelledSignalIds: [] });
           expect(pubsub.publishedData.filter(data => data.type === 'signals-cancelled')).toHaveLength(3);
-          expect(runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [marker.id] }, pubsub)).toEqual({
+          expect(await runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [marker.id] }, pubsub)).toEqual({
             cancelledSignalIds: [marker.id],
           });
         } finally {
@@ -792,7 +806,7 @@ describe('Agent signals: pending cancellation', () => {
         await nextTick();
         expect(counts).toEqual([0, 1, 0]);
         expect(pubsub.publishedData.filter(data => data.type === 'signals-cancelled')).toHaveLength(2);
-        expect(runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [queued.signal.id] }, pubsub)).toEqual({
+        expect(await runtime.cancelQueuedMessages(agent, { ...scope, signalIds: [queued.signal.id] }, pubsub)).toEqual({
           cancelledSignalIds: [],
         });
       } finally {
@@ -892,7 +906,7 @@ describe('Agent signals: pending cancellation', () => {
             });
             await pubsub.flush();
             await nextTick();
-            expect(agent.cancelQueuedMessages({ ...scope, signalIds: [pending.signal.id] })).toEqual({
+            expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [pending.signal.id] })).toEqual({
               cancelledSignalIds: [],
             });
           }
@@ -1017,12 +1031,12 @@ describe('Agent signals: pending cancellation', () => {
         });
         await pubsub.flush();
         await nextTick();
-        expect(owner.cancelQueuedMessages(agent, { ...scope, signalIds: [marker.id] }, pubsub)).toEqual({
+        expect(await owner.cancelQueuedMessages(agent, { ...scope, signalIds: [marker.id] }, pubsub)).toEqual({
           cancelledSignalIds: [marker.id],
         });
         expect(owner.isRunAborted('new-clear-run', pubsub)).toBe(false);
         expect(owner.isRunAborted('old-clear-run', pubsub)).toBe(false);
-        expect(owner.cancelQueuedMessages(agent, { ...scope, signalIds: [survivor.signal.id] }, pubsub)).toEqual({
+        expect(await owner.cancelQueuedMessages(agent, { ...scope, signalIds: [survivor.signal.id] }, pubsub)).toEqual({
           cancelledSignalIds: [survivor.signal.id],
         });
         expect(decodeLeaseOwnerRunId(pubsub.owners.get(key))).toBe('new-clear-run');
@@ -1172,7 +1186,7 @@ describe('Agent signals: pending cancellation', () => {
           await prepared;
           if (cancelById) {
             // Handoff prevents local success; deliver the request before testing preparation cleanup.
-            expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
+            expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
               cancelledSignalIds: [],
             });
             await pubsub.flush();
@@ -1300,24 +1314,26 @@ describe('Agent signals: pending cancellation', () => {
         const idle = other.queueMessage('remove other idle', { ...scope, queueOwnerId: 'group' });
         await idle.accepted;
         await other.queueMessage('keep other idle', { ...scope, queueOwnerId: 'keep' }).accepted;
-        expect(agent.cancelQueuedMessages({ ...scope, queueOwnerId: 'group' })).toEqual({ cancelledSignalIds: [] });
+        expect(await agent.cancelQueuedMessages({ ...scope, queueOwnerId: 'group' })).toEqual({
+          cancelledSignalIds: [],
+        });
         expect(
-          agent.cancelQueuedMessages({
+          await agent.cancelQueuedMessages({
             ...scope,
             threadId: 'wrong-thread',
             signalIds: [preRun.signal.id, idle.signal.id],
           }),
         ).toEqual({ cancelledSignalIds: [] });
         expect(
-          agent.cancelQueuedMessages({ ...scope, resourceId: 'wrong-user', signalIds: [preRun.signal.id] }),
+          await agent.cancelQueuedMessages({ ...scope, resourceId: 'wrong-user', signalIds: [preRun.signal.id] }),
         ).toEqual({ cancelledSignalIds: [] });
         expect(
-          other.cancelQueuedMessages({
+          await other.cancelQueuedMessages({
             ...scope,
             signalIds: [preRun.signal.id, idle.signal.id, preRun.signal.id, 'missing'],
           }),
         ).toEqual({ cancelledSignalIds: [preRun.signal.id, idle.signal.id] });
-        expect(other.cancelQueuedMessages({ ...scope, signalIds: [preRun.signal.id] })).toEqual({
+        expect(await other.cancelQueuedMessages({ ...scope, signalIds: [preRun.signal.id] })).toEqual({
           cancelledSignalIds: [],
         });
         expect(counts.at(-1)).toBe(1);
@@ -1383,7 +1399,7 @@ describe('Agent signals: pending cancellation', () => {
         releaseFirst();
         await output.text;
         await forwarded;
-        expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
+        expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
           cancelledSignalIds: [],
         });
         release();
@@ -1465,11 +1481,13 @@ describe('Agent signals: pending cancellation', () => {
             await pubsub.flush();
             await nextTick();
           } else {
-            expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id, queued.signal.id] })).toEqual({
+            expect(
+              await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id, queued.signal.id] }),
+            ).toEqual({
               cancelledSignalIds: [queued.signal.id],
             });
           }
-          expect(agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
+          expect(await agent.cancelQueuedMessages({ ...scope, signalIds: [queued.signal.id] })).toEqual({
             cancelledSignalIds: [],
           });
           if (outcome === 'lost') pubsub.owners.set(key, 'new-owner');
@@ -1848,6 +1866,793 @@ describe('Agent signals: pending cancellation', () => {
     },
   );
 
+  describe('follower idle message forwarded to a run that has already ended', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const isIdleBForward = (data: any) =>
+      data?.type === 'signal-enqueued' && JSON.stringify(data.signal).includes('idle B');
+    // Fork (PF-11637 sync): a remote run holds the lease under a process-attempt owner token, and its events carry
+    // that token: the fork's observer authenticates them before it tracks the run.
+    const remoteOwner = (runId: string, attempt = 'attempt') =>
+      `mastra-thread-owner:${JSON.stringify([runId, 'remote-source', attempt])}`;
+
+    it('drains the message again when the run it was forwarded to ends without admitting it', async () => {
+      const scope = { resourceId: 'ended-owner-user', threadId: 'ended-owner-after-forward' };
+      let forwarded!: () => void;
+      const forwardSent = new Promise<void>(resolve => {
+        forwarded = resolve;
+      });
+      let followUpCompleted!: () => void;
+      const completed = new Promise<void>(resolve => {
+        followUpCompleted = resolve;
+      });
+      let firstRunId: string | undefined;
+      // The follow-up run stays live until the follower forwards to it, and the forward is delivered only
+      // after that run has finished, which is when the owner no longer admits it.
+      class LateForwardPubSub extends ControlledLeasePubSub {
+        override async publish(topic: string, event: any): Promise<void> {
+          if (isIdleBForward(event.data)) {
+            forwarded();
+            await completed;
+          }
+          await super.publish(topic, event);
+          if (event.data?.type === 'run-completed' && firstRunId && event.data.runId !== firstRunId) {
+            followUpCompleted();
+          }
+        }
+      }
+      const pubsub = new LateForwardPubSub();
+      const memory = new MockMemory();
+      const { model, releaseFirst, getStreamCount } = createBlockingFirstTextStreamModel(
+        'first response',
+        'later response',
+      );
+      const doStream = model.doStream.bind(model);
+      model.doStream = async options => {
+        if (getStreamCount() === 1) await forwardSent;
+        return doStream(options);
+      };
+      const agent = new Agent({ id: 'ended-owner', name: 'Ended owner', instructions: 'Test', model, memory, pubsub });
+      const subscription = await agent.subscribeToThread(scope);
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const followerAgent = new FollowerAgent({
+        id: 'ended-owner-follower',
+        name: 'Ended owner follower',
+        instructions: 'Test',
+        model,
+        memory,
+        pubsub,
+      });
+      const remoteSubscription = await follower.subscribeToThread(followerAgent, scope, pubsub);
+      const stream = await agent.stream('first', { memory: { resource: scope.resourceId, thread: scope.threadId } });
+      firstRunId = stream.runId;
+      try {
+        await vi.waitFor(() => expect(getStreamCount()).toBe(1));
+        await agent.sendSignal({ type: 'user-message', contents: 'pending A' }, scope).accepted;
+        await vi.waitFor(() => expect(remoteSubscription.activeRunId()).toBe(stream.runId));
+        await follower.queueMessage(followerAgent, 'idle B', scope, pubsub).accepted;
+        // Cancelling the first run hands "pending A" to a follow-up run that holds the lease when the
+        // follower forwards "idle B".
+        expect(subscription.abort()).toBe(true);
+        releaseFirst();
+        await stream.text;
+        await vi.waitFor(() => expect(getStreamCount()).toBe(3));
+        expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).toContain('pending A');
+        expect(JSON.stringify(model.doStreamCalls[1]?.prompt)).not.toContain('idle B');
+        expect(JSON.stringify(model.doStreamCalls[2]?.prompt)).toContain('idle B');
+      } finally {
+        forwarded();
+        followUpCompleted();
+        releaseFirst();
+        subscription.unsubscribe();
+        remoteSubscription.unsubscribe();
+      }
+    });
+
+    /**
+     * The first run is cancelled with "pending A" waiting, so a follow-up run takes the lease. The follower then
+     * forwards "idle B" to that follow-up run, and the forward is delivered only once `deliverForward` resolves.
+     */
+    async function forwardToFollowUpRun(
+      name: string,
+      {
+        queueOwnerId,
+        silentRunEnds = false,
+        counts,
+      }: { queueOwnerId?: string; silentRunEnds?: boolean; counts?: number[] } = {},
+    ) {
+      const scope = { resourceId: `${name}-user`, threadId: `${name}-thread` };
+      let forwarded!: () => void;
+      const forwardSent = new Promise<void>(resolve => {
+        forwarded = resolve;
+      });
+      let deliver!: () => void;
+      const deliverForward = new Promise<void>(resolve => {
+        deliver = resolve;
+      });
+      class HeldForwardPubSub extends ControlledLeasePubSub {
+        override async publish(topic: string, event: any): Promise<void> {
+          if (isIdleBForward(event.data)) {
+            forwardedTo.push(event.data.runId);
+            forwarding = true;
+            forwarded();
+            await deliverForward;
+          }
+          // An owner that dies says nothing more about its run.
+          if (
+            silentRunEnds &&
+            forwarding &&
+            ['run-completed', 'run-failed', 'run-aborted'].includes(event.data?.type)
+          ) {
+            return;
+          }
+          await super.publish(topic, event);
+        }
+      }
+      let forwarding = false;
+      const forwardedTo: string[] = [];
+      const pubsub = new HeldForwardPubSub();
+      const memory = new MockMemory();
+      const { model, releaseFirst, getStreamCount } = createBlockingFirstTextStreamModel(
+        'first response',
+        'later response',
+      );
+      let releaseFollowUp!: () => void;
+      const followUpGate = new Promise<void>(resolve => {
+        releaseFollowUp = resolve;
+      });
+      const doStream = model.doStream.bind(model);
+      model.doStream = async options => {
+        // Keep the follow-up run live until the follower has forwarded to it.
+        if (getStreamCount() === 1) await Promise.all([forwardSent, followUpGate]);
+        return doStream(options);
+      };
+      const agent = new Agent({ id: name, name, instructions: 'Test', model, memory, pubsub });
+      const subscription = await agent.subscribeToThread(scope);
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const followerAgent = new FollowerAgent({
+        id: `${name}-follower`,
+        name: `${name} follower`,
+        instructions: 'Test',
+        model,
+        memory,
+        pubsub,
+      });
+      const remoteSubscription = await follower.subscribeToThread(followerAgent, scope, pubsub);
+      const stopListening = counts
+        ? follower.subscribeThreadEvents(
+            followerAgent,
+            { ...scope, queueOwnerId },
+            event => {
+              if (event.type === 'queue-count-changed') counts.push(event.count);
+            },
+            pubsub,
+          )
+        : undefined;
+      const stream = await agent.stream('first', { memory: { resource: scope.resourceId, thread: scope.threadId } });
+      const cleanup = () => {
+        stopListening?.();
+        forwarded();
+        deliver();
+        releaseFollowUp();
+        releaseFirst();
+        subscription.unsubscribe();
+        remoteSubscription.unsubscribe();
+      };
+      try {
+        await vi.waitFor(() => expect(getStreamCount()).toBe(1));
+        await agent.sendSignal({ type: 'user-message', contents: 'pending A' }, scope).accepted;
+        await vi.waitFor(() => expect(remoteSubscription.activeRunId()).toBe(stream.runId));
+        await follower.queueMessage(followerAgent, 'idle B', { ...scope, queueOwnerId }, pubsub).accepted;
+        expect(subscription.abort()).toBe(true);
+        releaseFirst();
+        await stream.text;
+        await forwardSent;
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+      return {
+        scope,
+        pubsub,
+        followerAgent,
+        model,
+        stream,
+        subscription,
+        follower,
+        forwardedTo,
+        getStreamCount,
+        deliver,
+        releaseFollowUp,
+        cleanup,
+      };
+    }
+
+    it('runs a message forwarded to a run that is then stopped exactly once', async () => {
+      const { pubsub, model, subscription, getStreamCount, deliver, releaseFollowUp, cleanup } =
+        await forwardToFollowUpRun('stopped-owner');
+      try {
+        expect(subscription.abort()).toBe(true);
+        await vi.waitFor(() => expect(pubsub.publishedData.some(data => data.type === 'run-aborted')).toBe(true));
+        deliver();
+        releaseFollowUp();
+        await vi.waitFor(() => expect(getStreamCount()).toBe(3));
+        expect(JSON.stringify(model.doStreamCalls[2]?.prompt)).toContain('idle B');
+        // It runs once: the stopped run admitted it while winding down, or it was queued again, never both.
+        await vi.waitFor(() => expect(pubsub.owners.size).toBe(0));
+        expect(getStreamCount()).toBe(3);
+      } finally {
+        cleanup();
+      }
+    });
+
+    it('keeps a forward held when its run ends here only because another execution took it over', async () => {
+      const { scope, pubsub, model, forwardedTo, getStreamCount, deliver, releaseFollowUp, cleanup } =
+        await forwardToFollowUpRun('superseded-owner');
+      try {
+        const runId = forwardedTo[0]!;
+        // The execution that lost the run says so; the run goes on under an execution this follower never registered.
+        await pubsub.publish(agentThreadStreamTopicForKey(`${scope.resourceId}\u0000${scope.threadId}`), {
+          type: 'agent.thread-stream',
+          runId,
+          data: { type: 'run-completed', runId, streamId: 'lost-execution-stream', superseded: true },
+        });
+        await nextTick();
+        await nextTick();
+        // Held, not queued again: requeueing would forward it a second time.
+        expect(forwardedTo).toHaveLength(1);
+        deliver();
+        releaseFollowUp();
+        await vi.waitFor(() => expect(getStreamCount()).toBe(3));
+        await vi.waitFor(() => expect(pubsub.owners.size).toBe(0));
+        await nextTick();
+        expect(getStreamCount()).toBe(3);
+        expect(forwardedTo).toHaveLength(1);
+        expect(JSON.stringify(model.doStreamCalls[2]?.prompt)).toContain('idle B');
+      } finally {
+        cleanup();
+      }
+    });
+
+    it('keeps a forward held when an older registration of its still-live run is discarded', async () => {
+      const { scope, pubsub, model, forwardedTo, getStreamCount, deliver, releaseFollowUp, cleanup } =
+        await forwardToFollowUpRun('stale-discard');
+      try {
+        const runId = forwardedTo[0]!;
+        // A rolled-back older registration of the run; the run still holds the lease under its newer registration.
+        await pubsub.publish(agentThreadStreamTopicForKey(`${scope.resourceId}\u0000${scope.threadId}`), {
+          type: 'agent.thread-stream',
+          runId,
+          data: { type: 'run-discarded', runId, streamId: 'stale-registration-stream' },
+        });
+        await nextTick();
+        await nextTick();
+        // Held, not queued again: requeueing would forward it a second time.
+        expect(forwardedTo).toHaveLength(1);
+        deliver();
+        releaseFollowUp();
+        await vi.waitFor(() => expect(getStreamCount()).toBe(3));
+        await vi.waitFor(() => expect(pubsub.owners.size).toBe(0));
+        await nextTick();
+        expect(getStreamCount()).toBe(3);
+        expect(forwardedTo).toHaveLength(1);
+        expect(JSON.stringify(model.doStreamCalls[2]?.prompt)).toContain('idle B');
+      } finally {
+        cleanup();
+      }
+    });
+
+    it('does not run a forwarded message cancelled from its queue before the owner admitted it', async () => {
+      const { scope, followerAgent, model, follower, pubsub, getStreamCount, deliver, releaseFollowUp, cleanup } =
+        await forwardToFollowUpRun('cancelled-forward', { queueOwnerId: 'group' });
+      const counts: number[] = [];
+      const stopListening = follower.subscribeThreadEvents(
+        followerAgent,
+        { ...scope, queueOwnerId: 'group' },
+        event => {
+          if (event.type === 'queue-count-changed') counts.push(event.count);
+        },
+        pubsub,
+      );
+      try {
+        expect(counts.at(-1)).toBe(1);
+        const { cancelledSignalIds } = await follower.cancelQueuedMessages(
+          followerAgent,
+          { ...scope, queueOwnerId: 'group' },
+          pubsub,
+        );
+        expect(cancelledSignalIds).toHaveLength(1);
+        expect(counts.at(-1)).toBe(0);
+        releaseFollowUp();
+        // Fork: the stopped first run ends with `run-aborted` and publishes no completion; only the follow-up completes.
+        await vi.waitFor(() =>
+          expect(pubsub.publishedData.filter(data => data.type === 'run-completed')).toHaveLength(1),
+        );
+        deliver();
+        await vi.waitFor(() => expect(pubsub.owners.get(`${scope.resourceId}\u0000${scope.threadId}`)).toBeUndefined());
+        await nextTick();
+        expect(getStreamCount()).toBe(2);
+        expect(JSON.stringify(model.doStreamCalls)).not.toContain('idle B');
+      } finally {
+        stopListening();
+        cleanup();
+      }
+    });
+
+    it('drains the message again when the run it was forwarded to loses its lease without an event', async () => {
+      // Checks of the lease run on the interval timer, which is the only one faked.
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      const { scope, pubsub, model, stream, getStreamCount, deliver, releaseFollowUp, cleanup } =
+        await forwardToFollowUpRun('vanished-owner', { silentRunEnds: true });
+      try {
+        // Let the follow-up run's registration reach every subscriber before the run ends. The owner here shares this
+        // process, and a registration handled after the run ended would mark it active again, with the run-end event
+        // this test swallows as the only thing that could clear it.
+        await vi.waitFor(() =>
+          expect(pubsub.publishedData.some(data => data.type === 'run-registered' && data.runId !== stream.runId)).toBe(
+            true,
+          ),
+        );
+        await pubsub.flush();
+        await nextTick();
+        releaseFollowUp();
+        await vi.waitFor(() => expect(pubsub.owners.get(`${scope.resourceId}\u0000${scope.threadId}`)).toBeUndefined());
+        deliver();
+        await nextTick();
+        expect(getStreamCount()).toBe(2);
+        // The lease must be missing on two checks in a row.
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        expect(getStreamCount()).toBe(2);
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        await vi.waitFor(() => expect(getStreamCount()).toBe(3));
+        expect(JSON.stringify(model.doStreamCalls[2]?.prompt)).toContain('idle B');
+      } finally {
+        cleanup();
+      }
+    });
+
+    it('drains the message once the lease drops a remote run whose end this runtime stopped watching', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      const pubsub = new ControlledLeasePubSub();
+      const scope = { resourceId: 'vanished-remote', threadId: 'vanished-remote' };
+      const key = `${scope.resourceId}\u0000${scope.threadId}`;
+      const runId = 'vanished-remote-run';
+      const model = createTextStreamModel('recovered');
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const agent = new FollowerAgent({
+        id: 'vanished-remote',
+        name: 'Vanished remote',
+        instructions: 'Test',
+        model,
+        memory: new MockMemory(),
+        pubsub,
+      });
+      const observer = await follower.subscribeToThread(agent, scope, pubsub);
+      try {
+        pubsub.owners.set(key, remoteOwner('old-remote-run'));
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId: 'old-remote-run',
+          data: {
+            type: 'run-registered',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
+        });
+        await vi.waitFor(() => expect(observer.activeRunId()).toBe('old-remote-run'));
+        await follower.queueMessage(agent, 'recover me', scope, pubsub).accepted;
+        pubsub.owners.set(key, remoteOwner(runId));
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId: 'old-remote-run',
+          data: {
+            type: 'run-completed',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
+        });
+        await vi.waitFor(() =>
+          expect(pubsub.publishedData.some(data => data.type === 'signal-enqueued' && data.runId === runId)).toBe(true),
+        );
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId,
+          data: {
+            type: 'run-registered',
+            runId,
+            streamId: 'remote-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner(runId),
+          },
+        });
+        await vi.waitFor(() => expect(observer.activeRunId()).toBe(runId));
+        observer.unsubscribe();
+        pubsub.owners.delete(key);
+        for (let tick = 0; tick < 5; tick++) {
+          await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+          await pubsub.flush();
+          await nextTick();
+        }
+        await vi.waitFor(() => expect(model.doStreamCalls).toHaveLength(1));
+      } finally {
+        observer.unsubscribe();
+        follower.resetForTests();
+      }
+    });
+
+    it('keeps a run that took the thread again while the lease was being read', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      const pubsub = new ControlledLeasePubSub();
+      const scope = { resourceId: 'retaken-remote', threadId: 'retaken-remote' };
+      const key = `${scope.resourceId}\u0000${scope.threadId}`;
+      const runId = 'retaken-remote-run';
+      const model = createTextStreamModel('too early');
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const agent = new FollowerAgent({
+        id: 'retaken-remote',
+        name: 'Retaken remote',
+        instructions: 'Test',
+        model,
+        memory: new MockMemory(),
+        pubsub,
+      });
+      const observer = await follower.subscribeToThread(agent, scope, pubsub);
+      let resumed: Awaited<ReturnType<typeof follower.subscribeToThread>> | undefined;
+      const tick = async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        await pubsub.flush();
+        await nextTick();
+      };
+      try {
+        pubsub.owners.set(key, remoteOwner('old-remote-run'));
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId: 'old-remote-run',
+          data: {
+            type: 'run-registered',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
+        });
+        await vi.waitFor(() => expect(observer.activeRunId()).toBe('old-remote-run'));
+        await follower.queueMessage(agent, 'wait for me', scope, pubsub).accepted;
+        pubsub.owners.set(key, remoteOwner(runId));
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId: 'old-remote-run',
+          data: {
+            type: 'run-completed',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
+        });
+        await vi.waitFor(() =>
+          expect(pubsub.publishedData.some(data => data.type === 'signal-enqueued' && data.runId === runId)).toBe(true),
+        );
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId,
+          data: {
+            type: 'run-registered',
+            runId,
+            streamId: 'remote-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner(runId),
+          },
+        });
+        await vi.waitFor(() => expect(observer.activeRunId()).toBe(runId));
+        observer.unsubscribe();
+        pubsub.owners.delete(key);
+        await tick();
+
+        // The second missing-lease read is in flight when the run takes the thread again on a new stream.
+        resumed = await follower.subscribeToThread(agent, scope, pubsub);
+        await pubsub.flush();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const readOwner = pubsub.getLeaseOwner.bind(pubsub);
+        let releaseRead!: () => void;
+        const readHeld = new Promise<void>(resolve => {
+          releaseRead = resolve;
+        });
+        let readStarted!: () => void;
+        const started = new Promise<void>(resolve => {
+          readStarted = resolve;
+        });
+        let holdNext = true;
+        pubsub.getLeaseOwner = async (leaseKey: string) => {
+          const owner = await readOwner(leaseKey);
+          if (!holdNext) return owner;
+          holdNext = false;
+          readStarted();
+          await readHeld;
+          return owner;
+        };
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        await started;
+        // Fork: taking the thread again is a new execution attempt, under its own owner token; the fork's observer
+        // ignores a second stream registered under the token of the stream it already tracks.
+        pubsub.owners.set(key, remoteOwner(runId, 'resumed-attempt'));
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId,
+          data: {
+            type: 'run-registered',
+            runId,
+            streamId: 'resumed-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner(runId, 'resumed-attempt'),
+          },
+        });
+        await pubsub.flush();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(resumed.activeRunId()).toBe(runId);
+        releaseRead();
+        await pubsub.flush();
+        await nextTick();
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        expect(resumed.activeRunId()).toBe(runId);
+        expect(model.doStreamCalls).toHaveLength(0);
+      } finally {
+        resumed?.unsubscribe();
+        observer.unsubscribe();
+        follower.resetForTests();
+      }
+    });
+
+    it('still drains when another run starts and ends while the lease is being read', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      const pubsub = new ControlledLeasePubSub();
+      const scope = { resourceId: 'passing-remote', threadId: 'passing-remote' };
+      const key = `${scope.resourceId}\u0000${scope.threadId}`;
+      const runId = 'passing-remote-run';
+      const model = createTextStreamModel('answer');
+      // Fork (PF-11637 sync): the follower runs the message itself, so it gets an isolated Agent + runtime pair (see
+      // loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the follower holds.
+      const { Agent: FollowerAgent, runtime: follower } = await loadIsolatedFollowerGraph();
+      const agent = new FollowerAgent({
+        id: 'passing-remote',
+        name: 'Passing remote',
+        instructions: 'Test',
+        model,
+        memory: new MockMemory(),
+        pubsub,
+      });
+      const observer = await follower.subscribeToThread(agent, scope, pubsub);
+      let resumed: Awaited<ReturnType<typeof follower.subscribeToThread>> | undefined;
+      const tick = async () => {
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        await pubsub.flush();
+        await nextTick();
+      };
+      try {
+        pubsub.owners.set(key, remoteOwner('old-remote-run'));
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId: 'old-remote-run',
+          data: {
+            type: 'run-registered',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
+        });
+        await vi.waitFor(() => expect(observer.activeRunId()).toBe('old-remote-run'));
+        await follower.queueMessage(agent, 'wait for me', scope, pubsub).accepted;
+        pubsub.owners.set(key, remoteOwner(runId));
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId: 'old-remote-run',
+          data: {
+            type: 'run-completed',
+            runId: 'old-remote-run',
+            streamId: 'old-stream',
+            leaseOwner: remoteOwner('old-remote-run'),
+          },
+        });
+        await vi.waitFor(() =>
+          expect(pubsub.publishedData.some(data => data.type === 'signal-enqueued' && data.runId === runId)).toBe(true),
+        );
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId,
+          data: {
+            type: 'run-registered',
+            runId,
+            streamId: 'remote-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner(runId),
+          },
+        });
+        await vi.waitFor(() => expect(observer.activeRunId()).toBe(runId));
+        observer.unsubscribe();
+        pubsub.owners.delete(key);
+        await tick();
+
+        // The second missing-lease read is in flight when the run takes the thread again on a new stream.
+        resumed = await follower.subscribeToThread(agent, scope, pubsub);
+        await pubsub.flush();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const readOwner = pubsub.getLeaseOwner.bind(pubsub);
+        let releaseRead!: () => void;
+        const readHeld = new Promise<void>(resolve => {
+          releaseRead = resolve;
+        });
+        let readStarted!: () => void;
+        const started = new Promise<void>(resolve => {
+          readStarted = resolve;
+        });
+        let holdNext = true;
+        pubsub.getLeaseOwner = async (leaseKey: string) => {
+          const owner = await readOwner(leaseKey);
+          if (!holdNext) return owner;
+          holdNext = false;
+          readStarted();
+          await readHeld;
+          return owner;
+        };
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        await started;
+        // Another remote run takes the thread and finishes while the read is held, so the stream slot is now empty.
+        pubsub.owners.set(key, remoteOwner('passing-run'));
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId: 'passing-run',
+          data: {
+            type: 'run-registered',
+            runId: 'passing-run',
+            streamId: 'passing-stream',
+            streamSeq: 1,
+            agentId: agent.id,
+            leaseOwner: remoteOwner('passing-run'),
+          },
+        });
+        await pubsub.flush();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(resumed.activeRunId()).toBe('passing-run');
+        await pubsub.publish(agentThreadStreamTopicForKey(key), {
+          type: 'agent.thread-stream',
+          runId: 'passing-run',
+          data: {
+            type: 'run-completed',
+            runId: 'passing-run',
+            streamId: 'passing-stream',
+            leaseOwner: remoteOwner('passing-run'),
+          },
+        });
+        pubsub.owners.delete(key);
+        await pubsub.flush();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(resumed.activeRunId()).toBeNull();
+        expect(model.doStreamCalls).toHaveLength(0);
+        releaseRead();
+
+        // The requeued message is the only thing left; with the thread idle it must run now.
+        await vi.waitFor(() => expect(model.doStreamCalls).toHaveLength(1));
+        expect(JSON.stringify(model.doStreamCalls[0]?.prompt)).toContain('wait for me');
+      } finally {
+        resumed?.unsubscribe();
+        observer.unsubscribe();
+        follower.resetForTests();
+      }
+    });
+
+    it('counts a slow lease read once when the next check comes due before it returns', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      const { scope, pubsub, model, stream, getStreamCount, deliver, releaseFollowUp, cleanup } =
+        await forwardToFollowUpRun('slow-lease-read', { silentRunEnds: true });
+      try {
+        // As above: a registration handled after the run ended would mark it active again, and the swallowed run-end
+        // event is the only thing that could clear it, so the next run would wait out a whole lease TTL.
+        await vi.waitFor(() =>
+          expect(pubsub.publishedData.some(data => data.type === 'run-registered' && data.runId !== stream.runId)).toBe(
+            true,
+          ),
+        );
+        await pubsub.flush();
+        await nextTick();
+        releaseFollowUp();
+        await vi.waitFor(() => expect(pubsub.owners.get(`${scope.resourceId}\u0000${scope.threadId}`)).toBeUndefined());
+        deliver();
+        await nextTick();
+        expect(getStreamCount()).toBe(2);
+        pubsub.ownerReadDelayMs = 100;
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        await new Promise(resolve => setTimeout(resolve, 250));
+        // Both ticks came due during one read, which is one check: the lease is not yet missing twice.
+        expect(getStreamCount()).toBe(2);
+        pubsub.ownerReadDelayMs = 0;
+        await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        await vi.waitFor(() => expect(getStreamCount()).toBe(3));
+        expect(JSON.stringify(model.doStreamCalls[2]?.prompt)).toContain('idle B');
+      } finally {
+        cleanup();
+      }
+    });
+
+    it('keeps checking the lease after a read that never returns', async () => {
+      // The read deadline is a timer too; time also runs on its own so the pubsub's zero-delay deliveries go out.
+      vi.useFakeTimers({
+        toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'],
+        shouldAdvanceTime: true,
+      });
+      const { scope, pubsub, model, getStreamCount, deliver, releaseFollowUp, cleanup } = await forwardToFollowUpRun(
+        'hung-lease-read',
+        { silentRunEnds: true },
+      );
+      const getLeaseOwner = pubsub.getLeaseOwner.bind(pubsub);
+      try {
+        releaseFollowUp();
+        await vi.waitFor(() => expect(pubsub.owners.get(`${scope.resourceId}\u0000${scope.threadId}`)).toBeUndefined());
+        deliver();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(getStreamCount()).toBe(2);
+        // The first lease read hangs forever; later reads answer.
+        let hung = false;
+        pubsub.getLeaseOwner = key => {
+          if (!hung) {
+            hung = true;
+            return new Promise<string | undefined>(() => {});
+          }
+          return getLeaseOwner(key);
+        };
+        for (let tick = 0; tick < 5 && getStreamCount() < 3; tick++) {
+          await vi.advanceTimersByTimeAsync(AGENT_LEASE_RENEW_INTERVAL_MS);
+        }
+        expect(hung).toBe(true);
+        await vi.waitFor(() => expect(getStreamCount()).toBe(3));
+        expect(JSON.stringify(model.doStreamCalls[2]?.prompt)).toContain('idle B');
+      } finally {
+        pubsub.getLeaseOwner = getLeaseOwner;
+        cleanup();
+      }
+    });
+
+    it('keeps counting a forwarded message while it waits for the owner', async () => {
+      const counts: number[] = [];
+      const { getStreamCount, deliver, releaseFollowUp, cleanup } = await forwardToFollowUpRun('counted-forward', {
+        queueOwnerId: 'group',
+        counts,
+      });
+      try {
+        // Moving from the queue to the held forward is not a change listeners should see.
+        expect(counts).toEqual([0, 1]);
+        deliver();
+        releaseFollowUp();
+        await vi.waitFor(() => expect(getStreamCount()).toBe(3));
+        await vi.waitFor(() => expect(counts.at(-1)).toBe(0));
+        expect(counts).toEqual([0, 1, 0]);
+      } finally {
+        cleanup();
+      }
+    });
+  });
+
   it('does not recursively retry a cancelled follow-up whose preparation also fails', async () => {
     const scope = { resourceId: 'failed-recovery-user', threadId: 'failed-recovery-thread' };
     const pubsub = new ControlledLeasePubSub();
@@ -2039,11 +2844,15 @@ describe('Agent signals: pending cancellation', () => {
       releaseFirst();
       const output = await winning;
       await output.text;
+      // Upstream (#32093), PF-11637 sync: pending input joins the winner's turn; queued input waits for that run
+      // to end and then gets its own turn.
+      await vi.waitFor(() => expect(model.doStreamCalls).toHaveLength(3));
       await vi.waitFor(() => expect(agentThreadStreamRuntime.getActiveThreadRunId(scope, pubsub)).toBeUndefined());
-      expect(model.doStreamCalls).toHaveLength(2);
+      expect(model.doStreamCalls).toHaveLength(3);
       const prompt = JSON.stringify(model.doStreamCalls[1]?.prompt);
       expect(prompt.match(/pending A/g)).toHaveLength(1);
-      expect(prompt.match(/idle B/g)).toHaveLength(1);
+      expect(prompt).not.toContain('idle B');
+      expect(JSON.stringify(model.doStreamCalls[2]?.prompt).match(/idle B/g)).toHaveLength(1);
       const { messages } = await memory.recall(scope);
       const delivered = messages.flatMap(message =>
         message.content.parts.flatMap(part =>
@@ -2051,13 +2860,13 @@ describe('Agent signals: pending cancellation', () => {
         ),
       );
       expect(delivered).toEqual(['pending A', 'idle B']);
-      expect(messages.filter(message => message.role === 'assistant')).toHaveLength(2);
+      expect(messages.filter(message => message.role === 'assistant')).toHaveLength(3);
       await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
       const next = await agent.stream('after handoff', {
         memory: { resource: scope.resourceId, thread: scope.threadId },
       });
       await next.text;
-      expect(model.doStreamCalls).toHaveLength(3);
+      expect(model.doStreamCalls).toHaveLength(4);
       await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
     } finally {
       finishOwner();
@@ -2090,8 +2899,19 @@ describe('Agent signals: pending cancellation', () => {
         pubsub,
       });
       const subscription = await agent.subscribeToThread(scope);
-      const winner = new AgentThreadStreamRuntime();
-      const winnerSubscription = await winner.subscribeToThread(agent, scope, pubsub);
+      // Fork (PF-11637 sync): the winner runs the queued input's own turn (#32093), so it gets an isolated Agent +
+      // runtime pair (see loadIsolatedFollowerGraph); the owner's runtime would refuse a run whose lease the winner
+      // holds.
+      const { Agent: WinnerAgent, runtime: winner } = await loadIsolatedFollowerGraph();
+      const winnerAgent = new WinnerAgent({
+        id: 'abort-handoff-winner',
+        name: 'Abort handoff winner',
+        instructions: 'Test',
+        model,
+        memory,
+        pubsub,
+      });
+      const winnerSubscription = await winner.subscribeToThread(winnerAgent, scope, pubsub);
       const stream = await agent.stream('first', { memory: { resource: scope.resourceId, thread: scope.threadId } });
       let releaseTransfer!: () => void;
       const transferGate = new Promise<void>(resolve => {
@@ -2133,7 +2953,7 @@ describe('Agent signals: pending cancellation', () => {
           // genuine attempt token instead of a seeded raw run id.
           pubsub.owners.delete(key);
           const winnerRegistration = winner.registerRun(
-            agent,
+            winnerAgent,
             {
               runId: winnerRunId,
               status: 'running',
@@ -2177,19 +2997,22 @@ describe('Agent signals: pending cancellation', () => {
             ).toHaveLength(1),
           );
           await pubsub.flush();
-          expect(winner.drainPendingSignals(winnerRunId, pubsub).map(signal => signal.id)).toEqual([
-            pending.signal.id,
-            idle.signal.id,
-          ]);
+          // Pending input joins the winner's turn; queued input waits for it to end.
+          expect(winner.drainPendingSignals(winnerRunId, pubsub).map(signal => signal.id)).toEqual([pending.signal.id]);
           expect(winner.drainPendingSignals(winnerRunId, pubsub)).toEqual([]);
           expect(getStreamCount()).toBe(1);
           expect(pubsub.owners.get(key)).toBe(winnerLeaseOwner);
           finishWinner();
         }
         await stream.text;
-        await vi.waitFor(() => expect(getStreamCount()).toBe(ownership === 'lose' ? 1 : 3));
+        await vi.waitFor(() => expect(getStreamCount()).toBe(ownership === 'lose' ? 2 : 3));
         await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
         const prompts = model.doStreamCalls.slice(1).map(call => JSON.stringify(call.prompt));
+        if (ownership === 'lose') {
+          // "idle B" gets its own turn once the winner ends.
+          expect(prompts.at(-1)).toContain('idle B');
+          expect(prompts.at(-1)).not.toContain('pending A');
+        }
         if (ownership === 'retain') {
           expect(prompts[0]).toContain('pending A');
           expect(prompts[0]).not.toContain('idle B');

@@ -1,3 +1,4 @@
+import { withBufferedReflectionVerified } from '@internal/core/memory';
 import { MessageList } from '../../../agent/message-list';
 import type { MastraDBMessage, StorageThreadType } from '../../../memory/types';
 import { normalizePerPage, calculatePagination } from '../../base';
@@ -67,14 +68,24 @@ import {
   MemoryStorage,
   ObservationalMemorySourceWriteConflictError,
 } from './base';
+import type { PendingSignalEnqueueResult } from './base';
 import {
   assertActiveObservationsApplied,
   compareObservationalMemoryHeadOrder,
   isAppendOnlySince,
   isBufferedChunkCoveredByCursor,
+  isBufferedReflectionUnchangedSince,
   maxObservationCursor,
   planReflectionGenerationText,
 } from './observational-memory-lifecycle';
+import {
+  assertNotQueueThreadId,
+  isQueueThreadId,
+  pendingQueueThreadId,
+  queuedQueueThreadId,
+  takenQueueThreadId,
+} from './queue-thread';
+
 import {
   applyWorkingMemorySnapshotUpdate,
   assertGovernedThreadResourceUnchanged,
@@ -553,6 +564,26 @@ function cloneOmConfigBoundary(config: Record<string, unknown> | undefined): Rec
   return copy;
 }
 
+type MessageRow = InMemoryDB['messages'] extends Map<string, infer Row> ? Row : never;
+
+function compareSignalRows(a: MessageRow, b: MessageRow): number {
+  const byCreatedAt = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+  if (byCreatedAt !== 0) return byCreatedAt;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function toStorageMessage(message: MastraDBMessage): StorageMessageType {
+  return {
+    id: message.id,
+    thread_id: message.threadId || '',
+    content: JSON.stringify(message.content),
+    role: message.role || 'user',
+    type: message.type || 'text',
+    createdAt: message.createdAt,
+    resourceId: message.resourceId || null,
+  };
+}
+
 export class InMemoryMemory extends MemoryStorage {
   override readonly supportsPartialThreadUpdate: boolean = true;
   readonly supportsObservationalMemory = true;
@@ -567,11 +598,16 @@ export class InMemoryMemory extends MemoryStorage {
   readonly supportsAtomicThreadCloneRollback = true;
   readonly supportsThreadCloneSourceSnapshot = true;
   readonly supportsObservationalMemoryHistorySearch = true;
+  override readonly supportsPendingSignals: boolean = true;
   private db: InMemoryDB;
 
   constructor({ db }: { db: InMemoryDB }) {
     super();
     this.db = db;
+  }
+
+  override get pendingSignalsSharedAcrossProcesses(): boolean {
+    return false;
   }
 
   private withMemoryStateRollback<T>(enabled: boolean, operation: () => T): T {
@@ -586,6 +622,7 @@ export class InMemoryMemory extends MemoryStorage {
         value.map(record => cloneObservationalMemoryBoundary(record, false)),
       ]),
     );
+    const signalRunIds = new Map(this.db.signalRunIds);
     const threadGenerations = new Map(this.db.memoryThreadGenerations);
     const observationalGenerations = new Map(this.db.memoryObservationalGenerations);
     const restore = <K, V>(target: Map<K, V>, snapshot: Map<K, V>) => {
@@ -596,6 +633,7 @@ export class InMemoryMemory extends MemoryStorage {
     try {
       return operation();
     } catch (error) {
+      restore(this.db.signalRunIds, signalRunIds);
       restore(this.db.threads, threads);
       restore(this.db.messages, messages);
       restore(this.db.resources, resources);
@@ -609,6 +647,7 @@ export class InMemoryMemory extends MemoryStorage {
   async dangerouslyClearAll(): Promise<void> {
     this.db.threads.clear();
     this.db.messages.clear();
+    this.db.signalRunIds.clear();
     this.db.resources.clear();
     this.db.observationalMemory.clear();
     this.db.memoryThreadGenerations.clear();
@@ -711,6 +750,7 @@ export class InMemoryMemory extends MemoryStorage {
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
   }): Promise<StorageThreadType> {
+    assertNotQueueThreadId(thread.id, 'saveThread');
     this.assertFence(fence, 'saveThread');
     const current = this.db.threads.get(thread.id);
     if (observationalMemorySourceWriteGuard) {
@@ -778,6 +818,18 @@ export class InMemoryMemory extends MemoryStorage {
     return cloneThreadBoundary(updated);
   }
 
+  private deleteThreadSignals(threadId: string): void {
+    this.db.signalRunIds.delete(threadId);
+    const queues = new Set([
+      pendingQueueThreadId(threadId),
+      takenQueueThreadId(threadId),
+      queuedQueueThreadId(threadId),
+    ]);
+    this.db.messages.forEach((message, id) => {
+      if (queues.has(message.thread_id)) this.db.messages.delete(id);
+    });
+  }
+
   async deleteThread({
     threadId,
     managedWorkingMemoryScope,
@@ -790,10 +842,12 @@ export class InMemoryMemory extends MemoryStorage {
     fence?: RunFence;
   }): Promise<void> {
     this.assertFence(fence, 'deleteThread');
+    if (isQueueThreadId(threadId)) return;
     const thread = this.db.threads.get(threadId);
     let committedRetraction: ObservationalMemoryRetractionReceipt | undefined;
 
     this.withMemoryStateRollback(true, () => {
+      this.deleteThreadSignals(threadId);
       this.db.threads.delete(threadId);
       this.db.memoryThreadGenerations.delete(threadId);
 
@@ -828,6 +882,7 @@ export class InMemoryMemory extends MemoryStorage {
     const explicitFence = snapshotRunFence(input.fence);
     const fenceCeiling = snapshotFenceCeiling(input.fenceCeiling);
     const decide = input.decide;
+    assertNotQueueThreadId(threadId, 'eraseThreadConditionally');
 
     if (!threadId || threadId.trim().length === 0) {
       throw new Error('Conditional thread erasure requires a non-empty threadId.');
@@ -1091,6 +1146,7 @@ export class InMemoryMemory extends MemoryStorage {
       for (const messageId of deleteMessageIds) {
         this.db.messages.delete(messageId);
       }
+      this.deleteThreadSignals(threadId);
       const deletedThread = rawThread !== undefined;
       if (deletedThread) {
         this.db.threads.delete(threadId);
@@ -1122,6 +1178,7 @@ export class InMemoryMemory extends MemoryStorage {
     if (threadIds.length === 0 || threadIds.some(id => !id.trim())) {
       throw new Error('threadId must be a non-empty string or array of non-empty strings');
     }
+    for (const id of threadIds) assertNotQueueThreadId(id, 'listMessages');
 
     const threadIdSet = new Set(threadIds);
 
@@ -1149,7 +1206,7 @@ export class InMemoryMemory extends MemoryStorage {
     }
 
     // Step 1: Get messages matching threadId(s) and optionally resourceId
-    let threadMessages = Array.from(this.db.messages.values()).filter((msg: any) => {
+    let threadMessages = Array.from(this.db.messages.values()).filter(msg => {
       // Message must be in one of the specified threads
       if (threadIdSet && !threadIdSet.has(msg.thread_id)) return false;
       // If optionalResourceId provided, message must match it
@@ -1266,6 +1323,7 @@ export class InMemoryMemory extends MemoryStorage {
     const hasResourceScope = resourceId !== undefined;
 
     for (const includeItem of include) {
+      // Found by message id, so without a resource scope a queued row named here is returned as stored.
       const targetMessage = this.db.messages.get(includeItem.id);
       if (!targetMessage) continue;
       if (hasResourceScope && targetMessage.resourceId !== resourceId) continue;
@@ -1319,7 +1377,7 @@ export class InMemoryMemory extends MemoryStorage {
     const { offset, perPage: perPageForResponse } = calculatePagination(page, perPageInput, perPage);
 
     // Get all messages matching the resourceId (across all threads)
-    let messages = Array.from(this.db.messages.values()).filter((msg: any) => msg.resourceId === resourceId);
+    let messages = Array.from(this.db.messages.values()).filter(msg => msg.resourceId === resourceId);
 
     // Apply date filtering
     messages = filterByDateRange(messages, (msg: any) => new Date(msg.createdAt), filter?.dateRange);
@@ -1409,7 +1467,10 @@ export class InMemoryMemory extends MemoryStorage {
   }
 
   async listMessagesById({ messageIds }: { messageIds: string[] }): Promise<{ messages: MastraDBMessage[] }> {
-    const rawMessages = messageIds.map(id => this.db.messages.get(id)).filter(message => !!message);
+    // Queued rows come back too, with their reserved `threadId`; no read by id filters them.
+    const rawMessages = messageIds
+      .map(id => this.db.messages.get(id))
+      .filter((message): message is MessageRow => !!message);
 
     const list = new MessageList().add(
       rawMessages.map(m => this.parseStoredMessage(m)),
@@ -1450,6 +1511,7 @@ export class InMemoryMemory extends MemoryStorage {
     for (const message of rawMessages) {
       const id = message.id;
       const threadId = message.threadId;
+      assertNotQueueThreadId(threadId, 'saveMessages');
       const resourceId = message.resourceId;
       const role = message.role;
       const type = message.type;
@@ -1576,6 +1638,7 @@ export class InMemoryMemory extends MemoryStorage {
     for (const message of Array.from(args.messages)) {
       const id = message.id;
       const threadId = message.threadId;
+      assertNotQueueThreadId(threadId, 'updateMessages');
       const resourceId = message.resourceId;
       const role = message.role;
       const type = message.type;
@@ -1612,7 +1675,7 @@ export class InMemoryMemory extends MemoryStorage {
       }
       for (const update of canonicalUpdates) {
         const storageMsg = this.db.messages.get(update.id);
-        if (!storageMsg) continue;
+        if (!storageMsg || isQueueThreadId(storageMsg.thread_id)) continue;
         // Validate BOTH original row ownership and destination scope against the guard.
         const origThread = storageMsg.thread_id ? this.db.threads.get(storageMsg.thread_id) : undefined;
         const threadlessSameThreadInPlace =
@@ -1660,7 +1723,7 @@ export class InMemoryMemory extends MemoryStorage {
         };
         for (const update of canonicalUpdates) {
           const message = this.db.messages.get(update.id);
-          if (!message?.thread_id) continue;
+          if (!message?.thread_id || isQueueThreadId(message.thread_id)) continue;
           const source = this.resolveObservationalMemoryRetractionInput(
             message.thread_id,
             message.resourceId ?? undefined,
@@ -1685,7 +1748,7 @@ export class InMemoryMemory extends MemoryStorage {
       const mutationResults: MastraDBMessage[] = [];
       for (const update of canonicalUpdates) {
         const storageMsg = this.db.messages.get(update.id);
-        if (!storageMsg) continue;
+        if (!storageMsg || isQueueThreadId(storageMsg.thread_id)) continue;
 
         // Track old threadId for possible move
         const oldThreadId = storageMsg.thread_id;
@@ -1812,7 +1875,7 @@ export class InMemoryMemory extends MemoryStorage {
         const coordinates = new Map<string, { resourceId: string; threadId: string }>();
         for (const messageId of messageIds) {
           const message = this.db.messages.get(messageId);
-          if (!message?.thread_id) continue;
+          if (!message?.thread_id || isQueueThreadId(message.thread_id)) continue;
           const input = this.resolveObservationalMemoryRetractionInput(
             message.thread_id,
             message.resourceId ?? undefined,
@@ -1837,6 +1900,7 @@ export class InMemoryMemory extends MemoryStorage {
 
       for (const messageId of messageIds) {
         const message = this.db.messages.get(messageId);
+        if (message && isQueueThreadId(message.thread_id)) continue;
         if (message && message.thread_id) {
           threadIds.add(message.thread_id);
         }
@@ -2453,6 +2517,7 @@ export class InMemoryMemory extends MemoryStorage {
 
     // Use provided ID or generate a new one
     const newThreadId = providedThreadId || crypto.randomUUID();
+    assertNotQueueThreadId(newThreadId, 'copyThread');
 
     // Check if the new thread ID already exists
     if (this.db.threads.has(newThreadId)) {
@@ -2461,7 +2526,7 @@ export class InMemoryMemory extends MemoryStorage {
 
     // Get messages from the source thread
     let sourceMessages = Array.from(this.db.messages.values())
-      .filter((msg: StorageMessageType) => msg.thread_id === sourceThreadId)
+      .filter(msg => msg.thread_id === sourceThreadId)
       .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
     // Apply message filters if provided
@@ -2619,6 +2684,173 @@ export class InMemoryMemory extends MemoryStorage {
     });
   }
 
+  // ============================================
+  // Pending Agent Signals
+  // Each method checks and writes without awaiting in between, so concurrent
+  // calls are serialized on the single JS thread.
+  // ============================================
+
+  async setSignalRun({ threadId, runId }: { threadId: string; runId: string }): Promise<void> {
+    assertNotQueueThreadId(threadId, 'setSignalRun');
+    if (!this.db.threads.has(threadId)) return;
+    const previous = this.db.signalRunIds.get(threadId);
+    if (previous !== runId) this.releaseQueuedRows(threadId);
+    this.db.signalRunIds.set(threadId, runId);
+  }
+
+  async getSignalRun({ threadId }: { threadId: string }): Promise<string | null> {
+    assertNotQueueThreadId(threadId, 'getSignalRun');
+    if (!this.db.threads.has(threadId)) return null;
+    return this.db.signalRunIds.get(threadId) ?? null;
+  }
+
+  async enqueuePendingSignal({
+    message,
+    toRunId,
+    queued,
+  }: {
+    message: MastraDBMessage;
+    toRunId?: string;
+    queued?: boolean;
+  }): Promise<PendingSignalEnqueueResult> {
+    if (!message.threadId) throw new Error('Thread ID is required');
+    if (!message.resourceId) throw new Error('Resource ID is required');
+    assertNotQueueThreadId(message.threadId, 'enqueuePendingSignal');
+
+    if (toRunId !== undefined) {
+      const thread = this.db.threads.get(message.threadId);
+      if (!thread || thread.resourceId !== message.resourceId) return 'thread-not-found';
+      if (this.db.signalRunIds.get(message.threadId) !== toRunId) return 'run-closed';
+    }
+    if (this.db.messages.has(message.id)) return 'accepted';
+
+    this.db.messages.set(message.id, {
+      ...toStorageMessage(message),
+      thread_id:
+        queued && this.db.signalRunIds.has(message.threadId)
+          ? queuedQueueThreadId(message.threadId)
+          : pendingQueueThreadId(message.threadId),
+      resourceId: null,
+    });
+    return 'accepted';
+  }
+
+  async claimPendingSignals({
+    threadId,
+    runId,
+    consumedIds,
+  }: {
+    threadId: string;
+    runId: string;
+    consumedIds: string[];
+  }): Promise<MastraDBMessage[]> {
+    assertNotQueueThreadId(threadId, 'claimPendingSignals');
+    if (!this.db.threads.has(threadId) || this.db.signalRunIds.get(threadId) !== runId) return [];
+
+    // Taken rows belong to the thread, not to a run. A second live run taking on this thread is a
+    // bug outside storage; this does not guard against it. Rows of a run that ended without its
+    // close come back here, consumed ones included, instead of staying out of reach.
+    const pendingThreadId = pendingQueueThreadId(threadId);
+    const takenThreadId = takenQueueThreadId(threadId);
+    const consumed = new Set(consumedIds);
+    const claimed: MessageRow[] = [];
+    for (const row of this.signalRowsOf(threadId)) {
+      if (row.thread_id === pendingThreadId) row.thread_id = takenThreadId;
+      if (!consumed.has(row.id)) claimed.push(row);
+    }
+    return this.toSignalMessages(threadId, claimed);
+  }
+
+  async closeSignalRun({
+    threadId,
+    runId,
+    consumedIds,
+  }: {
+    threadId: string;
+    runId: string;
+    consumedIds: string[];
+  }): Promise<void> {
+    assertNotQueueThreadId(threadId, 'closeSignalRun');
+    // Taken rows belong to the thread. Only its signal run gives them back to pending; a later
+    // close of an earlier run deletes what that run consumed. A second live run taking on this
+    // thread is a bug outside storage; this does not guard against it. The delete goes by id;
+    // ids are assumed unique.
+    const current = this.db.signalRunIds.get(threadId) === runId;
+    const pendingThreadId = pendingQueueThreadId(threadId);
+    const takenThreadId = takenQueueThreadId(threadId);
+    const consumed = new Set(consumedIds);
+    for (const row of this.signalRowsOf(threadId)) {
+      if (row.thread_id !== takenThreadId) continue;
+      if (consumed.has(row.id)) this.db.messages.delete(row.id);
+      else if (current) row.thread_id = pendingThreadId;
+    }
+    if (current) {
+      this.releaseQueuedRows(threadId);
+      this.db.signalRunIds.delete(threadId);
+    }
+  }
+
+  async cancelPendingSignals({
+    threadId,
+    ids,
+    forRunId,
+  }: {
+    threadId: string;
+    ids: string[];
+    forRunId?: string;
+  }): Promise<string[]> {
+    assertNotQueueThreadId(threadId, 'cancelPendingSignals');
+    const signalRunId = this.db.signalRunIds.get(threadId);
+    if (forRunId !== undefined && signalRunId !== undefined && signalRunId !== forRunId) return [];
+    const cancellable = new Set([pendingQueueThreadId(threadId), queuedQueueThreadId(threadId)]);
+    const cancelled: string[] = [];
+    for (const id of ids) {
+      const row = this.db.messages.get(id);
+      if (!row || !cancellable.has(row.thread_id)) continue;
+      this.db.messages.delete(id);
+      cancelled.push(id);
+    }
+    return cancelled;
+  }
+
+  async listPendingSignals({ threadId }: { threadId: string }): Promise<MastraDBMessage[]> {
+    assertNotQueueThreadId(threadId, 'listPendingSignals');
+    const queuedThreadId = queuedQueueThreadId(threadId);
+    return this.toSignalMessages(
+      threadId,
+      Array.from(this.db.messages.values()).filter(
+        row => row.thread_id === pendingQueueThreadId(threadId) || row.thread_id === queuedThreadId,
+      ),
+    );
+  }
+
+  /** Moves the thread's queued rows to pending. */
+  private releaseQueuedRows(threadId: string): void {
+    const queuedThreadId = queuedQueueThreadId(threadId);
+    const pendingThreadId = pendingQueueThreadId(threadId);
+    for (const row of this.db.messages.values()) {
+      if (row.thread_id === queuedThreadId) row.thread_id = pendingThreadId;
+    }
+  }
+
+  /** The rows under the thread's pending and taken ids. */
+  private signalRowsOf(threadId: string): MessageRow[] {
+    const pendingThreadId = pendingQueueThreadId(threadId);
+    const takenThreadId = takenQueueThreadId(threadId);
+    return Array.from(this.db.messages.values()).filter(
+      row => row.thread_id === pendingThreadId || row.thread_id === takenThreadId,
+    );
+  }
+
+  /** Rows as the thread's messages, carrying the thread's current resource. */
+  private toSignalMessages(threadId: string, rows: MessageRow[]): MastraDBMessage[] {
+    const resourceId = this.db.threads.get(threadId)?.resourceId;
+    return rows.sort(compareSignalRows).map(row => {
+      const { resourceId: _stored, ...message } = this.parseStoredMessage(row);
+      return { ...message, threadId, ...(resourceId && { resourceId }) };
+    });
+  }
+
   private sortThreads(threads: any[], field: ThreadOrderBy, direction: ThreadSortDirection): any[] {
     return threads.sort((a, b) => {
       const isDateField = field === 'createdAt' || field === 'updatedAt';
@@ -2626,11 +2858,10 @@ export class InMemoryMemory extends MemoryStorage {
       const bValue = isDateField ? new Date(b[field]).getTime() : b[field];
 
       if (typeof aValue === 'number' && typeof bValue === 'number') {
-        if (direction === 'ASC') {
-          return aValue - bValue;
-        } else {
-          return bValue - aValue;
-        }
+        const difference = direction === 'ASC' ? aValue - bValue : bValue - aValue;
+        if (difference !== 0) return difference;
+        const idOrder = a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        return direction === 'ASC' ? idOrder : -idOrder;
       }
       return direction === 'ASC'
         ? String(aValue).localeCompare(String(bValue))
@@ -3128,12 +3359,11 @@ export class InMemoryMemory extends MemoryStorage {
           bestOverBoundary = boundary;
           bestOverTokens = cumulativeMessageTokens;
         }
-      } else {
+      } else if (cumulativeMessageTokens > bestUnderTokens) {
         // Under — track the closest (highest) under boundary
-        if (cumulativeMessageTokens > bestUnderTokens) {
-          bestUnderBoundary = boundary;
-          bestUnderTokens = cumulativeMessageTokens;
-        }
+
+        bestUnderBoundary = boundary;
+        bestUnderTokens = cumulativeMessageTokens;
       }
     }
 
@@ -3257,7 +3487,13 @@ export class InMemoryMemory extends MemoryStorage {
       tokenCount: input.tokenCount,
     });
     if (!plan) return cloneObservationalMemoryBoundary(stored);
-    return this.rollOverObservationalMemory(stored, plan.observations, plan.tokenCount, input.newRecordId);
+    return this.rollOverObservationalMemory(
+      stored,
+      plan.observations,
+      plan.tokenCount,
+      input.newRecordId,
+      input.currentRecord.metadata,
+    );
   }
 
   /**
@@ -3270,6 +3506,7 @@ export class InMemoryMemory extends MemoryStorage {
     observations: string,
     tokenCount: number,
     newRecordId?: string,
+    snapshotMetadata?: Record<string, unknown>,
   ): ObservationalMemoryRecord {
     const key = this.getObservationalMemoryKey(stored.threadId, stored.resourceId);
     const now = new Date();
@@ -3305,8 +3542,7 @@ export class InMemoryMemory extends MemoryStorage {
       // Extensible metadata (optional): drop per-record observer ownership
       // leases because reflection starts a fresh generation with isObserving=false.
       metadata: (() => {
-        if (!isRecord(stored.metadata)) return {};
-        const copied = { ...stored.metadata };
+        const copied = cloneMemoryBoundaryValue({ ...(stored.metadata ?? {}), ...(snapshotMetadata ?? {}) });
         delete copied._observingOwners;
         return copied;
       })(),
@@ -3363,6 +3599,11 @@ export class InMemoryMemory extends MemoryStorage {
     if (!isAppendOnlySince(record.activeObservations, currentRecord.activeObservations)) {
       return cloneObservationalMemoryBoundary(record);
     }
+    // The swap must consume the buffer and reflected line count the caller read; another
+    // writer may have extended both since, which the activated text alone cannot reveal.
+    if (!isBufferedReflectionUnchangedSince(record, currentRecord)) {
+      return cloneObservationalMemoryBoundary(record);
+    }
 
     const bufferedReflection = record.bufferedReflection;
     const reflectedLineCount = record.reflectedObservationLineCount ?? 0;
@@ -3381,7 +3622,16 @@ export class InMemoryMemory extends MemoryStorage {
     // tokenCount is computed by the processor from its snapshot; add tokens appended since.
     const tokenCount =
       input.tokenCount + Math.max(0, (record.observationTokenCount ?? 0) - (currentRecord.observationTokenCount ?? 0));
-    const newRecord = this.rollOverObservationalMemory(record, newObservations, tokenCount, input.newRecordId);
+    const newRecord = this.rollOverObservationalMemory(
+      record,
+      newObservations,
+      tokenCount,
+      input.newRecordId,
+      currentRecord.metadata,
+    );
+    // Mark the successor before clearing the retired record: a caller holding the live stored
+    // record (as getObservationalMemory returns it) passes that same object as currentRecord.
+    const result = withBufferedReflectionVerified(newRecord, currentRecord);
 
     // Clear buffered state on old record
     record.bufferedReflection = undefined;
@@ -3390,7 +3640,7 @@ export class InMemoryMemory extends MemoryStorage {
     record.reflectedObservationLineCount = undefined;
     this.rotateObservationalMemoryGeneration(record.id);
 
-    return newRecord;
+    return result;
   }
 
   async setReflectingFlag(id: string, isReflecting: boolean): Promise<void> {

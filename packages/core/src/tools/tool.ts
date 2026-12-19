@@ -1,11 +1,15 @@
+/** Docs for this @mastra/core version are bundled at node_modules/@mastra/core/dist/docs/SKILL.md. Read it before guessing APIs from these types. */
+
 import type { ToolBackgroundConfig } from '../background-tasks';
 import type { Mastra } from '../mastra';
+import { resolveCurrentSpan } from '../observability/utils';
 import { RequestContext } from '../request-context';
 import { getRequestContextInputSource, REQUEST_CONTEXT_INPUT_SOURCE } from '../request-context/input-source';
 import { toStandardSchema, jsonSchemaValidatorLoading, jsonSchemaValidatorReady } from '../schema';
 import type { PublicSchema, StandardSchemaWithJSON, InferPublicSchema, InferPublicSchemaInput } from '../schema';
 import type { SuspendOptions } from '../workflows';
 import { consumeBuilderValidatedInput, consumeBuilderValidatedSuspend } from './builder-validation-context';
+import { createToolObserve } from './observe';
 import {
   createToolRecoveryFingerprint,
   defineLazyToolRecoveryFingerprint,
@@ -16,6 +20,7 @@ import type {
   MCPToolProperties,
   NeedsApprovalFn,
   ToolAction,
+  ToolExecuteCallContext,
   ToolExecuteFunction,
   ToolExecutionContext,
   ToolPayloadTransform,
@@ -24,11 +29,13 @@ import type {
 } from './types';
 import {
   refuseUnusableToolOutputSchema,
+  getValidationIssuePaths,
   validateToolInput,
   validateToolOutput,
   validateToolSuspendData,
   validateRequestContext,
 } from './validation';
+import type { ValidationError } from './validation';
 
 /**
  * Marker to identify Mastra tools even when `instanceof` fails.
@@ -152,6 +159,16 @@ class TransformedRequestContext extends RequestContext<Record<string, any>> {
   }
 }
 
+/** Own property descriptors of `target`, with accessors bound to it so they still read it when copied. */
+function bindAccessors(target: object): PropertyDescriptorMap {
+  const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(target);
+  for (const descriptor of Object.values(descriptors)) {
+    if (descriptor.get) descriptor.get = descriptor.get.bind(target);
+    if (descriptor.set) descriptor.set = descriptor.set.bind(target);
+  }
+  return descriptors;
+}
+
 /**
  * A type-safe tool that agents and workflows can call to perform specific actions.
  *
@@ -259,12 +276,20 @@ export class Tool<
   /**
    * Tool execution function
    * @param inputData - The raw, validated input data
-   * @param context - Optional execution context with metadata
+   * @param context - Optional execution context with metadata. `observe` may be omitted;
+   * the runtime provides one (a no-op when no tracing span is active). When `context` is
+   * omitted (for example when calling a tool directly from a test or script), the tool
+   * receives an empty `requestContext` and the default `observe`, but no `mastra`, writer,
+   * memory, `threadId`, `resourceId`, or `runId`. Pass a context if the tool relies on any
+   * of those.
    * @returns Promise resolving to tool output or a ValidationError if input validation fails
    */
-  execute?: NonNullable<
-    ToolAction<TSchemaIn, TSchemaOut, TSuspendSchema, TResumeSchema, TContext, TId, TRequestContext>['execute']
-  >;
+  execute?: {
+    (inputData: TSchemaIn, context?: ToolExecuteCallContext<TContext>): Promise<TSchemaOut | ValidationError | void>;
+    // Calls always match the signature above. This one is last so that
+    // `Parameters<Tool['execute']>[1]` stays the context type without `undefined`.
+    (inputData: TSchemaIn, context: ToolExecuteCallContext<TContext>): Promise<TSchemaOut | ValidationError | void>;
+  };
 
   /** Whether this tool only displays its call and receives a server acknowledgement. */
   renderOnly?: boolean;
@@ -344,6 +369,9 @@ export class Tool<
   /**
    * Optional function to transform the tool's raw output before sending it to the model.
    * The raw result is still available for application logic; only the model sees the transformed version.
+   * Not called when input, request context or output validation fails: the model receives a validation error that names
+   * the failing fields and the kind of each issue, without issue messages or the arguments, output or request context.
+   * With `outputValidation: 'warn'`, a failed output check keeps the real result, so this still runs on it.
    */
   toModelOutput?: (output: TSchemaOut) => unknown;
 
@@ -665,7 +693,8 @@ export class Tool<
             };
           } else if (isWorkflowExecution && !baseContext.workflow) {
             // Reorganize workflow context - nest workflow-specific properties under 'workflow' key
-            const { workflowId, runId, state, setState, suspend, resumeData, suspendPayload, ...rest } = baseContext;
+            const { workflowId, runId, state, setState, updateState, suspend, resumeData, suspendPayload, ...rest } =
+              baseContext;
             organizedContext = {
               ...rest,
               workflow: {
@@ -673,6 +702,7 @@ export class Tool<
                 runId,
                 state,
                 setState,
+                updateState,
                 suspend,
                 resumeData,
                 suspendPayload,
@@ -693,17 +723,40 @@ export class Tool<
                     },
                   }
                 : baseContext.agent,
+              // Copies descriptors, not values: a workflow's `state` may be a getter that throws.
               workflow: baseContext.workflow
-                ? {
-                    ...baseContext.workflow,
-                    suspend: (args: any, suspendOptions?: SuspendOptions) => {
-                      return validateAndSuspend(baseContext.workflow?.suspend, args, suspendOptions);
+                ? Object.defineProperties(
+                    {},
+                    {
+                      ...bindAccessors(baseContext.workflow),
+                      suspend: {
+                        enumerable: true,
+                        configurable: true,
+                        writable: true,
+                        value: (args: any, suspendOptions?: SuspendOptions) => {
+                          return validateAndSuspend(baseContext.workflow?.suspend, args, suspendOptions);
+                        },
+                      },
                     },
-                  }
+                  )
                 : baseContext.workflow,
               requestContext: executionRequestContext ?? new RequestContext(),
             };
           }
+        }
+
+        // Agent tool calls inject `observe` in the tool builder. Direct `tool.execute()` calls and
+        // `createStep(tool)` workflow steps do not, so default it here from the caller's span,
+        // falling back to the ambient span (e.g. a direct call from inside a traced workflow step).
+        if (!organizedContext.observe) {
+          organizedContext = {
+            ...organizedContext,
+            observe: createToolObserve(
+              organizedContext.tracingContext?.currentSpan ??
+                organizedContext.tracing?.currentSpan ??
+                resolveCurrentSpan(),
+            ),
+          };
         }
 
         const resumeData = rawResumeData;
@@ -738,7 +791,10 @@ export class Tool<
 
         if (outputValidation.error) {
           const logger = organizedContext.mastra?.getLogger?.() ?? this.mastra?.getLogger?.();
-          logger?.warn(outputValidation.error.message, { toolId: this.id });
+          logger?.warn('Tool output validation failed', {
+            toolId: this.id,
+            issuePaths: getValidationIssuePaths(outputValidation.error, this.outputSchema, 'output'),
+          });
           if (this.outputValidation === 'warn') {
             // The tool already ran, so keep its real result and only report the mismatch.
             return output;
@@ -844,23 +900,44 @@ type ToolWithRawInput<
   TTerminalResult,
 > = Tool<TSchemaIn, TSchemaOut, TSuspendSchema, TResumeSchema, TContext, TId, TRequestContext, TTerminalResult> & {
   /** Raw schema input is validated and transformed before the configured callback runs. */
-  execute?: (
-    inputData: TRawInput,
-    context?: TContext,
-  ) => ReturnType<
-    NonNullable<
-      Tool<
-        TSchemaIn,
-        TSchemaOut,
-        TSuspendSchema,
-        TResumeSchema,
-        TContext,
-        TId,
-        TRequestContext,
-        TTerminalResult
-      >['execute']
-    >
-  >;
+  execute?: {
+    (
+      inputData: TRawInput,
+      context?: ToolExecuteCallContext<TContext>,
+    ): ReturnType<
+      NonNullable<
+        Tool<
+          TSchemaIn,
+          TSchemaOut,
+          TSuspendSchema,
+          TResumeSchema,
+          TContext,
+          TId,
+          TRequestContext,
+          TTerminalResult
+        >['execute']
+      >
+    >;
+    // Calls always match the signature above. This one is last so that
+    // `Parameters<Tool['execute']>[1]` stays the context type without `undefined`.
+    (
+      inputData: TRawInput,
+      context: ToolExecuteCallContext<TContext>,
+    ): ReturnType<
+      NonNullable<
+        Tool<
+          TSchemaIn,
+          TSchemaOut,
+          TSuspendSchema,
+          TResumeSchema,
+          TContext,
+          TId,
+          TRequestContext,
+          TTerminalResult
+        >['execute']
+      >
+    >;
+  };
 };
 
 type CreateToolOpts<
@@ -908,10 +985,7 @@ type CreateToolOpts<
  * });
  * ```
  *
- * @see For documentation bundled with your installed package, locate
- * `@mastra/core/package.json` with your project's resolver or package-manager
- * tooling, then read `dist/docs/SKILL.md` from that package root and follow its
- * reference links. Use package-manager tools for virtual or archived packages.
+ * @see Docs for this @mastra/core version are bundled at node_modules/@mastra/core/dist/docs/SKILL.md. Read it before guessing APIs from these types.
  *
  * @see [Tool documentation](https://mastra.ai/reference/tools/create-tool)
  * if packaged docs are unavailable.

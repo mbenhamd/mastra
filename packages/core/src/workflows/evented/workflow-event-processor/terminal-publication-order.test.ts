@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
-import { createStep, createWorkflow } from '..';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import type { Event } from '../../../events/types';
 import { Mastra } from '../../../mastra';
 import { MockStore } from '../../../storage/mock';
+import type { WorkflowRunState } from '../../types';
+import { createStep, createWorkflow } from '../index';
 import { WorkflowEventProcessor } from './index';
 import type { ProcessorArgs } from './index';
 
@@ -60,7 +61,8 @@ async function setup({
   instances.push(mastra);
   // PapersFlow fork: run-scoped internal registrations are released by their registration generation.
   const internalWorkflowRegistrationGeneration = mastra.__registerInternalWorkflow(workflow, 'child-run');
-  const processor = new TerminalProcessor({ mastra });
+  const onWorkflowTerminal = vi.fn(async (_event: Pick<Event, 'type' | 'runId' | 'data'>) => {});
+  const processor = new TerminalProcessor({ mastra, onWorkflowTerminal });
   const args: ProcessorArgs = {
     workflow,
     workflowId: 'child',
@@ -84,7 +86,8 @@ async function setup({
             resume: false,
             stepResults: {},
             stepId: 'child',
-            stepGraph: parent.stepGraph,
+            lifecycleResumeAttempt: 0,
+            lifecycleStepStates: {},
             activeStepsPath: {},
             resumeSteps: [],
             resumeData: undefined,
@@ -167,11 +170,122 @@ async function setup({
     rejectWhen: (predicate?: typeof reject) => {
       reject = predicate;
     },
-    consume: (event = endEvent()) => new TerminalProcessor({ mastra }).handle(event),
+    onWorkflowTerminal,
+    consume: (event = endEvent()) => new TerminalProcessor({ mastra, onWorkflowTerminal }).handle(event),
   };
 }
 
 describe('evented terminal publication ordering', () => {
+  it('redelivers the original terminal event when the callback exceeds the execution retry budget', async () => {
+    const { args, mastra, processor, endEvent, events, deleted, rejectWhen } = await setup();
+    await processor.end(args);
+    const event = endEvent();
+    let failures = 4;
+    const onWorkflowTerminal = vi.fn(async () => {
+      if (failures-- > 0) throw new Error('terminal receipt unavailable');
+    });
+    const consumer = new TerminalProcessor({ mastra, onWorkflowTerminal });
+
+    for (let deliveryAttempt = 1; deliveryAttempt <= 4; deliveryAttempt++) {
+      expect(await consumer.handle({ ...event, deliveryAttempt })).toEqual({ ok: false, retry: true });
+    }
+    expect(deleted).not.toHaveBeenCalled();
+    expect(events.filter(({ topic }) => topic === 'workflows-finish')).toEqual([]);
+    expect(events.some(({ event }) => event.type === 'workflow.fail')).toBe(false);
+
+    rejectWhen(topic => topic === 'workflows-finish');
+    for (let deliveryAttempt = 5; deliveryAttempt <= 7; deliveryAttempt++) {
+      expect(await consumer.handle({ ...event, deliveryAttempt })).toEqual({ ok: false, retry: true });
+    }
+    expect(deleted).not.toHaveBeenCalled();
+    expect(events.some(({ event }) => event.type === 'workflow.fail')).toBe(false);
+
+    rejectWhen();
+    expect(await consumer.handle({ ...event, deliveryAttempt: 8 })).toEqual({ ok: true });
+    expect(onWorkflowTerminal).toHaveBeenCalledTimes(8);
+    expect(events.filter(({ topic }) => topic === 'workflows-finish').map(({ event }) => event.type)).toContain(
+      'workflow.end',
+    );
+    expect(events.some(({ event }) => event.type === 'workflow.fail')).toBe(false);
+  });
+
+  it('keeps a delivered success when the cleanup publication after it keeps failing', async () => {
+    const { args, mastra, processor, endEvent, events, row, rejectWhen } = await setup();
+    await processor.end(args);
+    const event = endEvent();
+    const onWorkflowTerminal = vi.fn(async (_event: Pick<Event, 'type' | 'runId' | 'data'>) => {});
+    const consumer = new TerminalProcessor({ mastra, onWorkflowTerminal });
+    rejectWhen((_topic, published) => published.type === 'workflow.finish-cleanup-complete');
+
+    for (let deliveryAttempt = 1; deliveryAttempt <= 4; deliveryAttempt++) {
+      expect(await consumer.handle({ ...event, deliveryAttempt })).toEqual({ ok: false, retry: true });
+    }
+    expect(await row()).toBeNull();
+
+    rejectWhen();
+    expect(await consumer.handle({ ...event, deliveryAttempt: 5 })).toEqual({ ok: true });
+    expect(events.some(({ event }) => event.type === 'workflow.fail')).toBe(false);
+    expect(onWorkflowTerminal.mock.calls.map(([reported]) => reported.type)).toEqual(Array(5).fill('workflow.end'));
+    expect(events.filter(({ topic }) => topic === 'workflows-finish').map(({ event }) => event.type)).toContain(
+      'workflow.finish-cleanup-complete',
+    );
+  });
+
+  it('fails the run when end processing keeps failing with a terminal callback configured', async () => {
+    const { args, mastra, processor, store, endEvent, events } = await setup();
+    await processor.end(args);
+    const event = endEvent();
+    const onWorkflowTerminal = vi.fn(async () => {});
+    const consumer = new TerminalProcessor({ mastra, onWorkflowTerminal });
+    // Fork `#publishTerminalFailure` re-verifies the run via `store.loadWorkflowSnapshot`
+    // (retry-budget.test.ts); inject the transient failure in end processing so
+    // terminalization can still observe the live row once the budget is spent.
+    vi.spyOn(consumer as any, 'processWorkflowEnd').mockRejectedValue(new Error('SQLITE_BUSY: database is locked'));
+    const failures = () => events.filter(({ topic, event }) => topic === 'workflows' && event.type === 'workflow.fail');
+
+    // Starts past the budget: only failures this process saw count against it.
+    for (let deliveryAttempt = 5; deliveryAttempt < 7; deliveryAttempt++) {
+      expect(await consumer.handle({ ...event, deliveryAttempt })).toEqual({ ok: false, retry: true });
+    }
+    expect(failures()).toEqual([]);
+
+    expect(await consumer.handle({ ...event, deliveryAttempt: 7 })).toEqual({ ok: false, retry: false });
+    expect(failures()).toHaveLength(1);
+    expect(failures()[0]!.event.data.prevResult.error.message).toContain('SQLITE_BUSY');
+
+    expect(await consumer.handle({ ...event, deliveryAttempt: 8 })).toEqual({ ok: false, retry: false });
+    expect(failures()).toHaveLength(1);
+    expect(onWorkflowTerminal).not.toHaveBeenCalled();
+  });
+
+  it('fails the run when processing failures alternate with callback failures', async () => {
+    const { args, mastra, processor, store, endEvent, events } = await setup();
+    await processor.end(args);
+    const event = endEvent();
+    let busy = false;
+    const onWorkflowTerminal = vi.fn(async () => {
+      throw new Error('terminal receipt unavailable');
+    });
+    const consumer = new TerminalProcessor({ mastra, onWorkflowTerminal });
+    const runEnd = (consumer as any).processWorkflowEnd.bind(consumer);
+    vi.spyOn(consumer as any, 'processWorkflowEnd').mockImplementation(async (...endArgs: unknown[]) => {
+      if (busy) throw new Error('SQLITE_BUSY: database is locked');
+      return runEnd(...endArgs);
+    });
+    const failures = () => events.filter(({ topic, event }) => topic === 'workflows' && event.type === 'workflow.fail');
+
+    for (let deliveryAttempt = 1; deliveryAttempt <= 4; deliveryAttempt++) {
+      busy = deliveryAttempt % 2 === 1;
+      expect(await consumer.handle({ ...event, deliveryAttempt })).toEqual({ ok: false, retry: true });
+    }
+    expect(onWorkflowTerminal).toHaveBeenCalledTimes(2);
+    expect(failures()).toEqual([]);
+
+    busy = true;
+    expect(await consumer.handle({ ...event, deliveryAttempt: 5 })).toEqual({ ok: false, retry: false });
+    expect(failures()).toHaveLength(1);
+  });
+
   for (const nested of [false, true]) {
     describe(nested ? 'nested run' : 'top-level run', () => {
       for (const boundary of ['watch', 'workflow.end']) {
@@ -333,6 +447,7 @@ describe('evented terminal publication ordering', () => {
       expect(await f.consume()).toEqual({ ok: true });
       expect(await f.row()).toEqual(f.original);
       expect(f.deleted).not.toHaveBeenCalled();
+      expect(f.onWorkflowTerminal).not.toHaveBeenCalled();
     });
   }
 
@@ -357,8 +472,23 @@ describe('evented terminal publication ordering', () => {
     // Upstream #26418: the lost execution still ends its own segment (its local caller's finish
     // callback ignores another execution's result), but writes nothing. PapersFlow fork: it also
     // publishes no lifecycle transition for the lineage now owned elsewhere.
+    expect(f.onWorkflowTerminal).not.toHaveBeenCalled();
     expect(f.events.some(({ topic }) => topic === 'workflows-finish')).toBe(true);
     expect(f.events.some(({ topic }) => topic.startsWith('workflow.lifecycle'))).toBe(false);
+  });
+
+  it('reports a terminal failure before publishing the finish and deleting the snapshot', async () => {
+    const f = await setup();
+    f.args.prevResult = failedResult();
+    f.onWorkflowTerminal.mockImplementation(async () => {
+      expect(f.publish).not.toHaveBeenCalled();
+      expect(f.deleted).not.toHaveBeenCalled();
+    });
+    await f.processor.fail(f.args);
+    expect(f.onWorkflowTerminal).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: 'workflow.fail', runId: f.args.runId }),
+    );
+    expect(await f.row()).toBeNull();
   });
 
   it('overrides inherited cleanup intent when the workflow uses default persistence', async () => {
@@ -404,7 +534,10 @@ describe('evented terminal publication ordering', () => {
   for (const failure of [false, true]) {
     it(`keeps a newer generation's row when a late ${failure ? 'failure' : 'success'} cleanup arrives`, async () => {
       const f = await setup();
-      const newer = { ...(await f.row())!.snapshot, executionGeneration: 'generation-newer' } as any;
+      const newer = {
+        ...((await f.row())!.snapshot as WorkflowRunState),
+        executionGeneration: 'generation-newer',
+      } as any;
       if (failure) {
         f.args.prevResult = failedResult();
         f.rejectWhen(topic => topic === 'workflows-finish');
@@ -430,7 +563,10 @@ describe('evented terminal publication ordering', () => {
 
     it(`keeps a newer generation's row that claims the run while the ${failure ? 'failure' : 'success'} cleanup decides`, async () => {
       const f = await setup();
-      const newer = { ...(await f.row())!.snapshot, executionGeneration: 'generation-newer' } as any;
+      const newer = {
+        ...((await f.row())!.snapshot as WorkflowRunState),
+        executionGeneration: 'generation-newer',
+      } as any;
       const store = f.store as any;
       let armed = false;
       const claimNow = async () => {

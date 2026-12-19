@@ -16,20 +16,39 @@ Gateways handle provider-specific logic for accessing language models:
 - URL construction for API endpoints
 - Language model instance creation
 
-Create custom gateways to support:
+## When to use custom gateways
 
-- Private or enterprise LLM deployments
-- Custom authentication schemes
-- Specialized routing logic
-- Gateway versioning with unique IDs
+Use a custom gateway to connect Mastra to open-weight models that you run yourself, such as gpt-oss, Llama, Gemma, Mistral, Qwen, or DeepSeek. Self-hosting fits when:
+
+- Your industry's rules don't allow sending prompts or customer data to a third-party API (HIPAA, GDPR, finance, defense)
+- You make enough model calls that per-token API pricing costs more than running your own GPUs
+- You've fine-tuned an open-weight model on internal data and want your agents to use it
+- You need a model that only changes when you upgrade it, so a provider update can't break your prompts
+- Your agents run offline, on air-gapped networks, on edge hardware, or in the same data center as your app
+
+The gateway lists the models behind your endpoint, so they get typed model IDs and appear in the Studio model picker. It can also resolve credentials on every call, and you can [limit the Studio model picker](#showing-only-custom-gateways-in-studio) to your own models.
+
+To call a single endpoint with an OpenAI-compatible API, you don't need a gateway: set `url` in the model config instead. Mastra doesn't read an API key from environment variables for a `url` model, so also set `apiKey` when the endpoint requires authentication. See [Use local models with Mastra](/models#use-local-models-with-mastra).
 
 ## Creating a Custom Gateway
 
-Implement `MastraModelGatewayInterface` for a plain object gateway, or extend `MastraModelGateway` when you want base class defaults.
+Implement `MastraModelGatewayInterface` for a plain object gateway, or extend the `MastraModelGateway` base class.
+
+### Choose a plain object or a class
+
+Both work the same way at runtime. The base class provides default `getId()`, `shouldEnable()`, `handlesModel()`, and `serializeForSpan()` methods, and Mastra applies the same defaults to a plain object that leaves them out.
+
+Use a plain object when the gateway has fixed configuration and no state. Extend `MastraModelGateway` when the gateway:
+
+- Takes options in its constructor, such as a base URL or API key
+- Keeps private state, such as cached tokens
+- Runs as several instances, such as one per region or version
+
+The following example implements the interface with a plain object:
 
 ```typescript
-import { type MastraModelGatewayInterface, type ProviderConfig } from '@mastra/core/llm'
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible-v5'
+import { type MastraModelGatewayInterface, type ProviderConfig } from '@mastra/core/llm';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible-v5';
 
 const myPrivateGateway: MastraModelGatewayInterface = {
   id: 'private',
@@ -38,104 +57,115 @@ const myPrivateGateway: MastraModelGatewayInterface = {
     return {
       'my-provider': {
         name: 'My Provider',
-        models: ['__GATEWAY_OPENAI_MODEL__'],
+        models: ['__ROUTER_OPENAI_MODEL__'],
         apiKeyEnvVar: 'MY_API_KEY',
         gateway: 'private',
         url: 'https://api.myprovider.com/v1',
       },
-    }
+    };
   },
   buildUrl() {
-    return 'https://api.myprovider.com/v1'
+    return 'https://api.myprovider.com/v1';
   },
   async getApiKey() {
-    return process.env.MY_API_KEY ?? ''
+    return process.env.MY_API_KEY ?? '';
   },
-  async resolveLanguageModel({ modelId, providerId, apiKey }) {
+  async resolveLanguageModel({ modelId, providerId, apiKey, headers }) {
     return createOpenAICompatible({
       name: providerId,
       apiKey,
+      headers,
       baseURL: 'https://api.myprovider.com/v1',
-    }).chatModel(modelId)
+    }).chatModel(modelId);
   },
-}
+};
 ```
 
-The following example extends the `MastraModelGateway` class:
+The following example extends `MastraModelGateway` and takes its ID, base URL, and API key as constructor options:
 
 ```typescript
-import { MastraModelGateway, type ProviderConfig } from '@mastra/core/llm'
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible-v5'
-import type { LanguageModelV2 } from '@ai-sdk/provider-v5'
+import { MastraModelGateway, type GatewayLanguageModel, type ProviderConfig } from '@mastra/core/llm';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible-v5';
+
+interface MyPrivateGatewayOptions {
+  id?: string;
+  baseURL?: string;
+  apiKey?: string;
+}
 
 class MyPrivateGateway extends MastraModelGateway {
-  // Required: Unique identifier for the gateway
-  // This ID is used as the prefix for all providers from this gateway
-  readonly id = 'private'
+  readonly id: string;
+  readonly name = 'My Private Gateway';
 
-  // Required: Human-readable name
-  readonly name = 'My Private Gateway'
+  private readonly baseURL: string;
+  private readonly apiKey?: string;
 
-  /**
-   * Fetch provider configurations from your gateway
-   * Returns a record of provider configurations
-   */
+  constructor(options: MyPrivateGatewayOptions = {}) {
+    super();
+    this.id = options.id ?? 'private';
+    this.baseURL = options.baseURL ?? 'https://api.myprovider.com/v1';
+    this.apiKey = options.apiKey;
+  }
+
   async fetchProviders(): Promise<Record<string, ProviderConfig>> {
     return {
       'my-provider': {
         name: 'My Provider',
-        models: ['__GATEWAY_OPENAI_MODEL__', '__GATEWAY_ANTHROPIC_MODEL_SONNET__'],
+        models: ['__ROUTER_OPENAI_MODEL__', '__ROUTER_ANTHROPIC_MODEL_SONNET__'],
         apiKeyEnvVar: 'MY_API_KEY',
         gateway: this.id,
-        url: 'https://api.myprovider.com/v1',
+        url: this.baseURL,
       },
-    }
+    };
   }
 
-  /**
-   * Build the API URL for a model
-   * @param modelId - Full model ID (e.g., "private/my-provider/model-1")
-   * @param envVars - Environment variables (optional)
-   */
-  buildUrl(modelId: string, envVars?: Record<string, string>): string {
-    return 'https://api.myprovider.com/v1'
+  buildUrl(): string {
+    return this.baseURL;
   }
 
-  /**
-   * Get the API key for authentication
-   * @param modelId - Full model ID
-   */
-  async getApiKey(modelId: string): Promise<string> {
-    const apiKey = process.env.MY_API_KEY
+  async getApiKey(): Promise<string> {
+    const apiKey = this.apiKey ?? process.env.MY_API_KEY;
     if (!apiKey) {
-      throw new Error(`Missing MY_API_KEY environment variable`)
+      throw new Error('Missing MY_API_KEY environment variable');
     }
-    return apiKey
+    return apiKey;
   }
 
-  /**
-   * Create a language model instance
-   * @param args - Model ID, provider ID, and API key
-   */
-  async resolveLanguageModel({
+  resolveLanguageModel({
     modelId,
     providerId,
     apiKey,
+    headers,
   }: {
-    modelId: string
-    providerId: string
-    apiKey: string
-  }): Promise<LanguageModelV2> {
-    const baseURL = this.buildUrl(`${providerId}/${modelId}`)
-
+    modelId: string;
+    providerId: string;
+    apiKey: string;
+    headers?: Record<string, string>;
+  }): GatewayLanguageModel {
     return createOpenAICompatible({
       name: providerId,
       apiKey,
-      baseURL,
+      headers,
+      baseURL: this.baseURL,
       supportsStructuredOutputs: true,
-    }).chatModel(modelId)
+    }).chatModel(modelId);
   }
 }
+```
+
+To run one instance per endpoint, give each instance its own `id`. Mastra keeps only the first gateway registered with a given ID, and the ID is the model ID prefix:
+
+```typescript
+import { Mastra } from '@mastra/core';
+
+const mastra = new Mastra({
+  gateways: {
+    privateEu: new MyPrivateGateway({ id: 'private-eu', baseURL: 'https://eu.api.myprovider.com/v1' }),
+    privateUs: new MyPrivateGateway({ id: 'private-us', baseURL: 'https://us.api.myprovider.com/v1' }),
+  },
+});
+
+// Models: 'private-eu/my-provider/__ROUTER_OPENAI_MODEL__' and 'private-us/my-provider/__ROUTER_OPENAI_MODEL__'
 ```
 
 ### Gateway-owned authentication
@@ -146,10 +176,10 @@ Add `resolveAuth` when the gateway owns credential lookup. Mastra uses this hook
 const myPrivateGateway: MastraModelGatewayInterface = {
   // ...gateway fields and methods
   async resolveAuth() {
-    const apiKey = process.env.MY_API_KEY
-    return apiKey ? { apiKey, source: 'gateway' } : undefined
+    const apiKey = process.env.MY_API_KEY;
+    return apiKey ? { apiKey, source: 'gateway' } : undefined;
   },
-}
+};
 ```
 
 ## Registering Custom Gateways
@@ -159,14 +189,14 @@ const myPrivateGateway: MastraModelGatewayInterface = {
 Pass gateways as a record when creating your Mastra instance:
 
 ```typescript
-import { Mastra } from '@mastra/core'
+import { Mastra } from '@mastra/core';
 
 const mastra = new Mastra({
   gateways: {
     myGateway: new MyPrivateGateway(),
     anotherGateway: new AnotherGateway(),
   },
-})
+});
 ```
 
 ### After Initialization
@@ -174,13 +204,13 @@ const mastra = new Mastra({
 Add gateways dynamically using `addGateway`:
 
 ```typescript
-const mastra = new Mastra()
+const mastra = new Mastra();
 
 // Add with explicit key
-mastra.addGateway(new MyPrivateGateway(), 'myGateway')
+mastra.addGateway(new MyPrivateGateway(), 'myGateway');
 
 // Add using gateway's ID
-mastra.addGateway(new MyPrivateGateway())
+mastra.addGateway(new MyPrivateGateway());
 // Stored with key 'my-private-gateway' (the gateway's id)
 ```
 
@@ -189,16 +219,16 @@ mastra.addGateway(new MyPrivateGateway())
 Reference models from your custom gateway using the gateway ID as prefix:
 
 ```typescript
-import { Agent } from '@mastra/core/agent'
+import { Agent } from '@mastra/core/agent';
 
 const agent = new Agent({
   id: 'my-agent',
   name: 'My Agent',
   instructions: 'You are a helpful assistant',
-  model: 'private/my-provider/__GATEWAY_OPENAI_MODEL__', // Uses MyPrivateGateway
-})
+  model: 'private/my-provider/__ROUTER_OPENAI_MODEL__', // Uses MyPrivateGateway
+});
 
-mastra.addAgent(agent, 'myAgent')
+mastra.addAgent(agent, 'myAgent');
 ```
 
 When you create an agent or use a model, Mastra's model router automatically selects the appropriate gateway based on the model ID. The gateway ID serves as the prefix. If no custom gateways match, it falls back to the built-in gateways.
@@ -220,7 +250,7 @@ When running in development mode (`MASTRA_DEV=true`), Mastra automatically gener
      gateways: {
        myGateway: new MyPrivateGateway(),
      },
-   })
+   });
    ```
 
 1. **Types are generated automatically**:
@@ -233,13 +263,12 @@ When running in development mode (`MASTRA_DEV=true`), Mastra automatically gener
    ```typescript
    const agent = new Agent({
      model: 'my-gateway-id/my-provider/model-1', // Full autocomplete!
-   })
+   });
    ```
 
 #### How it works
 
 The GatewayRegistry runs an hourly sync that:
-
 - Calls `fetchProviders()` on all registered gateways
 - Generates TypeScript type definitions
 - Writes them to both global cache and your project's `dist/` directory
@@ -254,49 +283,46 @@ The first time you add a gateway, it may take a few seconds for types to generat
 If you're not running in development mode or need immediate type updates:
 
 **Option 1: Use type assertion (simplest)**
-
 ```typescript
 const agent = new Agent({
   id: 'my-agent',
   name: 'my-agent',
   instructions: 'You are a helpful assistant',
   model: 'private/my-provider/model-1' as any, // Bypass type checking
-})
+});
 ```
 
 **Option 2: Create a custom type union (type-safe)**
-
 ```typescript
-import type { ModelRouterModelId } from '@mastra/core/llm'
+import type { ModelRouterModelId } from '@mastra/core/llm';
 
 // Define your custom model IDs
 type CustomModelId =
   | 'private/my-provider/model-1'
   | 'private/my-provider/model-2'
-  | 'private/my-provider/model-3'
+  | 'private/my-provider/model-3';
 
 // Combine with built-in models
-type AllModelIds = ModelRouterModelId | CustomModelId
+type AllModelIds = ModelRouterModelId | CustomModelId;
 
 const agent = new Agent({
   id: 'my-agent',
   name: 'my-agent',
   instructions: 'You are a helpful assistant',
   model: 'private/my-provider/model-1' satisfies AllModelIds,
-})
+});
 ```
 
 **Option 3: Extend ModelRouterModelId globally (advanced)**
-
 ```typescript
 // In a types.d.ts file in your project
 // The import is required: it makes this file a module, so the block below
 // merges into the existing types instead of replacing the module.
-import '@mastra/core/llm'
+import '@mastra/core/llm';
 
 declare module '@mastra/core/llm' {
   interface ProviderModelsMap {
-    'my-provider': readonly ['model-1', 'model-2', 'model-3']
+    'my-provider': readonly ['model-1', 'model-2', 'model-3'];
   }
 }
 ```
@@ -310,8 +336,8 @@ This extends the built-in type to include your custom models, giving you full au
 Retrieve a gateway by its registration key:
 
 ```typescript
-const gateway = mastra.getGateway('myGateway')
-console.log(gateway.name) // 'My Private Gateway'
+const gateway = mastra.getGateway('myGateway');
+console.log(gateway.name); // 'My Private Gateway'
 ```
 
 ### getGatewayById(id)
@@ -319,23 +345,24 @@ console.log(gateway.name) // 'My Private Gateway'
 Retrieve a gateway by its unique ID:
 
 ```typescript
-const gateway = mastra.getGatewayById('my-private-gateway')
-console.log(gateway.name) // 'My Private Gateway'
+const gateway = mastra.getGatewayById('my-private-gateway');
+console.log(gateway.name); // 'My Private Gateway'
 ```
 
 This is useful when:
-
 - Gateways have explicit IDs different from their registration keys
 - You need to find a gateway by its ID across different instances
 - Supporting gateway versioning (e.g., `'gateway-v1'`, `'gateway-v2'`)
+
+`getGatewayById()` throws a `MastraError` if no registered gateway has the given ID. It doesn't return `undefined`.
 
 ### listGateways()
 
 Get all registered gateways:
 
 ```typescript
-const gateways = mastra.listGateways()
-console.log(Object.keys(gateways)) // ['myGateway', 'anotherGateway']
+const gateways = mastra.listGateways();
+console.log(Object.keys(gateways)); // ['myGateway', 'anotherGateway']
 ```
 
 ## Gateway Properties
@@ -343,14 +370,14 @@ console.log(Object.keys(gateways)) // ['myGateway', 'anotherGateway']
 ### Required
 
 | Property | Type | Description |
-| - | - | - |
+|----------|------|-------------|
 | `id` | `string` | Unique identifier for the gateway, used as the gateway prefix for the model string |
 | `name` | `string` | Human-readable gateway name |
 
 ### Methods
 
 | Method | Description |
-| - | - |
+|--------|-------------|
 | `fetchProviders()` | Fetch provider configurations |
 | `buildUrl(modelId, envVars?)` | Build API URL for a model |
 | `getApiKey(modelId)` | Get API key for authentication |
@@ -363,14 +390,14 @@ The `fetchProviders()` method returns a record of `ProviderConfig` objects:
 
 ```typescript
 interface ProviderConfig {
-  name: string // Display name
-  models: string[] // Available model IDs
-  apiKeyEnvVar: string | string[] // Environment variable(s) for API key
-  gateway: string // Gateway identifier
-  url?: string // Optional API base URL
-  apiKeyHeader?: string // Optional custom auth header
-  docUrl?: string // Optional documentation URL
-  pricing?: Record<string, ModelPricing> // Optional prices per model ID
+  name: string;                    // Display name
+  models: string[];                // Available model IDs
+  apiKeyEnvVar: string | string[]; // Environment variable(s) for API key
+  gateway: string;                 // Gateway identifier
+  url?: string;                    // Optional API base URL
+  apiKeyHeader?: string;           // Optional custom auth header
+  docUrl?: string;                 // Optional documentation URL
+  pricing?: Record<string, ModelPricing>; // Optional prices per model ID
 }
 ```
 
@@ -391,7 +418,7 @@ async fetchProviders(): Promise<Record<string, ProviderConfig>> {
         'model-1': { input: 0.5, output: 1.5, cache_read: 0.05 },
       },
     },
-  }
+  };
 }
 ```
 
@@ -404,24 +431,24 @@ Understanding the distinction:
 
 ```typescript
 class VersionedGateway extends MastraModelGateway {
-  readonly id = 'my-gateway-v2' // Unique ID for versioning and prefixing
-  readonly name = 'My Gateway' // Display name
+  readonly id = 'my-gateway-v2';     // Unique ID for versioning and prefixing
+  readonly name = 'My Gateway';       // Display name
 }
 
 const mastra = new Mastra({
   gateways: {
     currentGateway: new VersionedGateway(), // Key: 'currentGateway'
   },
-})
+});
 
 // Retrieve by key
-const byKey = mastra.getGateway('currentGateway')
+const byKey = mastra.getGateway('currentGateway');
 
 // Retrieve by ID
-const byId = mastra.getGatewayById('my-gateway-v2')
+const byId = mastra.getGatewayById('my-gateway-v2');
 
 // Both return the same gateway
-console.log(byKey === byId) // true
+console.log(byKey === byId); // true
 ```
 
 ## Model ID Format
@@ -433,7 +460,6 @@ Models accessed through custom gateways follow this format:
 ```
 
 Examples:
-
 - `private/my-provider/model-1`
 
 ## Advanced example
@@ -442,14 +468,14 @@ Token-based gateway with caching:
 
 ```typescript
 class TokenGateway extends MastraModelGateway {
-  readonly id = 'token-gateway-v1'
-  readonly name = 'Token Gateway'
+  readonly id = 'token-gateway-v1';
+  readonly name = 'Token Gateway';
 
-  private tokenCache: Map<string, { token: string; expiresAt: number }> = new Map()
+  private tokenCache: Map<string, { token: string; expiresAt: number }> = new Map();
 
   async fetchProviders(): Promise<Record<string, ProviderConfig>> {
-    const response = await fetch('https://api.gateway.com/providers')
-    const data = await response.json()
+    const response = await fetch('https://api.gateway.com/providers');
+    const data = await response.json();
 
     return {
       provider: {
@@ -458,59 +484,55 @@ class TokenGateway extends MastraModelGateway {
         apiKeyEnvVar: 'GATEWAY_TOKEN',
         gateway: this.id,
       },
-    }
+    };
   }
 
   async buildUrl(modelId: string, envVars?: Record<string, string>): Promise<string> {
-    const token = await this.getApiKey(modelId)
-    const siteId = envVars?.SITE_ID || process.env.SITE_ID
+    const token = await this.getApiKey(modelId);
+    const siteId = envVars?.SITE_ID || process.env.SITE_ID;
 
     const response = await fetch(`https://api.gateway.com/sites/${siteId}/token`, {
       headers: { Authorization: `Bearer ${token}` },
-    })
+    });
 
-    const { url } = await response.json()
-    return url
+    const { url } = await response.json();
+    return url;
   }
 
   async getApiKey(modelId: string): Promise<string> {
-    const cached = this.tokenCache.get(modelId)
+    const cached = this.tokenCache.get(modelId);
 
     if (cached && cached.expiresAt > Date.now()) {
-      return cached.token
+      return cached.token;
     }
 
-    const token = process.env.GATEWAY_TOKEN
+    const token = process.env.GATEWAY_TOKEN;
     if (!token) {
-      throw new Error('Missing GATEWAY_TOKEN')
+      throw new Error('Missing GATEWAY_TOKEN');
     }
 
     // Cache token for 1 hour
     this.tokenCache.set(modelId, {
       token,
       expiresAt: Date.now() + 3600000,
-    })
+    });
 
-    return token
+    return token;
   }
 
-  async resolveLanguageModel({
-    modelId,
-    providerId,
-    apiKey,
-  }: {
-    modelId: string
-    providerId: string
-    apiKey: string
+  async resolveLanguageModel({ modelId, providerId, apiKey }: {
+    modelId: string;
+    providerId: string;
+    apiKey: string;
   }): Promise<LanguageModelV2> {
-    const baseURL = await this.buildUrl(`${providerId}/${modelId}`)
+    const baseURL = await this.buildUrl(`${providerId}/${modelId}`);
 
     return createOpenAICompatible({
       name: providerId,
       apiKey,
       baseURL,
       supportsStructuredOutputs: true,
-    }).chatModel(modelId)
+    }).chatModel(modelId);
   }
 }
 ```
@@ -524,29 +546,29 @@ class RobustGateway extends MastraModelGateway {
   // ... properties
 
   async getApiKey(modelId: string): Promise<string> {
-    const apiKey = process.env.MY_API_KEY
+    const apiKey = process.env.MY_API_KEY;
 
     if (!apiKey) {
       throw new Error(
         `Missing MY_API_KEY environment variable for model: ${modelId}. ` +
-          `Please set MY_API_KEY in your environment.`,
-      )
+        `Please set MY_API_KEY in your environment.`
+      );
     }
 
-    return apiKey
+    return apiKey;
   }
 
   async buildUrl(modelId: string, envVars?: Record<string, string>): Promise<string> {
-    const baseUrl = envVars?.BASE_URL || process.env.BASE_URL
+    const baseUrl = envVars?.BASE_URL || process.env.BASE_URL;
 
     if (!baseUrl) {
       throw new Error(
         `No base URL configured for model: ${modelId}. ` +
-          `Set BASE_URL environment variable or pass it in envVars.`,
-      )
+        `Set BASE_URL environment variable or pass it in envVars.`
+      );
     }
 
-    return baseUrl
+    return baseUrl;
   }
 }
 ```
@@ -556,44 +578,44 @@ class RobustGateway extends MastraModelGateway {
 Example test structure:
 
 ```typescript
-import { describe, it, expect, beforeEach } from 'vitest'
-import { Mastra } from '@mastra/core'
+import { describe, it, expect, beforeEach } from 'vitest';
+import { Mastra } from '@mastra/core';
 
 describe('MyPrivateGateway', () => {
   beforeEach(() => {
-    process.env.MY_API_KEY = 'test-key'
-  })
+    process.env.MY_API_KEY = 'test-key';
+  });
 
   it('should fetch providers', async () => {
-    const gateway = new MyPrivateGateway()
-    const providers = await gateway.fetchProviders()
+    const gateway = new MyPrivateGateway();
+    const providers = await gateway.fetchProviders();
 
-    expect(providers['my-provider']).toBeDefined()
-    expect(providers['my-provider'].models).toContain('model-1')
-  })
+    expect(providers['my-provider']).toBeDefined();
+    expect(providers['my-provider'].models).toContain('model-1');
+  });
 
   it('should integrate with Mastra', () => {
     const mastra = new Mastra({
       gateways: {
         private: new MyPrivateGateway(),
       },
-    })
+    });
 
-    const gateway = mastra.getGateway('private')
-    expect(gateway.name).toBe('My Private Gateway')
-  })
+    const gateway = mastra.getGateway('private');
+    expect(gateway.name).toBe('My Private Gateway');
+  });
 
   it('should resolve models by ID', () => {
     const mastra = new Mastra({
       gateways: {
         key: new MyPrivateGateway(),
       },
-    })
+    });
 
-    const gateway = mastra.getGatewayById('my-private-gateway')
-    expect(gateway).toBeDefined()
-  })
-})
+    const gateway = mastra.getGatewayById('my-private-gateway');
+    expect(gateway).toBeDefined();
+  });
+});
 ```
 
 ## Best practices
@@ -625,7 +647,7 @@ By default, **Studio** lists every external model provider (such as OpenAI, Anth
 AUTO_BLOCK_EXTERNAL_PROVIDERS=true
 ```
 
-When this variable is set to `true` or `1`, Mastra returns only the providers from gateways you register yourself. The static provider registry and the built-in gateways (`models.dev`, `netlify`, and `mastra`) are hidden from the model picker. This is useful when you route all model traffic through a single private gateway and don't want the other providers to appear.
+When this variable is set to `true` or `1`, Mastra returns only the providers from gateways you register yourself. The static provider registry and the built-in gateways (`models.dev`, `netlify`, and `mastra`) are hidden from the model picker. This is useful when you route all model traffic through a single private gateway and don't want the other providers to appear. The filter applies to the server's `GET /agents/providers` endpoint, which Studio uses for the model picker, so API clients don't see the external providers either. It only changes which providers are listed. It doesn't stop agents from calling other providers in code.
 
 With this variable set and no custom gateway registered, the model picker is empty. Register at least one custom gateway to expose its models.
 

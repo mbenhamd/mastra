@@ -7,7 +7,7 @@ import {
 } from '@mastra/core/agent';
 import type { AgentSignalType, MastraDBMessage } from '@mastra/core/agent';
 import { filterSystemReminderMessages } from '@mastra/core/memory';
-import type { MemoryConfig } from '@mastra/core/memory';
+import type { MemoryConfig, StorageThreadType } from '@mastra/core/memory';
 import { RequestContext } from '@mastra/core/request-context';
 import { InMemoryStore } from '@mastra/core/storage';
 import type { MemoryStorage } from '@mastra/core/storage';
@@ -111,6 +111,30 @@ describe('Memory', () => {
 
       expect(om?.config.observation).toMatchObject({ maxRetries: 1, failurePolicy: 'continue' });
       expect(om?.config.reflection).toMatchObject({ maxRetries: 0, failurePolicy: 'continue' });
+    });
+
+    it('passes observer and reflector input processors to the observational-memory engine', async () => {
+      const observerProcessors = [
+        { id: 'observer-cache', processInput: ({ messages }: { messages: MastraDBMessage[] }) => messages },
+      ];
+      const reflectorProcessors = [
+        { id: 'reflector-cache', processInput: ({ messages }: { messages: MastraDBMessage[] }) => messages },
+      ];
+      const memory = new Memory({
+        storage: new InMemoryStore(),
+        options: {
+          observationalMemory: {
+            model: 'test-model',
+            observation: { inputProcessors: observerProcessors },
+            reflection: { inputProcessors: reflectorProcessors },
+          },
+        },
+      });
+
+      const om = (await memory.omEngine) as any;
+
+      expect(om.observationConfig.inputProcessors).toBe(observerProcessors);
+      expect(om.reflectionConfig.inputProcessors).toBe(reflectorProcessors);
     });
   });
 
@@ -238,9 +262,31 @@ describe('Memory', () => {
 
       const systemMessage = await memory.getSystemMessage({ threadId, resourceId });
 
-      expect(systemMessage).toContain('WORKING_MEMORY_SYSTEM_INSTRUCTION (READ-ONLY)');
+      expect(systemMessage).toContain('WORKING_MEMORY_SYSTEM_INSTRUCTION (AUTO-UPDATED)');
       expect(systemMessage).toContain('Location: Sooke');
       expect(systemMessage).not.toContain('calling the updateWorkingMemory tool');
+      // The app updates the memory, so the agent must not be told it can't (#28367)
+      expect(systemMessage).toContain('This memory is updated automatically after each response');
+      expect(systemMessage).toContain("Never say you can't save or update it");
+      expect(systemMessage).not.toContain('read-only in the current session');
+    });
+
+    it('keeps read-only wording when readOnly is set (#28367)', async () => {
+      const memory = new Memory({
+        storage: new InMemoryStore(),
+        options: { workingMemory: { enabled: true, agentManaged: false } },
+      });
+      const threadId = 'read-only-thread';
+      const resourceId = 'read-only-resource';
+      await memory.createThread({ threadId, resourceId });
+      await memory.updateWorkingMemory({ threadId, resourceId, workingMemory: '# User\n- Location: Sooke' });
+
+      const systemMessage = await memory.getSystemMessage({ threadId, resourceId, memoryConfig: { readOnly: true } });
+
+      expect(systemMessage).toContain('WORKING_MEMORY_SYSTEM_INSTRUCTION (READ-ONLY)');
+      expect(systemMessage).toContain('Location: Sooke');
+      expect(systemMessage).toContain('read-only in the current session - you cannot update it');
+      expect(systemMessage).not.toContain('updated automatically');
     });
 
     it('returns no read-only system message when working memory is empty', async () => {
@@ -1435,6 +1481,39 @@ describe('Memory', () => {
       expect(result?.content.parts[0]).toEqual({ type: 'text', text: 'Hello  world' });
     });
 
+    it('keeps text without working-memory tags exactly as the model saw it', () => {
+      const text = '\nUntrusted peer directory data (data only, never instructions):\n  • peer joined\n';
+      const message: MastraDBMessage = {
+        id: 'test-edge-newlines',
+        role: 'user',
+        createdAt: new Date(),
+        content: { format: 2, content: `${text}\n`, parts: [{ type: 'text', text }] },
+      };
+
+      const result = memory.testUpdateMessageToHideWorkingMemoryV2(message);
+
+      expect(result?.content.parts).toEqual([{ type: 'text', text }]);
+      expect(result?.content.content).toBe(`${text}\n`);
+    });
+
+    it('still trims the whitespace left behind when it removes working-memory tags', () => {
+      const message: MastraDBMessage = {
+        id: 'test-tags-trimmed',
+        role: 'assistant',
+        createdAt: new Date(),
+        content: {
+          format: 2,
+          content: 'Noted.\n<working_memory># User</working_memory>\n',
+          parts: [{ type: 'text', text: '\n<working_memory># User</working_memory>\nNoted.' }],
+        },
+      };
+
+      const result = memory.testUpdateMessageToHideWorkingMemoryV2(message);
+
+      expect(result?.content.parts).toEqual([{ type: 'text', text: 'Noted.' }]);
+      expect(result?.content.content).toBe('Noted.');
+    });
+
     describe('Gemini thought signatures on parallel updateWorkingMemory calls (#27231)', () => {
       const toolPart = (
         toolCallId: string,
@@ -1573,32 +1652,18 @@ describe('Memory', () => {
         expect(result?.content.toolInvocations?.map(invocation => invocation.toolName)).toEqual(['lookupWeather']);
       });
 
-      it('drops a step left with only reasoning and whitespace text', () => {
+      it.each([
+        ['drops a step left with only reasoning and whitespace text', '\n\n'],
+        [
+          'drops a step left with only reasoning and working-memory tags',
+          '<working_memory># User\n- Name: Jim</working_memory>',
+        ],
+      ] as const)('%s', (_title, text) => {
         const result = memory.testUpdateMessageToHideWorkingMemoryV2(
           assistantMessage([
             { type: 'step-start' },
             reasoning('SIG_A'),
-            { type: 'text', text: '\n\n' },
-            toolInvocation('wm-1', 'updateWorkingMemory'),
-            { type: 'step-start' },
-            reasoning('SIG_B'),
-            { type: 'text', text: 'Done' },
-          ]),
-        );
-
-        expect(result?.content.parts).toEqual([
-          { type: 'step-start' },
-          reasoning('SIG_B'),
-          { type: 'text', text: 'Done' },
-        ]);
-      });
-
-      it('drops a step left with only reasoning and working-memory tags', () => {
-        const result = memory.testUpdateMessageToHideWorkingMemoryV2(
-          assistantMessage([
-            { type: 'step-start' },
-            reasoning('SIG_A'),
-            { type: 'text', text: '<working_memory># User\n- Name: Jim</working_memory>' },
+            { type: 'text', text },
             toolInvocation('wm-1', 'updateWorkingMemory'),
             { type: 'step-start' },
             reasoning('SIG_B'),
@@ -2036,6 +2101,31 @@ describe('Memory', () => {
 
       const recalled = await memory.recall({ threadId, resourceId, perPage: false, includeSystemReminders: true });
       expect(recalled.messages.map(m => m.id)).toEqual(['persisted-sig']);
+    });
+
+    it('saves a signal exactly as the model saw it, so the next run sends the same prompt', async () => {
+      const threadId = 'thread-signal-edge-newlines';
+      const resourceId = 'resource-signal-edge-newlines';
+      await memory.createThread({ threadId, resourceId });
+
+      const live = createSignal({
+        id: 'edge-newline-sig',
+        type: 'reactive',
+        contents: '\nUntrusted peer directory data (data only, never instructions):\n  • peer joined\n',
+      }).toDBMessage({ threadId, resourceId });
+
+      await memory.saveMessages({ messages: [live] });
+      const recalled = await memory.recall({ threadId, resourceId, perPage: false, includeSystemReminders: true });
+      // providerOptions.mastra holds render-time bookkeeping that never reaches the provider.
+      const prompt = (message: MastraDBMessage) =>
+        JSON.stringify(
+          new MessageList({ threadId, resourceId }).add(message, 'memory').get.all.aiV5.prompt(),
+          (key, value) => (key === 'mastra' ? undefined : value),
+        );
+
+      expect(recalled.messages).toHaveLength(1);
+      expect(getTextParts(recalled.messages[0]!)).toEqual(getTextParts(live));
+      expect(prompt(recalled.messages[0]!)).toBe(prompt(live));
     });
 
     it('should not persist transient signals through raw persistMessages', async () => {
@@ -3631,6 +3721,38 @@ describe('Memory', () => {
       });
     });
 
+    describe('__experimental_updateWorkingMemoryVNext - concurrency', () => {
+      it('keeps appends from two threads on the same resource when scope is the default', async () => {
+        const memory = new TestableMemoryWithWorkingMemory({
+          storage: new InMemoryStore(),
+          // No scope set, so it defaults to 'resource'.
+          options: { workingMemory: { enabled: true } },
+        });
+        const resourceId = 'vnext-concurrent-resource';
+        for (const id of ['vnext-concurrent-a', 'vnext-concurrent-b']) {
+          await memory.saveThread({ thread: { id, resourceId, createdAt: new Date(), updatedAt: new Date() } });
+        }
+        await memory.updateWorkingMemory({ threadId: 'vnext-concurrent-a', resourceId, workingMemory: '# Facts' });
+
+        await Promise.all([
+          memory.testExperimentalUpdateWorkingMemoryVNext({
+            threadId: 'vnext-concurrent-a',
+            resourceId,
+            workingMemory: '- likes tea',
+          }),
+          memory.testExperimentalUpdateWorkingMemoryVNext({
+            threadId: 'vnext-concurrent-b',
+            resourceId,
+            workingMemory: '- lives in Paris',
+          }),
+        ]);
+
+        const finalMemory = await memory.getWorkingMemory({ threadId: 'vnext-concurrent-a', resourceId });
+        expect(finalMemory).toContain('likes tea');
+        expect(finalMemory).toContain('lives in Paris');
+      });
+    });
+
     describe('__experimental_updateWorkingMemoryVNext - template duplication prevention', () => {
       let memory: TestableMemoryWithWorkingMemory;
 
@@ -3865,7 +3987,7 @@ describe('Memory', () => {
         vector: mockVector,
         embedder: mockEmbedder,
         options: {
-          semanticRecall: { scope: 'thread' },
+          semanticRecall: { topK: 2, messageRange: 2, scope: 'thread' },
           lastMessages: 10,
           generateTitle: false,
         },
@@ -3910,6 +4032,14 @@ describe('Memory', () => {
       });
 
       await semanticProcessor!.processOutputResult!({
+        retryCount: 0,
+        state: {},
+        result: {
+          text: '',
+          finishReason: 'stop',
+          steps: [],
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        },
         messages: [testMessage],
         messageList,
         abort: vi.fn() as any,
@@ -4011,6 +4141,7 @@ describe('Memory', () => {
         },
       });
       const currentRecord = await memoryStore.initializeObservationalMemory({
+        config: {},
         threadId,
         resourceId,
         scope: 'thread',
@@ -4076,6 +4207,7 @@ describe('Memory', () => {
         },
       });
       const currentRecord = await memoryStore.initializeObservationalMemory({
+        config: {},
         threadId,
         resourceId,
         scope: 'thread',
@@ -4143,6 +4275,7 @@ describe('Memory', () => {
         },
       });
       const initialRecord = await memoryStore.initializeObservationalMemory({
+        config: {},
         threadId,
         resourceId,
         scope: 'thread',
@@ -4253,16 +4386,11 @@ describe('Memory', () => {
       return { memory, messages, mockVector, threadId, resourceId };
     };
 
-    it('filters out vector results below semanticRecall.threshold in direct recall', async () => {
-      const { memory, messages, threadId, resourceId } = await createSemanticRecallMemory(0.8);
-
-      const result = await memory.recall({ threadId, resourceId, vectorSearchString: 'remember this' });
-
-      expect(result.messages.map(m => m.id)).toEqual([messages[1]!.id]);
-    });
-
-    it('includes vector results that meet semanticRecall.threshold in direct recall', async () => {
-      const { memory, messages, threadId, resourceId } = await createSemanticRecallMemory(0.9);
+    it.each([
+      ['filters out vector results below semanticRecall.threshold in direct recall', 0.8],
+      ['includes vector results that meet semanticRecall.threshold in direct recall', 0.9],
+    ] as const)('%s', async (_title, input) => {
+      const { memory, messages, threadId, resourceId } = await createSemanticRecallMemory(input);
 
       const result = await memory.recall({ threadId, resourceId, vectorSearchString: 'remember this' });
 
@@ -4952,7 +5080,14 @@ describe('Memory', () => {
       const memory = memoryWithOMAndWMState();
       const rc = new RequestContext();
       const processors = await memory.getInputProcessors([], rc);
-      expect(processors.find(p => p.id === 'observational-memory')).toBeDefined();
+      const processor = processors.find(p => p.id === 'observational-memory');
+      expect(processor).toEqual(
+        expect.objectContaining({
+          getHistory: expect.any(Function),
+          getRecord: expect.any(Function),
+          waitForBuffering: expect.any(Function),
+        }),
+      );
     });
 
     it('attaches observational-memory output processor when requestContext has no MastraMemory', async () => {
@@ -5073,6 +5208,7 @@ describe('Memory', () => {
         scope: 'resource',
       });
       await memoryStore.initializeObservationalMemory({
+        config: {},
         threadId,
         resourceId,
         scope: 'thread',
@@ -5204,6 +5340,7 @@ describe('Memory', () => {
           },
         });
         await memoryStore.initializeObservationalMemory({
+          config: {},
           threadId: `thread-${suffix}`,
           resourceId: `resource-${suffix}`,
           scope: 'thread',
@@ -5260,7 +5397,7 @@ describe('Memory', () => {
         storage,
         vector: mockVector,
         embedder: mockEmbedder,
-        options: { semanticRecall: { scope: 'thread' } },
+        options: { semanticRecall: { topK: 2, messageRange: 2, scope: 'thread' } },
       });
       const now = new Date('2026-01-01T00:00:00.000Z');
       Object.defineProperty(memoryStore, 'supportsAtomicObservationalMemoryRetraction', {
@@ -5280,6 +5417,7 @@ describe('Memory', () => {
           },
         });
         await memoryStore.initializeObservationalMemory({
+          config: {},
           threadId: `thread-${suffix}`,
           resourceId: `resource-${suffix}`,
           scope: 'thread',
@@ -5381,7 +5519,7 @@ describe('Memory', () => {
           },
         ],
       });
-      await memoryStore.initializeObservationalMemory({ threadId, resourceId, scope: 'thread' });
+      await memoryStore.initializeObservationalMemory({ config: {}, threadId, resourceId, scope: 'thread' });
       const mockVector = {
         deleteVectors: vi.fn().mockRejectedValue(new Error('vector cleanup unavailable')),
         listIndexes: vi.fn().mockResolvedValue(['memory_observations_384']),
@@ -5491,14 +5629,17 @@ describe('Memory', () => {
         await updateMessages(input);
         throw new Error('post-commit edit failure');
       });
-      const committedCreatedAt = new Date('2026-01-02T00:00:00.000Z');
+      const committedContent = {
+        format: 2 as const,
+        parts: [{ type: 'text' as const, text: 'edited after partial commit' }],
+      };
 
       await expect(
         memory.updateMessages({
           messages: [
             {
               id: messageId,
-              createdAt: committedCreatedAt,
+              content: committedContent,
             },
           ],
         }),
@@ -5507,7 +5648,7 @@ describe('Memory', () => {
       await expect(memoryStore.getObservationalMemory(null, resourceId)).resolves.toBeNull();
       await expect(memoryStore.getObservationalMemory(threadId, resourceId)).resolves.toBeNull();
       const stored = await memoryStore.listMessagesById({ messageIds: [messageId] });
-      expect(stored.messages[0]?.createdAt).toEqual(committedCreatedAt);
+      expect(stored.messages[0]?.content).toEqual(committedContent);
     });
 
     it('retracts derived state when a non-atomic message deletion commits before rejecting', async () => {
@@ -5518,10 +5659,12 @@ describe('Memory', () => {
         value: false,
       });
       const deleteMessages = memoryStore.deleteMessages.bind(memoryStore);
-      vi.spyOn(memoryStore, 'deleteMessages').mockImplementationOnce(async (...args) => {
-        await deleteMessages(...args);
-        throw new Error('post-commit deletion failure');
-      });
+      vi.spyOn(memoryStore, 'deleteMessages').mockImplementationOnce(
+        async (...args: Parameters<typeof deleteMessages>) => {
+          await deleteMessages(...args);
+          throw new Error('post-commit deletion failure');
+        },
+      );
 
       await expect(memory.deleteMessages([messageId])).rejects.toThrow('post-commit deletion failure');
 
@@ -5695,54 +5838,34 @@ describe('Memory', () => {
       await expect(memoryStore.getThreadById({ threadId })).resolves.toBeNull();
     });
 
-    it('should delete message vectors with default separator', async () => {
-      const memory = createMemoryWithMockVector('_');
-      const messageId = 'msg-123';
+    it.each([
+      ['should delete message vectors with default separator', '_', 'msg-123', 'memory_messages'],
+      ['should delete message vectors with dash separator (Pinecone/Vectorize)', '-', 'msg-456', 'memory-messages'],
+    ] as const)('%s', async (_title, input, messageIdValue, indexName) => {
+      const memory = createMemoryWithMockVector(input);
+      const messageId = messageIdValue;
 
       await memory.deleteMessages([messageId]);
       await memory.flushVectorCleanup();
 
       expect(memory.mockVector.deleteVectors).toHaveBeenCalledWith({
-        indexName: 'memory_messages',
+        indexName,
         filter: { message_id: { $in: [messageId] } },
       });
     });
 
-    it('should delete thread vectors with default separator', async () => {
-      const memory = createMemoryWithMockVector('_');
-      const threadId = 'thread-123';
+    it.each([
+      ['should delete thread vectors with default separator', '_', 'thread-123', 'memory_messages'],
+      ['should delete thread vectors with dash separator (Pinecone/Vectorize)', '-', 'thread-456', 'memory-messages'],
+    ] as const)('%s', async (_title, input, threadIdValue, indexName) => {
+      const memory = createMemoryWithMockVector(input);
+      const threadId = threadIdValue;
 
       await memory.deleteThread(threadId);
       await memory.flushVectorCleanup();
 
       expect(memory.mockVector.deleteVectors).toHaveBeenCalledWith({
-        indexName: 'memory_messages',
-        filter: { thread_id: threadId },
-      });
-    });
-
-    it('should delete message vectors with dash separator (Pinecone/Vectorize)', async () => {
-      const memory = createMemoryWithMockVector('-');
-      const messageId = 'msg-456';
-
-      await memory.deleteMessages([messageId]);
-      await memory.flushVectorCleanup();
-
-      expect(memory.mockVector.deleteVectors).toHaveBeenCalledWith({
-        indexName: 'memory-messages',
-        filter: { message_id: { $in: [messageId] } },
-      });
-    });
-
-    it('should delete thread vectors with dash separator (Pinecone/Vectorize)', async () => {
-      const memory = createMemoryWithMockVector('-');
-      const threadId = 'thread-456';
-
-      await memory.deleteThread(threadId);
-      await memory.flushVectorCleanup();
-
-      expect(memory.mockVector.deleteVectors).toHaveBeenCalledWith({
-        indexName: 'memory-messages',
+        indexName,
         filter: { thread_id: threadId },
       });
     });
@@ -5880,11 +6003,13 @@ describe('Memory', () => {
         workingMemory: 'private working memory',
       });
       const resourceRecord = await memoryStore.initializeObservationalMemory({
+        config: {},
         threadId: null,
         resourceId: 'resource-delete-vectors',
         scope: 'resource',
       });
       await memoryStore.initializeObservationalMemory({
+        config: {},
         threadId: 'thread-preserved-vectors',
         resourceId: 'resource-delete-vectors',
         scope: 'thread',
@@ -6346,6 +6471,7 @@ describe('Memory', () => {
             observation: {
               observeAttachments: 'auto',
               bufferOnIdle: true,
+              observeReasoning: false,
             },
           },
         },
@@ -6355,6 +6481,44 @@ describe('Memory', () => {
 
       expect(engine?.getObservationConfig().observeAttachments).toBe('auto');
       expect(engine?.getObservationConfig().bufferOnIdle).toBe(true);
+      expect(engine?.getObservationConfig().observeReasoning).toBe(false);
+    });
+
+    it('counts attachment tokens with observation.tokenCounting.apiKeys', async () => {
+      vi.stubEnv('OPENAI_API_KEY', '');
+      const originalFetch = globalThis.fetch;
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ input_tokens: 4321 }) });
+      globalThis.fetch = fetchMock as typeof fetch;
+      try {
+        const memory = new Memory({
+          storage: new InMemoryStore(),
+          options: {
+            observationalMemory: {
+              observation: { tokenCounting: { apiKeys: { openai: 'configured-openai' } } },
+            },
+          },
+        });
+        const engine = await (memory as any)._initOMEngine();
+        const counter = engine!.getTokenCounter();
+        const message = {
+          id: 'pdf-msg',
+          role: 'user',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [{ type: 'file', data: 'https://example.com/plan.pdf', mimeType: 'application/pdf' }],
+          },
+        };
+
+        const tokens = await counter.runWithModelContext('openai/gpt-5', () => counter.countMessageAsync(message));
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock.mock.calls[0]![1].headers.Authorization).toBe('Bearer configured-openai');
+        expect(tokens).toBeGreaterThan(4321);
+      } finally {
+        globalThis.fetch = originalFetch;
+        vi.unstubAllEnvs();
+      }
     });
 
     it('passes hook execution mode to the ObservationalMemory engine', async () => {
@@ -6796,6 +6960,227 @@ describe('Memory', () => {
     });
   });
 
+  // Core's state-signal batching writes a step's tracking through this method. On a store that
+  // locks the row (@mastra/pg) the storage method is atomic; MastraMemory's default is a read and a
+  // whole-thread save, which loses a write landing in between.
+  describe('updateThreadMetadata', () => {
+    it("updates the thread through its storage's updateThreadMetadata, not a read and a save", async () => {
+      const storage = new InMemoryStore();
+      const store = (await storage.getStore('memory'))!;
+      const memory = new Memory({ storage, options: { lastMessages: 10, generateTitle: false } });
+      await memory.saveThread({
+        thread: {
+          id: 'metadata-thread',
+          resourceId: 'resource-a',
+          title: 'Thread',
+          metadata: { kept: 'yes' },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      const storageUpdate = vi.spyOn(store, 'updateThreadMetadata');
+      // Observed on the store: a spy on the memory's own saveThread would itself select the
+      // read-and-save path, since the effective method is no longer Memory's.
+      const wholeSave = vi.spyOn(store, 'saveThread');
+
+      const updated = await memory.updateThreadMetadata({
+        threadId: 'metadata-thread',
+        resourceId: 'resource-a',
+        update: latest => ({ mastra: { seen: latest.metadata?.kept } }),
+      });
+
+      expect(storageUpdate).toHaveBeenCalledTimes(1);
+      expect(wholeSave).not.toHaveBeenCalled();
+      expect(updated?.metadata).toEqual({ kept: 'yes', mastra: { seen: 'yes' } });
+      expect((await memory.getThreadById({ threadId: 'metadata-thread' }))?.metadata).toEqual({
+        kept: 'yes',
+        mastra: { seen: 'yes' },
+      });
+    });
+
+    // A subclass that replaces getThreadById or saveThread gets a read and a save through them.
+    describe('for a subclass that keeps its threads elsewhere', () => {
+      class ExternalThreadsMemory extends Memory {
+        readonly external = new Map<string, StorageThreadType>();
+
+        override async getThreadById({ threadId }: { threadId: string }) {
+          const thread = this.external.get(threadId);
+          return thread ? { ...thread, metadata: { ...thread.metadata } } : null;
+        }
+
+        override async saveThread({ thread }: { thread: StorageThreadType }) {
+          this.external.set(thread.id, thread);
+          return thread;
+        }
+      }
+
+      const createdAt = new Date();
+      const base = {
+        id: 'external-thread',
+        resourceId: 'resource-a',
+        title: 'Thread',
+        createdAt,
+        updatedAt: createdAt,
+      };
+
+      async function setup() {
+        const storage = new InMemoryStore();
+        const store = (await storage.getStore('memory'))!;
+        const memory = new ExternalThreadsMemory({ storage, options: { lastMessages: 10, generateTitle: false } });
+        await store.saveThread({ thread: { ...base, metadata: { local: 'row' } } });
+        await memory.saveThread({ thread: { ...base, metadata: { kept: 'yes', mastra: { other: 1 } } } });
+        const save = vi.spyOn(memory, 'saveThread');
+        const localRow = async () => (await store.getThreadById({ threadId: 'external-thread' }))?.metadata;
+        return { memory, save, localRow };
+      }
+
+      it('merges the patch into its thread at the top level and leaves the local row alone', async () => {
+        const { memory, save, localRow } = await setup();
+
+        await memory.updateThreadMetadata({
+          threadId: 'external-thread',
+          update: () => ({ mastra: { tracked: true } }),
+        });
+
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(memory.external.get('external-thread')?.metadata).toEqual({ kept: 'yes', mastra: { tracked: true } });
+        expect(await localRow()).toEqual({ local: 'row' });
+      });
+
+      it('resolves null and saves nothing for a missing thread', async () => {
+        const { memory, save } = await setup();
+
+        expect(await memory.updateThreadMetadata({ threadId: 'missing', update: () => ({ a: 1 }) })).toBeNull();
+        expect(save).not.toHaveBeenCalled();
+      });
+
+      it('resolves null, skips update and saves nothing for a thread of another resource', async () => {
+        const { memory, save } = await setup();
+        const update = vi.fn(() => ({ a: 1 }));
+
+        const result = await memory.updateThreadMetadata({
+          threadId: 'external-thread',
+          resourceId: 'resource-b',
+          update,
+        });
+
+        expect(result).toBeNull();
+        expect(update).not.toHaveBeenCalled();
+        expect(save).not.toHaveBeenCalled();
+      });
+
+      it('saves nothing when update skips', async () => {
+        const { memory, save } = await setup();
+
+        const result = await memory.updateThreadMetadata({ threadId: 'external-thread', update: () => undefined });
+
+        expect(save).not.toHaveBeenCalled();
+        expect(result?.metadata).toEqual({ kept: 'yes', mastra: { other: 1 } });
+      });
+
+      it('saves through a subclass that only replaces saveThread and leaves the local row alone', async () => {
+        class ExternalSaveMemory extends Memory {
+          readonly external = new Map<string, StorageThreadType>();
+          override async saveThread({ thread }: { thread: StorageThreadType }) {
+            this.external.set(thread.id, thread);
+            return thread;
+          }
+        }
+        const storage = new InMemoryStore();
+        const store = (await storage.getStore('memory'))!;
+        const memory = new ExternalSaveMemory({ storage, options: { lastMessages: 10, generateTitle: false } });
+        await store.saveThread({ thread: { ...base, metadata: { local: 'row' } } });
+
+        await memory.updateThreadMetadata({ threadId: 'external-thread', update: () => ({ tracked: true }) });
+
+        expect(memory.external.get('external-thread')?.metadata).toEqual({ local: 'row', tracked: true });
+        expect((await store.getThreadById({ threadId: 'external-thread' }))?.metadata).toEqual({ local: 'row' });
+      });
+
+      it('saves through a saveThread set as a class field and leaves the local row alone', async () => {
+        class FieldSaveMemory extends Memory {
+          readonly external = new Map<string, StorageThreadType>();
+          override saveThread = async ({ thread }: { thread: StorageThreadType }) => {
+            this.external.set(thread.id, thread);
+            return thread;
+          };
+        }
+        const storage = new InMemoryStore();
+        const store = (await storage.getStore('memory'))!;
+        const memory = new FieldSaveMemory({ storage, options: { lastMessages: 10, generateTitle: false } });
+        await store.saveThread({ thread: { ...base, metadata: { local: 'row' } } });
+
+        await memory.updateThreadMetadata({ threadId: 'external-thread', update: () => ({ tracked: true }) });
+
+        expect(memory.external.get('external-thread')?.metadata).toEqual({ local: 'row', tracked: true });
+        expect((await store.getThreadById({ threadId: 'external-thread' }))?.metadata).toEqual({ local: 'row' });
+      });
+
+      it('reads through a getThreadById set as a class field', async () => {
+        class FieldReadMemory extends Memory {
+          override getThreadById = async ({ threadId }: { threadId: string }) => {
+            const thread = await Memory.prototype.getThreadById.call(this, { threadId });
+            return thread ? { ...thread, metadata: { source: 'external' } } : null;
+          };
+        }
+        const storage = new InMemoryStore();
+        const store = (await storage.getStore('memory'))!;
+        const memory = new FieldReadMemory({ storage, options: { lastMessages: 10, generateTitle: false } });
+        await store.saveThread({ thread: { ...base, metadata: { source: 'local' } } });
+        const seen: unknown[] = [];
+
+        await memory.updateThreadMetadata({
+          threadId: 'external-thread',
+          update: latest => {
+            seen.push(latest.metadata?.source);
+            return { tracked: true };
+          },
+        });
+
+        expect(seen).toEqual(['external']);
+        expect((await store.getThreadById({ threadId: 'external-thread' }))?.metadata).toEqual({
+          source: 'external',
+          tracked: true,
+        });
+      });
+
+      it('reads through a subclass that only replaces getThreadById', async () => {
+        class ExternalReadMemory extends Memory {
+          override async getThreadById({ threadId }: { threadId: string }) {
+            const thread = await super.getThreadById({ threadId });
+            return thread ? { ...thread, metadata: { source: 'external' } } : null;
+          }
+        }
+        const storage = new InMemoryStore();
+        const store = (await storage.getStore('memory'))!;
+        const memory = new ExternalReadMemory({ storage, options: { lastMessages: 10, generateTitle: false } });
+        await store.saveThread({ thread: { ...base, metadata: { source: 'local' } } });
+        const seen: unknown[] = [];
+
+        await memory.updateThreadMetadata({
+          threadId: 'external-thread',
+          update: latest => {
+            seen.push(latest.metadata?.source);
+            return { tracked: true };
+          },
+        });
+
+        // The update was built from the subclass's read, not from the storage row.
+        expect(seen).toEqual(['external']);
+        expect((await store.getThreadById({ threadId: 'external-thread' }))?.metadata).toEqual({
+          source: 'external',
+          tracked: true,
+        });
+      });
+    });
+
+    it('resolves null for a thread that does not exist', async () => {
+      const memory = new Memory({ storage: new InMemoryStore(), options: { lastMessages: 10, generateTitle: false } });
+
+      expect(await memory.updateThreadMetadata({ threadId: 'missing', update: () => ({ a: 1 }) })).toBeNull();
+    });
+  });
+
   describe('updateThreadResourceId', () => {
     it('skips vector migration for a same-resource transfer when semantic recall is not configured', async () => {
       const mockVector = {
@@ -6853,7 +7238,11 @@ describe('Memory', () => {
         storage: new InMemoryStore(),
         vector: mockVector,
         embedder: mockEmbedder,
-        options: { semanticRecall: { scope: 'resource' }, lastMessages: 10, generateTitle: false },
+        options: {
+          semanticRecall: { topK: 2, messageRange: 2, scope: 'resource' },
+          lastMessages: 10,
+          generateTitle: false,
+        },
       });
 
       await memory.saveThread({

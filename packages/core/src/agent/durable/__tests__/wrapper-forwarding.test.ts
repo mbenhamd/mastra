@@ -1,0 +1,153 @@
+import { describe, expect, it } from 'vitest';
+import { Agent } from '../../agent';
+import { DurableAgent } from '../durable-agent';
+
+/**
+ * Agent members that run on the wrapper itself. They execute or orchestrate runs, or they
+ * read configuration through members the wrapper forwards to the wrapped agent.
+ */
+const RUNS_ON_WRAPPER = new Set([
+  '__abortLocalRun',
+  '__abortRunAcknowledged',
+  '__abortThreadStreamAcrossProcesses',
+  '__closeParkedRunSignals',
+  '__getDrainPendingSignals',
+  '__getEnqueuePendingSignal',
+  '__getExecutionEnginePolicy',
+  '__getLogger',
+  '__getNotificationConfig',
+  '__getPublishedRunOwner',
+  '__getSubscribePendingSignals',
+  '__hasDurableExecution',
+  '__inheritMastraForFork',
+  '__initializeDurableExecution',
+  '__isStoredVersionApplied',
+  '__markStoredVersionApplied',
+  '__notifyBackgroundTaskFinished',
+  '__registerExecutionEnginePolicy',
+  '__registerPrimitives',
+  '__runInputProcessors',
+  '__runOutputProcessors',
+  '__runProcessInputStep',
+  '__setThreadRuntimeAgent',
+  '__supportsThreadSignalCancellation',
+  '__untilIdleHandlesBackgroundTask',
+  '__validateStaticModelTimeoutSettings',
+  'approveNetworkToolCall',
+  'assertSupportsPreparedModels',
+  'cancelQueuedMessages',
+  'claimThreadOwnership',
+  'clearObjective',
+  'combineProcessorsIntoWorkflow',
+  'convertTools',
+  'declineNetworkToolCall',
+  'deriveSubAgentBackgroundConfig',
+  'discoverThreadPeers',
+  'executionEngine',
+  'filterUiMessagesByThread',
+  'formatMessagePartsForTitle',
+  'formatMessagesForTitle',
+  'formatTools',
+  'genTitle',
+  'generateLegacy',
+  'generateTitleFromUserMessage',
+  'getTitleUiMessages',
+  'getActiveThreadRunId',
+  'getLegacyHandler',
+  'getMastraInstance',
+  'getMemoryMessages',
+  'getMostRecentUserMessage',
+  'getObjective',
+  'getProcessorRunner',
+  'getSkillsProcessors',
+  'getSubAgentToolSchemas',
+  'getThreadRunTarget',
+  'getTitleUiMessages',
+  'getToolsForExecution',
+  'getWorkspaceInstructionsProcessors',
+  'hasResumableStreams',
+  'isModelFallbacks',
+  'listActiveThreadRuns',
+  'listAgentTools',
+  'listAssignedTools',
+  'listBrowserTools',
+  'listClientTools',
+  'listInputProcessorLoadedTools',
+  'listKnowledgeTools',
+  'listMemoryTools',
+  'listResolvedInputProcessors',
+  'listResolvedLLMRequestProcessors',
+  'listResolvedOutputProcessors',
+  'listSignalProviders',
+  'listSkillTools',
+  'listToolsets',
+  'listWorkflowTools',
+  'listWorkspaceTools',
+  'loadStoredTitleMessages',
+  'network',
+  'normalizeModelFallbacks',
+  'prepareModels',
+  'queueMessage',
+  'queueSignal',
+  'recoverResume',
+  'requestRemoteAbort',
+  'requireAgentExecutionFGA',
+  'resolveFallbackDynamic',
+  'resolveInputProcessors',
+  'resolveKnowledgePersona',
+  'resolveModelConfig',
+  'resolveModelFromSelection',
+  'resolveModelSelection',
+  'resolveNotificationDeliveryDecision',
+  'resolveOverrideScorerReferences',
+  'resolveSkills',
+  'resolveTitleGenerationConfig',
+  'resolveTitleInstructions',
+  'resolveToolHooks',
+  'resumeNetwork',
+  'sendMessage',
+  'sendNotificationSignal',
+  'sendSignal',
+  'sendStateSignal',
+  'sendStreamResume',
+  'sendToolApproval',
+  'setObjective',
+  'streamLegacy',
+  'stripParentToolParts',
+  'subscribeThreadEvents',
+  'subscribeToThread',
+  'titleUiMessages',
+  'updateObjectiveOptions',
+  'updateThreadPeerAdvertisement',
+  // Fork-only Agent members (PF-11637 sync): the fork DurableAgent has always inherited these, and they read
+  // configuration through members it forwards. The fork DurableAgent overrides its run entry points (stream,
+  // generate, resume, approvals, recovery) itself, so those are not listed here.
+  '__assertAgentResumePreflight',
+  '__fixedMemory',
+  '__getAgenticLoopEditedApprovalResume',
+  '__hasEffectiveMemory',
+  '__resolveExecutionModels',
+  '__resolveExecutionProcessors',
+  '_internalRegisterStreamRun',
+  'getResolvedConfiguredProcessors',
+  'getRunOutput',
+  'listChannelTools',
+  'waitForRunOutput',
+]);
+
+const agentMembers = Object.getOwnPropertyNames(Agent.prototype).filter(name => name !== 'constructor');
+const wrapperMembers = new Set(Object.getOwnPropertyNames(DurableAgent.prototype));
+
+describe('DurableAgent forwarding', () => {
+  it('forwards every Agent member or lists it as running on the wrapper', () => {
+    // A new Agent member must be either overridden in DurableAgent to read from the wrapped
+    // agent, or added to RUNS_ON_WRAPPER. Otherwise wrappers silently serve stale configuration.
+    const unclassified = agentMembers.filter(name => !wrapperMembers.has(name) && !RUNS_ON_WRAPPER.has(name));
+    expect(unclassified).toEqual([]);
+  });
+
+  it('keeps RUNS_ON_WRAPPER limited to inherited Agent members', () => {
+    const stale = [...RUNS_ON_WRAPPER].filter(name => !agentMembers.includes(name) || wrapperMembers.has(name));
+    expect(stale).toEqual([]);
+  });
+});

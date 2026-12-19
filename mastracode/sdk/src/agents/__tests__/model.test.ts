@@ -39,8 +39,7 @@ vi.mock('../../auth/storage.js', () => {
 const mockAnthropicOAuthFetch = vi.hoisted(() => vi.fn());
 vi.mock('../../providers/claude-max.js', () => ({
   opencodeClaudeMaxProvider: vi.fn(() => ({ __provider: 'claude-max-oauth' })),
-  claudeCodeMiddleware: { specificationVersion: 'v3', transformParams: vi.fn() },
-  createPromptCacheMiddleware: vi.fn(() => ({ specificationVersion: 'v3', transformParams: vi.fn() })),
+  claudeCodeMiddleware: { specificationVersion: 'v4', transformParams: vi.fn() },
   buildAnthropicOAuthFetch: vi.fn(() => mockAnthropicOAuthFetch),
   createAnthropicThinkingMiddleware: vi.fn(() => undefined),
 }));
@@ -113,6 +112,18 @@ vi.mock('@ai-sdk/amazon-bedrock', () => ({
       modelId,
       region: opts.region,
       credentialProvider: opts.credentialProvider,
+      headers: opts.headers,
+    });
+  }),
+}));
+
+vi.mock('@ai-sdk/google-vertex', () => ({
+  createVertex: vi.fn((opts: Record<string, unknown>) => {
+    return (modelId: string) => ({
+      __provider: 'google-vertex',
+      modelId,
+      project: opts.project,
+      location: opts.location,
       headers: opts.headers,
     });
   }),
@@ -208,6 +219,7 @@ vi.mock('../../onboarding/settings.js', async importOriginal => {
 
 import { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
 import { createAnthropic } from '@ai-sdk/anthropic';
+import { createVertex } from '@ai-sdk/google-vertex';
 import { createOpenAI } from '@ai-sdk/openai';
 import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
 import { MastraGateway, ModelRouterLanguageModel } from '@mastra/core/llm';
@@ -216,11 +228,7 @@ import { wrapLanguageModel } from 'ai';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { MODEL_TOKENS } from '../../../../../docs/src/plugins/remark-model-tokens/models.js';
 import { ProviderAuthRequiredError } from '../../auth/provider-auth-error.js';
-import {
-  opencodeClaudeMaxProvider,
-  buildAnthropicOAuthFetch,
-  createPromptCacheMiddleware,
-} from '../../providers/claude-max.js';
+import { opencodeClaudeMaxProvider, buildAnthropicOAuthFetch } from '../../providers/claude-max.js';
 import { openaiCodexProvider, buildOpenAICodexOAuthFetch } from '../../providers/openai-codex.js';
 import { setCredentialStoreProvider } from '../credential-resolver.js';
 import {
@@ -378,7 +386,7 @@ describe('resolveModel', () => {
       const result = resolveModel('anthropic/claude-sonnet-4-20250514') as Record<string, unknown>;
 
       expect(result.__provider).toBe('anthropic-direct');
-      expect(result.__wrapped).toBe(true);
+      expect(result.__wrapped).toBeUndefined();
       expect(result.modelId).toBe('claude-sonnet-4-20250514');
       expect(opencodeClaudeMaxProvider).not.toHaveBeenCalled();
     });
@@ -390,7 +398,7 @@ describe('resolveModel', () => {
       const result = resolveModel('anthropic/claude-sonnet-4-20250514') as Record<string, unknown>;
 
       expect(result.__provider).toBe('anthropic-direct');
-      expect(result.__wrapped).toBe(true);
+      expect(result.__wrapped).toBeUndefined();
       expect(result.modelId).toBe('claude-sonnet-4-20250514');
       expect(opencodeClaudeMaxProvider).not.toHaveBeenCalled();
     });
@@ -402,7 +410,7 @@ describe('resolveModel', () => {
       const result = resolveModel('anthropic/claude-sonnet-4-20250514') as Record<string, unknown>;
 
       expect(result.__provider).toBe('anthropic-direct');
-      expect(result.__wrapped).toBe(true);
+      expect(result.__wrapped).toBeUndefined();
       expect(result.modelId).toBe('claude-sonnet-4-20250514');
       expect(opencodeClaudeMaxProvider).not.toHaveBeenCalled();
     });
@@ -415,7 +423,6 @@ describe('resolveModel', () => {
       expect(opencodeClaudeMaxProvider).toHaveBeenCalledWith('claude-sonnet-4-20250514', {
         headers: undefined,
         authStorage: scopedAuthStorage(),
-        promptCacheScope: 'conversation',
       });
     });
 
@@ -437,7 +444,6 @@ describe('resolveModel', () => {
           'x-resource-id': 'resource-456',
         },
         authStorage: scopedAuthStorage(),
-        promptCacheScope: 'conversation',
       });
     });
 
@@ -454,71 +460,6 @@ describe('resolveModel', () => {
       expect(opencodeClaudeMaxProvider).toHaveBeenCalledWith('claude-opus-4-6', {
         headers: undefined,
         authStorage: scopedAuthStorage(),
-        promptCacheScope: 'conversation',
-      });
-    });
-
-    describe('anthropicPromptCacheScope: system (observational memory calls)', () => {
-      const oauthCred = () => ({
-        type: 'oauth',
-        access: 'oauth-access-token',
-        refresh: 'oauth-refresh-token',
-        expires: Date.now() + 60_000,
-      });
-
-      it('reaches the Claude Max provider on the direct OAuth route', () => {
-        mockAuthStorageInstance.get.mockReturnValue(oauthCred());
-
-        resolveModel('anthropic/claude-haiku-4-5', { anthropicPromptCacheScope: 'system' });
-
-        const [, args] = opencodeClaudeMaxProvider.mock.calls.at(-1)!;
-        expect(args).toMatchObject({ promptCacheScope: 'system' });
-      });
-
-      it('reaches the Claude Max provider when no credential is stored', () => {
-        mockAuthStorageInstance.get.mockReturnValue(undefined);
-
-        resolveModel('anthropic/claude-haiku-4-5', { anthropicPromptCacheScope: 'system' });
-
-        const [, args] = opencodeClaudeMaxProvider.mock.calls.at(-1)!;
-        expect(args).toMatchObject({ promptCacheScope: 'system' });
-      });
-
-      it('reaches the prompt-cache middleware on the stored API-key route', () => {
-        mockAuthStorageInstance.get.mockReturnValue({ type: 'api_key', key: 'sk-stored-key-456' });
-
-        resolveModel('anthropic/claude-haiku-4-5', { anthropicPromptCacheScope: 'system' });
-
-        expect(createPromptCacheMiddleware).toHaveBeenCalledTimes(1);
-        expect(createPromptCacheMiddleware).toHaveBeenCalledWith('system');
-      });
-
-      it('reaches the prompt-cache middleware on the env API-key route', () => {
-        process.env.ANTHROPIC_API_KEY = 'sk-test-key-123';
-
-        resolveModel('anthropic/claude-haiku-4-5', { anthropicPromptCacheScope: 'system' });
-
-        expect(createPromptCacheMiddleware).toHaveBeenCalledTimes(1);
-        expect(createPromptCacheMiddleware).toHaveBeenCalledWith('system');
-      });
-
-      it('reaches the prompt-cache middleware on the OAuth route through the Mastra gateway', () => {
-        mockAuthStorageInstance.get.mockReturnValue(oauthCred());
-        process.env['MASTRA_GATEWAY_API_KEY'] = 'msk_env_key';
-
-        resolveModel('mastra/anthropic/claude-haiku-4-5', { anthropicPromptCacheScope: 'system' });
-
-        expect(opencodeClaudeMaxProvider).not.toHaveBeenCalled();
-        expect(createPromptCacheMiddleware).toHaveBeenCalledTimes(1);
-        expect(createPromptCacheMiddleware).toHaveBeenCalledWith('system');
-      });
-
-      it('defaults to the conversation scope when the option is omitted', () => {
-        mockAuthStorageInstance.get.mockReturnValue({ type: 'api_key', key: 'sk-stored-key-456' });
-
-        resolveModel('anthropic/claude-sonnet-4-5');
-
-        expect(createPromptCacheMiddleware).toHaveBeenCalledWith('conversation');
       });
     });
 
@@ -729,6 +670,55 @@ describe('resolveModel', () => {
         );
       },
     );
+
+    // COR-1702: a server that runs a later step of a run resolves the model again, from the
+    // session level as the thread holds it by then.
+    it('given a run that started thinking at high, when another server resolves its model after the level changed, then it still thinks at high', () => {
+      mockAuthStorageInstance.get.mockReturnValue({
+        type: 'oauth',
+        access: 'openai-oauth-access-token',
+        refresh: 'openai-oauth-refresh-token',
+        expires: Date.now() + 60_000,
+      });
+      /**
+       * A request of a run whose pins hold `saved`, on a session that thinks at `level` now. The
+       * request was built when the session thought at `levelWhenBuilt`.
+       */
+      const request = (level: string, saved: Record<string, unknown>, levelWhenBuilt = level) => {
+        const values = new Map<string, unknown>();
+        values.set('controller', {
+          session: { modelId: 'openai/gpt-5.2' },
+          state: { thinkingLevel: levelWhenBuilt },
+          getState: () => ({ thinkingLevel: level }),
+          runPins: {
+            get: (key: string) => saved[key],
+            set: (key: string, value: unknown) => {
+              saved[key] = value;
+            },
+          },
+        });
+        return {
+          get: (key: string) => values.get(key),
+          set: (key: string, value: unknown) => values.set(key, value),
+        } as any;
+      };
+      const levelsSent = () =>
+        openaiCodexProvider.mock.calls.map(call => (call[1] as { thinkingLevel?: string }).thinkingLevel);
+      openaiCodexProvider.mockClear();
+
+      const saved: Record<string, unknown> = {};
+      getDynamicModel({ requestContext: request('high', saved) }, undefined, { pinThinkingLevel: true });
+      // The other server gets the run's pins as a JSON copy, after the user lowered the level.
+      getDynamicModel({ requestContext: request('low', JSON.parse(JSON.stringify(saved))) }, undefined, {
+        pinThinkingLevel: true,
+      });
+      // The next run has no pins yet and takes the new level, also when its request was built
+      // while the session still thought at high and waited in a queue since.
+      getDynamicModel({ requestContext: request('low', {}) }, undefined, { pinThinkingLevel: true });
+      getDynamicModel({ requestContext: request('low', {}, 'high') }, undefined, { pinThinkingLevel: true });
+
+      expect(levelsSent()).toEqual(['high', 'high', 'low', 'low']);
+    });
   });
 
   describe('moonshotai/* models', () => {
@@ -833,6 +823,18 @@ describe('resolveModel', () => {
       });
     });
 
+    it('keeps the controller header handoff unchanged for opencode-go models', () => {
+      const result = resolveModel('opencode-go/deepseek-v4.1-flash', {
+        requestContext: makeRequestContext({ threadId: 'thread-123', resourceId: 'resource-456' }),
+      }) as Record<string, unknown>;
+
+      expect(result.__provider).toBe('model-router');
+      expect(result.headers).toEqual({
+        'x-thread-id': 'thread-123',
+        'x-resource-id': 'resource-456',
+      });
+    });
+
     it('normalizes legacy mastracode/-prefixed custom provider ids at resolution time (#20799)', () => {
       mockLoadSettings.mockReturnValue({
         customProviders: [
@@ -851,7 +853,9 @@ describe('resolveModel', () => {
       expect(result.__provider).toBe('custom-openai-compatible');
       expect(result.modelId).toBe('reasoner-v1');
       expect(result.url).toBe('https://llm.acme.dev/v1');
-      expect(result.apiKey).toBe('acme-secret');
+      // The key travels in `headers`, written last, never as the provider's `apiKey` option.
+      expect(result.apiKey).toBeUndefined();
+      expect(result.headers).toEqual({ Authorization: 'Bearer acme-secret' });
     });
 
     it('leaves mastracode/-prefixed ids alone when the segment is not a configured custom provider', () => {
@@ -886,10 +890,11 @@ describe('resolveModel', () => {
       expect(result.__provider).toBe('custom-openai-compatible');
       expect(result.modelId).toBe('reasoner-v1');
       expect(result.url).toBe('https://llm.acme.dev/v1');
-      expect(result.apiKey).toBe('acme-secret');
+      expect(result.apiKey).toBeUndefined();
       expect(result.headers).toEqual({
         'x-thread-id': 'thread-123',
         'x-resource-id': 'resource-456',
+        Authorization: 'Bearer acme-secret',
       });
     });
   });
@@ -898,7 +903,7 @@ describe('resolveModel', () => {
     it('resolves Bedrock models through the AWS SDK with the credential chain', () => {
       process.env.AWS_REGION = 'us-west-2';
 
-      const result = resolveModel(MODEL_TOKENS.__GATEWAY_BEDROCK_MODEL_OPUS__) as Record<string, unknown>;
+      const result = resolveModel(MODEL_TOKENS.__ROUTER_BEDROCK_MODEL_OPUS__) as Record<string, unknown>;
 
       expect(result.__provider).toBe('amazon-bedrock');
       expect(result.modelId).toBe(MODEL_TOKENS.__BEDROCK_MODEL_OPUS_BARE__);
@@ -912,20 +917,20 @@ describe('resolveModel', () => {
       delete process.env.AWS_REGION;
       delete process.env.AWS_DEFAULT_REGION;
 
-      const result = resolveModel(MODEL_TOKENS.__GATEWAY_BEDROCK_MODEL_OPUS__) as Record<string, unknown>;
+      const result = resolveModel(MODEL_TOKENS.__ROUTER_BEDROCK_MODEL_OPUS__) as Record<string, unknown>;
 
       expect(result.region).toBe('us-east-1');
     });
 
     it('preserves a colon-bearing Bedrock model id', () => {
-      const result = resolveModel(MODEL_TOKENS.__GATEWAY_BEDROCK_MODEL_SONNET__) as Record<string, unknown>;
+      const result = resolveModel(MODEL_TOKENS.__ROUTER_BEDROCK_MODEL_SONNET__) as Record<string, unknown>;
 
       expect(result.__provider).toBe('amazon-bedrock');
       expect(result.modelId).toBe(MODEL_TOKENS.__BEDROCK_MODEL_SONNET_BARE__);
     });
 
     it('passes harness headers to the Bedrock provider', () => {
-      const result = resolveModel(MODEL_TOKENS.__GATEWAY_BEDROCK_MODEL_OPUS__, {
+      const result = resolveModel(MODEL_TOKENS.__ROUTER_BEDROCK_MODEL_OPUS__, {
         requestContext: makeRequestContext({ threadId: 'thread-123', resourceId: 'resource-456' }),
       }) as Record<string, unknown>;
 
@@ -952,10 +957,10 @@ describe('resolveModel', () => {
     it('refuses Bedrock for a signed-in Factory tenant unless the deployment opted in', () => {
       const requestContext = tenantRequest();
 
-      expect(() => resolveModel(MODEL_TOKENS.__GATEWAY_BEDROCK_MODEL_OPUS__, { requestContext })).toThrow(
+      expect(() => resolveModel(MODEL_TOKENS.__ROUTER_BEDROCK_MODEL_OPUS__, { requestContext })).toThrow(
         ProviderAuthRequiredError,
       );
-      expect(() => resolveModel(MODEL_TOKENS.__GATEWAY_BEDROCK_MODEL_OPUS__, { requestContext })).toThrow(
+      expect(() => resolveModel(MODEL_TOKENS.__ROUTER_BEDROCK_MODEL_OPUS__, { requestContext })).toThrow(
         'Amazon Bedrock is not enabled for this Factory deployment.',
       );
       expect(createAmazonBedrock).not.toHaveBeenCalled();
@@ -964,13 +969,71 @@ describe('resolveModel', () => {
     it('resolves Bedrock for a signed-in Factory tenant when the deployment opted in', () => {
       const requestContext = tenantRequest(provider => provider === 'amazon-bedrock');
 
-      const result = resolveModel(MODEL_TOKENS.__GATEWAY_BEDROCK_MODEL_OPUS__, { requestContext }) as Record<
+      const result = resolveModel(MODEL_TOKENS.__ROUTER_BEDROCK_MODEL_OPUS__, { requestContext }) as Record<
         string,
         unknown
       >;
 
       expect(result.__provider).toBe('amazon-bedrock');
       expect(result.credentialProvider).toBe(mockCredentialProvider);
+    });
+  });
+
+  describe('google-vertex/* models', () => {
+    const modelId = 'google-vertex/gemini-3.8-flash';
+
+    beforeEach(() => {
+      process.env.GOOGLE_VERTEX_PROJECT = 'test-project';
+      process.env.GOOGLE_VERTEX_LOCATION = 'us-central1';
+    });
+
+    it('uses the native Vertex provider so Gemini thought signatures stay in provider metadata', () => {
+      const result = resolveModel(modelId) as Record<string, unknown>;
+
+      expect(result).toMatchObject({
+        __provider: 'google-vertex',
+        modelId: 'gemini-3.8-flash',
+        project: 'test-project',
+        location: 'us-central1',
+      });
+      expect(createVertex).toHaveBeenCalled();
+    });
+
+    it('requires project and location configuration', () => {
+      delete process.env.GOOGLE_VERTEX_LOCATION;
+
+      expect(() => resolveModel(modelId)).toThrow('GOOGLE_VERTEX_PROJECT and GOOGLE_VERTEX_LOCATION');
+      expect(createVertex).not.toHaveBeenCalled();
+    });
+
+    it('refuses Vertex for a signed-in Factory tenant unless the deployment opted in', () => {
+      setCredentialStoreProvider(() => ({
+        allowEnvironmentFallback: false,
+        reload() {},
+        get: () => undefined,
+        getStoredApiKey: () => undefined,
+        getApiKey: async () => undefined,
+      }));
+      const requestContext = makeRequestContext();
+      requestContext.set('user', { workosId: 'user-1', organizationId: 'org-1' });
+
+      expect(() => resolveModel(modelId, { requestContext })).toThrow(ProviderAuthRequiredError);
+      expect(createVertex).not.toHaveBeenCalled();
+    });
+
+    it('resolves Vertex for a signed-in Factory tenant when the deployment opted in', () => {
+      setCredentialStoreProvider(() => ({
+        allowEnvironmentFallback: false,
+        allowsDeploymentCredentials: provider => provider === 'google-vertex',
+        reload() {},
+        get: () => undefined,
+        getStoredApiKey: () => undefined,
+        getApiKey: async () => undefined,
+      }));
+      const requestContext = makeRequestContext();
+      requestContext.set('user', { workosId: 'user-1', organizationId: 'org-1' });
+
+      expect(resolveModel(modelId, { requestContext })).toMatchObject({ __provider: 'google-vertex' });
     });
   });
 
@@ -1023,6 +1086,23 @@ describe('resolveModel', () => {
         baseUrl: 'https://gateway-api.mastra.ai',
       });
       expect(ModelRouterLanguageModel).not.toHaveBeenCalled();
+    });
+
+    it("routes a Factory tenant's mastra-prefixed model with the tenant's own gateway key", () => {
+      setCredentialStoreProvider(() => ({
+        allowEnvironmentFallback: false,
+        reload() {},
+        get: () => undefined,
+        getStoredApiKey: (providerId: string) => (providerId === 'mastra-gateway' ? 'msk_tenant_key' : undefined),
+        getApiKey: async () => undefined,
+      }));
+      const requestContext = makeRequestContext();
+      requestContext.set('user', { workosId: 'user-1', organizationId: 'org-1' });
+
+      const result = resolveModel('mastra/anthropic/claude-sonnet-4', { requestContext }) as Record<string, unknown>;
+
+      expect(result.__provider).toBe('mastra-gateway-delegate');
+      expect(result.args).toMatchObject({ providerId: 'anthropic', apiKey: 'msk_tenant_key' });
     });
 
     it('routes explicit mastra-prefixed anthropic OAuth model through custom gateway middleware', () => {
@@ -1222,7 +1302,6 @@ describe('resolveModel', () => {
       expect(opencodeClaudeMaxProvider).toHaveBeenCalledWith('claude-sonnet-4', {
         headers: undefined,
         authStorage: scopedAuthStorage(),
-        promptCacheScope: 'conversation',
       });
       delete process.env['MASTRA_GATEWAY_API_KEY'];
     });

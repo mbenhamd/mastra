@@ -36,6 +36,7 @@ describe('durable workflow failed-status error surfacing', () => {
     // `start()` resolves.
     const failedResult = { status: 'failed', error: { message: 'preparation exploded' } } as const;
     vi.spyOn(agent, 'getWorkflow').mockReturnValue({
+      runs: new Map(),
       createRun: vi.fn().mockResolvedValue({
         start: vi.fn(async () => {
           await (agent as any).onDurableWorkflowFinish({ runId: 'failed-status-run', ...failedResult });
@@ -79,6 +80,7 @@ describe('durable workflow failed-status error surfacing', () => {
     });
     const agent = new AgentType({ agent: baseAgent, pubsub });
     vi.spyOn(agent, 'getWorkflow').mockReturnValue({
+      runs: new Map(),
       createRun: vi.fn().mockResolvedValue({
         start: vi.fn().mockResolvedValue({
           status: 'failed',

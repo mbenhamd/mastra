@@ -4,8 +4,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import * as knowledgeCompat from '@internal/core/knowledge-compat';
-import { createKnowledgeSchemaResetTests, createKnowledgeStorageTests } from '@internal/storage-test-utils';
+import { KNOWLEDGE_PAGES_TABLE_NAMES } from '@internal/core/knowledge-compat';
+import {
+  createKnowledgeImporterExportDDLTests,
+  createKnowledgeImporterHostTests,
+  createKnowledgeHostedImporterHostTests,
+  createKnowledgeImportersStorageTests,
+  createKnowledgeLegacyUpgradeTests,
+  createKnowledgeSchemaResetTests,
+  createKnowledgeHeldScopeTests,
+  createKnowledgeKeepApartTests,
+  createKnowledgeItemTypeTests,
+  createKnowledgePersonaScopeTests,
+  createKnowledgeHostWriteTests,
+  createKnowledgePageStoreTests,
+  createKnowledgeSequenceTests,
+  createKnowledgeTransactionTests,
+  createKnowledgeUnicodeCaseSearchTests,
+  knowledgeStoreThroughTransactions,
+} from '@internal/storage-test-utils';
 import { createClient } from '@libsql/client';
+import { Knowledge, KnowledgeImporter } from '@mastra/core/knowledge';
+import type { KnowledgeImporterContext } from '@mastra/core/knowledge';
+import { ConsoleLogger } from '@mastra/core/logger';
 import {
   KNOWLEDGE_TABLE_NAMES,
   KnowledgeSchemaResetRequiredError,
@@ -13,29 +34,18 @@ import {
   TABLE_KNOWLEDGE_RECORDS,
 } from '@mastra/core/storage';
 import * as coreStorage from '@mastra/core/storage';
-import { describe, expect, it, vi } from 'vitest';
+import type { MastraCompositeStore } from '@mastra/core/storage';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import { withClientWriteLock } from '../../db/write-lock';
 import { LibSQLStore } from '../../index';
-import { getLibSQLKnowledgeIsolationKey, KnowledgeLibSQL } from '.';
+import { LIBSQL_KNOWLEDGE_SEQUENCE_TABLES } from './sequences';
+import { getLibSQLKnowledgeIsolationKey, KnowledgeLibSQL, libsqlKnowledgeTransaction } from './index';
 
 const COMPAT_CONSTANTS = [
-  'KNOWLEDGE_ACCESS_STATE_SCHEMA',
-  'KNOWLEDGE_IMPORT_RUNS_SCHEMA',
-  'KNOWLEDGE_IMPORT_STATE_SCHEMA',
-  'KNOWLEDGE_NODE_ADDRESSES_SCHEMA',
-  'KNOWLEDGE_NODE_SCOPES_SCHEMA',
-  'KNOWLEDGE_PROPOSALS_SCHEMA',
-  'KNOWLEDGE_RECORD_SCOPES_SCHEMA',
-  'KNOWLEDGE_SCOPE_ADDRESSES_SCHEMA',
-  'KNOWLEDGE_SCOPE_GRANTS_SCHEMA',
   'KNOWLEDGE_STORAGE_CONTRACT_VERSION',
   'KNOWLEDGE_STORAGE_SCHEMA_VERSION',
   'KNOWLEDGE_TABLE_NAMES',
-  'KNOWLEDGE_V2_ACTIVITY_SCHEMA',
-  'KNOWLEDGE_V2_MENTIONS_SCHEMA',
-  'KNOWLEDGE_V2_NODES_SCHEMA',
-  'KNOWLEDGE_V2_RECORDS_SCHEMA',
   'TABLE_KNOWLEDGE_ACCESS_STATE',
   'TABLE_KNOWLEDGE_IMPORT_RUNS',
   'TABLE_KNOWLEDGE_IMPORT_STATE',
@@ -47,45 +57,117 @@ const COMPAT_CONSTANTS = [
   'TABLE_KNOWLEDGE_SCOPE_GRANTS',
 ] as const;
 
-describe('Knowledge v2 Core compatibility', () => {
+describe('Knowledge Core compatibility', () => {
   it('keeps bundled constants byte-for-byte compatible with current Core', () => {
     for (const name of COMPAT_CONSTANTS) {
       expect(knowledgeCompat[name]).toEqual(coreStorage[name]);
     }
   });
-
-  it('rejects an old Core before loading its storage module', async () => {
-    const loadStorageModule = vi.fn();
-    const loadCore = knowledgeCompat.createKnowledgeV2CoreLoader(new Set(), loadStorageModule);
-
-    await expect(loadCore()).rejects.toThrow(
-      'Knowledge v2 requires a @mastra/core release with the "knowledge-v2" feature. Upgrade @mastra/core to use Knowledge; other storage domains keep working on this version.',
-    );
-    expect(loadStorageModule).not.toHaveBeenCalled();
-  });
-
-  it('coalesces successful loads and retries a failed load', async () => {
-    const storageModule = {
-      assertKnowledgeDescriptionWithinBound: vi.fn(),
-      assertKnowledgeRecordTextWithinBound: vi.fn(),
-      assertKnowledgeSchemaCompatible: vi.fn(),
-      inspectKnowledgeSchema: vi.fn(() => ({ status: 'uninitialized', schemaVersion: null })),
-    };
-    const loadStorageModule = vi
-      .fn<() => Promise<unknown>>()
-      .mockRejectedValueOnce(new Error('temporary failure'))
-      .mockResolvedValue(storageModule);
-    const loadCore = knowledgeCompat.createKnowledgeV2CoreLoader(new Set(['knowledge-v2']), loadStorageModule);
-
-    await expect(loadCore()).rejects.toThrow('temporary failure');
-    const [first, second] = await Promise.all([loadCore(), loadCore()]);
-
-    expect(first).toBe(second);
-    expect(loadStorageModule).toHaveBeenCalledTimes(2);
-  });
 });
 
-createKnowledgeStorageTests(() => new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' }));
+createKnowledgePageStoreTests(() => new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' }));
+createKnowledgeHostWriteTests(() => new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' }));
+createKnowledgeHeldScopeTests(() => new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' }));
+createKnowledgeKeepApartTests(() => new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' }));
+createKnowledgePersonaScopeTests(() => new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' }));
+
+// One shared database, emptied before each case by the reset that must also empty the sequence tables.
+createKnowledgeSequenceTests(async () => {
+  const store = new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' });
+  await store.init();
+  await store.dangerouslyReset();
+  return store;
+});
+
+createKnowledgeUnicodeCaseSearchTests(() => new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' }));
+
+describe('through transaction views', () => {
+  createKnowledgePageStoreTests(() =>
+    knowledgeStoreThroughTransactions(new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' })),
+  );
+  createKnowledgeUnicodeCaseSearchTests(() =>
+    knowledgeStoreThroughTransactions(new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' })),
+  );
+});
+
+createKnowledgeTransactionTests(async () => {
+  // A file database, so the reader is a real second connection.
+  const dir = mkdtempSync(join(tmpdir(), 'knowledge-tx-'));
+  const url = `file:${join(dir, 'knowledge.db')}`;
+  const writer = createClient({ url });
+  const readerClient = createClient({ url });
+  const store = new KnowledgeLibSQL({ client: writer });
+  await store.init();
+  const sql = (tx: Parameters<typeof libsqlKnowledgeTransaction>[0]) => libsqlKnowledgeTransaction(tx);
+  return {
+    store,
+    reader: new KnowledgeLibSQL({ client: readerClient }),
+    rows: {
+      reset: async () => {
+        await writer.executeMultiple(`
+          CREATE TABLE IF NOT EXISTS tx_nodes (source_id TEXT PRIMARY KEY, page_id TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS tx_state (binding_id TEXT PRIMARY KEY, cursor TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS tx_receipts (run_id TEXT, seq INTEGER, digest TEXT NOT NULL, applied INTEGER NOT NULL, PRIMARY KEY (run_id, seq));
+          CREATE TABLE IF NOT EXISTS tx_runs (run_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+          DELETE FROM tx_nodes; DELETE FROM tx_state; DELETE FROM tx_receipts; DELETE FROM tx_runs;`);
+      },
+      startRun: async runId => {
+        await writer.execute({ sql: 'INSERT INTO tx_runs VALUES (?, 0)', args: [runId] });
+      },
+      receipt: async (tx, runId, seq) => {
+        const { rows } = await sql(tx).execute({
+          sql: 'SELECT digest, applied FROM tx_receipts WHERE run_id = ? AND seq = ?',
+          args: [runId, seq],
+        });
+        return rows[0] ? { digest: String(rows[0].digest), applied: Number(rows[0].applied) } : null;
+      },
+      // SQLite's write transaction already holds the database lock.
+      lastSeq: async (tx, runId) =>
+        Number(
+          (await sql(tx).execute({ sql: 'SELECT last_seq FROM tx_runs WHERE run_id = ?', args: [runId] })).rows[0]!
+            .last_seq,
+        ),
+      addNode: async (tx, sourceId, pageId) => {
+        await sql(tx).execute({ sql: 'INSERT INTO tx_nodes VALUES (?, ?)', args: [sourceId, pageId] });
+      },
+      setCursor: async (tx, cursor) => {
+        await sql(tx).execute({
+          sql: "INSERT INTO tx_state VALUES ('b1', ?) ON CONFLICT (binding_id) DO UPDATE SET cursor = excluded.cursor",
+          args: [cursor],
+        });
+      },
+      addReceipt: async (tx, runId, seq, digest, applied) => {
+        await sql(tx).execute({
+          sql: 'INSERT INTO tx_receipts VALUES (?, ?, ?, ?)',
+          args: [runId, seq, digest, applied],
+        });
+      },
+      setLastSeq: async (tx, runId, seq) => {
+        await sql(tx).execute({ sql: 'UPDATE tx_runs SET last_seq = ? WHERE run_id = ?', args: [seq, runId] });
+      },
+      observe: async runId => {
+        const nodes = await readerClient.execute('SELECT source_id FROM tx_nodes ORDER BY source_id');
+        const state = await readerClient.execute("SELECT cursor FROM tx_state WHERE binding_id = 'b1'");
+        const receipts = await readerClient.execute({
+          sql: 'SELECT seq FROM tx_receipts WHERE run_id = ? ORDER BY seq',
+          args: [runId],
+        });
+        const run = await readerClient.execute({ sql: 'SELECT last_seq FROM tx_runs WHERE run_id = ?', args: [runId] });
+        return {
+          nodes: nodes.rows.map(row => String(row.source_id)),
+          cursor: state.rows[0] ? String(state.rows[0].cursor) : null,
+          receipts: receipts.rows.map(row => Number(row.seq)),
+          lastSeq: run.rows[0] ? Number(run.rows[0].last_seq) : null,
+        };
+      },
+    },
+    cleanup: async () => {
+      writer.close();
+      readerClient.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+});
 
 async function seedPublishedKnowledgeV1(client: ReturnType<typeof createClient>): Promise<void> {
   const sql = await readFile(new URL('./fixtures/published-1.21.1.sql', import.meta.url), 'utf8');
@@ -147,581 +229,490 @@ describe('KnowledgeLibSQL storage isolation', () => {
 
 createKnowledgeSchemaResetTests(async () => {
   const client = createClient({ url: ':memory:' });
-  await seedPublishedKnowledgeV1(client);
-  // A host-added index makes the layout unrecognized, so init must refuse and only reset may replace it.
-  await client.execute('CREATE INDEX custom_knowledge_index ON mastra_knowledge_nodes (name)');
+  const store = new KnowledgeLibSQL({ client });
+  await store.init();
+  // A schema version this release doesn't know: init must refuse and only reset may replace it.
+  await client.execute(`UPDATE "${TABLE_KNOWLEDGE_ACCESS_STATE}" SET schemaVersion = 5 WHERE id = 'knowledge'`);
   await client.execute('CREATE TABLE existing_domain (id TEXT PRIMARY KEY)');
   await client.execute("INSERT INTO existing_domain (id) VALUES ('preserved')");
-  await client.execute({
-    sql: `INSERT INTO "mastra_knowledge_nodes" (id,type,name,canonicalName,kind,content,scope,scopeKey,version,mergedInto,createdAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    args: [
-      '01LEGACY000000000000000000',
-      'node',
-      'Legacy',
-      'legacy',
-      'task',
-      'legacy body',
-      JSON.stringify(['org:acme', 'resource:mastra']),
-      'org:acme\u001fresource:mastra',
-      1,
-      null,
-      new Date().toISOString(),
-      new Date().toISOString(),
-    ],
-  });
-  const store = new KnowledgeLibSQL({ client });
   return {
     store,
     snapshot: async () => ({
       schema: (await client.execute('SELECT * FROM sqlite_master ORDER BY type, name')).rows,
-      nodes: (await client.execute('SELECT * FROM mastra_knowledge_nodes')).rows,
+      state: (await client.execute(`SELECT * FROM "${TABLE_KNOWLEDGE_ACCESS_STATE}"`)).rows,
     }),
     assertResetResult: async () => {
       expect((await client.execute('SELECT id FROM existing_domain')).rows[0]?.id).toBe('preserved');
-      expect((await client.execute(`SELECT id FROM "${TABLE_KNOWLEDGE_RECORDS}"`)).rows).toEqual([]);
       const tables = await client.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'mastra_knowledge_%'",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'mastra\\_knowledge\\_%' ESCAPE '\\'",
       );
-      expect(new Set(tables.rows.map(row => String(row.name)))).toEqual(new Set(KNOWLEDGE_TABLE_NAMES));
-      expect(
-        (await client.execute(`SELECT epoch FROM "${TABLE_KNOWLEDGE_ACCESS_STATE}" WHERE id='global'`)).rows[0]?.epoch,
-      ).toBe(0);
+      const names = new Set(tables.rows.map(row => String(row.name)));
+      expect(names).toEqual(
+        new Set([
+          ...KNOWLEDGE_PAGES_TABLE_NAMES,
+          'mastra_knowledge_pin_audiences',
+          'mastra_knowledge_page_links',
+          ...Object.values(LIBSQL_KNOWLEDGE_SEQUENCE_TABLES),
+        ]),
+      );
     },
     cleanup: async () => client.close(),
   };
 });
 
-describe('KnowledgeLibSQL name resolution', () => {
-  it('does not load same-named nodes from scopes the caller cannot see', async () => {
-    const client = createClient({ url: ':memory:' });
+const legacyDir = mkdtempSync(join(tmpdir(), 'knowledge-legacy-'));
+const legacyClient = createClient({ url: `file:${join(legacyDir, 'legacy.db')}` });
+afterAll(() => {
+  legacyClient.close();
+  rmSync(legacyDir, { recursive: true, force: true });
+});
+const knowledgeTableNames = async () =>
+  (
+    await legacyClient.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'mastra\\_knowledge\\_%' ESCAPE '\\'",
+    )
+  ).rows.map(row => String(row.name));
+
+createKnowledgeLegacyUpgradeTests({
+  createStore: () => new KnowledgeLibSQL({ client: legacyClient }),
+  clear: async () => {
+    for (const name of await knowledgeTableNames()) await legacyClient.execute(`DROP TABLE "${name}"`);
+    await legacyClient.execute('DROP TABLE IF EXISTS existing_domain');
+    await legacyClient.execute('CREATE TABLE existing_domain (id TEXT PRIMARY KEY)');
+    await legacyClient.execute("INSERT INTO existing_domain (id) VALUES ('preserved')");
+  },
+  createPublishedLayout: async ({ rows }) => {
+    await seedPublishedKnowledgeV1(legacyClient);
+    await legacyClient.execute(
+      `CREATE TABLE "${TABLE_KNOWLEDGE_ACCESS_STATE}" (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, schemaVersion INTEGER NOT NULL)`,
+    );
+    if (!rows) return;
+    await legacyClient.execute(`INSERT INTO "${TABLE_KNOWLEDGE_ACCESS_STATE}" VALUES ('knowledge', 1, 2)`);
+    await legacyClient.execute({
+      sql: `INSERT INTO "mastra_knowledge_nodes" (id,type,name,canonicalName,kind,content,scope,scopeKey,version,mergedInto,createdAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      args: ['01LEGACY', 'node', 'Legacy', 'legacy', 'task', 'body', '["org:acme"]', 'org:acme', 1, null, 'x', 'x'],
+    });
+  },
+  recreateLegacyTables: async () => {
+    await legacyClient.execute('CREATE TABLE IF NOT EXISTS mastra_knowledge_nodes (id TEXT PRIMARY KEY, name TEXT)');
+    await legacyClient.execute('CREATE TABLE IF NOT EXISTS mastra_knowledge_records (id TEXT PRIMARY KEY)');
+    await legacyClient.execute('CREATE TABLE IF NOT EXISTS mastra_knowledge_semantic_outbox (id TEXT PRIMARY KEY)');
+    await legacyClient.execute("INSERT INTO mastra_knowledge_nodes (id, name) VALUES ('01OLD', 'Old')");
+  },
+  knowledgeTables: knowledgeTableNames,
+  otherTableRows: async () =>
+    Number((await legacyClient.execute('SELECT COUNT(*) AS n FROM existing_domain')).rows[0]!.n),
+});
+
+createKnowledgeImportersStorageTests(async () => {
+  // File databases, so the reader is a real second connection.
+  const dir = mkdtempSync(join(tmpdir(), 'knowledge-importers-'));
+  const url = `file:${join(dir, 'knowledge.db')}`;
+  const writer = createClient({ url });
+  const readerClient = createClient({ url });
+  const store = new KnowledgeLibSQL({ client: writer });
+  await store.init();
+  await store.importers!.init();
+  const unprovisionedClient = createClient({ url: `file:${join(dir, 'unprovisioned.db')}` });
+  return {
+    store,
+    reader: new KnowledgeLibSQL({ client: readerClient }),
+    unprovisioned: {
+      store: new KnowledgeLibSQL({ client: unprovisionedClient }),
+      importerTablesExist: async () =>
+        Number(
+          (
+            await unprovisionedClient.execute(
+              "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name LIKE 'mastra\\_knowledge\\_importer\\_%' ESCAPE '\\'",
+            )
+          ).rows[0]!.n,
+        ) === 8,
+    },
+    // One client's write transactions are serialized, which is what the lock tests observe.
+    concurrentTransactions: true,
+    cleanup: async () => {
+      writer.close();
+      readerClient.close();
+      unprovisionedClient.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+});
+
+const importerHostFixture = async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'knowledge-importer-host-'));
+  const storage = new LibSQLStore({ id: 'importer-host', url: `file:${join(dir, 'knowledge.db')}` });
+  return {
+    storage,
+    cleanup: async () => {
+      await storage.close?.();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+};
+createKnowledgeImporterHostTests(importerHostFixture);
+createKnowledgeHostedImporterHostTests(importerHostFixture);
+
+createKnowledgeImporterExportDDLTests(async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'knowledge-importer-export-'));
+  const url = `file:${join(dir, 'knowledge.db')}`;
+  // LibSQL exports no page DDL: the pages domain provisions itself, the importer tables come from the export.
+  const client = createClient({ url });
+  await new KnowledgeLibSQL({ client }).init();
+  for (const statement of KnowledgeLibSQL.getImportersExportDDL()) await client.execute(statement);
+  client.close();
+  const storage = new LibSQLStore({ id: 'importer-export', url, disableInit: true });
+  return {
+    storage,
+    cleanup: async () => {
+      await storage.close?.();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+});
+
+describe('KnowledgeLibSQL before sequence tables', () => {
+  it('creates, renames and imports pages when the sequence tables are missing and init is disabled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'knowledge-pre-sequence-host-'));
+    const url = `file:${join(dir, 'knowledge.db')}`;
+    const seeded = new LibSQLStore({ id: 'pre-sequence-host-seed', url });
+    await seeded.getStore('knowledge');
+    await seeded.init();
+    await seeded.close?.();
+    const client = createClient({ url });
+    await client.execute('DROP TABLE IF EXISTS "mastra_knowledge_sequence_item_links"');
+    await client.execute('DROP TABLE IF EXISTS "mastra_knowledge_sequence_items"');
+    await client.execute('DROP TABLE IF EXISTS "mastra_knowledge_sequences"');
+    client.close();
+    const storage = new LibSQLStore({ id: 'pre-sequence-host', url, disableInit: true });
     try {
-      const store = new KnowledgeLibSQL({ client });
-      await store.init();
-      for (let index = 0; index < 20; index++) {
-        await store.createNode({ name: 'Jane', kind: 'person', scope: ['org:acme', `resource:foreign-${index}`] });
-      }
-      const jane = await store.createNode({ name: 'Jane', kind: 'person', scope: ['org:acme', 'resource:mastra'] });
-
-      const execute = vi.spyOn(client, 'execute');
-      await expect(
-        store.resolveNode({ name: 'Jane', scope: ['org:acme', 'resource:mastra', 'thread:t1'] }),
-      ).resolves.toMatchObject({ id: jane.id });
-
-      // One candidate query plus one terminal lookup for the single visible candidate.
-      expect(execute.mock.calls.length).toBeLessThanOrEqual(2);
+      await hostWritesWithoutSequenceTables(storage);
     } finally {
-      client.close();
+      await storage.close?.();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads every page as a plain page when the sequence tables are missing and init is disabled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'knowledge-pre-sequence-'));
+    const url = `file:${join(dir, 'knowledge.db')}`;
+    const seeded = new LibSQLStore({ id: 'pre-sequence-seed', url });
+    const host = { author: 'host' };
+    const seedKnowledge = (await seeded.getStore('knowledge'))!;
+    const { scope } = await seedKnowledge.materializeScope({
+      address: 'org:acme',
+      declaration: 'org:$orgId',
+      name: 'Acme',
+      provenance: host,
+    });
+    const page = await seedKnowledge.createPage({ parentId: scope.id, name: 'Plain', provenance: host });
+    const source = await seedKnowledge.createPage({ parentId: scope.id, name: 'Source', provenance: host });
+    await seedKnowledge.replacePageBodyLinks({
+      pageId: source.id,
+      links: [{ ref: 'Plain', toPageId: page.id, count: 1 }],
+    });
+    await seeded.close?.();
+    // A database from before sequences has no sequence tables.
+    const client = createClient({ url });
+    await client.execute('DROP TABLE IF EXISTS "mastra_knowledge_sequence_item_links"');
+    await client.execute('DROP TABLE IF EXISTS "mastra_knowledge_sequence_items"');
+    await client.execute('DROP TABLE IF EXISTS "mastra_knowledge_sequences"');
+    client.close();
+    const storage = new LibSQLStore({ id: 'pre-sequence', url, disableInit: true });
+    try {
+      const knowledge = (await storage.getStore('knowledge'))!;
+      expect(await knowledge.sequences!.getSequence({ pageId: page.id })).toBeNull();
+      expect(await knowledge.sequences!.listSequenceSummaries({ read: 'all', pageIds: [page.id] })).toEqual([]);
+      expect(await knowledge.listPageLinks({ pageIds: [page.id], read: 'all' })).toEqual([
+        { fromPageId: source.id, toPageId: page.id, kind: 'body', count: 1 },
+      ]);
+      expect(await knowledge.countPageLinks({ pageIds: [page.id], read: 'all' })).toEqual({
+        [page.id]: { in: 1, out: 0 },
+      });
+      expect(await knowledge.listItemLinkWindow({ pageId: page.id, itemIds: ['missing'], read: 'all' })).toEqual([]);
+      // Page writes refresh the items linking a page; with no item tables none link it.
+      expect(
+        await knowledge.sequences!.listItemLinkSources({
+          refs: ['plain'],
+          toPageIds: [page.id],
+          sequenceIds: [page.id],
+        }),
+      ).toEqual([]);
+    } finally {
+      await storage.close?.();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
-describe('KnowledgeLibSQL initialization', () => {
-  it('replaces the v1 tables every published LibSQL store created, discarding their rows', async () => {
-    const client = createClient({ url: ':memory:' });
-    try {
-      await seedPublishedKnowledgeV1(client);
-      await client.execute(
-        `INSERT INTO mastra_knowledge_nodes (id,type,name,canonicalName,kind,content,scope,scopeKey,version,mergedInto,createdAt,updatedAt) VALUES ('legacy','node','Legacy','legacy','task','legacy body','[]','legacy',1,NULL,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')`,
-      );
-      await client.execute(
-        "INSERT INTO mastra_knowledge_cursors (sourceThreadId, agent, lastKnowledgeId, updatedAt) VALUES ('thread', 'curate', 'k', '2026-01-01T00:00:00.000Z')",
-      );
-      await client.execute('CREATE TABLE existing_domain (id TEXT PRIMARY KEY)');
-      await client.execute("INSERT INTO existing_domain (id) VALUES ('preserved')");
-
-      const store = new KnowledgeLibSQL({ client });
-      await store.init();
-
-      expect(await store.inspectSchema()).toEqual({ status: 'compatible', schemaVersion: 2 });
-      const tables = await client.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'mastra_knowledge_%'",
-      );
-      expect(new Set(tables.rows.map(row => String(row.name)))).toEqual(new Set(KNOWLEDGE_TABLE_NAMES));
-      expect((await client.execute('SELECT id FROM mastra_knowledge_nodes')).rows).toEqual([]);
-      expect((await client.execute('SELECT id FROM existing_domain')).rows[0]?.id).toBe('preserved');
-    } finally {
-      client.close();
-    }
-  });
-
-  it('opens Knowledge through the store on a database an earlier release initialized', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'knowledge-v1-upgrade-'));
-    const url = `file:${join(directory, 'mastra.db')}`;
+describe('KnowledgeLibSQL clear-all', () => {
+  it('clears sequences and pages together, so a failed page clear keeps every sequence', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'knowledge-clear-atomic-'));
+    const url = `file:${join(dir, 'knowledge.db')}`;
+    const storage = new LibSQLStore({ id: 'clear-atomic', url });
     const client = createClient({ url });
     try {
-      await seedPublishedKnowledgeV1(client);
+      const knowledge = (await storage.getStore('knowledge'))!;
+      const { scope } = await knowledge.materializeScope({
+        address: 'org:acme',
+        declaration: 'org:$orgId',
+        name: 'Acme',
+        provenance: { author: 'host' },
+      });
+      const page = await knowledge.createPage({ parentId: scope.id, name: 'Events', provenance: { author: 'host' } });
+      await knowledge.sequences!.markSequence({ pageId: page.id });
+      await knowledge.sequences!.upsertItem({
+        resolvedSchema: null,
+        sequenceId: page.id,
+        externalId: '1',
+        body: 'Kept',
+        occurredAt: new Date(0),
+        writtenBy: 'importer:slack',
+      });
       await client.execute(
-        `INSERT INTO mastra_knowledge_nodes (id,type,name,canonicalName,kind,content,scope,scopeKey,version,mergedInto,createdAt,updatedAt) VALUES ('legacy','node','Legacy','legacy','task','legacy body','[]','legacy',1,NULL,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')`,
+        `CREATE TRIGGER refuse_clear BEFORE DELETE ON mastra_knowledge_pages BEGIN SELECT RAISE(ABORT, 'page clear refused'); END`,
       );
-      const store = new LibSQLStore({ id: 'upgraded', url });
-      await store.init();
-
-      const knowledge = await store.getStore('knowledge');
-      expect(await knowledge?.inspectSchema()).toEqual({ status: 'compatible', schemaVersion: 2 });
-      expect(await knowledge?.getNode('legacy')).toBeNull();
-      await store.close();
+      await expect(knowledge.dangerouslyClearAll()).rejects.toThrow('page clear refused');
+      expect(await knowledge.sequences!.getSequence({ pageId: page.id })).not.toBeNull();
+      const items = await knowledge.sequences!.listItems({ sequenceId: page.id, read: 'all', limit: 10 });
+      expect(items.items.map(item => item.body)).toEqual(['Kept']);
     } finally {
       client.close();
-      rmSync(directory, { recursive: true, force: true });
+      await storage.close?.();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
+});
 
-  it('names the reset call when the Knowledge layout is not one Mastra published', async () => {
-    const client = createClient({ url: ':memory:' });
+describe('KnowledgeLibSQL stamp scope lifecycle', () => {
+  it('counts and links only items stamped to live scopes', async () => {
+    const client = createClient({ url: 'file::memory:' });
     try {
-      await seedPublishedKnowledgeV1(client);
-      await client.execute('CREATE INDEX custom_knowledge_index ON mastra_knowledge_nodes (name)');
-      await client.execute(
-        "INSERT INTO mastra_knowledge_cursors (sourceThreadId, agent, lastKnowledgeId, updatedAt) VALUES ('thread', 'curate', 'k', '2026-01-01T00:00:00.000Z')",
-      );
-
-      await expect(new KnowledgeLibSQL({ client }).init()).rejects.toThrow(
-        'await storage.stores?.knowledge?.dangerouslyReset()',
-      );
-      expect((await client.execute('SELECT agent FROM mastra_knowledge_cursors')).rows).toHaveLength(1);
-    } finally {
-      client.close();
-    }
-  });
-
-  it.each([
-    'CREATE TABLE mastra_knowledge_unknown (id TEXT)',
-    'CREATE TRIGGER custom_knowledge_trigger AFTER INSERT ON mastra_knowledge_nodes BEGIN SELECT 1; END',
-    'CREATE VIEW unrelated_view AS SELECT * FROM mastra_knowledge_nodes',
-  ])('rejects unknown or externally referenced v1 layouts without mutation: %s', async sql => {
-    const client = createClient({ url: ':memory:' });
-    try {
-      await seedPublishedKnowledgeV1(client);
-      await client.execute(sql);
-      const before = await client.execute('SELECT * FROM sqlite_master ORDER BY type, name');
-
-      await expect(new KnowledgeLibSQL({ client }).init()).rejects.toBeInstanceOf(KnowledgeSchemaResetRequiredError);
-      expect((await client.execute('SELECT * FROM sqlite_master ORDER BY type, name')).rows).toEqual(before.rows);
-    } finally {
-      client.close();
-    }
-  });
-
-  it('preserves a commit response error after the transaction has closed', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'knowledge-v2-commit-response-'));
-    const client = createClient({ url: `file:${join(directory, 'knowledge.db')}` });
-    try {
-      const primaryError = new Error('commit response failed');
-      const transaction = client.transaction.bind(client);
-      const transactionSpy = vi.spyOn(client, 'transaction').mockImplementation(async mode => {
-        const tx = await transaction(mode);
-        const commit = tx.commit.bind(tx);
-        vi.spyOn(tx, 'commit').mockImplementation(async () => {
-          await commit();
-          throw primaryError;
-        });
-        return tx;
+      const knowledge = new KnowledgeLibSQL({ client });
+      await knowledge.init();
+      const provenance = { author: 'host' };
+      const { scope } = await knowledge.materializeScope({
+        address: 'org:summary',
+        declaration: 'org:$orgId',
+        name: 'Summary',
+        provenance,
       });
-
-      await expect(new KnowledgeLibSQL({ client }).init()).rejects.toBe(primaryError);
-      transactionSpy.mockRestore();
-      expect(await new KnowledgeLibSQL({ client }).inspectSchema()).toEqual({ status: 'compatible', schemaVersion: 2 });
-    } finally {
-      client.close();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it('rejects a complete Knowledge table set with a missing v2 column', async () => {
-    const client = createClient({ url: ':memory:' });
-    try {
-      const store = new KnowledgeLibSQL({ client });
-      await store.init();
-      await client.execute('ALTER TABLE mastra_knowledge_proposals DROP COLUMN reviewedAt');
-
-      expect(await store.inspectSchema()).toMatchObject({ status: 'incompatible-reset-required' });
-      await expect(store.init()).rejects.toBeInstanceOf(KnowledgeSchemaResetRequiredError);
-    } finally {
-      client.close();
-    }
-  });
-
-  it('keeps working on v2 tables created while records still had a maxScope column', async () => {
-    const client = createClient({ url: ':memory:' });
-    try {
-      await new KnowledgeLibSQL({ client }).init();
-      await client.execute('ALTER TABLE mastra_knowledge_records ADD COLUMN maxScope TEXT');
-
-      const store = new KnowledgeLibSQL({ client });
-      expect(await store.inspectSchema()).toMatchObject({ status: 'compatible' });
-      await store.init();
-      const resource = ['org:acme', 'resource:mastra'];
-      const node = await store.createNode({ name: 'Team practice', kind: 'task', scope: resource });
-      const record = await store.appendKnowledge({
-        node: node.id,
-        text: 'Reviews happen on Tuesdays',
-        scope: resource,
-        sourceThreadId: 't1',
-        resolutionScope: resource,
-        defaultScope: resource,
+      const { scope: stamp } = await knowledge.materializeScope({
+        address: 'team:summary',
+        declaration: 'team:$teamId',
+        name: 'Team',
+        provenance,
       });
-      await store.rescopeKnowledge({ id: record.id, scope: ['org:acme'] });
-
-      expect(await store.getKnowledge({ id: record.id })).toMatchObject({ scope: ['org:acme'] });
-      const row = await client.execute({
-        sql: 'SELECT maxScope FROM mastra_knowledge_records WHERE id=?',
-        args: [record.id],
+      const page = await knowledge.createPage({ parentId: scope.id, name: 'Timeline', provenance });
+      const sequences = knowledge.sequences!;
+      await sequences.markSequence({ pageId: page.id });
+      const target = await sequences.upsertItem({
+        sequenceId: page.id,
+        externalId: 'target',
+        title: 'Linked item',
+        occurredAt: new Date(0),
+        stampScopeIds: [scope.id],
+        resolvedSchema: null,
+        writtenBy: 'importer:test',
       });
-      expect(row.rows[0]?.maxScope).toBeNull();
-    } finally {
-      client.close();
-    }
-  });
-
-  it('rejects an interrupted v2 initialization without its completion marker', async () => {
-    const client = createClient({ url: ':memory:' });
-    try {
-      const store = new KnowledgeLibSQL({ client });
-      await store.init();
-      await client.execute(`DELETE FROM "${TABLE_KNOWLEDGE_ACCESS_STATE}" WHERE id='global'`);
-
-      expect(await store.inspectSchema()).toMatchObject({ status: 'incompatible-reset-required' });
-      await expect(store.init()).rejects.toBeInstanceOf(KnowledgeSchemaResetRequiredError);
-    } finally {
-      client.close();
-    }
-  });
-
-  it('persists normalized multi-scope node membership and record scope rules', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'knowledge-v2-normalized-'));
-    const client = createClient({ url: `file:${join(directory, 'knowledge.db')}` });
-    try {
-      const store = new KnowledgeLibSQL({ client });
-      await store.init();
-      const now = new Date().toISOString();
-      for (const [id, name, address] of [
-        ['scope-a', 'Scope A', 'org:a'],
-        ['scope-b', 'Scope B', 'resource:b'],
-      ] as const) {
-        await client.execute({
-          sql: `INSERT INTO mastra_knowledge_nodes (id,name,isScope,version,createdAt,updatedAt) VALUES (?,?,TRUE,1,?,?)`,
-          args: [id, name, now, now],
-        });
-        await client.execute({
-          sql: `INSERT INTO mastra_knowledge_scope_addresses (address,scopeNodeId) VALUES (?,?)`,
-          args: [address, id],
-        });
-      }
-      const scope = ['org:a', 'resource:b'];
-      const node = await store.createNode({ id: 'node-a', name: 'Node A', kind: 'test', scope });
-      const record = await store.appendKnowledge({
-        id: 'record-a',
-        node: node.id,
-        text: 'scoped',
-        scope,
-        resolutionScope: scope,
-        defaultScope: scope,
-        sourceThreadId: 'thread-a',
+      await sequences.upsertItem({
+        sequenceId: page.id,
+        externalId: 'one',
+        title: 'Stamped item',
+        occurredAt: new Date(0),
+        stampScopeIds: [stamp.id],
+        bodyLinks: [{ ref: `#timeline@${target.item.id}`, toPageId: page.id, toItemId: target.item.id, count: 1 }],
+        resolvedSchema: null,
+        writtenBy: 'importer:test',
       });
-
-      expect(
-        (await client.execute(`SELECT scopeNodeId FROM mastra_knowledge_node_scopes WHERE nodeId='node-a'`)).rows,
-      ).toHaveLength(2);
-      expect(
-        (await client.execute(`SELECT scopeNodeId FROM mastra_knowledge_record_scopes WHERE recordId='record-a'`)).rows,
-      ).toHaveLength(2);
-      await store.updateNode({ id: node.id, version: node.version, scope: ['org:a'] });
-      expect(
-        (await client.execute(`SELECT scopeNodeId FROM mastra_knowledge_node_scopes WHERE nodeId='node-a'`)).rows,
-      ).toEqual([expect.objectContaining({ scopeNodeId: 'scope-a' })]);
-      expect(
-        (
-          await client.execute({
-            sql: `SELECT targetType,targetId,contextScopeId FROM mastra_knowledge_activity WHERE targetId=?`,
-            args: [record.id],
-          })
-        ).rows[0],
-      ).toMatchObject({ targetType: 'record', targetId: record.id, contextScopeId: 'scope-a' });
-
-      await store.rescopeKnowledge({ id: record.id, scope: ['org:a'] });
-      expect(
-        (await client.execute(`SELECT scopeNodeId FROM mastra_knowledge_record_scopes WHERE recordId='record-a'`)).rows,
-      ).toEqual([expect.objectContaining({ scopeNodeId: 'scope-a' })]);
-      expect(store.getCapabilities()).toMatchObject({ schemaVersion: 2, supportsV2: true });
-    } finally {
-      client.close();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it('reconciles structured scope plans additively and idempotently', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'knowledge-v2-reconcile-'));
-    const client = createClient({ url: `file:${join(directory, 'knowledge.db')}` });
-    try {
-      const store = new KnowledgeLibSQL({ client });
-      await store.init();
-      const plan = {
-        scopes: [
-          {
-            address: 'org:acme',
-            name: 'Acme',
-            grants: [{ scopeRefAddress: 'org:acme', role: 'owner' as const }],
-          },
-          { address: 'org:partner', name: 'Partner' },
-          {
-            address: 'resource:mastra',
-            name: 'Mastra',
-            parentAddresses: ['org:acme'],
-            grants: [{ scopeRefAddress: 'org:acme', role: 'readonly' as const }],
-          },
-        ],
-      };
-
-      const first = await store.reconcileStructure(plan);
-      const second = await store.reconcileStructure({
-        scopes: plan.scopes.map(scope => ({ ...scope, name: `Changed ${scope.name}` })),
-      });
-
-      expect(first).toMatchObject({ changed: true, accessEpoch: 1 });
-      expect(first.createdScopeIds).toHaveLength(3);
-      expect(second).toMatchObject({ changed: false, accessEpoch: 1, scopes: first.scopes });
-      expect(
-        (await client.execute(`SELECT name FROM mastra_knowledge_nodes WHERE id='${first.scopes['org:acme']}'`))
-          .rows[0],
-      ).toMatchObject({ name: 'Acme' });
-      expect((await client.execute(`SELECT * FROM mastra_knowledge_node_scopes`)).rows).toHaveLength(1);
-      expect((await client.execute(`SELECT * FROM mastra_knowledge_scope_grants`)).rows).toHaveLength(2);
-
-      const enriched = await store.reconcileStructure({
-        scopes: plan.scopes.map(scope =>
-          scope.address === 'resource:mastra'
-            ? {
-                ...scope,
-                parentAddresses: ['org:acme', 'org:partner'],
-                grants: [...(scope.grants ?? []), { scopeRefAddress: 'org:partner', role: 'readonly' as const }],
-              }
-            : scope,
-        ),
-      });
-      expect(enriched).toMatchObject({ changed: true, createdScopeIds: [], accessEpoch: 2 });
-      expect((await client.execute(`SELECT * FROM mastra_knowledge_node_scopes`)).rows).toHaveLength(2);
-      expect((await client.execute(`SELECT * FROM mastra_knowledge_scope_grants`)).rows).toHaveLength(3);
-
+      const read = { addresses: ['org:summary', 'team:summary'], prefixes: [], children: [] };
+      const count = async () => (await sequences.listSequenceSummaries({ pageIds: [page.id], read }))[0]!.itemCount;
+      const linkers = async () =>
+        (await knowledge.listItemLinkWindow({ pageId: page.id, itemIds: [target.item.id], read }))[0]!.in.edges.map(
+          link => link.from.itemId,
+        );
+      expect(await count()).toBe(2);
+      expect(await linkers()).toHaveLength(1);
+      // Model a tombstoned scope retained by the host.
       await client.execute({
-        sql: `UPDATE mastra_knowledge_nodes SET deletedAt=? WHERE id=?`,
-        args: [new Date().toISOString(), first.scopes['org:acme']!],
+        sql: 'UPDATE mastra_knowledge_pages SET deletedAt = ? WHERE id = ?',
+        args: [new Date().toISOString(), stamp.id],
       });
-      await expect(store.reconcileStructure(plan)).resolves.toMatchObject({
-        changed: false,
-        deletedScopeAddresses: ['org:acme'],
-      });
-
-      await expect(
-        store.reconcileStructure({
-          scopes: [
-            {
-              address: 'resource:rolled-back',
-              name: 'Rolled Back',
-              grants: [{ scopeRefAddress: 'org:missing', role: 'readonly' }],
-            },
-          ],
-        }),
-      ).rejects.toThrow('Knowledge grant scope does not exist: org:missing');
-      expect(
-        (await client.execute(`SELECT * FROM mastra_knowledge_scope_addresses WHERE address='resource:rolled-back'`))
-          .rows,
-      ).toHaveLength(0);
-      expect(
-        (await client.execute(`SELECT epoch FROM mastra_knowledge_access_state WHERE id='global'`)).rows[0],
-      ).toMatchObject({
-        epoch: 2,
-      });
-    } finally {
-      client.close();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it('reads structural scope nodes and members after reconciliation', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'knowledge-v2-scope-nodes-'));
-    const client = createClient({ url: `file:${join(directory, 'knowledge.db')}` });
-    try {
-      const store = new KnowledgeLibSQL({ client });
-      await store.init();
-      const plan = {
-        scopes: [
-          { address: 'org:acme', name: 'mastra' },
-          { address: 'features', name: 'features', kind: 'domain', parentAddresses: ['org:acme'] },
-          { address: 'repo:mastra', name: 'repo:mastra', parentAddresses: ['org:acme'] },
-        ],
-      };
-      const { scopes } = await store.reconcileStructure(plan);
-
-      const { scopes: nodes } = await store.listScopeNodes();
-      expect(nodes.map(node => node.name)).toEqual(['features', 'mastra', 'repo:mastra']);
-      const mastra = nodes.find(node => node.name === 'mastra')!;
-      const features = nodes.find(node => node.name === 'features')!;
-      expect(features).toMatchObject({ address: 'features', kind: 'domain', parentIds: [mastra.id] });
-      expect(mastra).toMatchObject({ address: 'org:acme', parentIds: [] });
-      expect(nodes.find(node => node.name === 'repo:mastra')).toMatchObject({ address: 'repo:mastra' });
-      expect(Object.values(scopes)).toEqual(expect.arrayContaining([mastra.id, features.id]));
-
-      const { members, hasMore } = await store.listScopeMembers({ scopeNodeId: mastra.id });
-      expect(hasMore).toBe(false);
-      expect(members.map(node => node.id).sort()).toEqual([features.id, scopes['repo:mastra']!].sort());
-      expect(members.every(node => node.scope === null)).toBe(true);
-      // A scope reconciled without a kind reads back as an empty kind, as in every adapter.
-      expect(Object.fromEntries(members.map(node => [node.name, node.kind]))).toEqual({
-        features: 'domain',
-        'repo:mastra': '',
-      });
-      const firstPage = await store.listScopeMembers({ scopeNodeId: mastra.id, limit: 1 });
-      expect(firstPage.members).toHaveLength(1);
-      expect(firstPage.hasMore).toBe(true);
-      const secondPage = await store.listScopeMembers({
-        scopeNodeId: mastra.id,
-        limit: 1,
-        cursor: firstPage.nextCursor!,
-      });
-      expect(secondPage).toMatchObject({ hasMore: false, nextCursor: null });
-      expect([...firstPage.members, ...secondPage.members].map(node => node.id).sort()).toEqual(
-        [features.id, scopes['repo:mastra']!].sort(),
-      );
-      await expect(store.listScopeMembers({ scopeNodeId: features.id, cursor: firstPage.nextCursor! })).rejects.toThrow(
-        'Knowledge scope member cursor does not match this query.',
-      );
-
-      // Content nodes never join structural scopes; deletion and unknown ids stay out of the read.
-      await client.execute(`UPDATE mastra_knowledge_nodes SET deletedAt=? WHERE id=?`, [
-        new Date().toISOString(),
-        features.id,
-      ]);
-      const { scopes: afterDelete } = await store.listScopeNodes();
-      expect(afterDelete.find(node => node.id === features.id)).toBeUndefined();
-      await expect(store.listScopeMembers({ scopeNodeId: crypto.randomUUID() })).resolves.toEqual({
-        members: [],
-        hasMore: false,
-        nextCursor: null,
-      });
-    } finally {
-      client.close();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it('serializes reconciliation across clients sharing one database', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'knowledge-v2-reconcile-concurrent-'));
-    const url = `file:${join(directory, 'knowledge.db')}`;
-    const firstClient = createClient({ url });
-    const secondClient = createClient({ url });
-    try {
-      const first = new KnowledgeLibSQL({ client: firstClient });
-      const second = new KnowledgeLibSQL({ client: secondClient });
-      await first.init();
-      await second.init();
-      const plan = { scopes: [{ address: 'org:acme', name: 'Acme' }] };
-
-      const results = await Promise.all([first.reconcileStructure(plan), second.reconcileStructure(plan)]);
-
-      expect(results.map(result => result.changed).sort()).toEqual([false, true]);
-      expect(results[0]!.scopes).toEqual(results[1]!.scopes);
-      expect((await firstClient.execute(`SELECT * FROM mastra_knowledge_scope_addresses`)).rows).toHaveLength(1);
-    } finally {
-      firstClient.close();
-      secondClient.close();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it('claims outbox work once across concurrent store instances', async () => {
-    const firstClient = createClient({ url: 'file::memory:?cache=shared' });
-    const secondClient = createClient({ url: 'file::memory:?cache=shared' });
-    try {
-      const first = new KnowledgeLibSQL({ client: firstClient });
-      const second = new KnowledgeLibSQL({ client: secondClient });
-      await Promise.all([first.init(), second.init()]);
-      await first.dangerouslyClearAll();
-      await first.createNode({ name: 'Concurrent', kind: 'task', scope: ['org:acme'] });
-      const pending = await first.listSemanticOutbox({ status: 'pending' });
-      const now = new Date(pending[0]!.availableAt.getTime() + 1);
-
-      const [claimedFirst, claimedSecond] = await Promise.all([
-        first.claimSemanticOutbox({ workerId: 'first', limit: 1, now }),
-        second.claimSemanticOutbox({ workerId: 'second', limit: 1, now }),
-      ]);
-
-      expect([...claimedFirst, ...claimedSecond]).toHaveLength(1);
-    } finally {
-      firstClient.close();
-      secondClient.close();
-    }
-  });
-
-  it('queues Knowledge writes behind a locked transaction on the same client', async () => {
-    const client = createClient({ url: 'file::memory:?cache=shared' });
-    try {
-      const store = new KnowledgeLibSQL({ client });
-      await store.init();
-      await store.dangerouslyClearAll();
-
-      let releaseLock!: () => void;
-      const lockReleased = new Promise<void>(resolve => {
-        releaseLock = resolve;
-      });
-      const lockedWrite = withClientWriteLock(client, async () => {
-        const transaction = await client.transaction('write');
-        await transaction.execute('SELECT 1');
-        await lockReleased;
-        await transaction.commit();
-      });
-
-      let nodeCreated = false;
-      const create = store.createNode({ name: 'Queued write', kind: 'task', scope: ['org:acme'] }).then(node => {
-        nodeCreated = true;
-        return node;
-      });
-      await new Promise(resolve => setTimeout(resolve, 10));
-      expect(nodeCreated).toBe(false);
-
-      releaseLock();
-      const [, node] = await Promise.all([lockedWrite, create]);
-      expect(await store.getNode(node.id)).toEqual(expect.objectContaining({ name: 'Queued write' }));
-    } finally {
-      client.close();
-    }
-  });
-
-  it('is repeatable and adds knowledge tables to an existing store', async () => {
-    const client = createClient({ url: 'file::memory:?cache=shared' });
-    try {
-      await client.execute('CREATE TABLE IF NOT EXISTS existing_domain (id TEXT PRIMARY KEY)');
-      await client.execute('DELETE FROM existing_domain');
-      await client.execute("INSERT INTO existing_domain (id) VALUES ('preserved')");
-      const store = new KnowledgeLibSQL({ client });
-
-      await store.init();
-      await store.init();
-
-      const tables = await client.execute({
-        sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        args: [TABLE_KNOWLEDGE_RECORDS],
-      });
-      expect(tables.rows).toHaveLength(1);
-      expect((await client.execute('SELECT id FROM existing_domain')).rows[0]?.id).toBe('preserved');
+      expect(await count()).toBe(1);
+      expect(await linkers()).toEqual([]);
     } finally {
       client.close();
     }
   });
 });
 
-describe('KnowledgeLibSQL indexes', () => {
-  it('resolves node names through an index instead of scanning every node', async () => {
-    const client = createClient({ url: ':memory:' });
+describe('KnowledgeLibSQL item link window', () => {
+  it('returns no links of an item hidden between the visibility read and the edge reads', async () => {
+    const raw = createClient({ url: 'file::memory:' });
+    let hideAfterCheck: (() => Promise<unknown>) | undefined;
+    // Runs the hide right after the window confirms the item is visible, before it reads the edges.
+    const client = new Proxy(raw, {
+      get(target, key) {
+        if (key !== 'execute') {
+          const value = Reflect.get(target, key, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+        return async (...args: Parameters<typeof raw.execute>) => {
+          const result = await raw.execute(...args);
+          const sql = typeof args[0] === 'string' ? args[0] : args[0].sql;
+          if (hideAfterCheck && sql.includes('AS ok')) {
+            const hide = hideAfterCheck;
+            hideAfterCheck = undefined;
+            await hide();
+          }
+          return result;
+        };
+      },
+    });
     try {
-      await new KnowledgeLibSQL({ client }).init();
-      const plan = await client.execute(
-        `EXPLAIN QUERY PLAN SELECT id FROM mastra_knowledge_nodes WHERE type='node' AND canonicalName='jane'`,
-      );
-      expect(plan.rows.map(row => String(row.detail)).join('\n')).toContain(
-        'USING INDEX idx_knowledge_nodes_name (type=? AND canonicalName=?)',
-      );
+      const knowledge = new KnowledgeLibSQL({ client });
+      await knowledge.init();
+      const provenance = { author: 'host' };
+      const { scope } = await knowledge.materializeScope({
+        address: 'org:window',
+        declaration: 'org:$orgId',
+        name: 'Window',
+        provenance,
+      });
+      const page = await knowledge.createPage({ parentId: scope.id, name: 'Timeline', provenance });
+      const runbook = await knowledge.createPage({ parentId: scope.id, name: 'Runbook', provenance });
+      const sequences = knowledge.sequences!;
+      await sequences.markSequence({ pageId: page.id });
+      const { item } = await sequences.upsertItem({
+        sequenceId: page.id,
+        externalId: 'src',
+        title: 'Links out',
+        occurredAt: new Date(0),
+        bodyLinks: [{ ref: 'Runbook', toPageId: runbook.id, toItemId: null, count: 1 }],
+        resolvedSchema: null,
+        writtenBy: 'importer:test',
+      });
+      const window = async () =>
+        (await knowledge.listItemLinkWindow({ pageId: page.id, itemIds: [item.id], read: 'all' }))[0]?.out.edges ?? [];
+      expect(await window()).toHaveLength(1);
+      hideAfterCheck = () =>
+        raw.execute({
+          sql: 'UPDATE mastra_knowledge_sequence_items SET deletedAt = ? WHERE id = ?',
+          args: [new Date().toISOString(), item.id],
+        });
+      expect(await window()).toEqual([]);
+    } finally {
+      raw.close();
+    }
+  });
+});
+
+describe('KnowledgeLibSQL stored sequence item count', () => {
+  const provenance = { author: 'host' };
+  const seed = async (client: ReturnType<typeof createClient>) => {
+    const knowledge = new KnowledgeLibSQL({ client });
+    await knowledge.init();
+    const { scope } = await knowledge.materializeScope({
+      address: 'org:count',
+      declaration: 'org:$orgId',
+      name: 'Count',
+      provenance,
+    });
+    const page = await knowledge.createPage({ parentId: scope.id, name: 'Timeline', provenance });
+    const sequences = knowledge.sequences!;
+    await sequences.markSequence({ pageId: page.id });
+    await sequences.upsertItems({
+      sequenceId: page.id,
+      items: ['a', 'b', 'c'].map((externalId, minute) => ({
+        externalId,
+        title: externalId,
+        occurredAt: new Date(minute * 60_000),
+        resolvedSchema: null,
+        writtenBy: 'importer:test',
+      })),
+    });
+    await sequences.removeItem({ sequenceId: page.id, externalId: 'c', writtenBy: 'importer:test' });
+    const count = async () =>
+      (await sequences.listSequenceSummaries({ pageIds: [page.id], read: 'all' }))[0]!.itemCount;
+    return { page, count };
+  };
+
+  it('reads unstamped items from the stored count instead of counting them', async () => {
+    const client = createClient({ url: 'file::memory:' });
+    try {
+      const { page, count } = await seed(client);
+      const stored = await client.execute({
+        sql: 'SELECT unstampedItemCount FROM mastra_knowledge_sequences WHERE pageId = ?',
+        args: [page.id],
+      });
+      expect(Number(stored.rows[0]!.unstampedItemCount)).toBe(2);
+      expect(await count()).toBe(2);
+      // A count the summary takes from the column, not from the rows.
+      await client.execute({
+        sql: 'UPDATE mastra_knowledge_sequences SET unstampedItemCount = 40 WHERE pageId = ?',
+        args: [page.id],
+      });
+      expect(await count()).toBe(40);
+    } finally {
+      client.close();
+    }
+  });
+
+  it('counts the existing items of a database from before the stored count, once', async () => {
+    const client = createClient({ url: 'file::memory:' });
+    try {
+      const { page, count } = await seed(client);
+      for (const event of ['insert', 'update', 'delete']) {
+        await client.execute(`DROP TRIGGER trg_kseq_items_count_${event}`);
+      }
+      await client.execute('ALTER TABLE mastra_knowledge_sequences DROP COLUMN unstampedItemCount');
+      const upgraded = new KnowledgeLibSQL({ client });
+      await upgraded.init();
+      expect(await count()).toBe(2);
+      await upgraded.init();
+      expect(await count()).toBe(2);
+      await upgraded.sequences!.upsertItem({
+        sequenceId: page.id,
+        externalId: 'd',
+        title: 'd',
+        occurredAt: new Date(0),
+        resolvedSchema: null,
+        writtenBy: 'importer:test',
+      });
+      expect(await count()).toBe(3);
     } finally {
       client.close();
     }
   });
 });
+createKnowledgeItemTypeTests(() => new KnowledgeLibSQL({ url: 'file::memory:?cache=shared' }));
+
+/**
+ * The host writes a pre-sequence database still takes: a page create, a rename, and an importer flush.
+ * Each asks for the timeline items linking the page; with no item tables none do, and nothing warns.
+ */
+async function hostWritesWithoutSequenceTables(storage: MastraCompositeStore) {
+  const warn = vi.spyOn(ConsoleLogger.prototype, 'warn');
+  try {
+    class Notes extends KnowledgeImporter({ id: 'notes', label: 'Notes' }) {
+      async import(ctx: KnowledgeImporterContext<Record<string, never>, never>) {
+        await ctx.items.upsert({ sourceId: 'n1', title: 'Note', body: 'see [[Guide v2]]' });
+      }
+    }
+    const knowledge = new Knowledge({
+      scopes: { 'docs:$orgId': {} },
+      storage,
+      importers: [new Notes({ id: 'b1', target: 'docs:acme#notes' })],
+    });
+    expect(await knowledge.upsertPage({ scope: 'docs:acme', path: 'guide', name: 'Guide' })).toMatchObject({
+      status: 'created',
+    });
+    expect(await knowledge.upsertPage({ scope: 'docs:acme', path: 'guide', name: 'Guide v2' })).toMatchObject({
+      status: 'updated',
+    });
+    expect(await knowledge.importers!.run('b1')).toMatchObject({ outcome: 'succeeded', counts: { created: 1 } });
+    expect(warn).not.toHaveBeenCalled();
+  } finally {
+    warn.mockRestore();
+  }
+}

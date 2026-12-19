@@ -14,13 +14,13 @@
  * directly without going through `loop()`.
  */
 
-import type { IdGenerator, ModelMessage, ToolSet } from '@internal/ai-sdk-v5';
+import type { IdGenerator, LanguageModelRequestMetadata, ModelMessage, ToolSet } from '@internal/ai-sdk-v5';
 import type { SaveQueueManager } from '../agent/save-queue';
-import type { CreatedAgentSignal } from '../agent/signals';
+import type { PendingSignalListener, CreatedAgentSignal } from '../agent/signals';
 import type { AgentBackgroundConfig, BackgroundTaskManager, BackgroundTaskManagerConfig } from '../background-tasks';
 import { createRunScopeKey } from '../mastra/run-scope';
 import type { MastraMemory, MemoryConfigInternal } from '../memory';
-import type { LanguageModelUsage, StreamTransportRef } from '../stream/types';
+import type { LanguageModelUsage, ProviderMetadata, StreamTransportRef } from '../stream/types';
 import type { ToolHooks, ToolPayloadTransformPolicy } from '../tools';
 import type { ResolvedToolApproval } from '../tools/approval';
 import type { Workspace } from '../workspace/workspace';
@@ -48,16 +48,27 @@ export const THREAD_EXISTS_KEY = createRunScopeKey<boolean>('loop:threadExists')
 // --- Step-local tool/workspace mutations -----------------------------------
 
 export const STEP_TOOLS_KEY = createRunScopeKey<ToolSet>('loop:stepTools');
-export const REQUEST_TOOLS_KEY = createRunScopeKey<ToolSet>('loop:requestTools');
 export const STEP_ACTIVE_TOOLS_KEY = createRunScopeKey<string[]>('loop:stepActiveTools');
-/** Usage of the current model step, for suspension chunks emitted before its step-finish. */
-export const STEP_USAGE_KEY = createRunScopeKey<LanguageModelUsage>('loop:stepUsage');
 /** Where the latest model step writes its response, so later reads of its content find it. */
 export const STEP_CONTENT_KEY = createRunScopeKey<LocatedStepContent>('loop:stepContent');
 export const STEP_WORKSPACE_KEY = createRunScopeKey<Workspace>('loop:stepWorkspace');
 export const TOOL_APPROVAL_VERDICTS_KEY =
   createRunScopeKey<Map<string, ResolvedToolApproval>>('loop:toolApprovalVerdicts');
+/** Usage retained out of band until the suspended step finishes (PF-5349). */
+export const STEP_USAGE_KEY = createRunScopeKey<LanguageModelUsage | undefined>('loop:stepUsage');
+/** Provider metadata consumed by the first suspension chunk of the step. */
+export const STEP_PROVIDER_METADATA_KEY = createRunScopeKey<ProviderMetadata | undefined>('loop:stepProviderMetadata');
 export const STEP_MODEL_MESSAGES_KEY = createRunScopeKey<ModelMessage[]>('loop:stepModelMessages');
+export const UPSTREAM_ERROR_MODEL_KEY = createRunScopeKey<{ error: Error; provider: string; modelId: string }>(
+  'loop:upstreamErrorModel',
+);
+/**
+ * Response message the current step is writing into. A signal or a retry rotates the id
+ * mid-iteration, so tool-emitted data chunks must use this instead of the run-level id.
+ */
+export const STEP_RESPONSE_MESSAGE_ID_KEY = createRunScopeKey<string>('loop:stepResponseMessageId');
+/** Latest provider request for local durable callers only; never serialized with a step. */
+export const LOCAL_MODEL_REQUEST_KEY = createRunScopeKey<LanguageModelRequestMetadata>('loop:localModelRequest');
 export const EAGER_TOOL_EXECUTION_KEY = createRunScopeKey<EagerToolExecutionCoordinator>('loop:eagerToolExecution');
 
 // --- Delegation / bail flags -----------------------------------------------
@@ -79,7 +90,7 @@ export const SKIP_BG_TASK_WAIT_KEY = createRunScopeKey<boolean>('loop:skipBgTask
 export const DRAIN_PENDING_SIGNALS_KEY =
   createRunScopeKey<(runId: string, scope?: 'pending' | 'pre-run') => CreatedAgentSignal[]>('loop:drainPendingSignals');
 export const SUBSCRIBE_PENDING_SIGNALS_KEY =
-  createRunScopeKey<(runId: string, listener: () => void) => () => void>('loop:subscribePendingSignals');
+  createRunScopeKey<(runId: string, listener: PendingSignalListener) => () => void>('loop:subscribePendingSignals');
 export const INITIAL_SIGNAL_ECHOES_KEY = createRunScopeKey<CreatedAgentSignal[]>('loop:initialSignalEchoes');
 export const EDITED_APPROVAL_RESUME_LOADER_KEY = createRunScopeKey<AgenticLoopEditedApprovalResumeLoader>(
   'loop:editedApprovalResumeLoader',
@@ -89,6 +100,12 @@ export const EDITED_APPROVAL_RESUME_LOADER_KEY = createRunScopeKey<AgenticLoopEd
 
 export const TOOL_PAYLOAD_TRANSFORM_KEY = createRunScopeKey<ToolPayloadTransformPolicy>('loop:toolPayloadTransform');
 
+export const CONTINUATION_STOP_CAUSE_KEY = createRunScopeKey<
+  import('./shared/continuation-core').ContinuationStopCause | undefined
+>('loop:continuationStopCause');
+
+export const DELEGATION_FAILURE_KEY =
+  createRunScopeKey<import('../observability/types').SpanTermination>('loop:delegationFailure');
 // --- Agent tool hooks ------------------------------------------------------
 
 export const TOOL_HOOKS_KEY = createRunScopeKey<ToolHooks>('loop:toolHooks');

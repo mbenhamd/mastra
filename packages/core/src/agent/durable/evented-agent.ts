@@ -7,12 +7,22 @@
  * Events are streamed via pubsub as the workflow executes.
  */
 
+import type { PubSub } from '../../events/pubsub';
+import { reachesOtherProcesses } from '../../events/reach';
 import { createObservabilityContext } from '../../observability';
+import { isUndispatched } from '../../workflows/evented/helpers';
 import type { ShouldPersistSnapshotFn, WorkflowFinishCallbackResult } from '../../workflows/types';
+import { agentThreadStreamRuntime } from '../thread-stream-runtime';
 import type { ToolsInput } from '../types';
 
 import { DurableAgent } from './durable-agent';
 import type { DurableAgentConfig } from './durable-agent';
+import {
+  DurableExecutionFenceError,
+  EXECUTION_UNVERIFIED_ERROR_ID,
+  getExecutionClaim,
+  setExecutionClaim,
+} from './execution-fence';
 import { getGlobalRunRegistryEntry, pinGlobalRunRegistryEntry, unpinGlobalRunRegistryEntry } from './run-registry';
 import type { DurableAgenticWorkflowInput } from './types';
 import { defaultShouldPersistSnapshot } from './workflows/create-durable-agentic-workflow';
@@ -100,8 +110,17 @@ export class EventedAgent<
    * in-process engine.
    * @internal
    */
+  protected static override readonly executionEngine = 'evented' as const;
   protected override get workflowEngine(): 'default' | 'evented' {
     return 'evented';
+  }
+
+  /**
+   * Behind a broker another worker may have ended the open step already, so the
+   * worker that handles its failure ends it.
+   */
+  protected override endsStepOnRunError(pubsub: PubSub | undefined): boolean {
+    return this.resolveWorkflowEngine() !== 'evented' || !pubsub || !reachesOtherProcesses(pubsub);
   }
 
   /**
@@ -154,19 +173,42 @@ export class EventedAgent<
    * @internal
    */
   // The evented engine may resolve before the suspended snapshot lands, so
-  // closeOnSuspend keeps closing on the SUSPENDED event.
+  // closeOnSuspend keeps closing on the SUSPENDED event. A run that fell back
+  // to the default engine returns only after it is saved (upstream).
   protected override get suspendPersistedOnReturn(): boolean {
-    return false;
+    return this.resolveWorkflowEngine() === 'default';
   }
 
-  protected override async executeWorkflow(runId: string, workflowInput: DurableAgenticWorkflowInput): Promise<void> {
+  #warnedUnfencedSharedExecution = false;
+
+  protected override async executeWorkflow(
+    runId: string,
+    workflowInput: DurableAgenticWorkflowInput,
+  ): Promise<{ status?: string } | void> {
     // Pin the active segment's entry against TTL/capacity eviction (fork) and
     // capture its execution fence now: a later resume() replaces the registry's
     // fence before this segment's background promise settles (upstream).
     const entry = pinGlobalRunRegistryEntry(runId);
     const executionFence = entry?.executionFence;
+    const pubsub = this.getMastraInstance()?.pubsub ?? this.getPubSub();
+    const sharedTransport =
+      this.resolveWorkflowEngine() === 'evented' && pubsub !== undefined && reachesOtherProcesses(pubsub);
+    const sharedExecution = sharedTransport && executionFence?.generation !== undefined;
+    if (entry) entry.eventedExecution = sharedExecution;
     let result: { status?: string; error?: unknown } | undefined;
+    let dispatched = false;
+    let threadLeaseClaimed = false;
+    let threadId: string | undefined;
+    let resourceId: string | undefined;
     try {
+      if (sharedTransport && !sharedExecution && !this.#warnedUnfencedSharedExecution) {
+        this.#warnedUnfencedSharedExecution = true;
+        this.guardrailLogger?.warn(
+          `EventedAgent '${this.id}': shared execution without storage-backed run fencing keeps its existing ` +
+            'behavior: API shutdown or loss can interrupt remote workers. Use a shared fencing-capable storage adapter ' +
+            'to keep workers running independently of the API process.',
+        );
+      }
       const workflow = this.getWorkflow();
       // The evented engine executes via pubsub events consumed by in-process
       // workers — without them `run.start()` never resolves (it waits on the
@@ -178,6 +220,52 @@ export class EventedAgent<
       const memoryInfo = (
         workflowInput.messageListState as { memoryInfo?: { threadId?: string; resourceId?: string } } | undefined
       )?.memoryInfo;
+      threadId = workflowInput.state?.threadId ?? memoryInfo?.threadId;
+      resourceId = workflowInput.state?.resourceId ?? memoryInfo?.resourceId;
+      if (sharedExecution && pubsub && entry?.requestContext && executionFence && threadId) {
+        await agentThreadStreamRuntime.claimDurableThreadLease(
+          pubsub,
+          runId,
+          threadId,
+          resourceId,
+          executionFence.generation,
+          executionFence.executionId,
+          true,
+        );
+        threadLeaseClaimed = true;
+        // A takeover can supersede this execution while the thread lease is contended.
+        try {
+          await executionFence.verify();
+        } catch (verifyError) {
+          threadLeaseClaimed = false;
+          await agentThreadStreamRuntime
+            .abandonDurableThreadLease(
+              pubsub,
+              runId,
+              threadId,
+              resourceId,
+              executionFence.generation,
+              executionFence.executionId,
+            )
+            .catch(releaseError =>
+              this.logger.warn('Failed to release thread lease after losing execution ownership', {
+                runId,
+                error: releaseError,
+              }),
+            );
+          throw verifyError;
+        }
+        // Keep the thread stream the start recorded before dispatch, unless a later execution's claim replaced it.
+        const recorded = getExecutionClaim(entry.requestContext, runId);
+        setExecutionClaim(entry.requestContext, runId, {
+          ...executionFence.claim,
+          ...(recorded?.executionId === executionFence.executionId && recorded.threadStream
+            ? { threadStream: recorded.threadStream }
+            : {}),
+          threadId,
+          resourceId,
+        });
+      }
       // Note: unlike the default engine, evented `createRun` accepts no
       // `pubsub` — the engine always publishes on `mastra.pubsub` so any
       // worker in a fleet can execute a step. The agent's stream still sees
@@ -191,26 +279,70 @@ export class EventedAgent<
       // This mirrors the previously shipped standalone behavior.
       const run = await workflow.createRun({
         runId,
-        resourceId: workflowInput.state?.resourceId ?? memoryInfo?.resourceId,
+        resourceId,
         ...(this.resolveWorkflowEngine() === 'default'
           ? { pubsub: this.fenceRunPubSub(executionFence, entry?.abortController) }
           : {}),
       });
       // Preserve the caller's request context and parent the workflow segment
       // under the AGENT_RUN span created during durable preparation.
-      result = await run.start({
-        inputData: workflowInput,
-        requestContext: entry?.requestContext,
-        actor: workflowInput.options?.actor,
-        ...createObservabilityContext({ currentSpan: entry?.agentSpan }),
-      });
+      dispatched = true;
+      // On the default-engine fallback the suspension is announced only once it is saved (#26435).
+      result = await this.withSuspensionAfterPersist(runId, () =>
+        run.start({
+          inputData: workflowInput,
+          requestContext: entry?.requestContext,
+          actor: workflowInput.options?.actor,
+          ...createObservabilityContext({ currentSpan: entry?.agentSpan }),
+        }),
+      );
     } catch (error) {
-      unpinGlobalRunRegistryEntry(runId, workflowInput.runtimeBindingId);
+      unpinGlobalRunRegistryEntry(runId, workflowInput.runtimeBindingId, entry);
+      if (sharedExecution && dispatched && !isUndispatched(error)) {
+        executionFence?.detach();
+        // A claim released with no successor leaves nobody to publish to this run's stream, so end it here
+        // without touching run state. After a takeover the successor publishes on the same topic.
+        if (error instanceof DurableExecutionFenceError && error.id === EXECUTION_UNVERIFIED_ERROR_ID) {
+          await this.emitError(runId, error, executionFence?.generation).catch(publishError =>
+            this.logger.warn(`Failed to publish error event for run ${runId}`, { runId, error: publishError }),
+          );
+          return;
+        }
+        this.getMastraInstance()
+          ?.getLogger()
+          ?.warn('Evented durable observer disconnected; workers retain settlement authority', {
+            runId,
+            error,
+          });
+        return;
+      }
+      if (threadLeaseClaimed && pubsub && executionFence && threadId) {
+        await agentThreadStreamRuntime
+          .abandonDurableThreadLease(
+            pubsub,
+            runId,
+            threadId,
+            resourceId,
+            executionFence.generation,
+            executionFence.executionId,
+          )
+          .catch(releaseError =>
+            this.logger.warn('Failed to release thread lease after failed evented setup', {
+              runId,
+              error: releaseError,
+            }),
+          );
+      }
+      await this.discardRestartableStart(runId, workflowInput.agentId);
       // settleExecution never rejects: a pubsub that refuses the publish during
       // shutdown must not turn the run's own failure into a rejection (#24071).
       await this.settleExecution(runId, executionFence, {
         error: this.workflowExecutionError(error, 'Workflow execution failed'),
       });
+      return;
+    }
+    if (sharedExecution) {
+      executionFence?.detach();
       return;
     }
     // A failure the loop itself didn't catch resolves (not rejects) with
@@ -223,6 +355,7 @@ export class EventedAgent<
       status: result?.status,
       error: this.terminalWorkflowError(result, 'Workflow execution failed'),
     });
+    return result;
   }
 
   protected override async onDurableWorkflowFinish(result: WorkflowFinishCallbackResult): Promise<void> {

@@ -1,19 +1,20 @@
 {
   "__structure__": [
     "agent_run: \"agent run: 'test-agent'\"",
-    "\u2514\u2500\u2500 model_generation: \"llm: 'mock-model-id'\"",
-    "    \u251c\u2500\u2500 model_step: \"step: 0\"",
-    "    \u2502   \u251c\u2500\u2500 processor_run: \"llm request processor: provider-history-compat\"",
-    "    \u2502   \u251c\u2500\u2500 processor_run: \"llm request processor: unsupported-file-handler\"",
-    "    \u2502   \u251c\u2500\u2500 model_inference: \"inference: 0\"",
-    "    \u2502   \u2502   \u251c\u2500\u2500 model_chunk: \"chunk: 'tool-call'\"",
-    "    \u2502   \u2502   \u2514\u2500\u2500 model_chunk: \"chunk: 'tool-result'\"",
-    "    \u2502   \u2514\u2500\u2500 tool_call: \"tool: 'calculator'\"",
-    "    \u2514\u2500\u2500 model_step: \"step: 1\"",
-    "        \u251c\u2500\u2500 processor_run: \"llm request processor: provider-history-compat\"",
-    "        \u251c\u2500\u2500 processor_run: \"llm request processor: unsupported-file-handler\"",
-    "        \u2514\u2500\u2500 model_inference: \"inference: 1\"",
-    "            \u2514\u2500\u2500 model_chunk: \"chunk: 'text'\""
+    "├── generic: \"agent:prepare-tools\"",
+    "└── model_generation: \"llm: 'mock-model-id'\"",
+    "    ├── model_step: \"step: 0\"",
+    "    │   ├── processor_run: \"llm request processor: provider-history-compat\"",
+    "    │   ├── processor_run: \"llm request processor: unsupported-file-handler\"",
+    "    │   ├── model_inference: \"inference: 0\"",
+    "    │   ├── model_chunk: \"chunk: 'tool-call'\"",
+    "    │   ├── tool_call: \"tool: 'calculator'\"",
+    "    │   └── model_chunk: \"chunk: 'tool-result'\"",
+    "    └── model_step: \"step: 1\"",
+    "        ├── processor_run: \"llm request processor: provider-history-compat\"",
+    "        ├── processor_run: \"llm request processor: unsupported-file-handler\"",
+    "        ├── model_inference: \"inference: 1\"",
+    "        └── model_chunk: \"chunk: 'text'\""
   ],
   "spans": [
     {
@@ -30,8 +31,15 @@
         "attributes": {
           "conversationId": "test-thread-id",
           "instructions": "You are a test agent",
-          "availableTools": ["calculator", "apiCall", "workflowExecutor"],
-          "completionStartTime": "<date>"
+          "model": "mock-model-id",
+          "provider": "mock-provider",
+          "availableTools": [
+            "calculator",
+            "apiCall",
+            "workflowExecutor"
+          ],
+          "completionStartTime": "<date>",
+          "timeToFirstTokenMs": "<ms>"
         },
         "metadata": {
           "runId": "<runId-1>",
@@ -49,6 +57,29 @@
         {
           "span": {
             "id": "<span-2>",
+            "traceId": "<trace-1>",
+            "name": "agent:prepare-tools",
+            "type": "generic",
+            "completed": true,
+            "isEvent": false,
+            "isRootSpan": false,
+            "parentId": "<span-1>",
+            "entityType": "agent",
+            "entityId": "test-agent",
+            "metadata": {
+              "runId": "<runId-1>",
+              "resourceId": "test-resource-id",
+              "threadId": "test-thread-id",
+              "environment": "test"
+            },
+            "output": {
+              "toolCount": 3
+            }
+          }
+        },
+        {
+          "span": {
+            "id": "<span-3>",
             "traceId": "<trace-1>",
             "name": "llm: 'mock-model-id'",
             "type": "model_generation",
@@ -82,7 +113,11 @@
                         "type": "number"
                       }
                     },
-                    "required": ["operation", "a", "b"],
+                    "required": [
+                      "operation",
+                      "a",
+                      "b"
+                    ],
                     "additionalProperties": false
                   }
                 },
@@ -102,7 +137,9 @@
                         "type": "string"
                       }
                     },
-                    "required": ["endpoint"],
+                    "required": [
+                      "endpoint"
+                    ],
                     "additionalProperties": false
                   }
                 },
@@ -118,7 +155,14 @@
                         "type": "string"
                       },
                       "input": {
-                        "type": ["string", "number", "integer", "boolean", "object", "null"]
+                        "type": [
+                          "string",
+                          "number",
+                          "integer",
+                          "boolean",
+                          "object",
+                          "null"
+                        ]
                       },
                       "suspendedToolCallId": {
                         "anyOf": [
@@ -144,14 +188,39 @@
                       },
                       "resumeData": {
                         "description": "The resumeData object created from the resumeSchema of suspended tool",
-                        "type": ["string", "number", "integer", "boolean", "object", "null"]
+                        "type": [
+                          "string",
+                          "number",
+                          "integer",
+                          "boolean",
+                          "object",
+                          "null"
+                        ]
                       }
                     },
-                    "required": ["workflowId", "input"],
+                    "required": [
+                      "workflowId",
+                      "input"
+                    ],
                     "additionalProperties": false
                   }
                 }
               ],
+              "completionStartTime": "<date>",
+              "timeToFirstTokenMs": "<ms>",
+              "finishReason": "stop",
+              "responseId": "<responseId-1>",
+              "responseModel": "mock-model-id",
+              "usage": {
+                "inputTokens": 30,
+                "outputTokens": 35,
+                "inputDetails": {
+                  "text": 30
+                },
+                "outputDetails": {
+                  "text": 35
+                }
+              },
               "providerAggregateMeasurementState": "measured",
               "providerBreakdownState": "serialized_components_non_additive",
               "providerInferenceCount": 2,
@@ -176,24 +245,10 @@
               "providerRequestBytesTotal": 3723,
               "providerPreparationMsTotal": "<providerPreparationMsTotal>",
               "providerMeasurementMsTotal": "<providerMeasurementMsTotal>",
-              "completionStartTime": "<date>",
               "providerSucceededInferenceCount": 2,
               "providerErrorInferenceCount": 0,
               "providerAbortedInferenceCount": 0,
-              "providerUsageState": "reported",
-              "finishReason": "stop",
-              "responseId": "<responseId-1>",
-              "responseModel": "mock-model-id",
-              "usage": {
-                "inputTokens": 30,
-                "outputTokens": 35,
-                "inputDetails": {
-                  "text": 30
-                },
-                "outputDetails": {
-                  "text": 35
-                }
-              }
+              "providerUsageState": "reported"
             },
             "metadata": {
               "runId": "<runId-1>",
@@ -240,20 +295,23 @@
           "children": [
             {
               "span": {
-                "id": "<span-3>",
+                "id": "<span-4>",
                 "traceId": "<trace-1>",
                 "name": "step: 0",
                 "type": "model_step",
                 "completed": true,
                 "isEvent": false,
                 "isRootSpan": false,
-                "parentId": "<span-2>",
+                "parentId": "<span-3>",
                 "entityType": "agent",
                 "entityId": "test-agent",
                 "attributes": {
                   "stepIndex": 0,
+                  "model": "mock-model-id",
+                  "provider": "mock-provider",
                   "messageId": "<messageId-1>",
                   "completionStartTime": "<date>",
+                  "timeToFirstTokenMs": "<ms>",
                   "usage": {
                     "inputTokens": 15,
                     "outputTokens": 10,
@@ -307,14 +365,14 @@
               "children": [
                 {
                   "span": {
-                    "id": "<span-4>",
+                    "id": "<span-5>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: provider-history-compat",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "input_step_processor",
                     "entityId": "provider-history-compat",
                     "attributes": {
@@ -368,14 +426,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-5>",
+                    "id": "<span-6>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: unsupported-file-handler",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "input_step_processor",
                     "entityId": "unsupported-file-handler",
                     "attributes": {
@@ -429,14 +487,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-6>",
+                    "id": "<span-7>",
                     "traceId": "<trace-1>",
                     "name": "inference: 0",
                     "type": "model_inference",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "agent",
                     "entityId": "test-agent",
                     "attributes": {
@@ -444,11 +502,14 @@
                       "model": "mock-model-id",
                       "provider": "mock-provider",
                       "streaming": true,
-                      "providerAttempt": 1,
                       "parameters": {
                         "maxRetries": 0
                       },
-                      "availableTools": ["calculator", "apiCall", "workflowExecutor"],
+                      "availableTools": [
+                        "calculator",
+                        "apiCall",
+                        "workflowExecutor"
+                      ],
                       "tools": [
                         {
                           "type": "function",
@@ -468,7 +529,11 @@
                                 "type": "number"
                               }
                             },
-                            "required": ["operation", "a", "b"],
+                            "required": [
+                              "operation",
+                              "a",
+                              "b"
+                            ],
                             "additionalProperties": false
                           }
                         },
@@ -488,7 +553,9 @@
                                 "type": "string"
                               }
                             },
-                            "required": ["endpoint"],
+                            "required": [
+                              "endpoint"
+                            ],
                             "additionalProperties": false
                           }
                         },
@@ -504,7 +571,14 @@
                                 "type": "string"
                               },
                               "input": {
-                                "type": ["string", "number", "integer", "boolean", "object", "null"]
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "integer",
+                                  "boolean",
+                                  "object",
+                                  "null"
+                                ]
                               },
                               "suspendedToolCallId": {
                                 "anyOf": [
@@ -530,15 +604,41 @@
                               },
                               "resumeData": {
                                 "description": "The resumeData object created from the resumeSchema of suspended tool",
-                                "type": ["string", "number", "integer", "boolean", "object", "null"]
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "integer",
+                                  "boolean",
+                                  "object",
+                                  "null"
+                                ]
                               }
                             },
-                            "required": ["workflowId", "input"],
+                            "required": [
+                              "workflowId",
+                              "input"
+                            ],
                             "additionalProperties": false
                           }
                         }
                       ],
                       "toolChoice": "auto",
+                      "usage": {
+                        "inputTokens": 15,
+                        "outputTokens": 10,
+                        "inputDetails": {
+                          "text": 15
+                        },
+                        "outputDetails": {
+                          "text": 10
+                        }
+                      },
+                      "finishReason": "tool-calls",
+                      "completionStartTime": "<date>",
+                      "timeToFirstTokenMs": "<ms>",
+                      "responseModel": "mock-model-id",
+                      "responseId": "<responseId-2>",
+                      "providerAttempt": 1,
                       "measurementState": "measured",
                       "providerBreakdownState": "serialized_components_non_additive",
                       "providerMessageCount": 2,
@@ -563,21 +663,6 @@
                       "providerMeasurementMs": "<providerMeasurementMs>",
                       "providerDispatchTimestampMs": "<providerDispatchTimestampMs>",
                       "providerPreparationMs": "<providerPreparationMs>",
-                      "responseId": "<responseId-2>",
-                      "responseModel": "mock-model-id",
-                      "usage": {
-                        "inputTokens": 15,
-                        "outputTokens": 10,
-                        "inputDetails": {
-                          "text": 15
-                        },
-                        "outputDetails": {
-                          "text": 10
-                        }
-                      },
-                      "finishReason": "tool-calls",
-                      "warnings": [],
-                      "completionStartTime": "<date>",
                       "providerUsageState": "reported",
                       "providerCacheReadUsageState": "provider_not_reported",
                       "providerCacheWriteUsageState": "provider_not_reported",
@@ -614,68 +699,40 @@
                         }
                       ]
                     }
-                  },
-                  "children": [
-                    {
-                      "span": {
-                        "id": "<span-7>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'tool-call'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": false,
-                        "isRootSpan": false,
-                        "parentId": "<span-6>",
-                        "entityType": "agent",
-                        "entityId": "test-agent",
-                        "attributes": {
-                          "chunkType": "tool-call",
-                          "sequenceNumber": 0
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "resourceId": "test-resource-id",
-                          "threadId": "test-thread-id",
-                          "environment": "test"
-                        },
-                        "output": {
-                          "toolName": "calculator",
-                          "toolCallId": "call-calc-1",
-                          "toolInput": {
-                            "operation": "add",
-                            "a": 5,
-                            "b": 3
-                          }
-                        }
-                      }
+                  }
+                },
+                {
+                  "span": {
+                    "id": "<span-8>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'tool-call'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": false,
+                    "isRootSpan": false,
+                    "parentId": "<span-4>",
+                    "entityType": "agent",
+                    "entityId": "test-agent",
+                    "attributes": {
+                      "chunkType": "tool-call",
+                      "sequenceNumber": 0
                     },
-                    {
-                      "span": {
-                        "id": "<span-8>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'tool-result'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": true,
-                        "isRootSpan": false,
-                        "parentId": "<span-6>",
-                        "entityType": "agent",
-                        "entityId": "test-agent",
-                        "attributes": {
-                          "chunkType": "tool-result",
-                          "sequenceNumber": 1
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "resourceId": "test-resource-id",
-                          "threadId": "test-thread-id",
-                          "environment": "test",
-                          "toolCallId": "call-calc-1",
-                          "toolName": "calculator"
-                        }
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "resourceId": "test-resource-id",
+                      "threadId": "test-thread-id",
+                      "environment": "test"
+                    },
+                    "output": {
+                      "toolName": "calculator",
+                      "toolCallId": "call-calc-1",
+                      "toolInput": {
+                        "operation": "add",
+                        "a": 5,
+                        "b": 3
                       }
                     }
-                  ]
+                  }
                 },
                 {
                   "span": {
@@ -686,7 +743,7 @@
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "tool",
                     "entityId": "calculator",
                     "attributes": {
@@ -710,25 +767,54 @@
                       "result": 8
                     }
                   }
+                },
+                {
+                  "span": {
+                    "id": "<span-10>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'tool-result'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": true,
+                    "isRootSpan": false,
+                    "parentId": "<span-4>",
+                    "entityType": "agent",
+                    "entityId": "test-agent",
+                    "attributes": {
+                      "chunkType": "tool-result",
+                      "sequenceNumber": 1
+                    },
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "resourceId": "test-resource-id",
+                      "threadId": "test-thread-id",
+                      "environment": "test",
+                      "toolCallId": "call-calc-1",
+                      "toolName": "calculator"
+                    }
+                  }
                 }
               ]
             },
             {
               "span": {
-                "id": "<span-10>",
+                "id": "<span-11>",
                 "traceId": "<trace-1>",
                 "name": "step: 1",
                 "type": "model_step",
                 "completed": true,
                 "isEvent": false,
                 "isRootSpan": false,
-                "parentId": "<span-2>",
+                "parentId": "<span-3>",
                 "entityType": "agent",
                 "entityId": "test-agent",
                 "attributes": {
                   "stepIndex": 1,
+                  "model": "mock-model-id",
+                  "provider": "mock-provider",
                   "messageId": "<messageId-1>",
                   "completionStartTime": "<date>",
+                  "timeToFirstTokenMs": "<ms>",
                   "usage": {
                     "inputTokens": 15,
                     "outputTokens": 25,
@@ -780,14 +866,14 @@
               "children": [
                 {
                   "span": {
-                    "id": "<span-11>",
+                    "id": "<span-12>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: provider-history-compat",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-10>",
+                    "parentId": "<span-11>",
                     "entityType": "input_step_processor",
                     "entityId": "provider-history-compat",
                     "attributes": {
@@ -841,14 +927,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-12>",
+                    "id": "<span-13>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: unsupported-file-handler",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-10>",
+                    "parentId": "<span-11>",
                     "entityType": "input_step_processor",
                     "entityId": "unsupported-file-handler",
                     "attributes": {
@@ -902,14 +988,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-13>",
+                    "id": "<span-14>",
                     "traceId": "<trace-1>",
                     "name": "inference: 1",
                     "type": "model_inference",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-10>",
+                    "parentId": "<span-11>",
                     "entityType": "agent",
                     "entityId": "test-agent",
                     "attributes": {
@@ -917,11 +1003,14 @@
                       "model": "mock-model-id",
                       "provider": "mock-provider",
                       "streaming": true,
-                      "providerAttempt": 1,
                       "parameters": {
                         "maxRetries": 0
                       },
-                      "availableTools": ["calculator", "apiCall", "workflowExecutor"],
+                      "availableTools": [
+                        "calculator",
+                        "apiCall",
+                        "workflowExecutor"
+                      ],
                       "tools": [
                         {
                           "type": "function",
@@ -941,7 +1030,11 @@
                                 "type": "number"
                               }
                             },
-                            "required": ["operation", "a", "b"],
+                            "required": [
+                              "operation",
+                              "a",
+                              "b"
+                            ],
                             "additionalProperties": false
                           }
                         },
@@ -961,7 +1054,9 @@
                                 "type": "string"
                               }
                             },
-                            "required": ["endpoint"],
+                            "required": [
+                              "endpoint"
+                            ],
                             "additionalProperties": false
                           }
                         },
@@ -977,7 +1072,14 @@
                                 "type": "string"
                               },
                               "input": {
-                                "type": ["string", "number", "integer", "boolean", "object", "null"]
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "integer",
+                                  "boolean",
+                                  "object",
+                                  "null"
+                                ]
                               },
                               "suspendedToolCallId": {
                                 "anyOf": [
@@ -1003,15 +1105,41 @@
                               },
                               "resumeData": {
                                 "description": "The resumeData object created from the resumeSchema of suspended tool",
-                                "type": ["string", "number", "integer", "boolean", "object", "null"]
+                                "type": [
+                                  "string",
+                                  "number",
+                                  "integer",
+                                  "boolean",
+                                  "object",
+                                  "null"
+                                ]
                               }
                             },
-                            "required": ["workflowId", "input"],
+                            "required": [
+                              "workflowId",
+                              "input"
+                            ],
                             "additionalProperties": false
                           }
                         }
                       ],
                       "toolChoice": "auto",
+                      "usage": {
+                        "inputTokens": 15,
+                        "outputTokens": 25,
+                        "inputDetails": {
+                          "text": 15
+                        },
+                        "outputDetails": {
+                          "text": 25
+                        }
+                      },
+                      "finishReason": "stop",
+                      "completionStartTime": "<date>",
+                      "timeToFirstTokenMs": "<ms>",
+                      "responseModel": "mock-model-id",
+                      "responseId": "<responseId-1>",
+                      "providerAttempt": 1,
                       "measurementState": "measured",
                       "providerBreakdownState": "serialized_components_non_additive",
                       "providerMessageCount": 4,
@@ -1036,21 +1164,6 @@
                       "providerMeasurementMs": "<providerMeasurementMs>",
                       "providerDispatchTimestampMs": "<providerDispatchTimestampMs>",
                       "providerPreparationMs": "<providerPreparationMs>",
-                      "responseId": "<responseId-1>",
-                      "responseModel": "mock-model-id",
-                      "usage": {
-                        "inputTokens": 15,
-                        "outputTokens": 25,
-                        "inputDetails": {
-                          "text": 15
-                        },
-                        "outputDetails": {
-                          "text": 25
-                        }
-                      },
-                      "finishReason": "stop",
-                      "warnings": [],
-                      "completionStartTime": "<date>",
                       "providerUsageState": "reported",
                       "providerCacheReadUsageState": "provider_not_reported",
                       "providerCacheWriteUsageState": "provider_not_reported",
@@ -1085,36 +1198,34 @@
                       "text": "Mock V2 generate response",
                       "toolCalls": []
                     }
-                  },
-                  "children": [
-                    {
-                      "span": {
-                        "id": "<span-14>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'text'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": false,
-                        "isRootSpan": false,
-                        "parentId": "<span-13>",
-                        "entityType": "agent",
-                        "entityId": "test-agent",
-                        "attributes": {
-                          "chunkType": "text",
-                          "sequenceNumber": 0
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "resourceId": "test-resource-id",
-                          "threadId": "test-thread-id",
-                          "environment": "test"
-                        },
-                        "output": {
-                          "text": "Mock V2 generate response"
-                        }
-                      }
+                  }
+                },
+                {
+                  "span": {
+                    "id": "<span-15>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'text'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": false,
+                    "isRootSpan": false,
+                    "parentId": "<span-11>",
+                    "entityType": "agent",
+                    "entityId": "test-agent",
+                    "attributes": {
+                      "chunkType": "text",
+                      "sequenceNumber": 0
+                    },
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "resourceId": "test-resource-id",
+                      "threadId": "test-thread-id",
+                      "environment": "test"
+                    },
+                    "output": {
+                      "text": "Mock V2 generate response"
                     }
-                  ]
+                  }
                 }
               ]
             }

@@ -112,7 +112,13 @@ export class SchedulerWorker extends MastraWorker {
       // instance's pubsub so scheduler events route through the same bus the
       // owning process consumes, falling back to the worker-local pubsub.
       pubsub: deps.mastra?.pubsub ?? deps.pubsub,
-      config: { ...this.#config, isTargetReady, isTargetCurrent, canExecuteLocally },
+      config: {
+        ...this.#config,
+        isTargetReady,
+        isTargetCurrent,
+        canExecuteLocally,
+        publishLocalWorkflowStart: mastra && (event => mastra.__publishLocalScheduledWorkflowStart(event)),
+      },
     });
     this.#scheduler.__setLogger(deps.logger);
 

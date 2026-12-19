@@ -3,8 +3,15 @@ import type { StepResult } from '@internal/ai-sdk-v5';
 import type { Agent } from '../agent';
 import type { MastraDBMessage, MessageInput } from '../agent/message-list';
 import { MessageList, messagesAreEqual } from '../agent/message-list';
+import { getProcessorCall, recordDataPart } from '../agent/message-list/processor-writes';
+import type { DataPartRecord, ProcessorCallRecord } from '../agent/message-list/processor-writes';
 import type { AgentStateSignalInput } from '../agent/signals';
-import { applyStateSignal, getStateSignalsMetadata, resolveStateSignalHistory } from '../agent/state-signals';
+import {
+  applyStateSignal,
+  getStateSignalsMetadata,
+  resolveStateSignalHistory,
+  StateSignalStepBatch,
+} from '../agent/state-signals';
 import { TripWire } from '../agent/trip-wire';
 import type { TripWireOptions } from '../agent/trip-wire';
 import { isSupportedLanguageModel, supportedLanguageModelSpecifications } from '../agent/utils';
@@ -12,9 +19,11 @@ import { MastraError } from '../error';
 import { resolveModelConfig } from '../llm';
 import type { IMastraLogger } from '../logger';
 import { mergeStructuredOutputSourceDecision } from '../loop/shared/compose-step-input';
+import { latestProcessedModelOutput } from '../loop/shared/steps/tool-result-commit-core';
 import { hasHistoryLoadWatches, noteHistoryLoaded } from '../memory/history-load-watch';
 import type { MastraMemory } from '../memory/memory';
 import { parseMemoryRequestContext } from '../memory/types';
+import type { StorageThreadType } from '../memory/types';
 import {
   EntityType,
   InternalSpans,
@@ -32,14 +41,15 @@ import type { MastraModelOutput } from '../stream/base/output';
 import type { LanguageModelUsage, ProviderMetadata } from '../stream/types';
 import { deepEqual } from '../utils';
 import { PROCESSOR_EXECUTION_SYMBOL } from '../workflows/constants';
+import { residentStepResults } from '../workflows/run-journal';
 import type { OutputWriter } from '../workflows/types';
 import type { AnyWorkspace } from '../workspace/workspace';
+import { PROCESSOR_ABORT_SIGNAL } from './abort-signal-scope';
 import {
   isProcessorWorkflow,
   processorWorkflowRequiresDurableExecution,
   processorWorkflowSupportsPhase,
 } from './is-processor-workflow';
-import { isMaybeAnthropicWithoutAssistantPrefill } from './provider-history-compat';
 import { createProcessorSendSignal, PROCESSOR_LATE_SIGNAL_SINK } from './send-signal';
 import type { ProcessorLateSignalSink } from './send-signal';
 import { resolveProcessorSpanAttributes, resolveProcessorSpanName, resolveProcessorSpanType } from './span-declaration';
@@ -60,6 +70,7 @@ import type {
   ErrorProcessorOrWorkflow,
   OutputResult,
   ProcessInputStepResult,
+  ProcessLLMRequestArgs,
   Processor,
   ProcessorMessageResult,
   ProcessorStreamWriter,
@@ -319,6 +330,54 @@ function cloneTransactionalState<T>(value: T, seen = new WeakMap<object, unknown
   return clone as T;
 }
 
+/**
+ * The message a processor returned, plus the `data-*` parts `writer.custom()` merged into it during the call
+ * (recorded by the writer) that the returned copy does not have. A copy keeps a part's type and id but not its
+ * object identity, and an edit changes its data. So per type and id: copy parts with unchanged content account
+ * for the matching parts first, and each copy part left over beyond the unmatched parts held before the call
+ * accounts for one more written part, earliest first (a copy is a snapshot, so the writes it saw came first).
+ * Parts the message held before the call follow the processor's result, so it can still remove them.
+ */
+function withDataPartsWrittenDuringCall(
+  returned: MastraDBMessage,
+  call: ProcessorCallRecord | undefined,
+  writtenByMessage: Map<string, DataPartRecord[]> | undefined,
+): MastraDBMessage {
+  const written = writtenByMessage?.get(returned.id);
+  if (!call || !written?.length || returned.role !== 'assistant') return returned;
+  // Copy parts not yet accounted for, per key and content.
+  const unclaimed = new Map<string, string[]>();
+  for (const part of returned.content.parts) {
+    if (!part.type.startsWith('data-')) continue;
+    const { key, content } = recordDataPart(part);
+    unclaimed.set(key, [...(unclaimed.get(key) ?? []), content]);
+  }
+  const claim = ({ key, content }: DataPartRecord) => {
+    const pool = unclaimed.get(key);
+    const at = pool?.indexOf(content) ?? -1;
+    if (at === -1) return false;
+    pool!.splice(at, 1);
+    return true;
+  };
+  const beforeUnmatched = new Map<string, number>();
+  for (const part of call.before.get(returned.id) ?? []) {
+    if (!claim(part)) beforeUnmatched.set(part.key, (beforeUnmatched.get(part.key) ?? 0) + 1);
+  }
+  const unmatchedWrites = written.filter(part => !claim(part));
+  const covered = new Map<string, number>();
+  const missing = unmatchedWrites
+    .filter(({ key }) => {
+      const index = (covered.get(key) ?? 0) + 1;
+      covered.set(key, index);
+      // Edited copies of written parts: copy parts left over after the edited parts held before the call.
+      return index > (unclaimed.get(key)?.length ?? 0) - (beforeUnmatched.get(key) ?? 0);
+    })
+    .map(({ part }) => part);
+  if (!missing.length) return returned;
+  const parts = [...returned.content.parts, ...missing];
+  return { ...returned, content: { ...returned.content, parts } };
+}
+
 function getProcessableResponseMessages(messageList: MessageList): MastraDBMessage[] {
   const liveMessages = messageList.get.response.db();
   const persistedMessages = messageList.getPersisted.response.db();
@@ -379,6 +438,8 @@ export class ProcessorState<OUTPUT = undefined> {
    * share of that window.
    */
   public hookDurationMs = 0;
+  /** Set when the run's `finish` chunk ended the span, so no later chunk opens another. */
+  public finished = false;
 
   constructor(options?: ProcessorStateSpanOptions) {
     this.startSpan(options);
@@ -436,9 +497,9 @@ export class ProcessorState<OUTPUT = undefined> {
    * run through the processors after its model stream ends, and
    * {@link endOutputStreamSpanAtStepEnd} closes them when the step ends.
    */
-  endWorkflowOutputStreamSpans(options?: { keepStepScopedSpans?: boolean }): void {
+  endWorkflowOutputStreamSpans(options?: { keepStepScopedSpans?: boolean; stepScopedOnly?: boolean }): void {
     for (const [processorId, span] of [...this.workflowOutputStreamSpans]) {
-      if (options?.keepStepScopedSpans && span.parent?.type === SpanType.MODEL_STEP) continue;
+      if (span.parent?.type === SpanType.MODEL_STEP ? options?.keepStepScopedSpans : options?.stepScopedOnly) continue;
       // The workflow stream path accumulates hook time beside the span; attach
       // it on teardown and drop the bookkeeping key with the span it belongs to.
       const durationKey = OUTPUT_STREAM_HOOK_DURATION_KEY_PREFIX + processorId;
@@ -453,11 +514,18 @@ export class ProcessorState<OUTPUT = undefined> {
 
   /** @internal Start the next stream segment's span while retaining processor-owned state. */
   startSpan(options?: ProcessorStateSpanOptions): void {
-    if (this.span) return;
     // Only create span if explicitly requested (legacy processors)
     // Workflow processors handle span creation in workflow.ts
-    if (!options?.createSpan || !options.processorName) {
+    if ((this.span && !this.span.endTime) || this.finished || !options?.createSpan || !options.processorName) {
       return;
+    }
+
+    // A span opened for a later step reports only that step's chunks and hook time.
+    if (this.span) {
+      this.inputAccumulatedText = '';
+      this.outputChunkCount = 0;
+      this.outputAccumulatedText = '';
+      this.hookDurationMs = 0;
     }
 
     const processor = options.processor;
@@ -616,6 +684,16 @@ export function findOwnModelStepSpan(span: AnySpan | undefined): AnySpan | undef
 
 /** Chunk types that end the model step an output stream processor span sits under. */
 const STEP_END_CHUNK_TYPES = new Set(['step-finish', 'error', 'abort']);
+
+/**
+ * Fewest state processors in one step for the step to share one thread read and one tracking write.
+ * Unbatched, `P` state processors with `N` changed signals cost `P` reads and `N` `saveThread`
+ * calls; batched, one read plus, when `N > 0`, one `updateThreadMetadata`. On `@mastra/pg` without
+ * a run fence that is `P + N` round trips against `1 + 4` (the update is a locked transaction), so
+ * with one changed signal the batch is only as cheap from `P = 4` on. LibSQL needs `P = 3`, a fenced
+ * pg write `P = 2`; 4 is the value where no adapter pays more than today.
+ */
+const MIN_STATE_PROCESSORS_TO_BATCH = 4;
 
 function endStoredOutputStreamSpan(runtimeState: ProcessorState<any>, processorId: string, totalChunks: number): void {
   const hookDurationKey = `${OUTPUT_STREAM_HOOK_DURATION_KEY_PREFIX}${processorId}`;
@@ -997,6 +1075,7 @@ export class ProcessorRunner {
     retryCount,
     rotateResponseMessageId,
     observabilityContext,
+    stateSignalBatch,
   }: {
     processor: Processor;
     messageList: MessageList;
@@ -1013,6 +1092,7 @@ export class ProcessorRunner {
     abortSignal?: AbortSignal;
     retryCount: number;
     rotateResponseMessageId?: () => string;
+    stateSignalBatch?: StateSignalStepBatch;
   }): Promise<void> {
     const computeStateSignal = processor.computeStateSignal?.bind(processor);
     if (!computeStateSignal) return;
@@ -1041,11 +1121,13 @@ export class ProcessorRunner {
       return;
     }
 
-    const loadedThread = (await resolvedMemory.getThreadById({ threadId: resolvedThreadId })) ?? memoryContext?.thread;
+    const loadedThread = stateSignalBatch
+      ? await stateSignalBatch.getThread()
+      : ((await resolvedMemory.getThreadById({ threadId: resolvedThreadId })) ?? memoryContext?.thread);
     if (!loadedThread) {
       throw new Error(`[Processor:${processor.id}] computeStateSignal could not load thread ${resolvedThreadId}`);
     }
-    let thread = {
+    let thread: StorageThreadType = {
       ...loadedThread,
       id: resolvedThreadId,
       resourceId: loadedThread.resourceId ?? resolvedResourceId,
@@ -1088,6 +1170,20 @@ export class ProcessorRunner {
       deltasSinceSnapshot,
       tracking,
       sendStateSignal: async stateSignal => {
+        // Also after the step ended: the batch then writes at once, merged after the step's own write.
+        if (stateSignalBatch) {
+          const batchResult = await stateSignalBatch.publish({
+            input: stateSignal,
+            messageList,
+            defaultId: stateId,
+            beforeAddSignal: beforeAddStateSignal,
+            writeSignal: signal => writer?.custom(signal.toDataPart()),
+          });
+          if (!batchResult) {
+            throw new Error(`[Processor:${processor.id}] computeStateSignal could not load thread ${resolvedThreadId}`);
+          }
+          return batchResult.skipped ? batchResult : batchResult.signal;
+        }
         const sendResult = await applyStateSignal({
           input: stateSignal,
           memory: resolvedMemory,
@@ -1111,19 +1207,29 @@ export class ProcessorRunner {
 
     if (!result) return;
 
-    await applyStateSignal({
-      input: result,
-      memory: resolvedMemory,
-      thread,
-      resourceId: resolvedResourceId,
-      threadId: resolvedThreadId,
-      memoryConfig: memoryContext?.memoryConfig,
-      observationalMemorySourceWriteGuard,
-      messageList,
-      defaultId: stateId,
-      beforeAddSignal: beforeAddStateSignal,
-      writeSignal: signal => writer?.custom(signal.toDataPart()),
-    });
+    if (stateSignalBatch) {
+      await stateSignalBatch.publish({
+        input: result,
+        messageList,
+        defaultId: stateId,
+        beforeAddSignal: beforeAddStateSignal,
+        writeSignal: signal => writer?.custom(signal.toDataPart()),
+      });
+    } else {
+      await applyStateSignal({
+        input: result,
+        memory: resolvedMemory,
+        thread,
+        resourceId: resolvedResourceId,
+        threadId: resolvedThreadId,
+        memoryConfig: memoryContext?.memoryConfig,
+        observationalMemorySourceWriteGuard,
+        messageList,
+        defaultId: stateId,
+        beforeAddSignal: beforeAddStateSignal,
+        writeSignal: signal => writer?.custom(signal.toDataPart()),
+      });
+    }
 
     // Record the emission as an event: a signal is a point-in-time fact about
     // what entered the model's context, and the work of computing it is already
@@ -1156,6 +1262,7 @@ export class ProcessorRunner {
     retryCount,
     rotateResponseMessageId,
     observabilityContext,
+    stateSignalBatch,
   }: {
     workflow: ProcessorWorkflow;
     messageList: MessageList;
@@ -1170,6 +1277,7 @@ export class ProcessorRunner {
     abortSignal?: AbortSignal;
     retryCount: number;
     rotateResponseMessageId?: () => string;
+    stateSignalBatch?: StateSignalStepBatch;
   }): Promise<void> {
     for (const processor of workflow.__stateSignalProcessors ?? []) {
       const abort = <TMetadata = unknown>(reason?: string, options?: TripWireOptions<TMetadata>): never => {
@@ -1192,6 +1300,7 @@ export class ProcessorRunner {
         abortSignal,
         retryCount,
         rotateResponseMessageId,
+        stateSignalBatch,
       });
     }
   }
@@ -1256,10 +1365,14 @@ export class ProcessorRunner {
         ? await workflow.createRun(perChunkTracingOptions)
         : await workflow.createRun()
       : await workflow.createRun({ [PROCESSOR_EXECUTION_SYMBOL]: true, ...perChunkTracingOptions });
-    // Workflow schemas strip unknown fields. Keep the live callback off
-    // step payloads so chained processors can recover it from their run.
-    const scope = this.lateSignalSink ? workflow.mastra?.__createRunScope(run.runId) : undefined;
+    // Workflow schemas strip unknown fields and serializing pubsubs drop live objects, so
+    // evented steps read these from the run scope, not step data. The default engine still
+    // reads `abortSignal` from step data. Evented steps abort on this signal or a cancel of the
+    // processor run. The scope only exists in the caller's process; an evented step on another
+    // worker falls back to that worker's run-cancel signal.
+    const scope = this.lateSignalSink || abortSignal ? workflow.mastra?.__createRunScope(run.runId) : undefined;
     if (this.lateSignalSink) scope?.set(PROCESSOR_LATE_SIGNAL_SINK, this.lateSignalSink);
+    if (abortSignal) scope?.set(PROCESSOR_ABORT_SIGNAL, abortSignal);
     const result = await (async () => {
       try {
         return await run.start({ inputData, ...observabilityContext, requestContext, outputWriter });
@@ -1288,23 +1401,41 @@ export class ProcessorRunner {
     if (result.status !== 'success') {
       // Collect error details from the workflow result and failed steps
       const details: string[] = [];
+      // A storage v2 result's `steps` is a loader; it holds the failed results without reading storage.
+      const steps = residentStepResults(result.steps) ?? result.steps;
       if (result.status === 'failed') {
         if (result.error) {
           details.push(result.error.message || JSON.stringify(result.error));
         }
-        for (const [stepId, step] of Object.entries(result.steps)) {
+        for (const [stepId, step] of Object.entries(steps)) {
           if (step.status === 'failed' && step.error?.message) {
             details.push(`step ${stepId}: ${step.error.message}`);
           }
         }
       }
       const detailStr = details.length > 0 ? ` — ${details.join('; ')}` : '';
-      throw new MastraError({
-        category: 'USER',
-        domain: 'AGENT',
-        id: 'PROCESSOR_WORKFLOW_FAILED',
-        text: `Processor workflow ${workflow.id} failed with status: ${result.status}${detailStr}`,
-      });
+      // Keep the underlying failure reachable: without it callers only see the
+      // flattened status text and lose the original error, stack and type.
+      let failedStepError: Error | undefined;
+      if (result.status === 'failed') {
+        for (const step of Object.values(steps)) {
+          if (step.status === 'failed' && step.error) {
+            failedStepError = step.error;
+            break;
+          }
+        }
+      }
+      throw new MastraError(
+        {
+          category: 'USER',
+          domain: 'AGENT',
+          id: 'PROCESSOR_WORKFLOW_FAILED',
+          text: `Processor workflow ${workflow.id} failed with status: ${result.status}${detailStr}`,
+        },
+        // The step's error is the live object; `result.error` is the engine's
+        // serialized copy and has no stack or original class.
+        result.status === 'failed' ? (failedStepError ?? result.error) : undefined,
+      );
     }
 
     // Extract and validate the output from the workflow result
@@ -1598,7 +1729,11 @@ export class ProcessorRunner {
             // Get or create state for this processor
             let state = processorStates.get(processor.id);
             if (!state) {
-              state = new ProcessorState<OUTPUT>({
+              state = new ProcessorState<OUTPUT>();
+              processorStates.set(processor.id, state);
+            }
+            if ((!state.span || state.span.endTime) && observabilityContext?.tracingContext?.currentSpan) {
+              state.startSpan({
                 processorName: processor.name ?? processor.id,
                 ...observabilityContext,
                 processorIndex: index,
@@ -1695,6 +1830,7 @@ export class ProcessorRunner {
       // If this was a finish chunk, end all processor spans AFTER processing
       if (isFinishChunk) {
         for (const state of processorStates.values()) {
+          state.finished = true;
           state.endSpan({ retain: true, attributes: state.getFinalAttributes() });
         }
       }
@@ -1720,15 +1856,13 @@ export class ProcessorRunner {
        * `step-finish` chunk.
        */
       keepStepScopedSpans?: boolean;
+      /** End only the spans `keepStepScopedSpans` leaves open. */
+      stepScopedOnly?: boolean;
     },
   ): void {
     for (const state of processorStates.values()) {
-      state.endSpan({ attributes: state.getFinalAttributes() });
-      // Spans live on the runtime state, never in processor-owned customState,
-      // so processor keys that merely resemble span storage are left untouched.
-      // Step-scoped workflow spans stay open while the step's tool results are
-      // still processed; they end at the step boundary.
-      state.endWorkflowOutputStreamSpans({ keepStepScopedSpans: options?.keepStepScopedSpans });
+      if (!options?.stepScopedOnly) state.endSpan({ attributes: state.getFinalAttributes() });
+      state.endWorkflowOutputStreamSpans(options);
     }
   }
 
@@ -2124,7 +2258,7 @@ export class ProcessorRunner {
     for (const [index, processorOrWorkflow] of this.inputProcessors.entries()) {
       const workflow = isProcessorWorkflow(processorOrWorkflow) ? processorOrWorkflow : undefined;
       if (workflow) {
-        if (!processorWorkflowSupportsPhase(workflow, 'input')) continue;
+        if (workflow.__processInput === false || !processorWorkflowSupportsPhase(workflow, 'input')) continue;
       } else if (!(processorOrWorkflow as Processor).processInput) {
         continue;
       }
@@ -2351,7 +2485,6 @@ export class ProcessorRunner {
    * @returns The processed MessageList
    */
   async runProcessInputStep(args: RunProcessInputStepArgs): Promise<RunProcessInputStepResult> {
-    const { messageList, stepNumber, steps, requestContext, writer } = args;
     const observabilityContext = resolveObservabilityContext(args);
 
     // Initialize with all provided values - processors will modify this object in order
@@ -2371,6 +2504,34 @@ export class ProcessorRunner {
       stepInput.model && needsTrailingAssistantGuard(stepInput.model, this.inputProcessors)
         ? [...this.inputProcessors, new TrailingAssistantGuard()]
         : this.inputProcessors;
+
+    const stateSignalBatch = this.createStateSignalStepBatch(args, processors);
+
+    // Signals already published need their tracking stored before the model request, on every exit.
+    try {
+      await this.runInputStepProcessors(args, processors, stepInput, observabilityContext, stateSignalBatch);
+    } catch (error) {
+      await stateSignalBatch?.flush().catch(flushError => {
+        this.logger.error('Failed to save state signal tracking after an input step processor failed', {
+          error: flushError,
+        });
+      });
+      throw error;
+    }
+    await stateSignalBatch?.flush();
+
+    return stepInput;
+  }
+
+  /** Runs the input step processors in order, applying what each returns to `stepInput`. */
+  private async runInputStepProcessors(
+    args: RunProcessInputStepArgs,
+    processors: ProcessorOrWorkflow[],
+    stepInput: RunProcessInputStepResult,
+    observabilityContext: ObservabilityContext,
+    stateSignalBatch: StateSignalStepBatch | undefined,
+  ): Promise<void> {
+    const { messageList, stepNumber, steps, requestContext, writer } = args;
 
     // Run through all input processors that have processInputStep
     for (const [index, processorOrWorkflow] of processors.entries()) {
@@ -2467,6 +2628,7 @@ export class ProcessorRunner {
                 return nextMessageId;
               }
             : undefined,
+          stateSignalBatch,
         });
         continue;
       }
@@ -2589,6 +2751,21 @@ export class ProcessorRunner {
                 `[Processor:${processor.id}] sendStateSignal requires Mastra memory with an active resourceId and threadId`,
               );
             }
+            if (stateSignalBatch) {
+              const batchResult = await stateSignalBatch.publish({
+                input: stateSignal,
+                messageList,
+                defaultId: processor.stateId ?? processor.id,
+                beforeAddSignal: rotateResponseMessageId,
+                writeSignal: signal => writer?.custom(signal.toDataPart()),
+              });
+              if (!batchResult) {
+                throw new Error(
+                  `[Processor:${processor.id}] sendStateSignal could not load thread ${resolvedThreadId}`,
+                );
+              }
+              return batchResult.skipped ? batchResult : batchResult.signal;
+            }
             const loadedThread =
               (await resolvedMemory.getThreadById({ threadId: resolvedThreadId })) ?? memoryContext?.thread;
             if (!loadedThread) {
@@ -2661,6 +2838,7 @@ export class ProcessorRunner {
           abortSignal: args.abortSignal,
           retryCount: args.retryCount ?? 0,
           rotateResponseMessageId,
+          stateSignalBatch,
         });
 
         // Stop recording and get mutations for this processor
@@ -2701,8 +2879,43 @@ export class ProcessorRunner {
         throw error;
       }
     }
+  }
 
-    return stepInput;
+  /**
+   * A batch for the step's state-signal tracking, or `undefined` to keep one read and one write per
+   * processor: too few state processors (see {@link MIN_STATE_PROCESSORS_TO_BATCH}), or no memory
+   * thread, in which case each processor keeps reporting the problem itself.
+   */
+  private createStateSignalStepBatch(
+    args: RunProcessInputStepArgs,
+    processors: ProcessorOrWorkflow[],
+  ): StateSignalStepBatch | undefined {
+    const stateProcessorCount = processors.reduce(
+      (count, processor) =>
+        count +
+        (isProcessorWorkflow(processor)
+          ? (processor.__stateSignalProcessors?.length ?? 0)
+          : processor.computeStateSignal
+            ? 1
+            : 0),
+      0,
+    );
+    if (stateProcessorCount < MIN_STATE_PROCESSORS_TO_BATCH) return undefined;
+
+    const memoryContext = parseMemoryRequestContext(args.requestContext);
+    const threadId = args.threadId ?? memoryContext?.thread?.id;
+    const resourceId = args.resourceId ?? memoryContext?.resourceId;
+    if (!args.memory || !threadId || !resourceId) return undefined;
+    // The batch flush cannot forward an observational memory source write guard.
+    if (memoryContext?.observationalMemorySourceWriteGuard ?? args.messageList.serialize().memoryInfo?.observationalMemorySourceWriteGuard) return undefined;
+
+    return new StateSignalStepBatch({
+      memory: args.memory,
+      threadId,
+      resourceId,
+      memoryConfig: memoryContext?.memoryConfig,
+      fallbackThread: memoryContext?.thread,
+    });
   }
 
   /**
@@ -2731,6 +2944,9 @@ export class ProcessorRunner {
     apiProviderId?: string;
     messageList?: MessageList;
     workspace?: AnyWorkspace;
+    tools?: ProcessLLMRequestArgs['tools'];
+    activeTools?: ProcessLLMRequestArgs['activeTools'];
+    providerOptions?: ProcessLLMRequestArgs['providerOptions'];
     stepNumber: number;
     steps: Array<StepResult<any>>;
     requestContext?: RequestContext;
@@ -2790,6 +3006,9 @@ export class ProcessorRunner {
           apiProviderId: args.apiProviderId,
           messageList: args.messageList,
           workspace: args.workspace,
+          tools: args.tools,
+          activeTools: args.activeTools,
+          providerOptions: args.providerOptions,
           stepNumber: args.stepNumber,
           steps: args.steps,
           state: processorState.customState,
@@ -3231,6 +3450,7 @@ export class ProcessorRunner {
       toolCallId: string;
       toolArgs: unknown;
       result: unknown;
+      modelOutput?: unknown;
       providerExecuted?: boolean;
       requestContext?: RequestContext;
       retryCount?: number;
@@ -3246,6 +3466,7 @@ export class ProcessorRunner {
       toolCallId,
       toolArgs,
       result,
+      modelOutput,
       providerExecuted,
       requestContext,
       retryCount = 0,
@@ -3256,6 +3477,8 @@ export class ProcessorRunner {
 
     // Run through all output processors that have processToolResult
     for (const [index, processorOrWorkflow] of this.outputProcessors.entries()) {
+      // Each processor sees the mapping an earlier processor committed, not the original.
+      const currentModelOutput = latestProcessedModelOutput(messageList, toolCallId, modelOutput);
       const processableMessages: MastraDBMessage[] = messageList.get.all.db();
       const idsBeforeProcessing = processableMessages.map((m: MastraDBMessage) => m.id);
       const check = messageList.makeMessageSourceChecker();
@@ -3278,6 +3501,7 @@ export class ProcessorRunner {
             // Carry the tool return value via toolResultValue to avoid colliding
             // with the OutputResult `result` field used by outputResult phase.
             toolResultValue: result,
+            modelOutput: currentModelOutput,
             providerExecuted,
             systemMessages: currentSystemMessages,
             steps,
@@ -3356,6 +3580,7 @@ export class ProcessorRunner {
           toolCallId,
           args: toolArgs,
           result,
+          modelOutput: currentModelOutput,
           providerExecuted,
           systemMessages: currentSystemMessages,
           steps,
@@ -3431,9 +3656,13 @@ export class ProcessorRunner {
   }
 
   /**
-   * Run processAPIError on all processors that implement it.
+   * Run processAPIError on the direct processors that implement it.
    * Called when an LLM API call fails with a non-retryable error.
-   * Iterates through both input and output processors.
+   * Examines the input, output, and error processor arrays in order, skips
+   * processor workflows, and invokes the hook only on direct `Processor`
+   * instances. Agents register their input and output processors as workflows,
+   * so on an `Agent` or `DurableAgent` this runs only the direct
+   * `errorProcessors`. The first processor to request a retry wins.
    *
    * @returns { retry: boolean } indicating whether to retry the LLM call
    */
@@ -3483,7 +3712,11 @@ export class ProcessorRunner {
       const messageIdBefore = args.messageId;
       let messageIdAfter = args.messageId;
       const currentSpan = observabilityContext.tracingContext?.currentSpan;
-      const parentSpan = currentSpan?.findParent(SpanType.AGENT_RUN) || currentSpan?.parent || currentSpan;
+      // The failed call's MODEL_STEP is still open here, so the span sits under it
+      // like the step's other processor spans, not flat under the agent run.
+      const parentSpan =
+        findOwnModelStepSpan(currentSpan) ??
+        (currentSpan?.findParent(SpanType.AGENT_RUN) || currentSpan?.parent || currentSpan);
       const processorSpan = parentSpan?.createChildSpan({
         type: resolveProcessorSpanType(processor) ?? SpanType.PROCESSOR_RUN,
         name: resolveProcessorSpanName(processor, 'requestError', `request error processor: ${processor.id}`),
@@ -3673,6 +3906,11 @@ export class ProcessorRunner {
     check: ReturnType<MessageList['makeMessageSourceChecker']>,
     defaultSource: 'input' | 'response' = 'input',
   ) {
+    const call = getProcessorCall(check);
+    const written = call?.written();
+    if (written?.size) {
+      messages = messages.map(message => withDataPartsWrittenDuringCall(message, call, written));
+    }
     const idsToReplace = new Set(idsBeforeProcessing);
     for (const message of messages) {
       idsToReplace.add(message.id);

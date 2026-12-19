@@ -134,7 +134,13 @@ describe('mergeWorkflowStepResult', () => {
     expect(progress.length).toBe(4);
     expect(Object.hasOwn(progress, 3)).toBe(false);
     expect(context.foreach.output).toEqual([failed, 'sibling', 'earlier', null]);
-    expect((context.foreach as any).suspendPayload.__workflow_meta.foreachOutput).toEqual([
+    expect(Array.from((context.foreach as any).suspendPayload.__workflow_meta.foreachOutput)).toEqual([
+      failed,
+      succeeded,
+      earlier,
+      undefined,
+    ]);
+    expect(JSON.parse(JSON.stringify((context.foreach as any).suspendPayload.__workflow_meta.foreachOutput))).toEqual([
       failed,
       succeeded,
       earlier,

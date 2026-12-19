@@ -9,6 +9,7 @@ import { omDebug } from '../debug';
 import { getObservableMessages } from '../message-utils';
 import type { ObservationalMemory } from '../observational-memory';
 import type { MemoryContextProvider } from '../processor';
+import { idsMarkedForResave, withMessagesMarkedForResave } from '../resave-counted-messages';
 import type { ObservationModelContext } from '../types';
 
 import { loadMemoryContextMessages } from './load-memory-context';
@@ -48,9 +49,6 @@ export class ObservationTurn {
   /** Source-write fence captured at turn start; never replaced by refreshRecord(). */
   private _sourceWriteGuard?: ObservationalMemorySourceWriteGuard;
 
-  /** Generation count at turn start — used to detect if reflection happened during the turn. */
-  private _generationCountAtStart = -1;
-
   /**
    * Fingerprints of the non-marker parts each message had when a step last drained it. A message
    * is unread step output only if it gained a part the model has not seen — including a tool result
@@ -58,6 +56,14 @@ export class ObservationTurn {
    * @internal
    */
   drainedPartKeys = new Map<string, Set<string>>();
+
+  /**
+   * Observed messages post-observation cleanup kept in the prompt to honour the retention floor,
+   * with the record's `lastObservedAt` at that time. Later steps keep them until something new is
+   * observed; until then the observed cursor would otherwise remove them.
+   * @internal
+   */
+  floorRetained?: { ids: string[]; lastObservedAt?: number };
 
   /** Memory context provider — set via start(). Used by steps for beforeBuffer persistence. */
   memory?: MemoryContextProvider;
@@ -98,6 +104,7 @@ export class ObservationTurn {
   readonly hooks: ObservationTurnHooks;
 
   constructor(opts: {
+    abortSignal?: AbortSignal;
     om: ObservationalMemory;
     threadId: string;
     resourceId?: string;
@@ -109,6 +116,7 @@ export class ObservationTurn {
     observabilityContext?: ObservabilityContext;
     hooks?: ObservationTurnHooks;
   }) {
+    this.abortSignal = opts.abortSignal;
     this.om = opts.om;
     this.threadId = opts.threadId;
     this.resourceId = opts.resourceId;
@@ -175,7 +183,6 @@ export class ObservationTurn {
     this._sourceWriteGuard = capturedSourceWriteGuard;
     this._record = await this.om.getOrCreateRecord(this.threadId, this.resourceId, this._sourceWriteGuard);
     runState?.set(`observational-memory:record:${this.threadId}:${this.resourceId ?? ''}`, this._record);
-    this._generationCountAtStart = this._record.generationCount;
     this.memory = memory;
 
     if (memory) {
@@ -260,9 +267,17 @@ export class ObservationTurn {
     // Save any unsaved messages from the last step
     const unsavedInput = messageList.get.input.db();
     const unsavedOutput = messageList.get.response.db();
-    const unsavedMessages = [...unsavedInput, ...unsavedOutput];
+    // Stored messages whose token counts changed go back with them.
+    const unsavedMessages = withMessagesMarkedForResave(messageList, [...unsavedInput, ...unsavedOutput]);
     if (unsavedMessages.length > 0) {
-      await this.om.persistMessages(unsavedMessages, this.threadId, this.resourceId, this._sourceWriteGuard);
+      await this.om.persistMessages(
+        unsavedMessages,
+        this.threadId,
+        this.resourceId,
+        idsMarkedForResave(messageList, [...unsavedInput, ...unsavedOutput]),
+        this._sourceWriteGuard ? { sourceWriteGuard: this._sourceWriteGuard } : undefined,
+        unsavedOutput.map(message => message.id),
+      );
     }
 
     if (options.skipObservation) {
@@ -274,7 +289,7 @@ export class ObservationTurn {
     // rather than waiting for the next turn's step.prepare() to trigger buffering.
     const asyncObservationEnabled = this.om.buffering.isAsyncObservationEnabled();
     const bufferOnIdle = this.om.getObservationConfig().bufferOnIdle;
-    if (!asyncObservationEnabled) {
+    if (!this.abortSignal?.aborted && !asyncObservationEnabled) {
       // Synchronous mode has no other trigger on single-step turns: threshold
       // observation only runs at step > 0, so a chat surface (one LLM step per
       // turn) would drift past the threshold forever. The turn boundary is the
@@ -289,6 +304,10 @@ export class ObservationTurn {
         resourceId: this.resourceId,
         messages: messageList.get.all.db(),
         agent: this.agent,
+        sendSignal: this.sendSignal,
+        sendStateSignal: this.sendStateSignal,
+        currentModel: this.actorModelContext,
+        abortSignal: this.abortSignal,
         requestContext: this.requestContext,
         writer: this.writer,
         observabilityContext: this.observabilityContext,
@@ -298,7 +317,7 @@ export class ObservationTurn {
         omDebug(`[OM:turn.end] synchronous end-of-turn observation ran (gen=${observeResult.record.generationCount})`);
       }
     }
-    if (asyncObservationEnabled && bufferOnIdle) {
+    if (!this.abortSignal?.aborted && asyncObservationEnabled && bufferOnIdle) {
       const allMessages = getObservableMessages(messageList);
       const record = this._record!;
       const unobservedMessages = this.om.getUnobservedMessages(allMessages, record);

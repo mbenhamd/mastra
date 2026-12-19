@@ -5367,7 +5367,6 @@ export class HarnessPG extends HarnessStorage {
       return current && 'status' in current ? (current as AgentSignalResultEvidence) : null;
     };
     const tx = await this.#client.transaction('write');
-    let created = false;
     try {
       // A fenced write takes the session row before the evidence row, the
       // order the recovery settlement uses, and judges the owner after both.
@@ -5472,41 +5471,39 @@ export class HarnessPG extends HarnessStorage {
         }
         await tx.commit();
         return { created: false, applied: true, evidence: updated };
-      } else {
-        created = true;
-        await tx.execute({
-          sql: `INSERT INTO ${TABLE_HARNESS_MESSAGE_RESULTS}
-                (id, harness_name, session_id, resource_id, thread_id, signal_id, run_id, mode_id, model_id,
-                 admission_id, admission_hash, operation_kind, status, dispatch, result, error, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            id,
-            namespacedRecord.harnessName,
-            namespacedRecord.sessionId,
-            namespacedRecord.resourceId,
-            namespacedRecord.threadId,
-            namespacedRecord.signalId,
-            namespacedRecord.runId ?? null,
-            namespacedRecord.modeId ?? null,
-            namespacedRecord.modelId ?? null,
-            namespacedRecord.admissionId ?? null,
-            namespacedRecord.admissionHash ?? null,
-            namespacedRecord.operationKind ?? null,
-            namespacedRecord.status,
-            namespacedRecord.dispatch === undefined ? null : JSON.stringify(namespacedRecord.dispatch),
-            'result' in namespacedRecord &&
-            namespacedRecord.result !== undefined &&
-            !(namespacedRecord.status === 'completed' && namespacedRecord.erased === true)
-              ? JSON.stringify(namespacedRecord.result)
-              : null,
-            messageEvidenceErrorColumn(namespacedRecord),
-            namespacedRecord.createdAt,
-            namespacedRecord.updatedAt,
-          ],
-        });
       }
+      await tx.execute({
+        sql: `INSERT INTO ${TABLE_HARNESS_MESSAGE_RESULTS}
+              (id, harness_name, session_id, resource_id, thread_id, signal_id, run_id, mode_id, model_id,
+               admission_id, admission_hash, operation_kind, status, dispatch, result, error, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          id,
+          namespacedRecord.harnessName,
+          namespacedRecord.sessionId,
+          namespacedRecord.resourceId,
+          namespacedRecord.threadId,
+          namespacedRecord.signalId,
+          namespacedRecord.runId ?? null,
+          namespacedRecord.modeId ?? null,
+          namespacedRecord.modelId ?? null,
+          namespacedRecord.admissionId ?? null,
+          namespacedRecord.admissionHash ?? null,
+          namespacedRecord.operationKind ?? null,
+          namespacedRecord.status,
+          namespacedRecord.dispatch === undefined ? null : JSON.stringify(namespacedRecord.dispatch),
+          'result' in namespacedRecord &&
+          namespacedRecord.result !== undefined &&
+          !(namespacedRecord.status === 'completed' && namespacedRecord.erased === true)
+            ? JSON.stringify(namespacedRecord.result)
+            : null,
+          messageEvidenceErrorColumn(namespacedRecord),
+          namespacedRecord.createdAt,
+          namespacedRecord.updatedAt,
+        ],
+      });
       await tx.commit();
-      return { created, applied: true };
+      return { created: true, applied: true };
     } catch (err) {
       if (!tx.closed) await tx.rollback();
       if (isUniqueConstraintError(err)) {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { PubSub as PubSubClient } from '@google-cloud/pubsub';
+import { PubSub as PubSubClient, SubscriptionCloseBehaviors } from '@google-cloud/pubsub';
 import type { ClientConfig, Message, Subscription } from '@google-cloud/pubsub';
 import { PubSub } from '@mastra/core/events';
 import type { Event, EventCallback, PublishEvent, SubscribeOptions } from '@mastra/core/events';
@@ -134,6 +134,15 @@ export class GoogleCloudPubSub extends PubSub {
     super();
     this.pubsub = new PubSubClient(config);
     this.instanceId = crypto.randomUUID();
+  }
+
+  /**
+   * A message a subscriber neither acks nor nacks is delivered again once its
+   * ack deadline passes. The client library extends the deadline while this
+   * process lives, so only a dead subscriber's messages come back.
+   */
+  override get redeliversUnacked(): boolean {
+    return true;
   }
 
   getSubscriptionName(topic: string, group?: string, logicalTopic: string = topic) {
@@ -329,6 +338,14 @@ export class GoogleCloudPubSub extends PubSub {
         }
       });
     };
+
+    // The client's default is to nack every message it holds when the subscription closes, including the ones a
+    // callback is still handling. In a group that hands a workflow step in flight to another subscriber, which
+    // runs it again. Without a group nobody else reads the subscription, and waiting for a callback that never
+    // acks would keep the process alive for up to an hour.
+    if (group) {
+      subscription.setOptions({ closeOptions: { behavior: SubscriptionCloseBehaviors.WaitForProcessing } });
+    }
 
     this.messageListeners[subscriptionKey] = messageListener;
     subscription.on('message', messageListener);

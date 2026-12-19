@@ -7,7 +7,14 @@ import type { MastraScorers } from '../evals';
 import type { PubSub } from '../events/pubsub';
 import type { IMastraLogger } from '../logger';
 import type { Mastra } from '../mastra';
-import type { AnySpan, ObservabilityContext, TracingOptions, TracingPolicy, TracingProperties } from '../observability';
+import type {
+  AnySpan,
+  ObservabilityContext,
+  ResumeTracingContext,
+  TracingOptions,
+  TracingPolicy,
+  TracingProperties,
+} from '../observability';
 import type { RequestContext } from '../request-context';
 import type { InferPublicSchema, PublicSchema, StandardSchemaWithJSON, InferStandardSchemaOutput } from '../schema';
 import type { OutputSchema } from '../stream';
@@ -68,7 +75,7 @@ export type WorkflowRunStartOptions = {
   perStep?: boolean;
 } & Partial<ObservabilityContext>;
 
-export type { ChunkType, WorkflowStreamEvent } from '../stream/types';
+export type { ChunkType, WorkflowStreamEvent, WorkflowRunOutputChunk } from '../stream/types';
 export type { MastraWorkflowStream } from '../stream/MastraWorkflowStream';
 
 export type WorkflowEngineType = string;
@@ -364,11 +371,7 @@ export type WorkflowStateSingleStepResult = {
 
 export type WorkflowStateStepResult = WorkflowStateSingleStepResult | WorkflowStateSingleStepResult[];
 
-export type WorkflowStateTracingContext = {
-  traceId?: string;
-  spanId?: string;
-  parentSpanId?: string;
-};
+export type WorkflowStateTracingContext = ResumeTracingContext;
 
 /**
  * Unified workflow state that combines metadata with processed execution state.
@@ -749,6 +752,15 @@ export interface WorkflowRunState {
    */
   resumeIntent?: WorkflowResumeIntentV1;
   /**
+   * The run's `lastSeq` when the evented engine applied `pruneSnapshot` to this finished storage v2
+   * run, written in the same write as the pruned results. A redelivered `workflow.end` sees it and
+   * doesn't prune again: the hook would read its own output, since the first prune replaced the
+   * results it was applied to. Cleared by the engine-built headers of a drive that re-runs the run
+   * (a restart or time travel), whose finish prunes again.
+   * @internal
+   */
+  prunedAtSeq?: number;
+  /**
    * Epoch ms when an agent resume claimed this suspended run (status `pending`). Lets a later
    * resume recognize a claim abandoned by a process that died before starting the run.
    * @internal
@@ -761,8 +773,53 @@ export interface WorkflowRunState {
    * @internal
    */
   resumeLeasedClaimAt?: number;
-  /** @internal Snapshot created only to guard evented step deliveries. */
+  /**
+   * What the agent resume that claimed this run resumes it with, written in the same update as
+   * `resumeClaimedAt`. A later process replays it to finish a resume whose claimant died. Only
+   * describes the current claim while `claimedAt === resumeClaimedAt`.
+   * @internal
+   */
+  resumeClaimIntent?: {
+    claimedAt: number;
+    /** The suspended tool call the resume targets. Absent when the resume targeted none. */
+    toolCallId?: string;
+    /** The approval decision or `resumeSchema` data the resume passes to the suspended tool call. */
+    resumeData?: unknown;
+  };
+  /**
+   * @internal Snapshot stored only because evented step guards or storage v2 need it while the run
+   * runs; the workflow's `shouldPersistSnapshot` declined it.
+   */
   guardedOnlySnapshot?: boolean;
+  /**
+   * @internal Random id the execution that stored a guarded-only snapshot picked for it. A declined
+   * suspend deletes the record only while it still carries this id, so a newer record stored under
+   * the same run id is kept.
+   */
+  guardedOnlySnapshotId?: string;
+  /**
+   * @internal Every resume or time travel event the evented start handler applied to this run, in
+   * order, so a repeated delivery of any of them does not rewrite the run again.
+   */
+  appliedTriggerEventIds?: string[];
+  /**
+   * @internal The occurrence the latest applied event expected on the step it targets. A resume event
+   * on storage v2 carries no step results, so a repeated delivery compares the stored step against this.
+   */
+  appliedTriggerTargetStartedBy?: string;
+  /**
+   * @internal The `workflow.start` event that took this run from `pending` to `running`. A start is
+   * written `pending` and dispatched; the evented start handler moves it with a compare-and-set, so a
+   * caller whose dispatch publish was rejected can still settle the run as failed only while no
+   * worker took it. A repeated delivery of this event finds it here.
+   */
+  startEventId?: string;
+  /**
+   * @internal Set by the evented `start()` and `startAsync()` on the `pending` run they write before the dispatch, so
+   * recovery can tell a started run no worker took yet from a run that was only created. The input can't tell: a
+   * start without input stores none.
+   */
+  startRequested?: true;
   /** Tripwire data when status is 'tripwire' */
   tripwire?: StepTripwireInfo;
   stepExecutionPath?: string[];
@@ -804,17 +861,31 @@ export interface WorkflowStartCallbackInfo {
 }
 
 /**
+ * How a run's result holds its step results, by the workflow's `storageVersion`. On `1` it's the
+ * record. On `2` it's an async loader, so returning the result reads none of the step results the
+ * run kept only in storage: `await result.steps()` reads them. A version the type doesn't know
+ * (`any`) keeps the record, and `1 | 2` is either, told apart with `typeof steps === 'function'`.
+ */
+// `[TStorageVersion] extends [1]` only holds for `any` here, which keeps the record. Written this way,
+// rather than as an `any` check, a result for `1` is still assignable to one for `1 | 2`.
+export type WorkflowStepResults<TStepResults, TStorageVersion extends 1 | 2 = 1> = TStorageVersion extends 2
+  ? [TStorageVersion] extends [1]
+    ? TStepResults
+    : () => Promise<TStepResults>
+  : TStepResults;
+
+/**
  * Result object passed to the onFinish callback when a workflow completes.
  */
-export interface WorkflowFinishCallbackResult {
+export interface WorkflowFinishCallbackResult<TStorageVersion extends 1 | 2 = 1> {
   /** The final status of the workflow */
   status: WorkflowRunStatus;
   /** The workflow result (only for successful workflows) */
   result?: any;
   /** Error details (only for failed workflows) */
   error?: SerializedError;
-  /** All step results */
-  steps: Record<string, StepResult<any, any, any, any>>;
+  /** All step results. On storage v2, an async loader that reads them. */
+  steps: WorkflowStepResults<Record<string, StepResult<any, any, any, any>>, TStorageVersion>;
   /** Tripwire info (only if failure was due to tripwire) */
   tripwire?: StepTripwireInfo;
   /** The unique workflow run ID */
@@ -839,13 +910,13 @@ export interface WorkflowFinishCallbackResult {
 /**
  * Error info object passed to the onError callback when a workflow fails.
  */
-export interface WorkflowErrorCallbackInfo {
+export interface WorkflowErrorCallbackInfo<TStorageVersion extends 1 | 2 = 1> {
   /** The failure status (either 'failed' or 'tripwire') */
   status: 'failed' | 'tripwire';
   /** Error details */
   error?: SerializedError;
-  /** All step results */
-  steps: Record<string, StepResult<any, any, any, any>>;
+  /** All step results. On storage v2, an async loader that reads them. */
+  steps: WorkflowStepResults<Record<string, StepResult<any, any, any, any>>, TStorageVersion>;
   /** Tripwire info (only if status is 'tripwire') */
   tripwire?: StepTripwireInfo;
   /** The unique workflow run ID */
@@ -876,7 +947,7 @@ export type ShouldPersistSnapshotFn = (params: {
   workflowStatus: WorkflowRunStatus;
 }) => boolean;
 
-export interface WorkflowOptions {
+export interface WorkflowOptions<TStorageVersion extends 1 | 2 = 1> {
   tracingPolicy?: TracingPolicy;
   validateInputs?: boolean;
   /**
@@ -905,8 +976,24 @@ export interface WorkflowOptions {
    * whose side effects must not be re-driven by a blanket restart — durable
    * agent workflows set this to false because their recovery is owned by the
    * dedicated opt-in path (`recovery.durableAgents: 'auto'`).
+   *
+   * It also decides whether a default-engine run holds a storage run lease while
+   * it executes. On storage with run fencing, a leased run's saves carry that
+   * lease, so once another process takes the run over, storage refuses this
+   * process's saves and its call rejects with `STORAGE_RUN_FENCE_CONFLICT`.
    */
   autoRestartActiveRuns?: boolean;
+  /**
+   * How long, in milliseconds, the storage run lease of this workflow's runs lasts
+   * without a renewal. Only runs that take a lease use it (see
+   * `autoRestartActiveRuns`). The lease is renewed every third of it, so a step
+   * that blocks the event loop for longer than this lets another process take
+   * the run over. A restart over a lease that lapsed doubles it, up to 8 times
+   * this value. Defaults to `MASTRA_AGENT_THREAD_LEASE_TTL_MS` (15000).
+   * Values under 1000 are raised to 1000.
+   * `createRun({ leaseTtlMs })` overrides it for one run.
+   */
+  leaseTtlMs?: number;
   shouldPersistSnapshot?: ShouldPersistSnapshotFn;
   /**
    * Evaluates `shouldPersistSnapshot` before entering the durable operation so a
@@ -931,6 +1018,15 @@ export interface WorkflowOptions {
    * @internal Set by durable agent loops, whose suspended-run listing reads the stored status.
    */
   persistResumeClaim?: boolean;
+
+  /**
+   * Only this process cancels runs of this workflow (`run.cancel()` or an aborted signal), so
+   * the default engine does not read a stored `canceled` status before or between steps.
+   *
+   * @internal Set by workflows the framework creates for each agent call (stream preparation
+   * and combined processors). Their runs are never stored, so a status read can only miss.
+   */
+  localCancellationOnly?: boolean;
 
   /**
    * Identifies step errors raised because this execution lost, or could not
@@ -965,15 +1061,98 @@ export interface WorkflowOptions {
   persistedRequestContext?: (requestContext: Record<string, any>) => Record<string, any>;
 
   /**
+   * Call `onLost` if the execution `requestContext` claims loses the run before its caller receives a result,
+   * so a caller waiting on the evented engine stops waiting for a finish that will never be its own.
+   * Returns a function that stops watching.
+   *
+   * @internal Set by durable agent workflows.
+   */
+  watchExecutionLoss?: (requestContext: RequestContext, runId: string, onLost: (error: Error) => void) => () => void;
+
+  /**
+   * Whether a run of this workflow that is nested in another run publishes its
+   * end, suspend and failure to the `workflows-finish` topic. Defaults to `true`:
+   * a caller can resume a nested run by its own run id and wait for its result
+   * there. Set to `false` when nothing ever waits on the nested run itself. The
+   * parent still receives the outcome, which travels on the `workflows` topic.
+   * Evented engine only.
+   *
+   * @internal Set by durable agent workflows, whose finish events carry the
+   * whole conversation once per model step.
+   */
+  publishNestedFinish?: boolean;
+
+  /**
+   * Called once a top-level run of this workflow has saved its suspension, so a caller can resume
+   * it, and before the suspension is announced on `workflows-finish`. (When `shouldPersistSnapshot`
+   * skips the save, at the point it would have been saved.) It runs in the worker that saved it;
+   * `pubsub` is the one steps receive and `result` the run's suspended result. A throw is logged
+   * and does not fail the suspension, which is already saved. Evented engine only.
+   *
+   * @internal Set by durable agent workflows, which publish the prompts their worker steps captured
+   * only once the suspension can be answered.
+   */
+  onSuspendPersisted?: (args: {
+    runId: string;
+    pubsub: PubSub;
+    requestContext: RequestContext;
+    result: unknown;
+    mastra?: Mastra;
+  }) => Promise<void>;
+
+  /**
    * Transforms the run snapshot immediately before it is persisted.
    * Called at every snapshot persist site (both engines). Must be a pure
    * function returning JSON-safe data — the snapshot may cross a pubsub
    * codec boundary. Defaults to identity (no change).
    *
+   * On storage version 2 it's called once, when the run finishes, with every
+   * step result, and only for a workflow that sets `storageVersion: 2` itself.
+   * A redelivered finish event doesn't prune the stored run again: the run
+   * remembers it was pruned until a restart or time travel re-runs it.
+   * Concurrent duplicate deliveries can still each invoke the hook, always
+   * with the same unpruned results, so keep the hook side-effect-free.
+   * Suspended runs aren't pruned: their later steps read earlier results from
+   * storage. Step results the hook returns as the same object aren't written
+   * again, and the run's result keeps the unpruned step results. Replace step
+   * results rather than removing them: on the default engine, a step result
+   * the hook leaves out stays stored.
+   *
    * Used internally by agent-loop workflows to strip data that is never
    * read on resume (stale suspend payloads, duplicated message arrays).
    */
   pruneSnapshot?: (params: { snapshot: WorkflowRunState; workflowStatus: WorkflowRunStatus }) => WorkflowRunState;
+
+  /**
+   * How runs of this workflow are stored. `1` (default) rewrites one snapshot
+   * per run on every write. `2` stores a run header plus per-step entries, and
+   * each write sends only what changed.
+   *
+   * Version 2 requires the default or evented execution engine and a storage
+   * adapter that supports it (in-memory, `@mastra/pg`, `@mastra/libsql`).
+   * Steps read earlier results with `getStepResultAsync`; sync `getStepResult`
+   * throws. Runs keep the version they were created with: a run resumed after
+   * this option changes continues in its stored version. A nested workflow's
+   * run uses its parent run's version, so this option applies only when the
+   * workflow runs on its own.
+   *
+   * On version 2 a run's result holds its step results as an async loader,
+   * `await result.steps()`, so returning a result doesn't read them all back.
+   *
+   * @experimental
+   */
+  storageVersion?: TStorageVersion;
+
+  /**
+   * When `storageVersion` isn't set, a new top-level run takes version 2 if
+   * it runs on the default or evented engine and the store supports it,
+   * otherwise 1.
+   * Unlike an explicit `storageVersion: 2`, this never throws, and runs it
+   * stores as version 2 skip `pruneSnapshot`.
+   *
+   * @internal
+   */
+  autoStorageVersion?: boolean;
 
   /**
    * Called before a workflow run starts executing, and awaited.
@@ -994,14 +1173,14 @@ export interface WorkflowOptions {
    * This callback is invoked server-side without requiring client-side .watch().
    * Errors thrown in this callback are caught and logged, not propagated.
    */
-  onFinish?: (result: WorkflowFinishCallbackResult) => Promise<void> | void;
+  onFinish?: (result: WorkflowFinishCallbackResult<TStorageVersion>) => Promise<void> | void;
 
   /**
    * Called only when workflow execution fails (failed or tripwire status).
    * This callback is invoked server-side without requiring client-side .watch().
    * Errors thrown in this callback are caught and logged, not propagated.
    */
-  onError?: (errorInfo: WorkflowErrorCallbackInfo) => Promise<void> | void;
+  onError?: (errorInfo: WorkflowErrorCallbackInfo<TStorageVersion>) => Promise<void> | void;
 }
 
 export type WorkflowInfo = {
@@ -1015,7 +1194,7 @@ export type WorkflowInfo = {
   outputSchema: string | undefined;
   stateSchema: string | undefined;
   requestContextSchema: string | undefined;
-  options?: WorkflowOptions;
+  options?: WorkflowOptions<any>;
   stepCount?: number;
   /** Whether this workflow is a processor workflow (auto-generated from agent processors) */
   isProcessorWorkflow?: boolean;
@@ -1491,7 +1670,29 @@ export type ToolStep<
   execute: (input: TSchemaIn, context?: TContext) => Promise<any>;
 };
 
-export type WorkflowResult<TState, TInput, TOutput, TSteps extends Step<string, any, any, any, any, any>[]> =
+/** A workflow's step results, typed by each step's schemas. */
+type TypedStepResults<TSteps extends Step<string, any, any, any, any, any>[]> = {
+  [K in keyof StepsRecord<TSteps>]: StepsRecord<TSteps>[K]['outputSchema'] extends undefined
+    ? StepResult<unknown, unknown, unknown, unknown>
+    : StepResult<
+        InferStandardSchemaOutput<StepsRecord<TSteps>[K]['inputSchema']>,
+        StepsRecord<TSteps>[K]['resumeSchema'] extends StandardSchemaWithJSON<any>
+          ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['resumeSchema']>
+          : unknown,
+        StepsRecord<TSteps>[K]['suspendSchema'] extends StandardSchemaWithJSON<any>
+          ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['suspendSchema']>
+          : unknown,
+        InferStandardSchemaOutput<StepsRecord<TSteps>[K]['outputSchema']>
+      >;
+};
+
+export type WorkflowResult<
+  TState,
+  TInput,
+  TOutput,
+  TSteps extends Step<string, any, any, any, any, any>[],
+  TStorageVersion extends 1 | 2 = 1,
+> =
   | ({
       status: 'success';
       state?: TState;
@@ -1499,20 +1700,7 @@ export type WorkflowResult<TState, TInput, TOutput, TSteps extends Step<string, 
       resumeLabels?: Record<string, { stepId: string; forEachIndex?: number }>;
       result: TOutput;
       input: TInput;
-      steps: {
-        [K in keyof StepsRecord<TSteps>]: StepsRecord<TSteps>[K]['outputSchema'] extends undefined
-          ? StepResult<unknown, unknown, unknown, unknown>
-          : StepResult<
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['inputSchema']>,
-              StepsRecord<TSteps>[K]['resumeSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['resumeSchema']>
-                : unknown,
-              StepsRecord<TSteps>[K]['suspendSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['suspendSchema']>
-                : unknown,
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['outputSchema']>
-            >;
-      };
+      steps: WorkflowStepResults<TypedStepResults<TSteps>, TStorageVersion>;
     } & TracingProperties)
   | ({
       status: 'failed';
@@ -1520,20 +1708,7 @@ export type WorkflowResult<TState, TInput, TOutput, TSteps extends Step<string, 
       state?: TState;
       stepExecutionPath?: string[];
       resumeLabels?: Record<string, { stepId: string; forEachIndex?: number }>;
-      steps: {
-        [K in keyof StepsRecord<TSteps>]: StepsRecord<TSteps>[K]['outputSchema'] extends undefined
-          ? StepResult<unknown, unknown, unknown, unknown>
-          : StepResult<
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['inputSchema']>,
-              StepsRecord<TSteps>[K]['resumeSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['resumeSchema']>
-                : unknown,
-              StepsRecord<TSteps>[K]['suspendSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['suspendSchema']>
-                : unknown,
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['outputSchema']>
-            >;
-      };
+      steps: WorkflowStepResults<TypedStepResults<TSteps>, TStorageVersion>;
       error: Error;
     } & TracingProperties)
   | ({
@@ -1542,20 +1717,7 @@ export type WorkflowResult<TState, TInput, TOutput, TSteps extends Step<string, 
       state?: TState;
       stepExecutionPath?: string[];
       resumeLabels?: Record<string, { stepId: string; forEachIndex?: number }>;
-      steps: {
-        [K in keyof StepsRecord<TSteps>]: StepsRecord<TSteps>[K]['outputSchema'] extends undefined
-          ? StepResult<unknown, unknown, unknown, unknown>
-          : StepResult<
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['inputSchema']>,
-              StepsRecord<TSteps>[K]['resumeSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['resumeSchema']>
-                : unknown,
-              StepsRecord<TSteps>[K]['suspendSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['suspendSchema']>
-                : unknown,
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['outputSchema']>
-            >;
-      };
+      steps: WorkflowStepResults<TypedStepResults<TSteps>, TStorageVersion>;
       /** Tripwire data including reason, retry flag, metadata, and processor ID */
       tripwire: StepTripwireInfo;
     } & TracingProperties)
@@ -1565,20 +1727,7 @@ export type WorkflowResult<TState, TInput, TOutput, TSteps extends Step<string, 
       state?: TState;
       stepExecutionPath?: string[];
       resumeLabels?: Record<string, { stepId: string; forEachIndex?: number }>;
-      steps: {
-        [K in keyof StepsRecord<TSteps>]: StepsRecord<TSteps>[K]['outputSchema'] extends undefined
-          ? StepResult<unknown, unknown, unknown, unknown>
-          : StepResult<
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['inputSchema']>,
-              StepsRecord<TSteps>[K]['resumeSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['resumeSchema']>
-                : unknown,
-              StepsRecord<TSteps>[K]['suspendSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['suspendSchema']>
-                : unknown,
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['outputSchema']>
-            >;
-      };
+      steps: WorkflowStepResults<TypedStepResults<TSteps>, TStorageVersion>;
       suspendPayload: any;
       suspended: [string[], ...string[][]];
     } & TracingProperties)
@@ -1588,41 +1737,21 @@ export type WorkflowResult<TState, TInput, TOutput, TSteps extends Step<string, 
       stepExecutionPath?: string[];
       resumeLabels?: Record<string, { stepId: string; forEachIndex?: number }>;
       input: TInput;
-      steps: {
-        [K in keyof StepsRecord<TSteps>]: StepsRecord<TSteps>[K]['outputSchema'] extends undefined
-          ? StepResult<unknown, unknown, unknown, unknown>
-          : StepResult<
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['inputSchema']>,
-              StepsRecord<TSteps>[K]['resumeSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['resumeSchema']>
-                : unknown,
-              StepsRecord<TSteps>[K]['suspendSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['suspendSchema']>
-                : unknown,
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['outputSchema']>
-            >;
-      };
+      steps: WorkflowStepResults<TypedStepResults<TSteps>, TStorageVersion>;
     } & TracingProperties);
 
-export type WorkflowStreamResult<TState, TInput, TOutput, TSteps extends Step<string, any, any>[]> =
-  | WorkflowResult<TState, TInput, TOutput, TSteps>
+export type WorkflowStreamResult<
+  TState,
+  TInput,
+  TOutput,
+  TSteps extends Step<string, any, any>[],
+  TStorageVersion extends 1 | 2 = 1,
+> =
+  | WorkflowResult<TState, TInput, TOutput, TSteps, TStorageVersion>
   | {
       status: 'running' | 'waiting' | 'pending' | 'canceled';
       input: TInput;
-      steps: {
-        [K in keyof StepsRecord<TSteps>]: StepsRecord<TSteps>[K]['outputSchema'] extends undefined
-          ? StepResult<unknown, unknown, unknown, unknown>
-          : StepResult<
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['inputSchema']>,
-              StepsRecord<TSteps>[K]['resumeSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['resumeSchema']>
-                : unknown,
-              StepsRecord<TSteps>[K]['suspendSchema'] extends StandardSchemaWithJSON<any>
-                ? InferStandardSchemaOutput<StepsRecord<TSteps>[K]['suspendSchema']>
-                : unknown,
-              InferStandardSchemaOutput<StepsRecord<TSteps>[K]['outputSchema']>
-            >;
-      };
+      steps: WorkflowStepResults<TypedStepResults<TSteps>, TStorageVersion>;
     };
 
 export type WorkflowConfig<
@@ -1632,6 +1761,7 @@ export type WorkflowConfig<
   TOutput,
   TSteps extends Step[],
   TRequestContext extends Record<string, any> | unknown = unknown,
+  TStorageVersion extends 1 | 2 = 1,
 > = {
   mastra?: Mastra;
   id: TWorkflowId;
@@ -1652,7 +1782,7 @@ export type WorkflowConfig<
     attempts?: number;
     delay?: number;
   };
-  options?: WorkflowOptions;
+  options?: WorkflowOptions<TStorageVersion>;
   /** Type of workflow - 'processor' for processor workflows, 'default' otherwise */
   type?: WorkflowType;
   /**
@@ -1713,6 +1843,7 @@ export type CreateWorkflowParams<
   TOutputSchema extends PublicSchema<any> = PublicSchema<any>,
   TSteps extends Step[] = Step[],
   TRequestContextSchema extends PublicSchema<any> | undefined = undefined,
+  TStorageVersion extends 1 | 2 = 1,
 > = {
   mastra?: Mastra;
   id: TWorkflowId;
@@ -1725,7 +1856,7 @@ export type CreateWorkflowParams<
   executionEngine?: ExecutionEngine;
   steps?: TSteps;
   retryConfig?: { attempts?: number; delay?: number };
-  options?: WorkflowOptions;
+  options?: WorkflowOptions<TStorageVersion>;
   type?: WorkflowType;
   schedule?: WorkflowScheduleInput<
     NoInfer<InferSchemaOutput<TInputSchema>>,
@@ -1810,6 +1941,8 @@ export type ExecutionContext = {
   tracingIds?: {
     traceId: string;
     workflowSpanId: string;
+    /** The run's sampling decision. Spans started from these ids repeat it instead of sampling again. */
+    sampled?: boolean;
   };
 };
 
@@ -1820,6 +1953,16 @@ export type ExecutionContext = {
  */
 export type MutableContext = {
   state: Record<string, any>;
+  /**
+   * @internal Set when `state` is a nested run's state: the JSON state its changes are relative
+   * to. Applying it applies those changes to the state then, not `state` itself.
+   */
+  stateBase?: Record<string, unknown>;
+  /**
+   * @internal A storage v2 step's `setState` changes, applied on top of the state then. A key set
+   * to `undefined` is deleted.
+   */
+  stateDelta?: Record<string, unknown>;
   suspendedPaths: Record<string, number[]>;
   resumeLabels: Record<
     string,

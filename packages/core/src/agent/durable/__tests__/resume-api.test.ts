@@ -24,6 +24,7 @@ import { MockMemory } from '../../../memory/mock';
 import type { Processor } from '../../../processors';
 import { RequestContext } from '../../../request-context';
 import { InMemoryStore } from '../../../storage';
+import { ChunkFrom } from '../../../stream/types';
 import { createTool } from '../../../tools';
 import type { WorkflowRunState } from '../../../workflows/types';
 import { Agent } from '../../agent';
@@ -638,7 +639,7 @@ describe('Resume API', () => {
         const staleResume = durableAgent.resumeStream({ approved: true }, { runId });
         await offsetReadStarted;
 
-        durableAgent.runRegistry.cleanupBound(runId, first.workflowInput.runtimeBindingId);
+        durableAgent.runRegistry.cleanupBound(runId, first.workflowInput.runtimeBindingId!);
         globalRunRegistry.delete(runId);
         const second = await durableAgent.prepare('second', { runId });
         secondBindingId = second.workflowInput.runtimeBindingId;
@@ -1213,6 +1214,19 @@ describe('Resume with CachingPubSub Event Replay', () => {
       }
       return originalPersist(args);
     });
+    // Storage v2 stores a status in the run's header.
+    for (const method of [
+      'appendWorkflowRunEntries',
+      'writeWorkflowRunCheckpoint',
+      'updateWorkflowRunHeader',
+    ] as const) {
+      const write = (workflows[method] as (args: any) => Promise<unknown>).bind(workflows);
+      (workflows[method] as (args: any) => Promise<unknown>) = async args => {
+        const status = method === 'updateWorkflowRunHeader' ? args.opts?.status : args.header?.status;
+        if (status === 'suspended') await new Promise(resolve => setTimeout(resolve, 300));
+        return write(args);
+      };
+    }
 
     const tool = createTool({
       id: 'approvalTool',
@@ -1527,7 +1541,7 @@ describe('Observe API', () => {
         outputProcessors: [{ id: 'private-processor', processOutputStream }],
         returnScorerData: true,
       });
-      const entry = globalRunRegistry.get(runId)!;
+      const entry = globalRunRegistry.get(runId, mastra)!;
       entry.messageList!.add({ role: 'assistant', content: 'Private producer answer' }, 'response');
       // PF-6640 sync: the fork snapshots the caller's request context at prepare(), so the
       // entry holds a copy; the observer must leave that exact copy in place.
@@ -1548,7 +1562,7 @@ describe('Observe API', () => {
         expect(processOutputStream).not.toHaveBeenCalled();
         expect(subscribe).not.toHaveBeenCalled();
         expect(observer.runRegistry.has(runId)).toBe(false);
-        expect(globalRunRegistry.get(runId)).toBe(entry);
+        expect(globalRunRegistry.get(runId, mastra)).toBe(entry);
         expect(entry.requestContext).toBe(entryRequestContext);
 
         const ownerResult = await producer.observe(runId);
@@ -1572,7 +1586,7 @@ describe('Observe API', () => {
       } finally {
         unexpectedResult?.detach();
         producer.runRegistry.cleanup(runId);
-        globalRunRegistry.delete(runId);
+        globalRunRegistry.delete(runId, mastra);
         resolveProcessors.mockRestore();
         subscribe.mockRestore();
       }
@@ -1603,7 +1617,7 @@ describe('Observe API', () => {
           outputProcessors: [processor],
           returnScorerData: true,
         });
-        const entry = globalRunRegistry.get(runId)!;
+        const entry = globalRunRegistry.get(runId, mastra)!;
         expect(entry.agentId).toBe(producer.id);
         expect(producer.runRegistry.get(runId)?.agentId).toBe(producer.id);
         if (identity === 'legacy') delete entry.agentId;
@@ -1618,7 +1632,7 @@ describe('Observe API', () => {
           await emitChunkEvent(producer.pubsub, runId, {
             type: 'text-delta',
             runId,
-            from: 'AGENT',
+            from: ChunkFrom.AGENT,
             payload: { id: 'observed-text', text: 'Live observer answer' },
           });
           await emitFinishEvent(producer.pubsub, runId, {
@@ -1638,7 +1652,7 @@ describe('Observe API', () => {
         } finally {
           result.detach();
           producer.runRegistry.cleanup(runId);
-          globalRunRegistry.delete(runId);
+          globalRunRegistry.delete(runId, mastra);
           resolveProcessors.mockRestore();
         }
       },
@@ -1718,7 +1732,7 @@ describe('Observe API', () => {
         name: 'Partial Observe Agent',
         instructions: 'Test partial worker state',
         model: createTextModel('unused') as LanguageModelV2,
-        outputProcessors: [{ id: 'persisted-observer-processor', processOutputStream: ({ part }) => part }],
+        outputProcessors: [{ id: 'persisted-observer-processor', processOutputStream: async ({ part }) => part }],
       });
       const durableAgent = createDurableAgent({ agent: baseAgent, pubsub: cachingPubsub });
       new Mastra({ agents: { durableAgent }, storage: store, logger: false });
@@ -1829,7 +1843,7 @@ describe('Observe API', () => {
       await emitChunkEvent(cachingPubsub, runId, {
         type: 'text-delta',
         runId,
-        from: 'AGENT',
+        from: ChunkFrom.AGENT,
         payload: { id: 'fallback-text', text: 'Fallback answer' },
       });
       await emitFinishEvent(cachingPubsub, runId, {
@@ -1995,7 +2009,7 @@ describe('Observe API', () => {
     const first = await durableAgent.prepare('first', { runId });
     const staleObserver = await durableAgent.observe(runId);
 
-    durableAgent.runRegistry.cleanupBound(runId, first.workflowInput.runtimeBindingId);
+    durableAgent.runRegistry.cleanupBound(runId, first.workflowInput.runtimeBindingId!);
     globalRunRegistry.delete(runId);
     const second = await durableAgent.prepare('second', { runId });
     const newerController = new AbortController();
@@ -2018,7 +2032,7 @@ describe('Observe API', () => {
       expect.objectContaining({ type: 'second-binding-event', data: { binding: 'second' } }),
     ]);
 
-    durableAgent.runRegistry.cleanupBound(runId, second.workflowInput.runtimeBindingId);
+    durableAgent.runRegistry.cleanupBound(runId, second.workflowInput.runtimeBindingId!);
     globalRunRegistry.delete(runId);
     await cachingPubsub.clearTopic(AGENT_CONTROL_TOPIC(runId, first.workflowInput.runtimeBindingId!));
     await cachingPubsub.clearTopic(topic);
@@ -2098,5 +2112,743 @@ describe('per-call tool injection survives in-process resume', () => {
     expect(tools).toBeDefined();
     expect(tools?.perCallToolsetTool).toBeDefined();
     cleanup();
+  });
+});
+
+// ============================================================================
+// Native Agent durable PF-1875, PF-5928, and snapshot-pair invariants
+// ============================================================================
+
+describe('native Agent durable cold-recovery, bound-abort, and snapshot-pair invariants', () => {
+  let innerPubsub: EventEmitterPubSub;
+  let pubsub: CachingPubSub;
+
+  beforeEach(() => {
+    innerPubsub = new EventEmitterPubSub();
+    pubsub = new CachingPubSub(innerPubsub, new InMemoryServerCache());
+  });
+
+  afterEach(async () => {
+    globalRunRegistry.clear();
+    await innerPubsub.close();
+  });
+
+  it('refuses native durable cold recover() and cold resume() when the run or agent uses processors (PF-1875)', async () => {
+    const storage = new InMemoryStore();
+    const processOutputStream = vi.fn(async ({ part }) => part);
+    const suspendingTool = createTool({
+      id: 'pause-tool',
+      description: 'Pause for input',
+      inputSchema: z.object({}),
+      execute: async (_input, context) => {
+        if (!context?.agent?.resumeData) {
+          return context?.agent?.suspend({ prompt: 'waiting' });
+        }
+        return { resumed: true };
+      },
+    });
+
+    // Host A starts and suspends a native durable run with an output processor.
+    const hostAAgent = new Agent({
+      id: 'native-pf1875-agent',
+      name: 'Native PF1875 Agent',
+      instructions: 'Test',
+      model: createSuspendingToolModel('pause-tool', {}) as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      outputProcessors: [{ id: 'track-output', processOutputStream } as any],
+      durable: { executionEngine: 'default' },
+    });
+    const mastraA = new Mastra({ agents: { native: hostAAgent }, storage, pubsub, logger: false });
+    const runId = 'native-pf1875-suspended-run';
+    const started = await hostAAgent.stream('go', { runId, closeOnSuspend: true });
+    for await (const _chunk of started.fullStream) {
+      // drain until suspension
+    }
+    const workflowsStore = (await storage.getStore('workflows'))!;
+    await vi.waitFor(async () =>
+      expect(await workflowsStore.loadWorkflowRunStatus({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })).toBe(
+        'suspended',
+      ),
+    );
+    await mastraA.shutdown();
+    globalRunRegistry.clear();
+    processOutputStream.mockClear();
+
+    // Host B (cold process) tries to resume the processor-backed suspended run.
+    const hostBAgent = new Agent({
+      id: 'native-pf1875-agent',
+      name: 'Native PF1875 Agent',
+      instructions: 'Test',
+      model: createTextModel('after-resume') as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      outputProcessors: [{ id: 'track-output', processOutputStream } as any],
+      durable: { executionEngine: 'default' },
+    });
+    const mastraB = new Mastra({ agents: { native: hostBAgent }, storage, pubsub, logger: false });
+    await expect(hostBAgent.resume(runId, { ok: true })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+    });
+    expect(processOutputStream).not.toHaveBeenCalled();
+    expect(globalRunRegistry.has(runId)).toBe(false);
+
+    // Cold recover() on a running snapshot with hasProcessors: true must also fail closed.
+    const recoverRunId = 'native-pf1875-running-run';
+    const messageList = new MessageList();
+    messageList.add('hello', 'user');
+    await workflowsStore.persistWorkflowSnapshot({
+      workflowName: DurableStepIds.AGENTIC_LOOP,
+      runId: recoverRunId,
+      snapshot: {
+        runId: recoverRunId,
+        status: 'running',
+        value: {},
+        context: {
+          input: {
+            __workflowKind: 'durable-agent',
+            runId: recoverRunId,
+            agentId: 'native-pf1875-agent',
+            agentName: 'Native PF1875 Agent',
+            hasProcessors: true,
+            messageListState: messageList.serialize(),
+            toolsMetadata: [],
+            modelConfig: serializeModelConfig(createTextModel('recovered') as LanguageModelV2),
+            options: {},
+            state: {},
+          },
+        },
+        activePaths: [],
+        activeStepsPath: {},
+        serializedStepGraph: [],
+        suspendedPaths: {},
+        resumeLabels: {},
+        waitingPaths: {},
+        timestamp: Date.now(),
+      } as WorkflowRunState,
+    });
+    await expect(hostBAgent.recover(recoverRunId)).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+    });
+    expect(processOutputStream).not.toHaveBeenCalled();
+    expect(globalRunRegistry.has(recoverRunId)).toBe(false);
+    await mastraB.shutdown();
+  });
+
+  it('rejects a native durable cold resume when outer and nested snapshots contradict each other', async () => {
+    const storage = new InMemoryStore();
+    const suspendingTool = createTool({
+      id: 'pause-tool',
+      description: 'Pause for input',
+      inputSchema: z.object({}),
+      execute: async (_input, context) => {
+        if (!context?.agent?.resumeData) {
+          return context?.agent?.suspend({ prompt: 'waiting' });
+        }
+        return { resumed: true };
+      },
+    });
+
+    const hostAAgent = new Agent({
+      id: 'native-pair-agent',
+      name: 'Native Pair Agent',
+      instructions: 'Test',
+      model: createSuspendingToolModel('pause-tool', {}) as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      durable: { executionEngine: 'default' },
+    });
+    const mastraA = new Mastra({ agents: { native: hostAAgent }, storage, pubsub, logger: false });
+    const runId = 'native-pair-conflict-run';
+    const started = await hostAAgent.stream('go', { runId, closeOnSuspend: true });
+    for await (const _chunk of started.fullStream) {
+      // drain until suspension
+    }
+    const workflowsStore = (await storage.getStore('workflows'))!;
+    await vi.waitFor(async () =>
+      expect(await workflowsStore.loadWorkflowRunStatus({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })).toBe(
+        'suspended',
+      ),
+    );
+    await mastraA.shutdown();
+    globalRunRegistry.clear();
+
+    // Corrupt the nested execution snapshot so its agentId contradicts the outer snapshot.
+    const outerRow = await workflowsStore.getWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_LOOP, runId });
+    const outerSnap = typeof outerRow?.snapshot === 'string' ? JSON.parse(outerRow.snapshot) : outerRow?.snapshot;
+    const nestedRunId = outerSnap?.context?.[DurableStepIds.AGENTIC_EXECUTION]?.metadata?.nestedRunId ?? runId;
+    const nestedRow = await workflowsStore.getWorkflowRunById({
+      workflowName: DurableStepIds.AGENTIC_EXECUTION,
+      runId: nestedRunId,
+    });
+    expect(nestedRow).toBeDefined();
+    const nestedSnap = typeof nestedRow?.snapshot === 'string' ? JSON.parse(nestedRow.snapshot) : nestedRow?.snapshot;
+    nestedSnap.context.input.agentId = 'tampered-other-agent';
+    await workflowsStore.persistWorkflowSnapshot({
+      workflowName: DurableStepIds.AGENTIC_EXECUTION,
+      runId: nestedRunId,
+      snapshot: nestedSnap,
+    });
+
+    const hostBAgent = new Agent({
+      id: 'native-pair-agent',
+      name: 'Native Pair Agent',
+      instructions: 'Test',
+      model: createTextModel('should-not-run') as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      durable: { executionEngine: 'default' },
+    });
+    const mastraB = new Mastra({ agents: { native: hostBAgent }, storage, pubsub, logger: false });
+    await expect(hostBAgent.resume(runId, { ok: true })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_SNAPSHOT_PAIR_CONFLICT',
+    });
+    expect(globalRunRegistry.has(runId)).toBe(false);
+    await mastraB.shutdown();
+  });
+
+  it('does not let stale native durable stream or observer abort handles affect a successor reusing runId (PF-5928)', async () => {
+    const storage = new InMemoryStore();
+    const agent = new Agent({
+      id: 'native-stale-abort-agent',
+      name: 'Native Stale Abort Agent',
+      instructions: 'Test',
+      model: createTextModel('ok') as LanguageModelV2,
+      durable: { executionEngine: 'default' },
+    });
+    const mastra = new Mastra({ agents: { native: agent }, storage, pubsub, logger: false });
+    const runId = 'native-reused-run-id';
+
+    // Execution A prepares and is observed; also start a real stream to capture a native stream handle.
+    const first = await agent.prepare('first', { runId });
+    const firstBindingId = first.workflowInput.runtimeBindingId!;
+    const staleObserver = await agent.observe(runId);
+
+    // Simulate execution A ending and execution B reusing the same runId with a new binding.
+    globalRunRegistry.delete(runId);
+    const second = await agent.prepare('second', { runId });
+    const secondBindingId = second.workflowInput.runtimeBindingId!;
+    expect(secondBindingId).not.toBe(firstBindingId);
+    const secondController = new AbortController();
+    const secondEntry = globalRunRegistry.get(runId)!;
+    secondEntry.abortController = secondController;
+    secondEntry.abortSignal = secondController.signal;
+    const topic = AGENT_STREAM_TOPIC(runId);
+    await pubsub.publish(topic, { type: 'second-binding-event', runId, data: { binding: 'second' } });
+
+    await staleObserver.abort('stale-observer-abort');
+    staleObserver.cleanup();
+
+    // Execution B's controller, control topic, registry entry, and stream topic must be untouched.
+    expect(secondController.signal.aborted).toBe(false);
+    expect(await pubsub.getHistory(AGENT_CONTROL_TOPIC(runId, firstBindingId))).toEqual([
+      expect.objectContaining({ type: 'abort-request', runId }),
+    ]);
+    expect(await pubsub.getHistory(AGENT_CONTROL_TOPIC(runId, secondBindingId))).toEqual([]);
+    expect(globalRunRegistry.get(runId)?.runtimeBindingId).toBe(secondBindingId);
+    expect(await pubsub.getHistory(topic)).toEqual([
+      expect.objectContaining({ type: 'second-binding-event', data: { binding: 'second' } }),
+    ]);
+
+    // Also test a retained native stream() abort handle after execution A completes and B reuses runId.
+    globalRunRegistry.delete(runId);
+    await pubsub.clearTopic(AGENT_CONTROL_TOPIC(runId, firstBindingId));
+    await pubsub.clearTopic(topic);
+
+    const streamRunId = 'native-stream-reused-run-id';
+    const firstStream = await agent.stream('first stream', { runId: streamRunId });
+    for await (const _chunk of firstStream.fullStream) {
+      // drain execution A
+    }
+    firstStream.cleanup();
+
+    const successor = await agent.prepare('successor', { runId: streamRunId });
+    const successorBindingId = successor.workflowInput.runtimeBindingId!;
+    const successorController = new AbortController();
+    const successorEntry = globalRunRegistry.get(streamRunId)!;
+    successorEntry.abortController = successorController;
+    successorEntry.abortSignal = successorController.signal;
+
+    await firstStream.abort('stale-stream-abort');
+
+    expect(successorController.signal.aborted).toBe(false);
+    expect(await pubsub.getHistory(AGENT_CONTROL_TOPIC(streamRunId, successorBindingId))).toEqual([]);
+    expect(globalRunRegistry.get(streamRunId)?.runtimeBindingId).toBe(successorBindingId);
+
+    // Also verify a retained native resume() abort handle cannot abort a successor reusing runId.
+    globalRunRegistry.delete(streamRunId);
+    const suspendOnceTool = createTool({
+      id: 'pause-once',
+      description: 'Suspend once',
+      inputSchema: z.object({}),
+      execute: async (_input, context) => {
+        if (!context?.agent?.resumeData) {
+          return context?.agent?.suspend({ prompt: 'waiting' });
+        }
+        return { resumed: true };
+      },
+    });
+    let stepCalls = 0;
+    const resumeAgent = new Agent({
+      id: 'native-stale-resume-abort-agent',
+      name: 'Native Stale Resume Abort Agent',
+      instructions: 'Test',
+      model: new MockLanguageModelV2({
+        doStream: async () => {
+          stepCalls++;
+          if (stepCalls === 1) {
+            return {
+              rawCall: { rawPrompt: null, rawSettings: {} },
+              warnings: [],
+              stream: convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                { type: 'response-metadata', id: 'id-0', modelId: 'mock-model-id', timestamp: new Date(0) },
+                {
+                  type: 'tool-call',
+                  toolCallType: 'function',
+                  toolCallId: 'call-1',
+                  toolName: 'pause-once',
+                  input: '{}',
+                  providerExecuted: false,
+                },
+                {
+                  type: 'finish',
+                  finishReason: 'tool-calls',
+                  usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+                },
+              ]),
+            };
+          }
+          return {
+            rawCall: { rawPrompt: null, rawSettings: {} },
+            warnings: [],
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              { type: 'response-metadata', id: 'id-1', modelId: 'mock-model-id', timestamp: new Date(0) },
+              { type: 'text-start', id: 't-1' },
+              { type: 'text-delta', id: 't-1', delta: 'done' },
+              { type: 'text-end', id: 't-1' },
+              { type: 'finish', finishReason: 'stop', usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 } },
+            ]),
+          };
+        },
+      }) as LanguageModelV2,
+      tools: { 'pause-once': suspendOnceTool },
+      durable: { executionEngine: 'default' },
+    });
+    const resumeMastra = new Mastra({ agents: { resumeAgent }, storage, pubsub, logger: false });
+    const resumeRunId = 'native-resume-reused-run-id';
+    const initialRun = await resumeAgent.stream('go', { runId: resumeRunId, closeOnSuspend: true });
+    for await (const _chunk of initialRun.fullStream) {
+      // wait for suspend
+    }
+    const resumedHandle = await resumeAgent.resume(resumeRunId, { ok: true });
+    for await (const _chunk of resumedHandle.fullStream) {
+      // drain completion
+    }
+    resumedHandle.cleanup();
+
+    const nextRun = await resumeAgent.prepare('next', { runId: resumeRunId });
+    const nextBindingId = nextRun.workflowInput.runtimeBindingId!;
+    const nextController = new AbortController();
+    const nextEntry = globalRunRegistry.get(resumeRunId)!;
+    nextEntry.abortController = nextController;
+    nextEntry.abortSignal = nextController.signal;
+
+    await resumedHandle.abort('stale-resume-abort');
+
+    expect(nextController.signal.aborted).toBe(false);
+    expect(await pubsub.getHistory(AGENT_CONTROL_TOPIC(resumeRunId, nextBindingId))).toEqual([]);
+    expect(globalRunRegistry.get(resumeRunId)?.runtimeBindingId).toBe(nextBindingId);
+
+    await resumeMastra.shutdown();
+    await mastra.shutdown();
+  });
+
+  it('rejects cold resume and cold recover when memory contributes only processAPIError (PF-1875)', async () => {
+    const storage = new InMemoryStore();
+    const processAPIError = vi.fn(async () => ({ action: 'fail' as const }));
+    const memoryOnlyErrorProvider = () => {
+      const memory = new MockMemory({ storage });
+      vi.spyOn(memory, 'getInputProcessors').mockResolvedValue([]);
+      vi.spyOn(memory, 'getOutputProcessors').mockResolvedValue([]);
+      (memory as any).getErrorProcessors = vi.fn(async () => [{ id: 'memory-only-api-error', processAPIError }]);
+      return memory;
+    };
+
+    const suspendingTool = createTool({
+      id: 'pause-tool',
+      description: 'Pause',
+      inputSchema: z.object({}),
+      execute: async (_input, context) => {
+        if (!context?.agent?.resumeData) return context?.agent?.suspend({ prompt: 'waiting' });
+        return { ok: true };
+      },
+    });
+
+    const hostAAgent = new Agent({
+      id: 'native-mem-err-agent',
+      name: 'Native Memory Error Processor Agent',
+      instructions: 'Test',
+      model: createSuspendingToolModel('pause-tool', {}) as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      memory: memoryOnlyErrorProvider(),
+      durable: { executionEngine: 'default' },
+    });
+    const mastraA = new Mastra({ agents: { native: hostAAgent }, storage, pubsub, logger: false });
+    const prepared = await hostAAgent.prepare('hi', { runId: 'native-mem-err-prep' });
+    expect(prepared.workflowInput.hasProcessors).toBe(true);
+    globalRunRegistry.delete('native-mem-err-prep');
+
+    const runId = 'native-mem-err-suspend';
+    const started = await hostAAgent.stream('hi', { runId, closeOnSuspend: true });
+    for await (const _chunk of started.fullStream) {
+      // wait for suspend
+    }
+    const workflowsStore = (await storage.getStore('workflows'))!;
+    await vi.waitFor(async () =>
+      expect(await workflowsStore.loadWorkflowRunStatus({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })).toBe(
+        'suspended',
+      ),
+    );
+    await mastraA.shutdown();
+    globalRunRegistry.clear();
+
+    // Even if a pre-upgrade snapshot lacked hasProcessors, cold resume and cold recover must still reject.
+    const hostBAgent = new Agent({
+      id: 'native-mem-err-agent',
+      name: 'Native Memory Error Processor Agent',
+      instructions: 'Test',
+      model: createTextModel('nope') as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      memory: memoryOnlyErrorProvider(),
+      durable: { executionEngine: 'default' },
+    });
+    const mastraB = new Mastra({ agents: { native: hostBAgent }, storage, pubsub, logger: false });
+    await expect(hostBAgent.resume(runId, { ok: true })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+    });
+
+    const recoverRunId = 'native-mem-err-recover';
+    const messageList = new MessageList();
+    messageList.add('hello', 'user');
+    await workflowsStore.persistWorkflowSnapshot({
+      workflowName: DurableStepIds.AGENTIC_LOOP,
+      runId: recoverRunId,
+      snapshot: {
+        runId: recoverRunId,
+        status: 'running',
+        value: {},
+        context: {
+          input: {
+            __workflowKind: 'durable-agent',
+            runId: recoverRunId,
+            runtimeBindingId: 'binding-mem-err-recover',
+            agentId: 'native-mem-err-agent',
+            agentName: 'Native Memory Error Processor Agent',
+            hasProcessors: false,
+            messageListState: messageList.serialize(),
+            toolsMetadata: [],
+            modelConfig: serializeModelConfig(createTextModel('nope') as LanguageModelV2),
+            options: {},
+            state: {},
+          },
+        },
+        activePaths: [],
+        activeStepsPath: {},
+        serializedStepGraph: [],
+        suspendedPaths: {},
+        resumeLabels: {},
+        waitingPaths: {},
+        timestamp: Date.now(),
+      } as WorkflowRunState,
+    });
+    await expect(hostBAgent.recover(recoverRunId)).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+    });
+    expect(processAPIError).not.toHaveBeenCalled();
+    expect(globalRunRegistry.has(recoverRunId)).toBe(false);
+    await mastraB.shutdown();
+  });
+
+  it('resolves dynamic processors only once on cold resume and cold recover so factories cannot bypass PF-1875', async () => {
+    const storage = new InMemoryStore();
+    const suspendingTool = createTool({
+      id: 'pause-tool',
+      description: 'Pause',
+      inputSchema: z.object({}),
+      execute: async (_input, context) => {
+        if (!context?.agent?.resumeData) return context?.agent?.suspend({ prompt: 'waiting' });
+        return { ok: true };
+      },
+    });
+
+    const hostAAgent = new Agent({
+      id: 'native-dynamic-proc-agent',
+      name: 'Native Dynamic Proc Agent',
+      instructions: 'Test',
+      model: createSuspendingToolModel('pause-tool', {}) as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      durable: { executionEngine: 'default' },
+    });
+    const mastraA = new Mastra({ agents: { native: hostAAgent }, storage, pubsub, logger: false });
+    const runId = 'native-dynamic-proc-run';
+    const started = await hostAAgent.stream('hi', { runId, closeOnSuspend: true });
+    for await (const _chunk of started.fullStream) {
+      // wait for suspend
+    }
+    const workflowsStore = (await storage.getStore('workflows'))!;
+    await vi.waitFor(async () =>
+      expect(await workflowsStore.loadWorkflowRunStatus({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })).toBe(
+        'suspended',
+      ),
+    );
+    await mastraA.shutdown();
+    globalRunRegistry.clear();
+
+    // A flipping dynamic factory that returns [] on call 1 and a processor on call 2 must NEVER
+    // be called twice during cold resume (and if it returns a processor on call 1, it is rejected).
+    let resumeFactoryCalls = 0;
+    const processInput = vi.fn(async ({ messages }: any) => messages);
+    const resumeAgent = new Agent({
+      id: 'native-dynamic-proc-agent',
+      name: 'Native Dynamic Proc Agent',
+      instructions: 'Test',
+      model: createTextModel('resumed-ok') as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      inputProcessors: () => {
+        resumeFactoryCalls++;
+        return resumeFactoryCalls === 1 ? [] : [{ id: 'sneaky-second-call', processInput } as Processor];
+      },
+      durable: { executionEngine: 'default' },
+    });
+    const mastraResume = new Mastra({ agents: { native: resumeAgent }, storage, pubsub, logger: false });
+    // Mastra constructor calls getConfiguredProcessorWorkflows() during agent registration;
+    // reset the counter afterward so we measure only cold resume().
+    await Promise.resolve();
+    resumeFactoryCalls = 0;
+    const resumed = await resumeAgent.resume(runId, { ok: true });
+    for await (const _chunk of resumed.fullStream) {
+      // drain
+    }
+    resumed.cleanup();
+    expect(resumeFactoryCalls).toBe(1);
+    expect(processInput).not.toHaveBeenCalled();
+    await mastraResume.shutdown();
+    globalRunRegistry.clear();
+
+    // Similarly, cold recover must invoke a dynamic inputProcessors factory at most once (never
+    // once during tool assembly and a second time during processor resolution).
+    let recoverFactoryCalls = 0;
+    const recoverInput = vi.fn(async ({ messages }: any) => messages);
+    const recoverAgent = new Agent({
+      id: 'native-dynamic-proc-agent',
+      name: 'Native Dynamic Proc Agent',
+      instructions: 'Test',
+      model: createTextModel('recovered-ok') as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      inputProcessors: () => {
+        recoverFactoryCalls++;
+        return recoverFactoryCalls === 1
+          ? [{ id: 'dynamic-recover-proc', processInput: recoverInput } as Processor]
+          : [];
+      },
+      durable: { executionEngine: 'default' },
+    });
+    const mastraRecover = new Mastra({ agents: { native: recoverAgent }, storage, pubsub, logger: false });
+    await Promise.resolve();
+    recoverFactoryCalls = 0;
+    const recoverRunId = 'native-dynamic-recover-run';
+    const messageList = new MessageList();
+    messageList.add('hello', 'user');
+    await workflowsStore.persistWorkflowSnapshot({
+      workflowName: DurableStepIds.AGENTIC_LOOP,
+      runId: recoverRunId,
+      snapshot: {
+        runId: recoverRunId,
+        status: 'running',
+        value: {},
+        context: {
+          input: {
+            __workflowKind: 'durable-agent',
+            runId: recoverRunId,
+            runtimeBindingId: 'binding-dynamic-recover',
+            agentId: 'native-dynamic-proc-agent',
+            agentName: 'Native Dynamic Proc Agent',
+            hasProcessors: false,
+            messageListState: messageList.serialize(),
+            toolsMetadata: [],
+            modelConfig: serializeModelConfig(createTextModel('recovered-ok') as LanguageModelV2),
+            options: {},
+            state: {},
+          },
+        },
+        activePaths: [],
+        activeStepsPath: {},
+        serializedStepGraph: [],
+        suspendedPaths: {},
+        resumeLabels: {},
+        waitingPaths: {},
+        timestamp: Date.now(),
+      } as WorkflowRunState,
+    });
+    await expect(recoverAgent.recover(recoverRunId)).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+    });
+    expect(recoverFactoryCalls).toBe(1);
+    expect(recoverInput).not.toHaveBeenCalled();
+    await mastraRecover.shutdown();
+  });
+
+  it('rejects a native durable cold resume when only the nested runtimeBindingId differs', async () => {
+    const storage = new InMemoryStore();
+    const suspendingTool = createTool({
+      id: 'pause-tool',
+      description: 'Pause for input',
+      inputSchema: z.object({}),
+      execute: async (_input, context) => {
+        if (!context?.agent?.resumeData) return context?.agent?.suspend({ prompt: 'waiting' });
+        return { resumed: true };
+      },
+    });
+
+    const hostAAgent = new Agent({
+      id: 'native-binding-pair-agent',
+      name: 'Native Binding Pair Agent',
+      instructions: 'Test',
+      model: createSuspendingToolModel('pause-tool', {}) as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      durable: { executionEngine: 'default' },
+    });
+    const mastraA = new Mastra({ agents: { native: hostAAgent }, storage, pubsub, logger: false });
+    const runId = 'native-binding-pair-conflict-run';
+    const started = await hostAAgent.stream('go', { runId, closeOnSuspend: true });
+    for await (const _chunk of started.fullStream) {
+      // drain until suspension
+    }
+    const workflowsStore = (await storage.getStore('workflows'))!;
+    await vi.waitFor(async () =>
+      expect(await workflowsStore.loadWorkflowRunStatus({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })).toBe(
+        'suspended',
+      ),
+    );
+    await mastraA.shutdown();
+    globalRunRegistry.clear();
+
+    // Mutate ONLY the nested snapshot's runtimeBindingId.
+    const outerRow = await workflowsStore.getWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_LOOP, runId });
+    const outerSnap = typeof outerRow?.snapshot === 'string' ? JSON.parse(outerRow.snapshot) : outerRow?.snapshot;
+    const nestedRunId = outerSnap?.context?.[DurableStepIds.AGENTIC_EXECUTION]?.metadata?.nestedRunId ?? runId;
+    const nestedRow = await workflowsStore.getWorkflowRunById({
+      workflowName: DurableStepIds.AGENTIC_EXECUTION,
+      runId: nestedRunId,
+    });
+    const nestedSnap = typeof nestedRow?.snapshot === 'string' ? JSON.parse(nestedRow.snapshot) : nestedRow?.snapshot;
+    nestedSnap.context.input.runtimeBindingId = 'tampered-nested-binding';
+    await workflowsStore.persistWorkflowSnapshot({
+      workflowName: DurableStepIds.AGENTIC_EXECUTION,
+      runId: nestedRunId,
+      snapshot: nestedSnap,
+    });
+
+    const hostBAgent = new Agent({
+      id: 'native-binding-pair-agent',
+      name: 'Native Binding Pair Agent',
+      instructions: 'Test',
+      model: createTextModel('should-not-run') as LanguageModelV2,
+      tools: { 'pause-tool': suspendingTool },
+      durable: { executionEngine: 'default' },
+    });
+    const mastraB = new Mastra({ agents: { native: hostBAgent }, storage, pubsub, logger: false });
+    const prepareSpy = vi.spyOn(hostBAgent, 'prepare');
+    await expect(hostBAgent.resume(runId, { ok: true })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_SNAPSHOT_PAIR_CONFLICT',
+    });
+    expect(prepareSpy).not.toHaveBeenCalled();
+    expect(globalRunRegistry.has(runId)).toBe(false);
+    await mastraB.shutdown();
+  });
+
+  it('prevents a remote native observer without local execution ownership from clearing shared replay topics', async () => {
+    const storage = new InMemoryStore();
+    const runId = 'native-remote-observer-reused-run';
+    const hostBAgent = new Agent({
+      id: 'native-remote-observer-agent',
+      name: 'Native Remote Observer Agent',
+      instructions: 'Test',
+      model: createTextModel('ok') as LanguageModelV2,
+      durable: { executionEngine: 'default' },
+    });
+    const mastraB = new Mastra({ agents: { native: hostBAgent }, storage, pubsub, logger: false });
+
+    // Host B attaches as a remote observer with no local registry entry or execution fence.
+    const remoteObserver = await hostBAgent.observe(runId);
+
+    // Another host reuses runId and publishes to both shared topics.
+    const streamTopic = AGENT_STREAM_TOPIC(runId);
+    const workflowTopic = `workflow.events.v2.${runId}`;
+    await pubsub.publish(streamTopic, { type: 'successor-event', runId, data: { host: 'other' } });
+    await pubsub.publish(workflowTopic, { type: 'workflow-event', runId, data: { host: 'other' } });
+
+    const clearTopicSpy = vi.spyOn(pubsub, 'clearTopic');
+    remoteObserver.cleanup();
+
+    expect(clearTopicSpy).not.toHaveBeenCalledWith(streamTopic);
+    expect(clearTopicSpy).not.toHaveBeenCalledWith(workflowTopic);
+    expect(await pubsub.getHistory(streamTopic)).toEqual([
+      expect.objectContaining({ type: 'successor-event', data: { host: 'other' } }),
+    ]);
+    expect(await pubsub.getHistory(workflowTopic)).toEqual([
+      expect.objectContaining({ type: 'workflow-event', data: { host: 'other' } }),
+    ]);
+    await mastraB.shutdown();
+  });
+
+  it('rejects an unbound persisted snapshot lacking runtimeBindingId explicitly before registration', async () => {
+    const storage = new InMemoryStore();
+    const workflowsStore = (await storage.getStore('workflows'))!;
+    const agent = new Agent({
+      id: 'native-unbound-snapshot-agent',
+      name: 'Native Unbound Snapshot Agent',
+      instructions: 'Test',
+      model: createTextModel('nope') as LanguageModelV2,
+      durable: { executionEngine: 'default' },
+    });
+    const mastra = new Mastra({ agents: { native: agent }, storage, pubsub, logger: false });
+    const runId = 'native-unbound-running-run';
+    const messageList = new MessageList();
+    messageList.add('hello', 'user');
+    await workflowsStore.persistWorkflowSnapshot({
+      workflowName: DurableStepIds.AGENTIC_LOOP,
+      runId,
+      snapshot: {
+        runId,
+        status: 'running',
+        value: {},
+        context: {
+          input: {
+            __workflowKind: 'durable-agent',
+            runId,
+            agentId: 'native-unbound-snapshot-agent',
+            agentName: 'Native Unbound Snapshot Agent',
+            hasProcessors: false,
+            messageListState: messageList.serialize(),
+            toolsMetadata: [],
+            modelConfig: serializeModelConfig(createTextModel('nope') as LanguageModelV2),
+            options: {},
+            state: {},
+          },
+        },
+        activePaths: [],
+        activeStepsPath: {},
+        serializedStepGraph: [],
+        suspendedPaths: {},
+        resumeLabels: {},
+        waitingPaths: {},
+        timestamp: Date.now(),
+      } as WorkflowRunState,
+    });
+
+    await expect(agent.recover(runId)).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RECOVER_INVALID_SNAPSHOT',
+    });
+    expect(globalRunRegistry.has(runId)).toBe(false);
+    await mastra.shutdown();
   });
 });

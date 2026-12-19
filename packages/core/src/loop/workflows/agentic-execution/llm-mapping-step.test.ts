@@ -35,7 +35,7 @@ describe('createLLMMappingStep HITL behavior', () => {
   let messageList: MessageList;
   let llmExecutionStep: any;
   let bail: Mock;
-  let getStepResult: Mock;
+  let getStepResultAsync: Mock;
   let llmMappingStep: ReturnType<typeof createLLMMappingStep>;
 
   // Helper function to create properly typed execute params
@@ -51,7 +51,8 @@ describe('createLLMMappingStep HITL behavior', () => {
     retryCount: 1,
     tracingContext: {} as any,
     getInitData: vi.fn(),
-    getStepResult,
+    getStepResult: vi.fn(),
+    getStepResultAsync,
     suspend: vi.fn(),
     bail,
     abort: vi.fn(),
@@ -110,7 +111,7 @@ describe('createLLMMappingStep HITL behavior', () => {
     });
 
     bail = vi.fn(data => data);
-    getStepResult = vi.fn(() => ({
+    getStepResultAsync = vi.fn(async () => ({
       stepResult: {
         isContinued: true,
         reason: undefined,
@@ -291,7 +292,7 @@ describe('createLLMMappingStep HITL behavior', () => {
     expect(result.stepResult.isContinued).toBe(false);
   });
 
-  it('should persist output-denied and enqueue the compatible tool result when approval is declined (#20880)', async () => {
+  it('should persist output-denied and enqueue tool-output-denied when approval is declined (#20880)', async () => {
     const inputData: ToolCallOutput[] = [
       {
         toolCallId: 'call-denied',
@@ -321,11 +322,11 @@ describe('createLLMMappingStep HITL behavior', () => {
     );
     expect(controller.enqueue).toHaveBeenCalledWith(
       expect.objectContaining({
-        type: 'tool-result',
+        type: 'tool-output-denied',
         payload: expect.objectContaining({
           toolCallId: 'call-denied',
           toolName: 'sensitive-op',
-          result: 'Tool call was not approved by the user',
+          approval: expect.objectContaining({ approved: false }),
         }),
       }),
     );
@@ -693,7 +694,7 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
   let messageList: MessageList;
   let llmExecutionStep: any;
   let bail: Mock;
-  let getStepResult: Mock;
+  let getStepResultAsync: Mock;
   let llmMappingStep: ReturnType<typeof createLLMMappingStep>;
 
   const createExecuteParams = (
@@ -708,7 +709,8 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
     retryCount: 1,
     tracingContext: {} as any,
     getInitData: vi.fn(),
-    getStepResult,
+    getStepResult: vi.fn(),
+    getStepResultAsync,
     suspend: vi.fn(),
     bail,
     abort: vi.fn(),
@@ -767,7 +769,7 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
     });
 
     bail = vi.fn(data => data);
-    getStepResult = vi.fn(() => ({
+    getStepResultAsync = vi.fn(async () => ({
       stepResult: {
         isContinued: true,
         reason: undefined,
@@ -925,10 +927,10 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
     );
     expect(controller.enqueue).toHaveBeenCalledWith(
       expect.objectContaining({
-        type: 'tool-result',
+        type: 'tool-output-denied',
         payload: expect.objectContaining({
           toolCallId: 'call-denied',
-          result: 'Not safe',
+          approval: expect.objectContaining({ approved: false, reason: 'Not safe' }),
         }),
       }),
     );
@@ -1113,11 +1115,11 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
     expect(controller.enqueue).toHaveBeenCalledTimes(1);
     const publicToolResultChunk = controller.enqueue.mock.calls[0]?.[0];
     expect(publicToolResultChunk).toMatchObject({
-      type: 'tool-result',
+      type: 'tool-output-denied',
       payload: {
         args: { token: 'PRIVATE-ORIGINAL-TOKEN' },
         toolCallId: 'provider-resume-call',
-        result: 'Not safe',
+        approval: { approved: false, reason: 'Not safe' },
       },
       metadata: {
         mastra: {
@@ -1408,7 +1410,7 @@ describe('createLLMMappingStep provider-executed tool message filtering', () => 
   let messageList: MessageList;
   let llmExecutionStep: any;
   let bail: ReturnType<typeof vi.fn>;
-  let getStepResult: ReturnType<typeof vi.fn>;
+  let getStepResultAsync: ReturnType<typeof vi.fn>;
   let llmMappingStep: ReturnType<typeof createLLMMappingStep>;
 
   const createExecuteParams = (
@@ -1423,7 +1425,8 @@ describe('createLLMMappingStep provider-executed tool message filtering', () => 
     retryCount: 1,
     tracingContext: {} as any,
     getInitData: vi.fn(),
-    getStepResult,
+    getStepResult: vi.fn(),
+    getStepResultAsync,
     suspend: vi.fn(),
     bail,
     abort: vi.fn(),
@@ -1465,7 +1468,7 @@ describe('createLLMMappingStep provider-executed tool message filtering', () => 
     });
 
     bail = vi.fn(data => data);
-    getStepResult = vi.fn(() => ({
+    getStepResultAsync = vi.fn(async () => ({
       stepResult: { isContinued: true, reason: undefined },
       metadata: {},
     }));
@@ -1566,7 +1569,7 @@ describe('createLLMMappingStep toModelOutput', () => {
   let messageList: MessageList;
   let llmExecutionStep: any;
   let bail: Mock;
-  let getStepResult: Mock;
+  let getStepResultAsync: Mock;
 
   const createExecuteParams = (
     inputData: ToolCallOutput[],
@@ -1580,7 +1583,8 @@ describe('createLLMMappingStep toModelOutput', () => {
     retryCount: 1,
     tracingContext: {} as any,
     getInitData: vi.fn(),
-    getStepResult,
+    getStepResult: vi.fn(),
+    getStepResultAsync,
     suspend: vi.fn(),
     bail,
     abort: vi.fn(),
@@ -1622,7 +1626,7 @@ describe('createLLMMappingStep toModelOutput', () => {
     });
 
     bail = vi.fn(data => data);
-    getStepResult = vi.fn(() => ({
+    getStepResultAsync = vi.fn(async () => ({
       stepResult: { isContinued: true, reason: undefined },
       metadata: {},
     }));
@@ -2302,6 +2306,7 @@ describe('createLLMMappingStep StepResult reconciliation', () => {
         tracingContext: {} as any,
         getInitData: vi.fn(),
         getStepResult: vi.fn(() => initialResult),
+        getStepResultAsync: vi.fn(async () => initialResult),
         suspend: vi.fn(),
         bail,
         abort: vi.fn(),
@@ -2387,6 +2392,7 @@ describe('createLLMMappingStep latest-step refresh', () => {
     await mappingStep.execute({
       runId: 'test-run',
       getStepResult: vi.fn(() => executionResult),
+      getStepResultAsync: vi.fn(async () => executionResult),
       bail: vi.fn(data => data),
       requestContext: new RequestContext(),
       inputData: [{ toolCallId: 'call-1', toolName: 'failingTool', args: {}, error: new Error('tool failed') }],

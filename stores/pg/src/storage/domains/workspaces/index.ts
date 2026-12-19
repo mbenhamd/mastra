@@ -26,7 +26,7 @@ import type {
 import { schemaNamePrefix } from '../../../shared/schema-name';
 import { PgDB, resolvePgConfig, generateTableSQL, generateIndexSQL } from '../../db';
 import type { DbClient, PgDomainConfig } from '../../db';
-import { truncateIdentifierWithHash } from '../../db/constraint-utils';
+import { normalizeDefaultIndexNames } from '../../db/constraint-utils';
 import { toPgJson } from '../../db/sanitize-json';
 import { getTableName, getSchemaName, parseJsonResilient } from '../utils';
 
@@ -61,14 +61,14 @@ export class WorkspacesPG extends WorkspacesStorage {
   }
 
   static getDefaultIndexDefs(schemaPrefix: string): CreateIndexOptions[] {
-    return [
+    return normalizeDefaultIndexNames([
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}idx_workspace_versions_workspace_version`),
+        name: `${schemaPrefix}idx_workspace_versions_workspace_version`,
         table: TABLE_WORKSPACE_VERSIONS,
         columns: ['workspaceId', 'versionNumber'],
         unique: true,
       },
-    ];
+    ]);
   }
 
   static getExportDDL(schemaName?: string): string[] {

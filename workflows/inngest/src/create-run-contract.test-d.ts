@@ -49,8 +49,9 @@ describe('Inngest createRun contract', () => {
       unknown,
       z.output<typeof inputSchema>,
       z.output<typeof outputSchema>,
-      z.output<typeof inputSchema>,
+      z.output<typeof outputSchema>,
       z.output<typeof requestContextSchema>,
+      1 | 2,
       z.input<typeof inputSchema>
     > = workflow;
     expectTypeOf(coreWorkflow).not.toBeAny();

@@ -17,7 +17,9 @@ import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import type { PubSub } from '../../../events/pubsub';
+import { noopLogger } from '../../../logger/noop-logger';
 import { Mastra } from '../../../mastra';
+import { MockMemory } from '../../../memory/mock';
 import type { ObservabilityEntrypoint, ObservabilityInstance } from '../../../observability';
 import { InMemoryStore } from '../../../storage';
 import { createTool } from '../../../tools';
@@ -27,7 +29,9 @@ import { MessageList } from '../../message-list';
 import { agentThreadStreamRuntime } from '../../thread-stream-runtime';
 import { AGENT_STREAM_TOPIC, AgentStreamEventTypes, DurableStepIds } from '../constants';
 import { createDurableAgent } from '../create-durable-agent';
+import { createEventedAgent } from '../create-evented-agent';
 import type { DurableAgent } from '../durable-agent';
+import { DefaultAgentExecutionEngine } from '../execution-engine';
 import {
   EXECUTION_LEASE_RENEW_INTERVAL_MS,
   EXECUTION_LEASE_TTL_MS,
@@ -38,7 +42,12 @@ import {
 import { globalRunRegistry } from '../run-registry';
 import { emitChunkEvent, emitFinishEvent } from '../stream-adapter';
 import type { DurableAgenticWorkflowInput, SerializableDurableOptions, SerializableModelListEntry } from '../types';
-import { serializeModelConfig, serializeModelList, serializeToolsMetadata } from '../utils/serialize-state';
+import {
+  createRuntimeDependencyFingerprint,
+  serializeModelConfig,
+  serializeModelList,
+  serializeToolsMetadata,
+} from '../utils/serialize-state';
 import { MAP_FINAL_OUTPUT_STEP_ID } from '../workflows/durable-loop-builder';
 
 function makeSnapshot(
@@ -100,14 +109,25 @@ function makeMockModel(modelId?: string): LanguageModelV2 {
   }) as unknown as LanguageModelV2;
 }
 
-function createDurableWithStore(agentId: string, store = new InMemoryStore(), pubsub?: PubSub) {
+function createDurableWithStore(
+  agentId: string,
+  store = new InMemoryStore(),
+  pubsub?: PubSub,
+  /** Auto-cleanup grace period; tests that drain the timer pass a short one. */
+  cleanupTimeoutMs?: number,
+) {
   const baseAgent = new Agent({
     id: agentId,
     name: agentId,
     instructions: 'x',
     model: makeMockModel(),
   });
-  const agent = createDurableAgent({ agent: baseAgent, pubsub, ...(pubsub ? { cache: false } : {}) });
+  const agent = createDurableAgent({
+    agent: baseAgent,
+    pubsub,
+    ...(pubsub ? { cache: false } : {}),
+    ...(cleanupTimeoutMs === undefined ? {} : { cleanupTimeoutMs }),
+  });
   void new Mastra({
     agents: { [agentId]: agent as any },
     storage: store,
@@ -180,6 +200,61 @@ async function readThreadRun(stream: AsyncIterable<any>) {
   throw new Error('Thread subscription ended without a terminal event');
 }
 
+describe('Durable snapshot ownership across storage reads', () => {
+  it.each(['recover', 'saved context'] as const)(
+    '%s rejects a snapshot belonging to the previous identity',
+    async reader => {
+      const store = new InMemoryStore();
+      const workflows = (await store.getStore('workflows'))!;
+      await seed(store, 'changed-owner', 'running', 'agent-A');
+      const identity = { id: 'agent-A', name: 'Agent A' };
+      const engine = new DefaultAgentExecutionEngine(identity.id);
+
+      // Both readers must check ownership after the asynchronous storage read.
+      if (reader === 'recover') {
+        const result = engine.loadRecoverableSnapshot(workflows, 'changed-owner', identity);
+        identity.id = 'agent-B';
+        await expect(result).rejects.toMatchObject({ id: 'DURABLE_AGENT_RECOVER_AGENT_MISMATCH' });
+      } else {
+        const result = engine.loadSuspendedRequestContextValue(workflows, 'changed-owner', identity, 'userId');
+        identity.id = 'agent-B';
+        expect(await result).toBeUndefined();
+      }
+    },
+  );
+
+  it.each(['recover', 'saved context'] as const)(
+    '%s accepts a snapshot belonging to the current identity',
+    async reader => {
+      const store = new InMemoryStore();
+      const workflows = (await store.getStore('workflows'))!;
+      await seed(store, 'current-owner', 'running', 'agent-B');
+      const identity = { id: 'agent-A', name: 'Agent A' };
+      const engine = new DefaultAgentExecutionEngine(identity.id);
+
+      if (reader === 'recover') {
+        const result = engine.loadRecoverableSnapshot(workflows, 'current-owner', identity);
+        identity.id = 'agent-B';
+        expect((await result).workflowInput.agentId).toBe('agent-B');
+      } else {
+        const result = engine.loadSuspendedRequestContextValue(workflows, 'current-owner', identity, 'userId');
+        identity.id = 'agent-B';
+        expect(await result).toBe('u-1');
+      }
+    },
+  );
+
+  it('reports the current name when a snapshot is missing', async () => {
+    const store = new InMemoryStore();
+    const workflows = (await store.getStore('workflows'))!;
+    const identity = { id: 'agent-A', name: 'Agent A' };
+    const engine = new DefaultAgentExecutionEngine(identity.id);
+    const result = engine.loadRecoverableSnapshot(workflows, 'missing', identity);
+    identity.name = 'Renamed agent';
+    await expect(result).rejects.toMatchObject({ details: { agentName: 'Renamed agent' } });
+  });
+});
+
 describe('DurableAgent.recover(runId)', () => {
   let agent: DurableAgent;
   let store: InMemoryStore;
@@ -211,6 +286,49 @@ describe('DurableAgent.recover(runId)', () => {
 
     await entry?.workflowExecution;
     cleanup();
+  });
+
+  it('logs recovery history failures to the logger installed while the lookup was pending', async () => {
+    const pubsub = new EventEmitterPubSub();
+    const recovery = createDurableWithStore('logger-recovery', new InMemoryStore(), pubsub);
+    const previousWarn = vi.fn();
+    const currentWarn = vi.fn();
+    const mastra = new Mastra({
+      agents: { agent: recovery.agent as any },
+      storage: recovery.store,
+      pubsub,
+      logger: { ...noopLogger, warn: previousWarn },
+    });
+    const runId = 'run-logger-recovery';
+    await seed(recovery.store, runId, 'running', recovery.agent.id);
+    const workflows = (await recovery.store.getStore('workflows'))!;
+    const snapshot = makeSnapshot(runId, 'running', recovery.agent.id);
+    snapshot.context.input.iterationCount = 0;
+    await workflows.persistWorkflowSnapshot({
+      workflowName: DurableStepIds.AGENTIC_EXECUTION,
+      runId,
+      resourceId: 'r',
+      snapshot,
+    });
+    stubWorkflow(recovery.agent, 'success');
+    const lookupStarted = Promise.withResolvers<void>();
+    const history = Promise.withResolvers<never>();
+    vi.spyOn(pubsub, 'getHistory').mockImplementationOnce(() => {
+      lookupStarted.resolve();
+      return history.promise;
+    });
+    const recovering = recovery.agent.recover(runId);
+    await lookupStarted.promise;
+    mastra.setLogger({ logger: { ...noopLogger, warn: currentWarn } });
+    const error = new Error('history unavailable');
+    history.reject(error);
+    const recovered = await recovering;
+    await globalRunRegistry.get(runId)?.workflowExecution;
+    recovered.cleanup();
+
+    const warning = `[DurableAgent] recover(${runId}) couldn't locate the uncheckpointed stream tail`;
+    expect(currentWarn).toHaveBeenCalledWith(warning, { error });
+    expect(previousWarn).not.toHaveBeenCalledWith(warning, { error });
   });
 
   it('restores the agent tools so the recovered model step is offered them (#25890)', async () => {
@@ -284,6 +402,60 @@ describe('DurableAgent.recover(runId)', () => {
     expect(drainPendingSignals?.('pending')).toEqual([
       expect.objectContaining({ type: 'user', contents: 'after restart' }),
     ]);
+
+    await globalRunRegistry.get(runId)?.workflowExecution;
+    recovered.cleanup();
+  });
+
+  // A run started where its signals stay in memory, recovered by a process whose evented agent would store them.
+  it('keeps signals of a recovered run where the run started keeping them', async () => {
+    const eventedStore = new InMemoryStore();
+    const memoryStore = new InMemoryStore();
+    // Stub memory processors with stateless no-ops and keep memory storage separate from
+    // workflow snapshot mutations so this test exercises signal-storage preservation under PF-1875.
+    const memory = new MockMemory({ storage: memoryStore });
+    memory.getInputProcessors = async () => [];
+    memory.getOutputProcessors = async () => [];
+    const evented = createEventedAgent({
+      agent: new Agent({
+        id: 'agent-E',
+        name: 'agent-E',
+        instructions: 'x',
+        model: makeMockModel(),
+        memory,
+      }),
+      pubsub: new EventEmitterPubSub(),
+    });
+    void new Mastra({ agents: { 'agent-E': evented as any }, storage: eventedStore, logger: false });
+    const runId = 'run-recovered-map-signal';
+    // The seeded run input carries no `signalsStored`, as a run that keeps its signals in memory.
+    const resolvedMemory = await evented.getMemory();
+    await seed(
+      eventedStore,
+      runId,
+      'running',
+      'agent-E',
+      {},
+      {
+        runtimeBindings: {
+          memory: createRuntimeDependencyFingerprint(resolvedMemory),
+          workspace: undefined,
+        },
+      },
+    );
+    stubWorkflow(evented as unknown as DurableAgent, 'success');
+
+    const recovered = await evented.recover(runId);
+    const signalResult = evented.sendSignal(
+      { type: 'user-message', contents: 'after restart' },
+      { runId, resourceId: 'r', threadId: 't' },
+    );
+
+    await expect(signalResult.accepted).resolves.toEqual({ action: 'deliver', runId });
+    expect(globalRunRegistry.get(runId)?.drainPendingSignals?.('pending')).toEqual([
+      expect.objectContaining({ type: 'user', contents: 'after restart' }),
+    ]);
+    expect(await memoryStore.stores.memory!.listPendingSignals({ threadId: 't' })).toEqual([]);
 
     await globalRunRegistry.get(runId)?.workflowExecution;
     recovered.cleanup();
@@ -874,11 +1046,13 @@ describe('DurableAgent.recover(runId)', () => {
     }
   });
 
-  // Fork (PF) recovery-ownership ordering, ported from the retired recovery
-  // lease onto the execution fence (#23734): settling never releases the claim
-  // underneath a still-running heartbeat renewal, and a renewal that reports the
-  // loss decides the outcome instead of a successful recovery being exposed.
-  it('waits for an in-flight claim renewal before releasing the recovered run', async () => {
+  // Upstream #30548 (#30206) replaced blocking settlement on an in-flight
+  // heartbeat renewal with conditional-release confirmation so a hung renewal
+  // RPC cannot stall settlement: release completes immediately and a late
+  // renewal arriving after release neither resurrects ownership nor falsely
+  // marks the settled fence lost, while a takeover before settlement still
+  // rejects recovery without deleting the run snapshot.
+  it('releases the recovered run without deadlocking on an in-flight claim renewal and ignores the late renewal', async () => {
     vi.useFakeTimers();
     const runId = 'run-renewal-release-order';
     const orderedStore = new InMemoryStore();
@@ -918,18 +1092,21 @@ describe('DurableAgent.recover(runId)', () => {
     } as any);
 
     const recovered = await orderedAgent.recover(runId);
-    const workflowExecution = globalRunRegistry.get(runId)!.workflowExecution!;
+    const entry = globalRunRegistry.get(runId)!;
+    const workflowExecution = entry.workflowExecution!;
     await restartStarted;
     await vi.advanceTimersByTimeAsync(EXECUTION_LEASE_RENEW_INTERVAL_MS);
     expect(renew).toHaveBeenCalledTimes(1);
 
     releaseRestart();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(release).not.toHaveBeenCalled();
-
-    resolveRenewal();
     await workflowExecution;
     expect(release).toHaveBeenCalledTimes(1);
+
+    // Late renewal hits storage after release; storage rejects it and the settled fence ignores it.
+    resolveRenewal();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(entry.executionFence?.isLost()).toBe(false);
+    expect((await workflows.getRunOwnership({ runId }))?.leaseExpiresAt).toBeNull();
     recovered.cleanup();
   });
 
@@ -976,9 +1153,10 @@ describe('DurableAgent.recover(runId)', () => {
     await restartStarted;
     await vi.advanceTimersByTimeAsync(EXECUTION_LEASE_RENEW_INTERVAL_MS);
 
-    releaseRestart();
-    await vi.advanceTimersByTimeAsync(0);
+    // Ownership loss lands before settlement completes; recovery must reject without deleting the snapshot.
     resolveRenewal();
+    await vi.advanceTimersByTimeAsync(0);
+    releaseRestart();
 
     await expect(workflowExecution).rejects.toMatchObject({ id: EXECUTION_SUPERSEDED_ERROR_ID });
     // The run was not finished by an execution that could not prove ownership.
@@ -1491,6 +1669,7 @@ describe('DurableAgent.recover(runId)', () => {
       deleteWorkflowRunById: vi.fn(async () => {}),
     } as any);
 
+    const closeContinuation = vi.spyOn(agentThreadStreamRuntime, 'closeRunContinuation');
     const recovered = await failedAgent.recover(runId);
     await expect(globalRunRegistry.get(runId)?.workflowExecution).rejects.toThrow('terminal failure');
 
@@ -1500,6 +1679,11 @@ describe('DurableAgent.recover(runId)', () => {
     expect(errorEvents).toHaveLength(1);
     expect((errorEvents[0]?.[1] as any).data.error.message).toBe('terminal failure');
     recovered.cleanup();
+
+    // Cleanup after a successful setup still revokes the recovered output's
+    // continuation (the setup-failure guard above must not skip it).
+    expect(closeContinuation).toHaveBeenCalledTimes(1);
+    expect(closeContinuation.mock.calls[0]![0]).toBe(recovered.output);
   });
 
   it('rolls back thread registration when terminal error publication fails', async () => {
@@ -1552,6 +1736,46 @@ describe('DurableAgent.recover(runId)', () => {
     );
     expect(errorEvents).toHaveLength(1);
     expect((errorEvents[0]?.[1] as any).data.error.message).toBe('pubsub subscription failed');
+    expect(workflow.createRun).not.toHaveBeenCalled();
+    expect(globalRunRegistry.get(runId)).toBeUndefined();
+    expect(failingAgent.runRegistry.get(runId)).toBeUndefined();
+  });
+
+  it('drains the recover auto-cleanup timer when the subscription fails before setup returns', async () => {
+    // The failed subscription notifies onError, and recover's onError wrapper
+    // arms the auto-cleanup timer. Setup never returns in that case, so the
+    // release closure must not touch the recovered stream output it would have
+    // produced: with a short grace period an unguarded closure throws a
+    // ReferenceError once the timer fires, which Vitest reports as an uncaught
+    // error of this file (the regression oracle — no uncaughtException trap).
+    const runId = 'run-ready-fail-cleanup';
+    const subscribeError = new Error('pubsub subscription failed');
+    const failingStore = new InMemoryStore();
+    const failingPubsub = new EventEmitterPubSub();
+    const actualSubscribe = failingPubsub.subscribe.bind(failingPubsub);
+    vi.spyOn(failingPubsub, 'subscribe').mockImplementation((topic, callback, options) => {
+      if (topic === AGENT_STREAM_TOPIC(runId)) {
+        return Promise.reject(subscribeError);
+      }
+      return actualSubscribe(topic, callback, options);
+    });
+    const { agent: failingAgent } = createDurableWithStore('agent-ready-fail-cleanup', failingStore, failingPubsub, 1);
+    await seed(failingStore, runId, 'running', 'agent-ready-fail-cleanup');
+    const workflow = stubWorkflow(failingAgent, 'success');
+    const onError = vi.fn();
+    const onFinish = vi.fn();
+    const onAbort = vi.fn();
+
+    await expect(failingAgent.recover(runId, { onError, onFinish, onAbort })).rejects.toThrow(
+      'pubsub subscription failed',
+    );
+    // Let the armed auto-cleanup timer fire before asserting.
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect((onError.mock.calls[0]![0] as { error: Error }).error).toBe(subscribeError);
+    expect(onFinish).not.toHaveBeenCalled();
+    expect(onAbort).not.toHaveBeenCalled();
     expect(workflow.createRun).not.toHaveBeenCalled();
     expect(globalRunRegistry.get(runId)).toBeUndefined();
     expect(failingAgent.runRegistry.get(runId)).toBeUndefined();
@@ -1814,7 +2038,10 @@ describe('DurableAgent.recover(runId)', () => {
 describe('DurableAgent.recover(runId) tracing', () => {
   const runId = 'run-traced';
 
-  async function recoverTraced(contextExtras: Record<string, unknown> = {}) {
+  async function recoverTraced(
+    contextExtras: Record<string, unknown> = {},
+    run: { agent?: Agent; modelList?: SerializableModelListEntry[] } = {},
+  ) {
     const endedSpans: Array<{ id: string; output: unknown }> = [];
     const recordedSpan = (id: string): any => ({
       id,
@@ -1852,13 +2079,14 @@ describe('DurableAgent.recover(runId) tracing', () => {
     };
     const store = new InMemoryStore();
     const agent = createDurableAgent({
-      agent: new Agent({ id: 'agent-traced', name: 'agent-traced', instructions: 'x', model: makeMockModel() }),
+      agent:
+        run.agent ?? new Agent({ id: 'agent-traced', name: 'agent-traced', instructions: 'x', model: makeMockModel() }),
     });
     void new Mastra({ agents: { 'agent-traced': agent as any }, storage: store, observability, logger: false });
 
     const workflows = (await store.getStore('workflows'))!;
     for (const workflowName of [DurableStepIds.AGENTIC_LOOP, DurableStepIds.AGENTIC_EXECUTION]) {
-      const snapshot = makeSnapshot(runId, 'running', 'agent-traced');
+      const snapshot = makeSnapshot(runId, 'running', 'agent-traced', {}, {}, { userId: 'u-1' }, run.modelList);
       Object.assign(snapshot.context.input as any, {
         agentSpanData: { traceId: 'trace-orig', id: 'span-orig' },
         modelSpanData: { traceId: 'trace-orig', id: 'model-orig' },
@@ -1886,6 +2114,64 @@ describe('DurableAgent.recover(runId) tracing', () => {
     expect(recoveredCall.parentSpanId).toBe('span-orig');
     expect(recoveredCall.traceId).toBe('trace-orig');
     expect(recoveredCall.metadata?.recoveredFromSpanId).toBe('span-orig');
+  });
+
+  it('names the model the recovered run continues with on the recovered span', async () => {
+    const { instance } = await recoverTraced();
+
+    const recoveredCall = vi
+      .mocked(instance.startSpan)
+      .mock.calls.map(([opts]) => opts as any)
+      .find(opts => opts.name?.includes('(recovered)'));
+    expect(recoveredCall.attributes).toMatchObject({ model: 'mock-model-id', provider: 'mock-provider' });
+  });
+
+  it('names the live model bound to the first persisted candidate on the recovered span, even when the resolver reorders the list', async () => {
+    // Fork (PF-1875): DurableAgent refuses recovery when the resolved model or model list
+    // drifts from the persisted snapshot instead of silently rebinding to a reordered list.
+    let reordered = false;
+    let resolveCount = 0;
+    const baseAgent = new Agent({
+      id: 'agent-traced',
+      name: 'agent-traced',
+      instructions: 'x',
+      model: (() => {
+        const call = ++resolveCount;
+        const a = { id: 'exp-a', model: makeMockModel(`model-a-${call}`) };
+        const b = { id: 'exp-b', model: makeMockModel(`model-b-${call}`) };
+        return reordered ? [b, a] : [a, b];
+      }) as any,
+    });
+    const modelList = serializeModelList((await baseAgent.getModelList())!);
+    expect(modelList.map(m => m.id)).toEqual(['exp-a', 'exp-b']);
+
+    reordered = true;
+    await expect(recoverTraced({}, { agent: baseAgent, modelList })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RECOVER_MODEL_BINDING_MISMATCH',
+    });
+  });
+
+  it('names the persisted first candidate on the recovered span when the live resolver no longer returns it', async () => {
+    // Fork (PF-1875): DurableAgent refuses recovery when the live resolver drops a persisted
+    // model candidate instead of falling back to an unverified model binding.
+    let dropped = false;
+    const baseAgent = new Agent({
+      id: 'agent-traced',
+      name: 'agent-traced',
+      instructions: 'x',
+      model: (() => {
+        const a = { id: 'exp-a', model: makeMockModel('model-a') };
+        const b = { id: 'exp-b', model: makeMockModel('model-b') };
+        return dropped ? [b] : [a, b];
+      }) as any,
+    });
+    const modelList = serializeModelList((await baseAgent.getModelList())!);
+    expect(modelList.map(m => m.id)).toEqual(['exp-a', 'exp-b']);
+
+    dropped = true;
+    await expect(recoverTraced({}, { agent: baseAgent, modelList })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RECOVER_MODEL_BINDING_MISMATCH',
+    });
   });
 
   // Stores persist only span-end events, so the crashed process's spans must be

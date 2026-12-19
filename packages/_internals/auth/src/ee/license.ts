@@ -230,24 +230,23 @@ export class LicenseClient {
         this.status = 'invalid';
         this.clearCache();
         return false;
-      } else {
-        // First call failed
-        this.logger?.warn('License server unreachable on startup. Failing open (allowing features) and will retry.');
-
-        // Mock a success to fail open, but set a short TTL to force quick retry
-        this.status = 'valid';
-        this.cachedResult = {
-          valid: true,
-          entitlements: [],
-          planTier: 'unknown',
-          expiresAt: null,
-          leaseTtlSeconds: 300, // 5 minutes
-        };
-        this.cacheExpiry = now + 300 * 1000;
-        this.gracePeriodEnd = now + this.GRACE_PERIOD_MS;
-        this.scheduleRevalidation(300);
-        return true;
       }
+      // First call failed
+      this.logger?.warn('License server unreachable on startup. Failing open (allowing features) and will retry.');
+
+      // Mock a success to fail open, but set a short TTL to force quick retry
+      this.status = 'valid';
+      this.cachedResult = {
+        valid: true,
+        entitlements: [],
+        planTier: 'unknown',
+        expiresAt: null,
+        leaseTtlSeconds: 300, // 5 minutes
+      };
+      this.cacheExpiry = now + 300 * 1000;
+      this.gracePeriodEnd = now + this.GRACE_PERIOD_MS;
+      this.scheduleRevalidation(300);
+      return true;
     }
   }
 
@@ -517,4 +516,18 @@ export function isEEEnabled(): boolean {
     return true;
   }
   return isLicenseValid();
+}
+
+/**
+ * Throws when agent identity is configured in production without a valid EE license.
+ * Development and test environments stay enabled, matching the other EE features.
+ */
+export function assertAgentIdentityLicensed(): void {
+  if (isEEEnabled()) return;
+  throw new Error(
+    '[mastra/auth-ee] Agent identity is configured but no valid EE license was found.\n' +
+      'Agent identity requires a Mastra Enterprise License for production use.\n' +
+      'Set the MASTRA_EE_LICENSE environment variable with your license key.\n' +
+      'Learn more: https://github.com/mastra-ai/mastra/blob/main/ee/LICENSE',
+  );
 }

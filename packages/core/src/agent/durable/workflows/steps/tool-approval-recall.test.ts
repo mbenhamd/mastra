@@ -34,8 +34,11 @@ vi.mock('../../../../workflows', () => ({
   createStep: (config: unknown) => config,
 }));
 
-vi.mock('../../abort-transport', () => ({
+// Upstream's tool-call step also reads the run deadline from this module; keep the real reader.
+vi.mock('../../abort-transport', async () => ({
   ensureRemoteAbortListener: vi.fn().mockResolvedValue(undefined),
+  readRunDeadline: (await vi.importActual<typeof import('../../abort-transport')>('../../abort-transport'))
+    .readRunDeadline,
 }));
 
 vi.mock('../../utils/resolve-runtime', async () => ({
@@ -46,6 +49,9 @@ vi.mock('../../utils/resolve-runtime', async () => ({
   rebuildRunToolsFromMastra: vi.fn().mockResolvedValue({ tools: {} }),
   resolveRuntimeDependencies: vi.fn(),
   toolApprovalRequirement: vi.fn().mockResolvedValue({ required: true, reasons: ['tool-config'] }),
+  restoreWorkerApprovalPolicy: (
+    await vi.importActual<typeof import('../../utils/resolve-runtime')>('../../utils/resolve-runtime')
+  ).restoreWorkerApprovalPolicy,
 }));
 
 vi.mock('../../stream-adapter', () => ({
@@ -57,8 +63,14 @@ vi.mock('../../../../background-tasks/create', () => ({
   createBackgroundTask: vi.fn(),
 }));
 
-vi.mock('../../../../background-tasks/resolve-config', () => ({
+// Upstream's tool-call step sanitizes arguments through this module (#31614); keep the real helper.
+vi.mock('../../../../background-tasks/resolve-config', async () => ({
   resolveBackgroundConfig: vi.fn(),
+  sanitizeToolArguments: (
+    await vi.importActual<typeof import('../../../../background-tasks/resolve-config')>(
+      '../../../../background-tasks/resolve-config',
+    )
+  ).sanitizeToolArguments,
 }));
 
 const { createBackgroundTask } = await import('../../../../background-tasks/create');
@@ -173,6 +185,7 @@ function runToolCallStep(
 ) {
   const step = createDurableToolCallStep();
   return (step as any).execute({
+    getState: async () => ({}),
     inputData: { toolCallId: TOOL_CALL_ID, toolName: TOOL_NAME, args: TOOL_ARGS },
     mastra: { getLogger: () => undefined },
     suspend,
@@ -187,6 +200,7 @@ function runToolCallStep(
 function runFreshTurnToolCallStep(argsOverrides: Record<string, unknown> = {}) {
   const step = createDurableToolCallStep();
   return (step as any).execute({
+    getState: async () => ({}),
     inputData: {
       toolCallId: FRESH_TOOL_CALL_ID,
       toolName: TOOL_NAME,
@@ -265,6 +279,7 @@ async function runMappingStep(toolResults: unknown[], messageListState = seedMes
   setupRegistry(vi.fn());
   const step = createDurableLLMMappingStep();
   const output = await (step as any).execute({
+    getState: async () => ({}),
     inputData: {
       llmOutput: {
         messageListState,
@@ -370,8 +385,8 @@ describe('cold-worker durable approval resume', () => {
           },
           requestContext: new Map(),
           getInitData: () => makeInitData(),
-          state: { messageListState },
-          getStepResult: () => undefined,
+          getState: async () => ({ messageListState }),
+          getStepResultAsync: async () => undefined,
           [PUBSUB_SYMBOL]: mockPubsub(),
         });
         expect(suspend).toHaveBeenCalledTimes(1);
@@ -387,8 +402,10 @@ describe('cold-worker durable approval resume', () => {
         ['call-1'],
         ['call-2'],
       ]);
+      // The tool reads the run's conversation from the replayed transcript.
+      const conversation = messageList.get.all.db().map(m => m.id);
       for (const [, context] of execute.mock.calls) {
-        expect(context.getMessages).toBeUndefined();
+        expect(context.getMessages().map((m: MastraDBMessage) => m.id)).toEqual(conversation);
       }
       expect(globalRunRegistry.has(RUN_ID)).toBe(false);
       expect(messageList.serialize()).toEqual(messageListState);
@@ -403,7 +420,14 @@ describe('cross-process durable step handoff', () => {
 
     await runToolCallStep({ approved: false }, makeSuspendEnvelope(), vi.fn(), pubsub);
 
-    expect(ensureRemoteAbortListener).toHaveBeenCalledWith(pubsub, RUN_ID, RUNTIME_BINDING_ID, expect.anything());
+    // The run carries no deadline, so the listener gets none (upstream added the deadline argument).
+    expect(ensureRemoteAbortListener).toHaveBeenCalledWith(
+      pubsub,
+      RUN_ID,
+      RUNTIME_BINDING_ID,
+      expect.anything(),
+      undefined,
+    );
   });
 
   it('passes the live resume request context when the mapping step rehydrates runtime tools', async () => {
@@ -417,18 +441,20 @@ describe('cross-process durable step handoff', () => {
 
     const step = createDurableLLMMappingStep();
     await (step as any).execute({
+      getState: async () => ({}),
       inputData: {
         llmOutput: {
           messageListState: seedMessageListState(),
           stepResult: {
-            isContinued: false,
-            reason: 'stop',
+            isContinued: true,
+            reason: 'tool-calls',
             totalUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
           },
           text: '',
           toolCalls: [],
         },
-        toolResults: [],
+        // The mapping step hydrates the run's tools only for a step with tool results.
+        toolResults: [{ toolCallId: TOOL_CALL_ID, toolName: TOOL_NAME, args: TOOL_ARGS, result: TOOL_RESULT }],
         runId: RUN_ID,
         agentId: AGENT_ID,
         messageId: 'msg-rehydrate',

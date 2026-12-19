@@ -1,18 +1,21 @@
 import { createHash } from 'node:crypto';
 import { ReadableStream } from 'node:stream/web';
+import type { DurableAgenticWorkflowInput } from '@mastra/core/agent/durable';
 import type { ActorSignal } from '@mastra/core/auth/ee';
-import { getErrorFromUnknown } from '@mastra/core/error';
+import { ErrorCategory, ErrorDomain, getErrorFromUnknown, MastraError } from '@mastra/core/error';
 import type { PubSub } from '@mastra/core/events';
 import type { Mastra } from '@mastra/core/mastra';
 import type { TracingContext, TracingOptions } from '@mastra/core/observability';
 import type { RequestContext } from '@mastra/core/request-context';
 import type { StandardSchemaWithJSON } from '@mastra/core/schema';
+import type { RunFence } from '@mastra/core/storage';
 import { WorkflowRunOutput, ChunkFrom } from '@mastra/core/stream';
 import {
   createTimeTravelExecutionParams,
   Run,
   hydrateSerializedStepErrors,
   publishWorkflowLifecycleEvent,
+  waitForSuspendedSnapshot,
 } from '@mastra/core/workflows';
 import type {
   ExecutionEngine,
@@ -26,6 +29,7 @@ import type {
   WorkflowEngineType,
   WorkflowResult,
   WorkflowResumeResultDataV1,
+  WorkflowRunStatus,
   WorkflowStreamEvent,
 } from '@mastra/core/workflows';
 import { NonRetriableError } from 'inngest';
@@ -154,6 +158,18 @@ export function createTerminalStreamGate<TEvent>(write: (event: TEvent) => Promi
     },
   };
 }
+
+// Statuses a cancel can still apply to. A finished run keeps its final status
+// (success, failed, canceled, tripwire, bailed), but cancel must still cover a
+// live run that is starting or blocked waiting for a resume.
+const CANCELABLE_RUN_STATUSES: WorkflowRunStatus[] = [
+  'running',
+  'pending',
+  'waiting',
+  'suspended',
+  'paused',
+  'skipped',
+];
 
 export class InngestRun<
   TEngineType = InngestEngineType,
@@ -445,15 +461,7 @@ export class InngestRun<
       workflowName: this.workflowId,
       runId: this.runId,
     });
-    if (
-      snapshotBeforeDispatch &&
-      (snapshotBeforeDispatch.status === 'success' ||
-        snapshotBeforeDispatch.status === 'failed' ||
-        snapshotBeforeDispatch.status === 'canceled' ||
-        snapshotBeforeDispatch.status === 'tripwire' ||
-        snapshotBeforeDispatch.status === 'bailed' ||
-        snapshotBeforeDispatch.status === 'skipped')
-    ) {
+    if (snapshotBeforeDispatch && !CANCELABLE_RUN_STATUSES.includes(snapshotBeforeDispatch.status)) {
       this.workflowRunStatus = snapshotBeforeDispatch.status;
       return;
     }
@@ -486,15 +494,7 @@ export class InngestRun<
       workflowName: this.workflowId,
       runId: this.runId,
     });
-    if (
-      snapshotAfterDispatch &&
-      (snapshotAfterDispatch.status === 'success' ||
-        snapshotAfterDispatch.status === 'failed' ||
-        snapshotAfterDispatch.status === 'canceled' ||
-        snapshotAfterDispatch.status === 'tripwire' ||
-        snapshotAfterDispatch.status === 'bailed' ||
-        snapshotAfterDispatch.status === 'skipped')
-    ) {
+    if (snapshotAfterDispatch && !CANCELABLE_RUN_STATUSES.includes(snapshotAfterDispatch.status)) {
       this.workflowRunStatus = snapshotAfterDispatch.status;
       return;
     }
@@ -506,18 +506,22 @@ export class InngestRun<
       return;
     }
 
-    this.abortController.abort();
-    this.workflowRunStatus = 'canceled';
-
-    if (snapshotAfterDispatch) {
-      await workflowsStore?.updateWorkflowState({
+    if (snapshotAfterDispatch && workflowsStore) {
+      // A completion or a new attempt can race the reload. Guard the write itself.
+      const canceled = await workflowsStore.updateWorkflowState({
         workflowName: this.workflowId,
         runId: this.runId,
         opts: {
           status: 'canceled',
+          expectedStatus: CANCELABLE_RUN_STATUSES,
+          expectedExecutionGeneration: identity.executionGeneration,
+          expectedLifecycleResumeAttempt: resumeAttempt,
         },
       });
+      if (!canceled) return;
     }
+    this.abortController.abort();
+    this.workflowRunStatus = 'canceled';
 
     try {
       await publishWorkflowLifecycleEvent({
@@ -613,6 +617,23 @@ export class InngestRun<
     const disableScorers = this.getDurableDisableScorers(previousSnapshot);
     const lifecycleExecution = this.startLifecycleExecution();
     await this.assertLifecycleExecutionAdmission(lifecycleExecution);
+
+    // Keep cross-worker abort and observation available before the first step
+    // without persisting the full prompt, span attributes or runtime services.
+    const agentInput = inputDataToUse as Partial<DurableAgenticWorkflowInput> | undefined;
+    const context = {} as InngestWorkflowRunState['context'];
+    if (agentInput?.__workflowKind === 'durable-agent') {
+      const { input: _input, attributes: _attributes, ...agentSpanData } =
+        (agentInput.agentSpanData ?? {}) as Record<string, unknown>;
+      context.input = {
+        __workflowKind: agentInput.__workflowKind,
+        runId: this.runId,
+        runtimeBindingId: agentInput.runtimeBindingId,
+        agentId: agentInput.agentId,
+        state: { threadId: agentInput.state?.threadId, resourceId: agentInput.state?.resourceId },
+        ...(agentInput.agentSpanData ? { agentSpanData } : {}),
+      };
+    }
     this.workflowRunStatus = 'running';
 
     await workflowsStore?.persistWorkflowSnapshot({
@@ -624,7 +645,7 @@ export class InngestRun<
         serializedStepGraph: this.serializedStepGraph,
         status: 'running',
         value: {},
-        context: {} as any,
+        context,
         activePaths: [],
         suspendedPaths: {},
         activeStepsPath: {},
@@ -833,6 +854,10 @@ export class InngestRun<
     requestContext?: RequestContext<TRequestContext>;
     /** @internal Replace persisted context instead of merging. Adapter trust boundary only. */
     __requestContextMode?: 'replace';
+    /** @internal Lease held by the durable agent for this segment. */
+    __resumeClaim?: RunFence;
+    /** @internal Distinguish an admitted dispatch from a rejected resume. */
+    __onResumeAdmitted?: () => void;
     actor?: ActorSignal;
     perStep?: boolean;
     /**
@@ -855,10 +880,13 @@ export class InngestRun<
         `Workflow storage for ${this.workflowId}/${this.runId} does not support atomic resume admission and fenced step updates`,
       );
     }
-    const snapshot = await workflowsStore.loadWorkflowSnapshot({
+    let snapshot = await workflowsStore.loadWorkflowSnapshot({
       workflowName: this.workflowId,
       runId: this.runId,
     });
+    if (snapshot && !snapshot.resumeCheckpoint && (snapshot.status === 'running' || snapshot.status === 'pending')) {
+      snapshot = await waitForSuspendedSnapshot(workflowsStore, this.workflowId, this.runId);
+    }
     if (!snapshot) {
       throw new NonRetriableError(`Cannot resume run ${this.runId}: snapshot not found`);
     }
@@ -872,14 +900,26 @@ export class InngestRun<
         : snapshot.status === 'suspended'
           ? snapshot
           : undefined;
-    if (!resumeSource && !terminalReceipt) {
-      throw new NonRetriableError(`Cannot resume run ${this.runId}: workflow run is not suspended`);
-    }
     const resourceId = this.resourceId ?? snapshot.resourceId ?? resumeSource?.resourceId;
+
+    // Only a suspended run can be resumed. Resuming any other run would overwrite its
+    // saved result or error with a fresh 'running' snapshot and dispatch another execution.
+    if (!resumeSource && !terminalReceipt) {
+      throw new MastraError({
+        id: 'WORKFLOW_RUN_NOT_SUSPENDED',
+        domain: ErrorDomain.MASTRA_WORKFLOW,
+        category: ErrorCategory.USER,
+        text: 'This workflow run was not suspended',
+        details: { workflowId: this.workflowId, runId: this.runId, status: snapshot.status },
+      });
+    }
 
     // Support label-based resume: look up step from resumeLabels
     const snapshotResumeLabel = params.label ? resumeSource?.resumeLabels?.[params.label] : undefined;
-    const stepParam = snapshotResumeLabel?.stepId ?? params.step;
+    // A durable agent resolves the full path down to the suspended leaf.
+    const stepParam = Array.isArray(params.step) && params.step[0] === snapshotResumeLabel?.stepId
+      ? params.step
+      : snapshotResumeLabel?.stepId ?? params.step;
 
     let steps: string[] = [];
     if (stepParam) {
@@ -993,10 +1033,20 @@ export class InngestRun<
       ...(params.__requestContextMode === 'replace' ? { replaceRequestContext: true as const } : {}),
     });
     if (admission.status !== 'admitted' && admission.status !== 'already_admitted') {
+      if (admission.status === 'operation_conflict' || admission.status === 'fence_conflict') {
+        throw new MastraError({
+          id: 'WORKFLOW_RESUME_ALREADY_CLAIMED',
+          domain: ErrorDomain.MASTRA_WORKFLOW,
+          category: ErrorCategory.USER,
+          text: `Cannot resume run ${this.runId}: atomic admission failed with ${admission.status}`,
+          details: { workflowId: this.workflowId, runId: this.runId, expectedStatus: 'suspended' },
+        });
+      }
       throw new NonRetriableError(`Cannot resume run ${this.runId}: atomic admission failed with ${admission.status}`);
     }
     this.workflowRunStatus = 'running';
 
+    params.__onResumeAdmitted?.();
     const eventOutput = await this.inngest.send({
       id: receiptKey,
       name: `workflow.${this.workflowId}`,
@@ -1011,6 +1061,7 @@ export class InngestRun<
             resumePayload: resumeDataToUse,
             resumePath,
             label: params.label,
+            claim: params.__resumeClaim,
           },
           requestContext: mergedRequestContext,
           actor: params.actor,
@@ -1092,6 +1143,10 @@ export class InngestRun<
     requestContext?: RequestContext<TRequestContext>;
     /** @internal Replace persisted context instead of merging. Adapter trust boundary only. */
     __requestContextMode?: 'replace';
+    /** @internal Lease held by the durable agent for this segment. */
+    __resumeClaim?: RunFence;
+    /** @internal Distinguish an admitted dispatch from a rejected resume. */
+    __onResumeAdmitted?: () => void;
     actor?: ActorSignal;
     perStep?: boolean;
     /** Continue the trace the run suspended in instead of minting a new one. */
@@ -1333,28 +1388,31 @@ export class InngestRun<
 
   watch(cb: (event: WorkflowStreamEvent) => void): () => void {
     let active = true;
-    const streamPromise = subscribe(
-      {
-        channel: `workflow:${this.workflowId}:${this.runId}`,
-        topics: ['watch'],
-        app: this.inngest,
-      },
-      (message: any) => {
+    // Attach the rejection handler at creation: callers only unwatch once the run
+    // finishes, and realtime is best-effort since run completion is also polled.
+    const subscriptionPromise = subscribe({
+      channel: `workflow:${this.workflowId}:${this.runId}`,
+      topics: ['watch'],
+      app: this.inngest,
+      onMessage: (message: any) => {
         if (active) {
           cb(unwrapWorkflowRealtimeData(message.data));
         }
       },
-    );
+    }).catch(error => {
+      const message = `Inngest realtime watch subscription failed for workflow "${this.workflowId}" run "${this.runId}"`;
+      const logger = this.#mastra?.getLogger();
+      if (logger) {
+        logger.warn(message, { error });
+      } else {
+        console.warn(message, error);
+      }
+      return undefined;
+    });
 
     return () => {
       active = false;
-      streamPromise
-        .then(async (stream: Awaited<typeof streamPromise>) => {
-          return stream.cancel();
-        })
-        .catch(err => {
-          console.error(err);
-        });
+      subscriptionPromise.then(subscription => subscription?.close()).catch(() => {});
     };
   }
 

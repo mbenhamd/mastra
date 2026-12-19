@@ -66,7 +66,9 @@ async function parseSubcommand(args: string[], onAction = vi.fn()) {
 
 describe('create option parsing', () => {
   it('rejects providers outside the create-specific provider set', () => {
-    expect(() => parseCreateLLMProvider('groq')).toThrow('Choose a valid provider: openai, anthropic, google, xai');
+    expect(() => parseCreateLLMProvider('groq')).toThrow(
+      'Choose a valid provider: mastra, openai, anthropic, google, xai',
+    );
   });
 
   it.each([
@@ -151,6 +153,14 @@ describe('shared create Commander wiring', () => {
     expect(help).toContain('cannot be used with --template, --llm, or --llm-api-key');
     expect(help).toContain('cannot be used with --empty or --template');
     expect(help).toContain('-l, --llm <provider>');
+  });
+
+  it('explains what skipping skills costs in help output', () => {
+    const help = createRoot(vi.fn()).helpInformation().replaceAll(/\s+/g, ' ');
+
+    expect(help).toContain(
+      '--no-skills Skip installing Mastra skills. Coding agents use them for current Mastra APIs and model IDs; keep them unless you install skills another way',
+    );
   });
 
   it('applies the create defaults', async () => {

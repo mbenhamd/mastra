@@ -1,3 +1,5 @@
+/** Docs for this @mastra/core version are bundled at node_modules/@mastra/core/dist/docs/SKILL.md. Read it before guessing APIs from these types. */
+
 export { TripWire } from './trip-wire';
 export {
   MessageList,
@@ -14,6 +16,7 @@ export {
 export type { OutputFormat } from './message-list';
 export type { LogicalMessageIdentity, LogicalMessageInputIdentity, LogicalMessageSignalIdentity } from './message-list';
 export * from './types';
+export type { AgentStreamsConfig } from './streams/types';
 export * from './signals';
 export * from '../signals/signal-provider';
 export * from '../signals/webhook-signal-provider';
@@ -41,6 +44,8 @@ export {
   type ListSchedulesFilter,
 } from '../schedules';
 export * from './agent';
+export { mergeAgentPersona } from './merge-persona';
+export type { AgentPersona } from './merge-persona';
 export { getGoalActivityDurationMs, getGoalActivitySegmentStartMs } from './goal';
 export { DEFAULT_TOOL_DECLINE_REASON, resolveDeclineReason } from './tool-approval';
 export * from './utils';
@@ -54,6 +59,7 @@ export type {
   AgentDefaultOptions,
   AgentExecutionOptions,
   AgentExecutionOptionsBase,
+  AgentStreamOutput,
   InnerAgentExecutionOptions,
   MultiPrimitiveExecutionOptions,
   // Delegation hook types

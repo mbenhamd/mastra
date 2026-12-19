@@ -11,7 +11,7 @@ import type {
 import { schemaNamePrefix } from '../../../shared/schema-name';
 import { PgDB, resolvePgConfig, generateTableSQL, generateIndexSQL } from '../../db';
 import type { DbClient, PgDomainConfig } from '../../db';
-import { truncateIdentifierWithHash } from '../../db/constraint-utils';
+import { normalizeDefaultIndexNames } from '../../db/constraint-utils';
 import { getSchemaName, getTableName, parseJsonResilient } from '../utils';
 
 function rowToDefinition(row: Record<string, unknown>): WorkflowDefinition {
@@ -54,16 +54,6 @@ export class WorkflowDefinitionsPG extends WorkflowDefinitionsStorage {
 
   static readonly MANAGED_TABLES = [TABLE_WORKFLOW_DEFINITIONS] as const;
 
-  static getDefaultIndexDefs(schemaPrefix: string): CreateIndexOptions[] {
-    return [
-      {
-        name: truncateIdentifierWithHash(`${schemaPrefix}idx_workflow_definitions_status`),
-        table: TABLE_WORKFLOW_DEFINITIONS,
-        columns: ['status'],
-      },
-    ];
-  }
-
   constructor(config: PgDomainConfig) {
     super();
     const { client, readClient, schemaName, disableInit, skipDefaultIndexes, indexes } = resolvePgConfig(config);
@@ -75,9 +65,18 @@ export class WorkflowDefinitionsPG extends WorkflowDefinitionsStorage {
     );
   }
 
+  static getDefaultIndexDefs(schemaPrefix: string): CreateIndexOptions[] {
+    return normalizeDefaultIndexNames([
+      {
+        name: `${schemaPrefix}idx_workflow_definitions_status`,
+        table: TABLE_WORKFLOW_DEFINITIONS,
+        columns: ['status'],
+      },
+    ]);
+  }
+
   static getExportDDL(schemaName?: string): string[] {
-    const parsedSchema = schemaName ? schemaNamePrefix(schemaName) : '';
-    const schemaPrefix = parsedSchema && parsedSchema !== 'public' ? `${parsedSchema}_` : '';
+    const schemaPrefix = schemaName && schemaName !== 'public' ? `${schemaNamePrefix(schemaName)}_` : '';
     return [
       generateTableSQL({
         tableName: TABLE_WORKFLOW_DEFINITIONS,
@@ -85,7 +84,9 @@ export class WorkflowDefinitionsPG extends WorkflowDefinitionsStorage {
         schemaName,
         includeAllConstraints: true,
       }),
-      ...WorkflowDefinitionsPG.getDefaultIndexDefs(schemaPrefix).map(index => generateIndexSQL(index, schemaName)),
+      ...WorkflowDefinitionsPG.getDefaultIndexDefs(schemaPrefix).map(indexDef =>
+        generateIndexSQL(indexDef, schemaName),
+      ),
     ];
   }
 

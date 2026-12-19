@@ -19,7 +19,9 @@ import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { z } from 'zod';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
+import { Mastra } from '../../../mastra';
 import type { ProcessInputStepArgs } from '../../../processors';
+import { InMemoryStore } from '../../../storage';
 import { createTool } from '../../../tools';
 import type { CoreTool } from '../../../tools/types';
 import { Agent } from '../../agent';
@@ -826,5 +828,181 @@ describe('DurableAgent tool hooks', () => {
 
     expect(reconstructedSurface.reconstructedTool).not.toBe(firstWorkerSurface.reconstructedTool);
     expect(enforceReconstructibleToolSurface({ ...reconstructedSurface }, fence)).toEqual(reconstructedSurface);
+  });
+
+  it('preserves initial per-execution beforeToolCall hooks on warm resume for both the approved call and later steps', async () => {
+    const firstExecute = vi.fn(async () => ({ ok: 'first' }));
+    const secondExecute = vi.fn(async () => ({ ok: 'second' }));
+    const hookCalls: string[] = [];
+    const runBefore = vi.fn(({ toolName }: { toolName: string }) => {
+      hookCalls.push(toolName);
+      if (toolName === 'blockedFollowUpTool') {
+        return { proceed: false as const, output: { blocked: true } };
+      }
+      return { proceed: true as const };
+    });
+
+    const storage = new InMemoryStore();
+    const approvedTool = createTool({
+      id: 'approvedTool',
+      description: 'requires approval',
+      inputSchema: z.object({}),
+      requireApproval: true,
+      execute: firstExecute,
+    });
+    const blockedFollowUpTool = createTool({
+      id: 'blockedFollowUpTool',
+      description: 'blocked by initial hook',
+      inputSchema: z.object({}),
+      execute: secondExecute,
+    });
+
+    let step = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => {
+        step += 1;
+        if (step === 1) {
+          return {
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              {
+                type: 'tool-call',
+                toolCallId: 'hook-call-1',
+                toolName: 'approvedTool',
+                input: '{}',
+              },
+              {
+                type: 'finish',
+                finishReason: 'tool-calls',
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+            ]),
+            rawCall: { rawPrompt: null, rawSettings: {} },
+          };
+        }
+        if (step === 2) {
+          return {
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              {
+                type: 'tool-call',
+                toolCallId: 'hook-call-2',
+                toolName: 'blockedFollowUpTool',
+                input: '{}',
+              },
+              {
+                type: 'finish',
+                finishReason: 'tool-calls',
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+            ]),
+            rawCall: { rawPrompt: null, rawSettings: {} },
+          };
+        }
+        return {
+          stream: convertArrayToReadableStream([
+            { type: 'stream-start', warnings: [] },
+            { type: 'text-start', id: 'text-1' },
+            { type: 'text-delta', id: 'text-1', delta: 'done' },
+            { type: 'text-end', id: 'text-1' },
+            {
+              type: 'finish',
+              finishReason: 'stop',
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            },
+          ]),
+          rawCall: { rawPrompt: null, rawSettings: {} },
+        };
+      },
+    });
+
+    const baseAgent = new Agent({
+      id: 'durable-warm-resume-hook-agent',
+      name: 'Durable Warm Resume Hook Agent',
+      instructions: 'use the tools',
+      model: model as any,
+      tools: { approvedTool, blockedFollowUpTool },
+    });
+    const durableAgent = createDurableAgent({ agent: baseAgent, pubsub });
+    new Mastra({ agents: { durableAgent }, storage, logger: false });
+
+    const started = await durableAgent.stream('run it', {
+      maxSteps: 4,
+      hooks: { beforeToolCall: runBefore },
+    });
+    const initialChunks: any[] = [];
+    for await (const chunk of started.output.fullStream as unknown as AsyncIterable<any>) {
+      initialChunks.push(chunk);
+      if (chunk.type === 'tool-call-approval') break;
+    }
+    const workflows = (await storage.getStore('workflows'))!;
+    await vi.waitFor(async () => {
+      const row = await workflows.getWorkflowRunById({
+        workflowName: 'durable-agentic-loop',
+        runId: started.runId,
+      });
+      expect((row?.snapshot as any)?.status).toBe('suspended');
+    });
+
+    // Warm resume without supplying hooks must still enforce initial per-execution hooks.
+    const resumed = await durableAgent.approveToolCall({
+      runId: started.runId,
+      toolCallId: 'hook-call-1',
+    });
+    await drain(resumed.fullStream as unknown as ReadableStream<any>);
+    await started.cleanup();
+
+    expect(hookCalls).toEqual(['approvedTool', 'blockedFollowUpTool']);
+    expect(firstExecute).toHaveBeenCalledOnce();
+    expect(secondExecute).not.toHaveBeenCalled();
+
+    // Also verify a denying initial beforeToolCall hook still blocks the approved tool call itself.
+    const deniedExecute = vi.fn(async () => ({ ok: true }));
+    const denyApproved = vi.fn(() => ({ proceed: false as const, output: { denied: true } }));
+    const deniedTool = createTool({
+      id: 'deniedTool',
+      description: 'denied by hook after approval',
+      inputSchema: z.object({}),
+      requireApproval: true,
+      execute: deniedExecute,
+    });
+    const denyAgent = createDurableAgent({
+      agent: new Agent({
+        id: 'durable-warm-resume-deny-hook-agent',
+        name: 'Durable Warm Resume Deny Hook Agent',
+        instructions: 'use the tool',
+        model: createToolCallThenTextModel('deniedTool', {}, 'blocked-done') as any,
+        tools: { deniedTool },
+      }),
+      pubsub,
+    });
+    new Mastra({ agents: { denyAgent }, storage, logger: false });
+
+    const startedDeny = await denyAgent.stream('run denied', {
+      hooks: { beforeToolCall: denyApproved },
+    });
+    let deniedCallId: string | undefined;
+    for await (const chunk of startedDeny.output.fullStream as unknown as AsyncIterable<any>) {
+      if (chunk.type === 'tool-call-approval') {
+        deniedCallId = chunk.payload.toolCallId;
+        break;
+      }
+    }
+    await vi.waitFor(async () => {
+      const row = await workflows.getWorkflowRunById({
+        workflowName: 'durable-agentic-loop',
+        runId: startedDeny.runId,
+      });
+      expect((row?.snapshot as any)?.status).toBe('suspended');
+    });
+    const resumedDeny = await denyAgent.approveToolCall({
+      runId: startedDeny.runId,
+      toolCallId: deniedCallId!,
+    });
+    await drain(resumedDeny.fullStream as unknown as ReadableStream<any>);
+    await startedDeny.cleanup();
+
+    expect(denyApproved).toHaveBeenCalledOnce();
+    expect(deniedExecute).not.toHaveBeenCalled();
   });
 });

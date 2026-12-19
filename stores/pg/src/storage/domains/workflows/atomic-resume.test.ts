@@ -5,7 +5,7 @@ import {
 } from '@internal/storage-test-utils';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, it } from 'vitest';
-import { WorkflowsPG } from '.';
+import { WorkflowsPG } from './index';
 
 describe('WorkflowsPG atomic resume transaction', () => {
   const pool = new Pool({

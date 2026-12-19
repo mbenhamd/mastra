@@ -46,7 +46,9 @@ describe('InngestAgent resume runtime rehydration', () => {
 
       const dispatch = sendSpy.mock.calls[0]?.[0] as any;
       const workflowInput = dispatch?.data?.inputData;
-      expect(workflowInput?.requestContextEntries).toEqual({ tenantId: 'tenant-1' });
+      // The durable snapshot always records the run's scope set, `[]` included, so a
+      // cold resume can tell "held no scopes" apart from a pre-upgrade snapshot.
+      expect(workflowInput?.requestContextEntries).toEqual({ tenantId: 'tenant-1', mastra__scopes: [] });
 
       const workflowId = durableAgent.getDurableWorkflows()[0]!.id;
       const workflowsStore = await mastra.getStorage()!.getStore('workflows');

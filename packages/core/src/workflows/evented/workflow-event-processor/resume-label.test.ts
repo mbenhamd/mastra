@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
-import { createStep, createWorkflow } from '..';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
 import { MockStore } from '../../../storage/mock';
-import type { ProcessorArgs } from '.';
-import { WorkflowEventProcessor } from '.';
+import { createStep, createWorkflow } from '../index';
+import type { ProcessorArgs } from './index';
+import { WorkflowEventProcessor } from './index';
 
 class TestWorkflowEventProcessor extends WorkflowEventProcessor {
   propagateSuspend(args: ProcessorArgs) {

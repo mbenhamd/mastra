@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import { serve } from '@hono/node-server';
 import type { ServerType } from '@hono/node-server';
+import { CachingPubSub } from '@mastra/core/events';
 import { Mastra } from '@mastra/core/mastra';
 import type { ApiRoute } from '@mastra/core/server';
 import { createHonoServer } from '@mastra/deployer/server';
@@ -18,6 +19,8 @@ import { Inngest } from 'inngest';
 import { createInngestDurableAgenticWorkflowIds } from '../durable-agent/create-inngest-agentic-workflow';
 import { serve as inngestServe } from '../index';
 import type { InngestFlowControlConfig } from '../types';
+import { INNGEST_WORKFLOW_LIFECYCLE_REPLAY } from '../workflow';
+import type { InngestWorkflow } from '../workflow';
 import {
   createInngestTestRuntimeConfig,
   createLocalTestEndpoints,
@@ -95,6 +98,7 @@ export async function registerSharedAgentFunctions(agentId: string): Promise<voi
   await sharedRuntime.ensureReady([
     `workflow.${workflowIds.AGENTIC_LOOP}`,
     `workflow.${workflowIds.AGENTIC_EXECUTION}`,
+    `workflow.${workflowIds.AGENTIC_LOOP}.resume-claim-release`,
   ]);
 }
 
@@ -158,6 +162,11 @@ async function cleanupSharedTestInfrastructureResources({ forceClose = false } =
 
   if (sharedServer === server) sharedServer = cleanup.server;
   if (sharedRuntime === runtime) sharedRuntime = cleanup.runtime;
+  try {
+    await sharedMastra?.stopWorkers();
+  } catch (error) {
+    cleanup.errors.push(error);
+  }
   return cleanup.errors;
 }
 
@@ -177,6 +186,15 @@ export async function startConnectInngestDevServer(): Promise<InngestTestRuntime
   return runtime;
 }
 
+/** Start a dev server that calls an app served over HTTP at `sdkUrl`. */
+export async function startServeInngestDevServer(sdkUrl: string): Promise<InngestTestRuntimeManager> {
+  const url = new URL(sdkUrl);
+  const endpoints = createLocalTestEndpoints({ inngestPort: INNGEST_PORT, handlerPort: Number(url.port) }, url.pathname);
+  const runtime = new InngestTestRuntimeManager(createInngestTestRuntimeConfig(endpoints));
+  await runtime.ensureReady();
+  return runtime;
+}
+
 /**
  * Initialize shared test infrastructure.
  * Call this once in beforeAll for the test suite.
@@ -188,7 +206,9 @@ export async function setupSharedTestInfrastructure({
   observability,
   backgroundTasks,
   retries,
+  workflows,
 }: {
+  workflows?: NonNullable<ConstructorParameters<typeof Mastra>[0]>['workflows'];
   observability?: NonNullable<ConstructorParameters<typeof Mastra>[0]>['observability'];
   backgroundTasks?: NonNullable<ConstructorParameters<typeof Mastra>[0]>['backgroundTasks'];
   retries?: InngestFlowControlConfig['retries'];
@@ -214,6 +234,14 @@ export async function setupSharedTestInfrastructure({
     const { createInngestDurableAgenticWorkflow } = await import('../durable-agent/create-inngest-agentic-workflow');
     const workflow = createInngestDurableAgenticWorkflow({ inngest, retries });
 
+    (workflow as unknown as InngestWorkflow).__setPubsubFactory(
+      defaultPubsub =>
+        new CachingPubSub(defaultPubsub, getSharedMastra().serverCache, {
+          indexedReplay: INNGEST_WORKFLOW_LIFECYCLE_REPLAY,
+          shouldCache: topic => !topic.startsWith('workflow.events.v2.'),
+        }),
+    );
+
     // Create shared Mastra instance with the workflow pre-registered
     // This is required because Inngest reads workflows at serve() time
     sharedMastra = new Mastra({
@@ -223,6 +251,7 @@ export async function setupSharedTestInfrastructure({
       }),
       workflows: {
         [workflow.id]: workflow,
+        ...workflows,
       },
       ...(observability ? { observability } : {}),
       ...(backgroundTasks ? { backgroundTasks } : {}),
@@ -250,6 +279,8 @@ export async function setupSharedTestInfrastructure({
         ],
       },
     });
+
+    await sharedMastra.startWorkers();
 
     // Create and start shared server
     const app = await createHonoServer(sharedMastra);

@@ -4,9 +4,9 @@ import { HarnessStorageLeaseConflictError, ObservationalMemorySourceWriteConflic
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 import { connectionString } from '../../test-utils';
-import type { MemoryPG } from '.';
+import type { MemoryPG } from './index';
 
 describe('MemoryPG observational-memory retraction', () => {
   const schemaName = `om_retraction_${Date.now()}`;
@@ -2483,6 +2483,8 @@ describe('MemoryPG observational-memory retraction', () => {
       threadId: legacyThreadId,
     });
 
+    // The legacy TEXT fixture predates the JSONB-only metadata index.
+    await observerStore.db.none(`DROP INDEX "${schemaName}"."${schemaName}_mastra_threads_metadata_gin_idx"`);
     await observerStore.db.none(
       `ALTER TABLE "${schemaName}"."mastra_threads"
        ALTER COLUMN metadata TYPE TEXT USING metadata::text`,
@@ -2506,6 +2508,7 @@ describe('MemoryPG observational-memory retraction', () => {
         `ALTER TABLE "${schemaName}"."mastra_threads"
          ALTER COLUMN metadata TYPE JSONB USING metadata::jsonb`,
       );
+      await observerMemory.createDefaultIndexes();
     }
   });
 });

@@ -9,11 +9,13 @@ import { readNotificationRoutingRequirement } from './routing';
 import { createNotificationSignal, createNotificationSummarySignal, summarizeNotifications } from './signals';
 import type { NotificationsStorage } from './storage';
 import type { NotificationDeliveryDecision, NotificationDeliveryThreadState, NotificationRecord } from './types';
+import { requeueNotificationIfWakeFails } from './wake-outcome';
 
 type NotificationDispatchAgent = {
   id?: string;
   getPubSub?: () => PubSub | undefined;
   sendSignal: (signal: CreatedAgentSignal, target: SendAgentSignalOptions) => SendAgentSignalResult;
+  queueSignal?: (signal: CreatedAgentSignal, target: SendAgentSignalOptions) => SendAgentSignalResult;
   resolveNotificationDeliveryDecision?: (
     input: NotificationDeliveryPolicyInput,
   ) => Promise<NotificationDeliveryDecision> | NotificationDeliveryDecision;
@@ -51,21 +53,54 @@ function delayedDeliveryTarget({
   threadId,
   streamOptions,
   requireClaimedOwner,
+  scopes,
+  idleBehavior,
 }: {
   resourceId: string;
   threadId: string;
   streamOptions?: AgentSignalIfIdleOptions['streamOptions'];
   requireClaimedOwner: boolean;
+  scopes?: string[];
+  /** The originating send asked an idle thread to persist, never wake. */
+  idleBehavior?: 'persist';
 }): SendAgentSignalOptions {
-  if (!streamOptions && !requireClaimedOwner) return { resourceId, threadId };
+  const scoped = scopes?.length ? { scopes } : {};
+  if (!streamOptions && !requireClaimedOwner && !idleBehavior) return { resourceId, threadId, ...scoped };
   return {
     resourceId,
     threadId,
+    ...scoped,
     ifIdle: {
+      ...(idleBehavior ? { behavior: idleBehavior } : {}),
       ...(requireClaimedOwner ? { requireClaimedOwner: true } : {}),
       ...(streamOptions ? { streamOptions } : {}),
     },
   };
+}
+
+/**
+ * A run's scopes are fixed when it starts, so a notification naming other scopes than the
+ * run active on its thread can't join that run: it queues to start its own run after it.
+ */
+async function sendNotificationSignalToAgent(
+  agent: NotificationDispatchAgent,
+  signal: CreatedAgentSignal,
+  target: SendAgentSignalOptions,
+): Promise<SendAgentSignalResult> {
+  const result = agent.sendSignal(signal, target);
+  // A rejection still reaches the caller through `result.accepted`.
+  const accepted = await result.accepted.catch(() => undefined);
+  if (accepted?.action === 'blocked' && accepted.reason === 'scope-mismatch' && agent.queueSignal) {
+    return agent.queueSignal(signal, target);
+  }
+  return result;
+}
+
+/** The scopes every record of a summary names, or none when they differ. */
+function sharedScopes(records: NotificationRecord[]): string[] | undefined {
+  const scopes = records.map(record => readNotificationRoutingRequirement(record.metadata)?.scopes);
+  const key = JSON.stringify(scopes[0] ?? null);
+  return scopes.every(entry => JSON.stringify(entry ?? null) === key) ? scopes[0] : undefined;
 }
 
 export type DispatchDueNotificationsInput = {
@@ -148,6 +183,25 @@ async function recordDeliveryFailure({
   });
 }
 
+/**
+ * A `blocked` signal was not taken: another run holds the thread. That is not a
+ * failed attempt, so the record keeps its schedule and attempt count and the
+ * next dispatch pass tries it again.
+ */
+async function deferBlockedDelivery({
+  storage,
+  records,
+  now,
+}: {
+  storage: NotificationsStorage;
+  records: NotificationRecord[];
+  now: Date;
+}) {
+  for (const record of records) {
+    await storage.updateNotification({ id: record.id, threadId: record.threadId, lastDeliveryAttemptAt: now });
+  }
+}
+
 async function sendNotificationRecord({
   mastra,
   storage,
@@ -162,7 +216,7 @@ async function sendNotificationRecord({
   batchThreadState?: NotificationDeliveryThreadState;
 }): Promise<{ record: NotificationRecord; signal: CreatedAgentSignal } | null> {
   const current = await storage.getNotification({ threadId: record.threadId, id: record.id });
-  if (!current || current.status !== 'pending' || current.deliveredSignalId) return null;
+  if (!current || current.status !== 'pending') return null;
   if (!current.agentId) throw new Error(`Notification ${current.id} is missing agentId`);
   if (!current.resourceId) throw new Error(`Notification ${current.id} is missing resourceId`);
 
@@ -175,6 +229,10 @@ async function sendNotificationRecord({
     );
   if (current.priority === 'high' && current.summarySignalId && threadState === 'active') return null;
 
+  // A pending record that already has a signal ID was put back in the queue
+  // because the run it woke failed before the model read it. The signal ID is
+  // derived from its content, so an unchanged retry overwrites the saved copy
+  // and a same-key update that replaced the summary is sent as a new signal.
   const signal = createNotificationSignal({
     ...current,
     status: 'delivered',
@@ -187,18 +245,24 @@ async function sendNotificationRecord({
     now,
   });
   if (hold) return null;
-  const requireClaimedOwner = readNotificationRoutingRequirement(current.metadata)?.requireClaimedOwner === true;
+  const routing = readNotificationRoutingRequirement(current.metadata);
   const target = delayedDeliveryTarget({
     resourceId: current.resourceId,
     threadId: current.threadId,
     streamOptions,
-    requireClaimedOwner,
+    requireClaimedOwner: routing?.requireClaimedOwner === true,
+    scopes: routing?.scopes,
+    ...(routing?.idleBehavior === 'persist' ? { idleBehavior: 'persist' as const } : {}),
   });
-  const result = agent.sendSignal(signal, target);
+  const result = await sendNotificationSignalToAgent(agent, signal, target);
   // `accepted` rejects when the signal could not be routed/started (e.g. a
   // misconfigured agent). Let that propagate so the caller records the
   // notification as a failed delivery.
-  await result.accepted;
+  const accepted = await result.accepted;
+  if (accepted.action === 'blocked') {
+    await deferBlockedDelivery({ storage, records: [current], now });
+    return null;
+  }
   await result.persisted;
   const updated = await storage.updateNotification({
     id: current.id,
@@ -206,6 +270,13 @@ async function sendNotificationRecord({
     status: 'delivered',
     deliveredSignalId: result.signal.id,
     lastDeliveryAttemptAt: now,
+  });
+  requeueNotificationIfWakeFails({
+    mastra,
+    storage,
+    record: updated,
+    signalId: result.signal.id,
+    accepted,
   });
   return { record: updated, signal: result.signal };
 }
@@ -259,11 +330,21 @@ async function sendNotificationSummary({
         threadId: first.threadId,
         streamOptions: decision.streamOptions,
         requireClaimedOwner,
+        scopes: sharedScopes(records),
+        // A summary wakes for the records that asked to wake; only a batch where
+        // every record asked to persist keeps the thread asleep.
+        ...(records.every(record => readNotificationRoutingRequirement(record.metadata)?.idleBehavior === 'persist')
+          ? { idleBehavior: 'persist' as const }
+          : {}),
       });
-  const result = agent.sendSignal(signal, target);
+  const result = await sendNotificationSignalToAgent(agent, signal, target);
   // `accepted` rejects when the signal could not be routed/started; let it
   // propagate so the caller records the notifications as failed deliveries.
-  await result.accepted;
+  const accepted = await result.accepted;
+  if (accepted.action === 'blocked') {
+    await deferBlockedDelivery({ storage, records, now });
+    return null;
+  }
   await result.persisted;
 
   const updatedRecords: NotificationRecord[] = [];

@@ -3,6 +3,8 @@ import type { ScoringFilter } from '../../../evals/predicate';
 import type { MastraLanguageModel } from '../../../llm/model/shared.types';
 import type { ToolCallConcurrency } from '../../../loop/types';
 import type { MemoryConfig } from '../../../memory/types';
+import { getSpanErrorOrigin } from '../../../observability/error-count';
+import type { SpanErrorOrigin } from '../../../observability/error-count';
 import type { VersionOverrides } from '../../../request-context';
 import { createToolRecoveryFingerprint, normalizeToolRecoverySchema } from '../../../tools/recovery-fingerprint';
 import type { CoreTool } from '../../../tools/types';
@@ -68,9 +70,14 @@ export function createRuntimeDependencyFingerprint(value: unknown): string | und
 
 /**
  * Extract serializable metadata from a CoreTool
- * This strips out the execute function and converts the schema to JSON Schema
+ * This strips out the execute function and converts the schema to JSON Schema.
+ * It keeps the description and schema because `serializeClientTools` stores them, and a
+ * worker in another process rebuilds call-time client tools from them.
  */
-export function serializeToolMetadata(name: string, tool: CoreTool): SerializableToolMetadata {
+export function serializeToolMetadata(
+  name: string,
+  tool: CoreTool,
+): SerializableToolMetadata & { inputSchema: JSONSchema7 } {
   const approvalTool = tool as SerializableApprovalTool;
   // Extract JSON Schema from the parameters
   let inputSchema: JSONSchema7 = { type: 'object' };
@@ -108,7 +115,10 @@ export function serializeToolMetadata(name: string, tool: CoreTool): Serializabl
 }
 
 /**
- * Extract serializable metadata from all tools
+ * Extract the tool metadata stored in `workflowInput.toolsMetadata`.
+ * Fork invariant: preserves sorted full metadata (including `inputSchema`,
+ * `recoveryFingerprint`, and `terminalResultFingerprint`) because recovery and
+ * cross-process runtime resolution validate the exact durable tool surface.
  */
 export function serializeToolsMetadata(tools: Record<string, CoreTool>): SerializableToolMetadata[] {
   return Object.entries(tools)
@@ -218,9 +228,11 @@ export function serializeDurableState(params: {
   savePerStep?: boolean;
   observationalMemory?: boolean;
   fixedMemory?: boolean;
+  scopeGrant?: SerializableDurableState['scopeGrant'];
 }): SerializableDurableState {
   return {
     memoryConfigured: params.memoryConfigured,
+    scopeGrant: params.scopeGrant,
     memoryConfig: params.memoryConfig,
     threadId: params.threadId,
     resourceId: params.resourceId,
@@ -365,6 +377,7 @@ export function serializeDurableOptions(options: {
   returnScorerData?: boolean;
   hasErrorProcessors?: boolean;
   emptyErrorProcessorOverride?: boolean;
+  callOutputProcessors?: boolean;
   providerOptions?: SerializableDurableOptions['providerOptions'];
   structuredOutput?: SerializableDurableOptions['structuredOutput'];
   skipBgTaskWait?: boolean;
@@ -372,8 +385,6 @@ export function serializeDurableOptions(options: {
   backgroundTaskPolicy?: SerializableDurableOptions['backgroundTaskPolicy'];
   tracingOptions?: SerializableDurableOptions['tracingOptions'];
   actor?: SerializableDurableOptions['actor'];
-  instructionsOverride?: SerializableDurableOptions['instructionsOverride'];
-  systemMessage?: SerializableDurableOptions['systemMessage'];
   transform?: SerializableDurableOptions['transform'];
   isTaskComplete?: SerializableDurableOptions['isTaskComplete'];
   observationalMemorySourceWriteGuard?: SerializableDurableOptions['observationalMemorySourceWriteGuard'];
@@ -418,6 +429,7 @@ export function serializeDurableOptions(options: {
     returnScorerData: options.returnScorerData,
     hasErrorProcessors: options.hasErrorProcessors,
     emptyErrorProcessorOverride: options.emptyErrorProcessorOverride,
+    callOutputProcessors: options.callOutputProcessors,
     providerOptions: options.providerOptions,
     structuredOutput: options.structuredOutput,
     skipBgTaskWait: options.skipBgTaskWait,
@@ -425,8 +437,6 @@ export function serializeDurableOptions(options: {
     backgroundTaskPolicy: options.backgroundTaskPolicy,
     tracingOptions: options.tracingOptions,
     actor: options.actor,
-    instructionsOverride: options.instructionsOverride,
-    systemMessage: options.systemMessage,
     transform: options.transform,
     isTaskComplete: options.isTaskComplete,
   };
@@ -443,6 +453,7 @@ export function createWorkflowInput(params: {
   versions?: VersionOverrides;
   hasProcessors?: boolean;
   runtimeBindings?: { memory?: string; workspace?: string };
+  signalsStored?: boolean;
   agentVersionId?: string;
   messageList: MessageList;
   tools: Record<string, CoreTool>;
@@ -478,6 +489,7 @@ export function createWorkflowInput(params: {
     versions: params.versions,
     hasProcessors: params.hasProcessors,
     runtimeBindings: params.runtimeBindings,
+    ...(params.signalsStored ? { signalsStored: true } : {}),
     agentVersionId: params.agentVersionId,
     messageListState: params.messageList.serialize(),
     toolsMetadata: serializeToolsMetadata(params.tools),
@@ -498,12 +510,18 @@ export function createWorkflowInput(params: {
 /**
  * Serialize an error for workflow state
  */
-export function serializeError(error: unknown): { name: string; message: string; stack?: string } {
+export function serializeError(error: unknown): {
+  name: string;
+  message: string;
+  stack?: string;
+  __mastraSpanErrorOrigin?: SpanErrorOrigin;
+} {
   if (error instanceof Error) {
     return {
       name: error.name,
       message: error.message,
       stack: error.stack,
+      __mastraSpanErrorOrigin: getSpanErrorOrigin(error),
     };
   }
   return {

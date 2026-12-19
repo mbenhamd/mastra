@@ -20,13 +20,16 @@ import { createToolCallStep } from './tool-call-step';
 // The unit tests in tool-call-step.test.ts and llm-mapping-step.test.ts each pin one
 // half of this chain; this test pins their composition.
 describe('aborted tool call pipeline (tool-call-step → schema boundary → llm-mapping-step)', () => {
-  it('keeps abort terminal while preserving settled siblings around errors and pending calls', async () => {
+  it.each(['mid-flight', 'queued', 'queued with sibling error'])('keeps abort terminal (%s)', async mode => {
+    const siblingError = mode === 'queued with sibling error';
+    const abortController = new AbortController();
     // -- Real tool that throws mid-flight, as fetch/etc. do when the request aborts.
     const abortedTool = createTool({
       id: 'slow-server-tool',
       description: 'A server tool cancelled by request abort',
       inputSchema: z.object({ q: z.string() }),
       execute: async () => {
+        abortController.abort();
         const err = new Error('The operation was aborted.');
         err.name = 'AbortError';
         throw err;
@@ -58,8 +61,7 @@ describe('aborted tool call pipeline (tool-call-step → schema boundary → llm
     const controller = { enqueue: vi.fn() };
     const streamState = { serialize: vi.fn().mockReturnValue('serialized-state') };
 
-    const abortController = new AbortController();
-    abortController.abort();
+    if (mode !== 'mid-flight') abortController.abort();
 
     // -- Step 1: real tool-call-step with the aborted agent-run signal wired in.
     const toolCallStep = createToolCallStep({
@@ -146,6 +148,7 @@ describe('aborted tool call pipeline (tool-call-step → schema boundary → llm
         controller,
         messageList,
         runId: 'test-run',
+        options: { abortSignal: abortController.signal },
         _internal: { generateId: () => 'test-message-id' },
       } as any,
       llmExecutionStep,
@@ -155,69 +158,95 @@ describe('aborted tool call pipeline (tool-call-step → schema boundary → llm
       ...baseParams,
       suspend: vi.fn(),
       bail,
-      getStepResult: vi.fn(() => ({
+      getStepResultAsync: vi.fn(async () => ({
         stepResult: { isContinued: true, reason: undefined },
         metadata: {},
       })),
-      inputData: [crossedBoundary, siblingErrorBoundary, pendingSiblingBoundary, successfulSiblingBoundary],
+      inputData:
+        mode === 'mid-flight'
+          ? [crossedBoundary, siblingErrorBoundary, pendingSiblingBoundary, successfulSiblingBoundary]
+          : siblingError
+            ? [crossedBoundary, siblingErrorBoundary]
+            : [crossedBoundary],
     } as any);
 
-    // The ordinary error and already-completed sibling are persisted. The
-    // aborted and pending calls remain incomplete.
-    expect(updateToolInvocation).toHaveBeenCalledWith(
-      expect.objectContaining({
-        toolInvocation: expect.objectContaining({
-          state: 'output-error',
-          toolCallId: 'call-2',
-          errorText: 'recoverable sibling failure',
+    const notice =
+      'Tool execution was aborted while running. The tool may still be running and its effects are unknown. Check its status before retrying.';
+    if (mode === 'mid-flight') {
+      // The ordinary error and already-completed sibling are persisted. The
+      // aborted and pending calls remain incomplete.
+      expect(updateToolInvocation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolInvocation: expect.objectContaining({
+            state: 'output-error',
+            toolCallId: 'call-2',
+            errorText: 'recoverable sibling failure',
+          }),
         }),
-      }),
-    );
-    expect(updateToolInvocation).toHaveBeenCalledWith(
-      expect.objectContaining({
-        toolInvocation: expect.objectContaining({
-          state: 'result',
-          toolCallId: 'call-4',
-          result: { ok: true },
-        }),
-      }),
-    );
-    for (const toolCallId of ['call-1', 'call-3']) {
-      expect(updateToolInvocation).not.toHaveBeenCalledWith(
-        expect.objectContaining({ toolInvocation: expect.objectContaining({ toolCallId }) }),
       );
+      expect(updateToolInvocation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolInvocation: expect.objectContaining({
+            state: 'result',
+            toolCallId: 'call-4',
+            result: { ok: true },
+          }),
+        }),
+      );
+      for (const toolCallId of ['call-1', 'call-3']) {
+        expect(updateToolInvocation).not.toHaveBeenCalledWith(
+          expect.objectContaining({ toolInvocation: expect.objectContaining({ toolCallId }) }),
+        );
+      }
+      expect(controller.enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'tool-result',
+          payload: expect.objectContaining({ toolCallId: 'call-4', result: { ok: true } }),
+        }),
+      );
+      expect(controller.enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'tool-error',
+          payload: expect.objectContaining({
+            toolCallId: 'call-1',
+            error: expect.objectContaining({ message: 'The operation was aborted.' }),
+          }),
+        }),
+      );
+      expect(controller.enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'tool-error',
+          payload: expect.objectContaining({
+            toolCallId: 'call-2',
+            error: expect.objectContaining({ message: 'recoverable sibling failure' }),
+          }),
+        }),
+      );
+      // The abort wins over ordinary error recovery, so no second model iteration starts.
+    } else {
+      expect(updateToolInvocation).toHaveBeenCalledTimes(siblingError ? 2 : 1);
+      expect(updateToolInvocation).toHaveBeenCalledWith(
+        expect.objectContaining({ toolInvocation: expect.objectContaining({ state: 'result', result: notice }) }),
+      );
+      expect(controller.enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'tool-result', payload: expect.objectContaining({ result: notice }) }),
+      );
+      if (!siblingError) {
+        expect(controller.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-error' }));
+      }
+      // The cancellation notice does not make the aborted loop continue.
     }
-    expect(controller.enqueue).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: 'tool-result',
-        payload: expect.objectContaining({ toolCallId: 'call-4', result: { ok: true } }),
-      }),
-    );
-    expect(controller.enqueue).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: 'tool-error',
-        payload: expect.objectContaining({
-          toolCallId: 'call-1',
-          error: expect.objectContaining({ message: 'The operation was aborted.' }),
-        }),
-      }),
-    );
-    expect(controller.enqueue).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: 'tool-error',
-        payload: expect.objectContaining({
-          toolCallId: 'call-2',
-          error: expect.objectContaining({ message: 'recoverable sibling failure' }),
-        }),
-      }),
-    );
-    // The abort wins over ordinary error recovery, so no second model iteration starts.
     expect(bail).toHaveBeenCalled();
     expect(result.stepResult.isContinued).toBe(false);
+    expect(result.stepResult.reason).toBe('abort');
     // And the abort marker itself survived the schema boundary intact.
     expect(crossedBoundary.aborted).toBe(true);
-    expect(crossedBoundary.abortError).toMatchObject({ message: 'The operation was aborted.' });
-    expect(crossedBoundary).not.toHaveProperty('result');
+    if (mode === 'mid-flight') {
+      expect(crossedBoundary.abortError).toMatchObject({ message: 'The operation was aborted.' });
+      expect(crossedBoundary).not.toHaveProperty('result');
+    } else {
+      expect(crossedBoundary.result).toBe(notice);
+    }
     expect(crossedBoundary.error).toBeUndefined();
   });
 });

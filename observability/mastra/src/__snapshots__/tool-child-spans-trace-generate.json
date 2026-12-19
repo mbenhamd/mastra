@@ -1,20 +1,21 @@
 {
   "__structure__": [
     "agent_run: \"agent run: 'child-span-agent'\"",
-    "\u2514\u2500\u2500 model_generation: \"llm: 'mock-model-id'\"",
-    "    \u251c\u2500\u2500 model_step: \"step: 0\"",
-    "    \u2502   \u251c\u2500\u2500 processor_run: \"llm request processor: provider-history-compat\"",
-    "    \u2502   \u251c\u2500\u2500 processor_run: \"llm request processor: unsupported-file-handler\"",
-    "    \u2502   \u251c\u2500\u2500 model_inference: \"inference: 0\"",
-    "    \u2502   \u2502   \u251c\u2500\u2500 model_chunk: \"chunk: 'tool-call'\"",
-    "    \u2502   \u2502   \u2514\u2500\u2500 model_chunk: \"chunk: 'tool-result'\"",
-    "    \u2502   \u2514\u2500\u2500 tool_call: \"tool: 'childSpanTool'\"",
-    "    \u2502       \u2514\u2500\u2500 generic: \"tool-child-operation\"",
-    "    \u2514\u2500\u2500 model_step: \"step: 1\"",
-    "        \u251c\u2500\u2500 processor_run: \"llm request processor: provider-history-compat\"",
-    "        \u251c\u2500\u2500 processor_run: \"llm request processor: unsupported-file-handler\"",
-    "        \u2514\u2500\u2500 model_inference: \"inference: 1\"",
-    "            \u2514\u2500\u2500 model_chunk: \"chunk: 'text'\""
+    "├── generic: \"agent:prepare-tools\"",
+    "└── model_generation: \"llm: 'mock-model-id'\"",
+    "    ├── model_step: \"step: 0\"",
+    "    │   ├── processor_run: \"llm request processor: provider-history-compat\"",
+    "    │   ├── processor_run: \"llm request processor: unsupported-file-handler\"",
+    "    │   ├── model_inference: \"inference: 0\"",
+    "    │   ├── model_chunk: \"chunk: 'tool-call'\"",
+    "    │   ├── tool_call: \"tool: 'childSpanTool'\"",
+    "    │   │   └── generic: \"tool-child-operation\"",
+    "    │   └── model_chunk: \"chunk: 'tool-result'\"",
+    "    └── model_step: \"step: 1\"",
+    "        ├── processor_run: \"llm request processor: provider-history-compat\"",
+    "        ├── processor_run: \"llm request processor: unsupported-file-handler\"",
+    "        ├── model_inference: \"inference: 1\"",
+    "        └── model_chunk: \"chunk: 'text'\""
   ],
   "spans": [
     {
@@ -30,8 +31,13 @@
         "entityId": "child-span-agent",
         "attributes": {
           "instructions": "You use tools that create child spans",
-          "availableTools": ["childSpanTool"],
-          "completionStartTime": "<date>"
+          "model": "mock-model-id",
+          "provider": "mock-provider",
+          "availableTools": [
+            "childSpanTool"
+          ],
+          "completionStartTime": "<date>",
+          "timeToFirstTokenMs": "<ms>"
         },
         "metadata": {
           "runId": "<runId-1>",
@@ -47,6 +53,27 @@
         {
           "span": {
             "id": "<span-2>",
+            "traceId": "<trace-1>",
+            "name": "agent:prepare-tools",
+            "type": "generic",
+            "completed": true,
+            "isEvent": false,
+            "isRootSpan": false,
+            "parentId": "<span-1>",
+            "entityType": "agent",
+            "entityId": "child-span-agent",
+            "metadata": {
+              "runId": "<runId-1>",
+              "environment": "test"
+            },
+            "output": {
+              "toolCount": 1
+            }
+          }
+        },
+        {
+          "span": {
+            "id": "<span-3>",
             "traceId": "<trace-1>",
             "name": "llm: 'mock-model-id'",
             "type": "model_generation",
@@ -74,11 +101,28 @@
                         "type": "string"
                       }
                     },
-                    "required": ["input"],
+                    "required": [
+                      "input"
+                    ],
                     "additionalProperties": false
                   }
                 }
               ],
+              "completionStartTime": "<date>",
+              "timeToFirstTokenMs": "<ms>",
+              "finishReason": "stop",
+              "responseId": "<responseId-1>",
+              "responseModel": "mock-model-id",
+              "usage": {
+                "inputTokens": 30,
+                "outputTokens": 35,
+                "inputDetails": {
+                  "text": 30
+                },
+                "outputDetails": {
+                  "text": 35
+                }
+              },
               "providerAggregateMeasurementState": "measured",
               "providerBreakdownState": "serialized_components_non_additive",
               "providerInferenceCount": 2,
@@ -103,24 +147,10 @@
               "providerRequestBytesTotal": 1479,
               "providerPreparationMsTotal": "<providerPreparationMsTotal>",
               "providerMeasurementMsTotal": "<providerMeasurementMsTotal>",
-              "completionStartTime": "<date>",
               "providerSucceededInferenceCount": 2,
               "providerErrorInferenceCount": 0,
               "providerAbortedInferenceCount": 0,
-              "providerUsageState": "reported",
-              "finishReason": "stop",
-              "responseId": "<responseId-1>",
-              "responseModel": "mock-model-id",
-              "usage": {
-                "inputTokens": 30,
-                "outputTokens": 35,
-                "inputDetails": {
-                  "text": 30
-                },
-                "outputDetails": {
-                  "text": 35
-                }
-              }
+              "providerUsageState": "reported"
             },
             "metadata": {
               "runId": "<runId-1>",
@@ -163,20 +193,23 @@
           "children": [
             {
               "span": {
-                "id": "<span-3>",
+                "id": "<span-4>",
                 "traceId": "<trace-1>",
                 "name": "step: 0",
                 "type": "model_step",
                 "completed": true,
                 "isEvent": false,
                 "isRootSpan": false,
-                "parentId": "<span-2>",
+                "parentId": "<span-3>",
                 "entityType": "agent",
                 "entityId": "child-span-agent",
                 "attributes": {
                   "stepIndex": 0,
+                  "model": "mock-model-id",
+                  "provider": "mock-provider",
                   "messageId": "<messageId-1>",
                   "completionStartTime": "<date>",
+                  "timeToFirstTokenMs": "<ms>",
                   "usage": {
                     "inputTokens": 15,
                     "outputTokens": 10,
@@ -226,14 +259,14 @@
               "children": [
                 {
                   "span": {
-                    "id": "<span-4>",
+                    "id": "<span-5>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: provider-history-compat",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "input_step_processor",
                     "entityId": "provider-history-compat",
                     "attributes": {
@@ -285,14 +318,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-5>",
+                    "id": "<span-6>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: unsupported-file-handler",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "input_step_processor",
                     "entityId": "unsupported-file-handler",
                     "attributes": {
@@ -344,14 +377,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-6>",
+                    "id": "<span-7>",
                     "traceId": "<trace-1>",
                     "name": "inference: 0",
                     "type": "model_inference",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "agent",
                     "entityId": "child-span-agent",
                     "attributes": {
@@ -359,11 +392,12 @@
                       "model": "mock-model-id",
                       "provider": "mock-provider",
                       "streaming": true,
-                      "providerAttempt": 1,
                       "parameters": {
                         "maxRetries": 0
                       },
-                      "availableTools": ["childSpanTool"],
+                      "availableTools": [
+                        "childSpanTool"
+                      ],
                       "tools": [
                         {
                           "type": "function",
@@ -377,12 +411,30 @@
                                 "type": "string"
                               }
                             },
-                            "required": ["input"],
+                            "required": [
+                              "input"
+                            ],
                             "additionalProperties": false
                           }
                         }
                       ],
                       "toolChoice": "auto",
+                      "usage": {
+                        "inputTokens": 15,
+                        "outputTokens": 10,
+                        "inputDetails": {
+                          "text": 15
+                        },
+                        "outputDetails": {
+                          "text": 10
+                        }
+                      },
+                      "finishReason": "tool-calls",
+                      "completionStartTime": "<date>",
+                      "timeToFirstTokenMs": "<ms>",
+                      "responseModel": "mock-model-id",
+                      "responseId": "<responseId-2>",
+                      "providerAttempt": 1,
                       "measurementState": "measured",
                       "providerBreakdownState": "serialized_components_non_additive",
                       "providerMessageCount": 2,
@@ -407,21 +459,6 @@
                       "providerMeasurementMs": "<providerMeasurementMs>",
                       "providerDispatchTimestampMs": "<providerDispatchTimestampMs>",
                       "providerPreparationMs": "<providerPreparationMs>",
-                      "responseId": "<responseId-2>",
-                      "responseModel": "mock-model-id",
-                      "usage": {
-                        "inputTokens": 15,
-                        "outputTokens": 10,
-                        "inputDetails": {
-                          "text": 15
-                        },
-                        "outputDetails": {
-                          "text": 10
-                        }
-                      },
-                      "finishReason": "tool-calls",
-                      "warnings": [],
-                      "completionStartTime": "<date>",
                       "providerUsageState": "reported",
                       "providerCacheReadUsageState": "provider_not_reported",
                       "providerCacheWriteUsageState": "provider_not_reported",
@@ -454,62 +491,36 @@
                         }
                       ]
                     }
-                  },
-                  "children": [
-                    {
-                      "span": {
-                        "id": "<span-7>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'tool-call'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": false,
-                        "isRootSpan": false,
-                        "parentId": "<span-6>",
-                        "entityType": "agent",
-                        "entityId": "child-span-agent",
-                        "attributes": {
-                          "chunkType": "tool-call",
-                          "sequenceNumber": 0
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "environment": "test"
-                        },
-                        "output": {
-                          "toolName": "childSpanTool",
-                          "toolCallId": "call-child-span-1",
-                          "toolInput": {
-                            "input": "test-data"
-                          }
-                        }
-                      }
+                  }
+                },
+                {
+                  "span": {
+                    "id": "<span-8>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'tool-call'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": false,
+                    "isRootSpan": false,
+                    "parentId": "<span-4>",
+                    "entityType": "agent",
+                    "entityId": "child-span-agent",
+                    "attributes": {
+                      "chunkType": "tool-call",
+                      "sequenceNumber": 0
                     },
-                    {
-                      "span": {
-                        "id": "<span-8>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'tool-result'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": true,
-                        "isRootSpan": false,
-                        "parentId": "<span-6>",
-                        "entityType": "agent",
-                        "entityId": "child-span-agent",
-                        "attributes": {
-                          "chunkType": "tool-result",
-                          "sequenceNumber": 1
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "environment": "test",
-                          "toolCallId": "call-child-span-1",
-                          "toolName": "childSpanTool"
-                        }
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "environment": "test"
+                    },
+                    "output": {
+                      "toolName": "childSpanTool",
+                      "toolCallId": "call-child-span-1",
+                      "toolInput": {
+                        "input": "test-data"
                       }
                     }
-                  ]
+                  }
                 },
                 {
                   "span": {
@@ -520,7 +531,7 @@
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-3>",
+                    "parentId": "<span-4>",
                     "entityType": "tool",
                     "entityId": "childSpanTool",
                     "attributes": {
@@ -565,25 +576,52 @@
                       }
                     }
                   ]
+                },
+                {
+                  "span": {
+                    "id": "<span-11>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'tool-result'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": true,
+                    "isRootSpan": false,
+                    "parentId": "<span-4>",
+                    "entityType": "agent",
+                    "entityId": "child-span-agent",
+                    "attributes": {
+                      "chunkType": "tool-result",
+                      "sequenceNumber": 1
+                    },
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "environment": "test",
+                      "toolCallId": "call-child-span-1",
+                      "toolName": "childSpanTool"
+                    }
+                  }
                 }
               ]
             },
             {
               "span": {
-                "id": "<span-11>",
+                "id": "<span-12>",
                 "traceId": "<trace-1>",
                 "name": "step: 1",
                 "type": "model_step",
                 "completed": true,
                 "isEvent": false,
                 "isRootSpan": false,
-                "parentId": "<span-2>",
+                "parentId": "<span-3>",
                 "entityType": "agent",
                 "entityId": "child-span-agent",
                 "attributes": {
                   "stepIndex": 1,
+                  "model": "mock-model-id",
+                  "provider": "mock-provider",
                   "messageId": "<messageId-1>",
                   "completionStartTime": "<date>",
+                  "timeToFirstTokenMs": "<ms>",
                   "usage": {
                     "inputTokens": 15,
                     "outputTokens": 25,
@@ -633,14 +671,14 @@
               "children": [
                 {
                   "span": {
-                    "id": "<span-12>",
+                    "id": "<span-13>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: provider-history-compat",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-11>",
+                    "parentId": "<span-12>",
                     "entityType": "input_step_processor",
                     "entityId": "provider-history-compat",
                     "attributes": {
@@ -692,14 +730,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-13>",
+                    "id": "<span-14>",
                     "traceId": "<trace-1>",
                     "name": "llm request processor: unsupported-file-handler",
                     "type": "processor_run",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-11>",
+                    "parentId": "<span-12>",
                     "entityType": "input_step_processor",
                     "entityId": "unsupported-file-handler",
                     "attributes": {
@@ -751,14 +789,14 @@
                 },
                 {
                   "span": {
-                    "id": "<span-14>",
+                    "id": "<span-15>",
                     "traceId": "<trace-1>",
                     "name": "inference: 1",
                     "type": "model_inference",
                     "completed": true,
                     "isEvent": false,
                     "isRootSpan": false,
-                    "parentId": "<span-11>",
+                    "parentId": "<span-12>",
                     "entityType": "agent",
                     "entityId": "child-span-agent",
                     "attributes": {
@@ -766,11 +804,12 @@
                       "model": "mock-model-id",
                       "provider": "mock-provider",
                       "streaming": true,
-                      "providerAttempt": 1,
                       "parameters": {
                         "maxRetries": 0
                       },
-                      "availableTools": ["childSpanTool"],
+                      "availableTools": [
+                        "childSpanTool"
+                      ],
                       "tools": [
                         {
                           "type": "function",
@@ -784,12 +823,30 @@
                                 "type": "string"
                               }
                             },
-                            "required": ["input"],
+                            "required": [
+                              "input"
+                            ],
                             "additionalProperties": false
                           }
                         }
                       ],
                       "toolChoice": "auto",
+                      "usage": {
+                        "inputTokens": 15,
+                        "outputTokens": 25,
+                        "inputDetails": {
+                          "text": 15
+                        },
+                        "outputDetails": {
+                          "text": 25
+                        }
+                      },
+                      "finishReason": "stop",
+                      "completionStartTime": "<date>",
+                      "timeToFirstTokenMs": "<ms>",
+                      "responseModel": "mock-model-id",
+                      "responseId": "<responseId-1>",
+                      "providerAttempt": 1,
                       "measurementState": "measured",
                       "providerBreakdownState": "serialized_components_non_additive",
                       "providerMessageCount": 4,
@@ -814,21 +871,6 @@
                       "providerMeasurementMs": "<providerMeasurementMs>",
                       "providerDispatchTimestampMs": "<providerDispatchTimestampMs>",
                       "providerPreparationMs": "<providerPreparationMs>",
-                      "responseId": "<responseId-1>",
-                      "responseModel": "mock-model-id",
-                      "usage": {
-                        "inputTokens": 15,
-                        "outputTokens": 25,
-                        "inputDetails": {
-                          "text": 15
-                        },
-                        "outputDetails": {
-                          "text": 25
-                        }
-                      },
-                      "finishReason": "stop",
-                      "warnings": [],
-                      "completionStartTime": "<date>",
                       "providerUsageState": "reported",
                       "providerCacheReadUsageState": "provider_not_reported",
                       "providerCacheWriteUsageState": "provider_not_reported",
@@ -861,34 +903,32 @@
                       "text": "Mock V2 generate response",
                       "toolCalls": []
                     }
-                  },
-                  "children": [
-                    {
-                      "span": {
-                        "id": "<span-15>",
-                        "traceId": "<trace-1>",
-                        "name": "chunk: 'text'",
-                        "type": "model_chunk",
-                        "completed": true,
-                        "isEvent": false,
-                        "isRootSpan": false,
-                        "parentId": "<span-14>",
-                        "entityType": "agent",
-                        "entityId": "child-span-agent",
-                        "attributes": {
-                          "chunkType": "text",
-                          "sequenceNumber": 0
-                        },
-                        "metadata": {
-                          "runId": "<runId-1>",
-                          "environment": "test"
-                        },
-                        "output": {
-                          "text": "Mock V2 generate response"
-                        }
-                      }
+                  }
+                },
+                {
+                  "span": {
+                    "id": "<span-16>",
+                    "traceId": "<trace-1>",
+                    "name": "chunk: 'text'",
+                    "type": "model_chunk",
+                    "completed": true,
+                    "isEvent": false,
+                    "isRootSpan": false,
+                    "parentId": "<span-12>",
+                    "entityType": "agent",
+                    "entityId": "child-span-agent",
+                    "attributes": {
+                      "chunkType": "text",
+                      "sequenceNumber": 0
+                    },
+                    "metadata": {
+                      "runId": "<runId-1>",
+                      "environment": "test"
+                    },
+                    "output": {
+                      "text": "Mock V2 generate response"
                     }
-                  ]
+                  }
                 }
               ]
             }

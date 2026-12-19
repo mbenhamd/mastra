@@ -8,6 +8,16 @@ import { ensureRemoteAbortListener } from '../../abort-transport';
 import { DurableStepIds } from '../../constants';
 import { getBoundRunRegistryEntry } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
+import type { SerializableDurableOptions } from '../../types';
+import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
+import { createRunMessageList } from '../../utils/run-message-list';
+import {
+  awaitCompletionPublishes,
+  foldBackgroundResults,
+  hasAppliedBackgroundResults,
+  settleFinishedBackgroundResults,
+} from '../shared/background-results';
+import { readMessageListState, storeMessageListState } from '../shared/message-list-state';
 
 const BG_CHECK_STEP_ID = `${DurableStepIds.AGENTIC_EXECUTION}-bg-task-check`;
 
@@ -52,11 +62,11 @@ export function createDurableBackgroundTaskCheckStep() {
         runtimeBindingId?: string;
         agentId: string;
         runtimeResolution?: 'registry-required';
-        options?: { skipBgTaskWait?: boolean };
+        options?: Pick<SerializableDurableOptions, 'skipBgTaskWait' | 'callOutputProcessors'>;
         state?: { threadId?: string; resourceId?: string };
       }>();
       const { runId, runtimeBindingId, agentId } = initData;
-      const registryEntryBeforeAbortListener = getBoundRunRegistryEntry(runId, runtimeBindingId);
+      const registryEntryBeforeAbortListener = getBoundRunRegistryEntry(runId, runtimeBindingId, params.mastra);
       if (
         (!registryEntryBeforeAbortListener || registryEntryBeforeAbortListener.isPlaceholder === true) &&
         initData.runtimeResolution === 'registry-required'
@@ -81,8 +91,9 @@ export function createDurableBackgroundTaskCheckStep() {
         }
       }
 
-      const registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId);
+      const registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, params.mastra);
       const bgManager = registryEntry?.backgroundTaskManager;
+      const waitTimeoutMs = registryEntry?.backgroundTasksConfig?.waitTimeoutMs ?? bgManager?.config?.waitTimeoutMs;
 
       const outcome = await checkBackgroundTasks({
         bgManager,
@@ -92,19 +103,53 @@ export function createDurableBackgroundTaskCheckStep() {
         resourceId: initData.state?.resourceId,
         skipWait: initData.options?.skipBgTaskWait,
         retryCount,
-        resolveWaitMs: rc => {
-          const waitTimeoutMs = registryEntry?.backgroundTasksConfig?.waitTimeoutMs ?? bgManager?.config?.waitTimeoutMs;
-          return rc === 0 && waitTimeoutMs ? undefined : (waitTimeoutMs ?? 1000);
-        },
+        resolveWaitMs: rc => (rc === 0 && waitTimeoutMs ? undefined : (waitTimeoutMs ?? 1000)),
+        // Marked processed: plain enqueues the background check's chunks past the output processors. A
+        // process without the call's own outputProcessors leaves every chunk to the reader, unmarked.
         emitChunk: chunk => {
           if (!pubsub) return;
-          return emitChunkEvent(pubsub, runId, chunk as any);
+          const leaves = leavesOutputProcessorsToCaller(initData.options, registryEntry, params.requestContext, runId);
+          return emitChunkEvent(pubsub, runId, chunk as any, leaves ? undefined : true);
         },
       });
 
+      // A task's status turns terminal before its onResult hook runs, so wait for the hooks of
+      // finished tasks. Cancelled tasks never call it.
+      if (bgManager) {
+        await settleFinishedBackgroundResults(
+          registryEntry,
+          async taskId => {
+            // A failed read only skips the wait for this task; its result still folds in if its hook has run.
+            const status = (await bgManager.getTask(taskId).catch(() => undefined))?.status;
+            return status === 'completed' || status === 'failed' || status === 'timed_out';
+          },
+          waitTimeoutMs ?? 1000,
+        );
+        // Their chunks go out before this check's step-finish, as plain enqueues them before it. The
+        // task's hooks do not wait for the output processors, so the run does, here. At the limit the
+        // step goes on and nothing is given up: the stream is still open, so the chunks reach readers
+        // whenever the processors finish, and the wait before FINISH gives up what is still pending
+        // then. Only publishes in this process are seen.
+        if (!(await awaitCompletionPublishes(registryEntry))) {
+          params.mastra?.getLogger?.()?.warn?.('[DurableAgent] Background task results are still being processed', {
+            runId,
+          });
+        }
+      }
+      // onResult wrote finished results into the tool-call step's message list, not into the
+      // transcript in workflow state that the next model call reads.
+      let output = typedInput;
+      if (hasAppliedBackgroundResults(registryEntry)) {
+        const transcript = await readMessageListState(params, typedInput);
+        const list = createRunMessageList({ mastra: params.mastra }).deserialize(transcript);
+        if (await foldBackgroundResults(registryEntry, list)) {
+          output = { ...typedInput, ...(await storeMessageListState(params, list.serialize())) };
+        }
+      }
+
       switch (outcome.status) {
         case 'pass-through':
-          return typedInput;
+          return output;
         // A previously dispatched background task is still part of this run's
         // answer. Do not let an unrelated foreground success terminate while
         // that task is pending or while its completion needs another model
@@ -114,7 +159,7 @@ export function createDurableBackgroundTaskCheckStep() {
         // early.
         case 'timeout':
         case 'pending': {
-          const inputWithoutTerminal = { ...typedInput, terminalToolResult: undefined };
+          const inputWithoutTerminal = { ...output, terminalToolResult: undefined };
           // Timeout: keep the pending marker but do not set isContinued, so the
           // foreground loop can end without misreporting the still-running
           // background work (durable contract: pubsub teardown races a late
@@ -122,13 +167,13 @@ export function createDurableBackgroundTaskCheckStep() {
           return { ...inputWithoutTerminal, backgroundTaskPending: true };
         }
         case 'completed': {
-          const inputWithoutTerminal = { ...typedInput, terminalToolResult: undefined };
+          const inputWithoutTerminal = { ...output, terminalToolResult: undefined };
           // Force the loop to continue so the LLM processes the injected result
-          if (typedInput.stepResult) {
+          if (output.stepResult) {
             return {
               ...inputWithoutTerminal,
               backgroundTaskPending: true,
-              stepResult: { ...typedInput.stepResult, isContinued: true },
+              stepResult: { ...output.stepResult, isContinued: true },
             };
           }
           return { ...inputWithoutTerminal, backgroundTaskPending: true };

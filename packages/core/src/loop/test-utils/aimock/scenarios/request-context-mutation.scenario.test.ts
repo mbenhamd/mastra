@@ -5,9 +5,9 @@
  * tool executions within the same agent run.
  *
  * Behavior varies by engine:
- * - normal, durable, fs: Tools share one internal RequestContext during a run,
+ * - normal, durable, native-default, fs: Tools share one internal RequestContext during a run,
  *   so mutations persist between tool calls.
- * - evented: RequestContext is serialized/deserialized between workflow
+ * - evented, native-evented: RequestContext is serialized/deserialized between workflow
  *   steps, so each step receives a fresh copy and mutations are isolated.
  * - durable snapshots public execution input first, so its internal mutations
  *   never flow back into the caller-owned RequestContext.
@@ -29,7 +29,7 @@ describeForAllEngines('AIMock loop scenario: requestContext mutation behavior', 
 
   // The evented engine serializes requestContext between steps,
   // so mutations are isolated. All other engines share the reference.
-  const mutationsPersist = engine !== 'evented';
+  const mutationsPersist = engine !== 'evented' && engine !== 'native-evented';
   const callerObservesMutations = mutationsPersist && engine !== 'durable';
 
   it('tool mutations are visible to subsequent tool calls based on engine semantics', async () => {

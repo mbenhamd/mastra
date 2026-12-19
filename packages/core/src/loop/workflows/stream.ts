@@ -2,6 +2,7 @@ import { ReadableStream } from 'node:stream/web';
 import type { ToolSet } from '@internal/ai-sdk-v5';
 import { beginGoalActivity, stopGoalActivity } from '../../agent/goal';
 import type { MastraDBMessage } from '../../agent/message-list';
+import { addWriterDataPart } from '../../agent/message-list/processor-writes';
 import { readToolSurfaceFence } from '../../agent/tool-surface-fence';
 import { getErrorFromUnknown } from '../../error';
 import { validateModelTimeoutSettings } from '../../llm/model/model-settings';
@@ -16,42 +17,122 @@ import type { ChunkType } from '../../stream/types';
 import { ChunkFrom, isDataChunk } from '../../stream/types';
 import { retainToolHookBinding } from '../../tools/tool-hooks';
 import type { CoreTool } from '../../tools/types';
-import { rebindProcessorTools } from '../../utils';
+import { refreshStepToolsForCaller } from '../../utils';
 import { hydrateRunScopeFromInternal } from '../hydrate-run-scope';
-import { REQUEST_TOOLS_KEY, STEP_TOOLS_KEY } from '../run-scope-keys';
+import { readScoped, writeScoped } from '../run-scope-access';
+import { CONTINUATION_STOP_CAUSE_KEY, STEP_TOOLS_KEY, STEP_USAGE_KEY } from '../run-scope-keys';
 import { createTerminalToolResultPartId, materializeTerminalToolResult } from '../shared/terminal-tool-result';
-import { createTimeoutAbortSignal, isMastraTimeoutError } from '../timeout';
+import { TOOL_ABORT_GRACE_MS, TOOL_SETTLE_MARGIN_MS } from '../shared/tool-abort-grace';
+import { createTimeoutAbortSignal, isMastraTimeoutError, settledOrElapsed } from '../timeout';
 import type { LoopRun } from '../types';
 import { AGENTIC_EXECUTION_WORKFLOW_ID } from './agentic-execution';
+import { REQUIRE_TOOL_APPROVAL_FALLBACK_KEY } from './agentic-execution/tool-approval-verdict';
 import { createAgenticLoopWorkflow } from './agentic-loop';
 
-export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = undefined>({
-  resumeContext,
-  requireToolApproval,
-  models,
-  toolChoice,
-  modelSettings,
-  _internal,
-  messageId,
-  runId,
-  messageList,
-  startTimestamp,
-  streamState,
-  agentId,
-  toolCallId,
-  toolCallConcurrency,
-  ...rest
-}: LoopRun<Tools, OUTPUT>) {
+export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = undefined>(
+  {
+    resumeContext,
+    requireToolApproval,
+    models,
+    toolChoice,
+    modelSettings,
+    _internal,
+    messageId,
+    runId,
+    messageList,
+    startTimestamp,
+    streamState,
+    agentId,
+    toolCallId,
+    toolCallConcurrency,
+    streamPublisher,
+    ...rest
+  }: LoopRun<Tools, OUTPUT>,
+  finalization?: { register: (cleanup: () => Promise<void>) => void },
+) {
+  let finishQueued = false;
+  let terminalErrorReported = false;
+  const reportTerminalTracingError = (error: unknown) => {
+    if (finishQueued || terminalErrorReported) return;
+    terminalErrorReported = true;
+    try {
+      rest.onTracingTerminalError?.(getErrorFromUnknown(error));
+    } catch {
+      // Optional tracing must not replace the stream's original failure.
+    }
+  };
   const loopSource = {
     start: async (streamController: ReadableStreamDefaultController<ChunkType<OUTPUT>>) => {
-      // Stamp chunks when the loop produces them; consumers may read them much later.
+      let totalTimeoutSignal: AbortSignal | undefined;
+      const pendingSuspensionChunks: ChunkType<OUTPUT>[] = [];
+      const emitEnqueuedChunk = (chunk: ChunkType<OUTPUT>) => {
+        streamController.enqueue(chunk);
+        try {
+          let tracingChunk = chunk;
+          if (
+            rest.modelSpanTracker?.recordChunk &&
+            (chunk.type === 'tool-call-approval' || chunk.type === 'tool-call-suspended')
+          ) {
+            // Close the suspended step once with its usage, without exposing billing data
+            // to stream consumers, processors or replay subscribers (PF-5349).
+            const scopeCtx = { mastra: rest.mastra, runId, _internal };
+            const usage = readScoped(scopeCtx, STEP_USAGE_KEY, 'stepUsage');
+            if (usage) {
+              tracingChunk = { ...chunk, payload: { ...chunk.payload, usage } } as ChunkType<OUTPUT>;
+              writeScoped(scopeCtx, STEP_USAGE_KEY, 'stepUsage', undefined);
+            }
+          }
+          rest.modelSpanTracker?.recordChunk?.(tracingChunk);
+        } catch {
+          // Optional tracing must not prevent accepted output from reaching the caller.
+        }
+        streamPublisher?.publish(chunk, messageList);
+      };
+      const flushPendingSuspensionChunks = () => {
+        if (pendingSuspensionChunks.length === 0) return;
+        const pending = pendingSuspensionChunks.splice(0, pendingSuspensionChunks.length);
+        for (const pendingChunk of pending) {
+          emitEnqueuedChunk(pendingChunk);
+        }
+      };
+      // Stamp and trace chunks when the loop produces them; consumers may read them much later.
       const controller: ReadableStreamDefaultController<ChunkType<OUTPUT>> = {
-        enqueue: chunk => {
+        enqueue: (chunk: ChunkType<OUTPUT>) => {
+          // The total deadline ends the run with a timeout error after the tool grace window.
+          // Steps that notice the abort inside that window must not end it as a caller abort first.
+          // A timeout carried in from the caller's signal (a parent run's deadline) is a caller abort.
+          if (
+            chunk.type === 'abort' &&
+            isMastraTimeoutError(totalTimeoutSignal?.reason) &&
+            totalTimeoutSignal?.reason !== rest.options?.abortSignal?.reason
+          ) {
+            return;
+          }
           if (getChunkProducedAt(chunk) === undefined) stampChunkProducedAt(chunk, Date.now());
-          streamController.enqueue(chunk);
+          // Hold suspension/approval chunks until the workflow settles as `suspended` so
+          // consumers reacting to the chunk (restart restore, `listSuspendedRuns`, immediate
+          // resume or abort) always see the persisted suspended workflow snapshot. On failure,
+          // flush them before surfacing the error so controllers still observe and cancel them.
+          if (chunk.type === 'tool-call-approval' || chunk.type === 'tool-call-suspended') {
+            pendingSuspensionChunks.push(chunk);
+            return;
+          }
+          emitEnqueuedChunk(chunk);
         },
-        close: () => streamController.close(),
-        error: reason => streamController.error(reason),
+        close: () => {
+          try {
+            streamController.close();
+          } finally {
+            void streamPublisher?.close();
+          }
+        },
+        error: reason => {
+          try {
+            streamController.error(reason);
+          } finally {
+            void streamPublisher?.fail(reason);
+          }
+        },
         get desiredSize() {
           return streamController.desiredSize;
         },
@@ -73,6 +154,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             outputProcessors: rest.outputProcessors,
             logger: rest.logger || new ConsoleLogger({ level: 'error' }),
             agentName: agentId || 'unknown',
+            agent: rest.agent,
             processorStates: dataChunkProcessorStates,
           })
         : undefined;
@@ -107,20 +189,17 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
               // Persistence failures must not drop the frame from the stream —
               // delivery to the client takes priority over saving to memory.
               try {
-                messageList.add(
-                  {
-                    id: emittedMessageId,
-                    role: 'assistant',
-                    content: {
-                      format: 2,
-                      parts: [{ type: data.type as `data-${string}`, data: data.data }],
-                    },
-                    createdAt: new Date(),
-                    threadId: _internal?.threadId,
-                    resourceId: _internal?.resourceId,
+                addWriterDataPart(messageList, {
+                  id: emittedMessageId,
+                  role: 'assistant',
+                  content: {
+                    format: 2,
+                    parts: [{ type: data.type as `data-${string}`, data: data.data }],
                   },
-                  'response',
-                );
+                  createdAt: new Date(),
+                  threadId: _internal?.threadId,
+                  resourceId: _internal?.resourceId,
+                });
               } catch (persistError) {
                 rest.logger?.warn('Failed to persist data chunk to message list; streaming it anyway', {
                   chunkType: data.type,
@@ -256,7 +335,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             // Persistence failures must not drop the frame from the stream —
             // delivery to the client takes priority over saving to memory.
             try {
-              messageList.add(message, 'response');
+              addWriterDataPart(messageList, message);
             } catch (persistError) {
               rest.logger?.warn('Failed to persist data chunk to message list; streaming it anyway', {
                 chunkType: processedChunk.type,
@@ -310,7 +389,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
       // reads `options.abortSignal`, so injecting here covers the entire agentic loop.
       const timeout = validateModelTimeoutSettings(modelSettings?.timeout);
       const {
-        signal: totalTimeoutSignal,
+        signal: timeoutSignal,
         timeoutPromise: totalTimeoutPromise,
         cleanup: cleanupTotalTimeout,
       } = createTimeoutAbortSignal({
@@ -318,6 +397,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
         timeoutMs: timeout?.totalMs,
         timeoutType: 'total',
       });
+      totalTimeoutSignal = timeoutSignal;
 
       // A run-owned signal linked to the caller's. Callers often reuse one long-lived signal
       // across many runs, so run internals listen here rather than on the caller's signal;
@@ -373,35 +453,23 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
         // no separate release needed here.
         hydrateRunScopeFromInternal(rest.mastra, runId, _internal);
         // A scope kept alive across suspension still holds the previous request's step tools,
-        // which close over that request's requestContext. Let the tools built for this call
-        // replace the ones the previous request configured, but keep the ones a processor added
-        // or swapped in, since the suspended call may be one of them and the processors do not
-        // run again before it resumes. Processor-added tools are rebuilt for this call's
-        // requestContext instead, so an approved one runs with the approver's context (#27544).
+        // which close over that request's requestContext. Rebuild them for this call, so the
+        // suspended call never runs with the previous caller's context. The processors do not run
+        // again before the call resumes, so the tools they added are rebuilt, not dropped (#27544).
         const runScope = rest.mastra.__getRunScope(runId);
         const previousStepTools = resumeContext ? runScope?.get(STEP_TOOLS_KEY) : undefined;
         if (previousStepTools) {
-          const previousRequestTools = runScope!.get(REQUEST_TOOLS_KEY);
-          const stepTools = rebindProcessorTools({ ...previousStepTools }, requestContext);
-          for (const [name, tool] of Object.entries(rest.tools ?? {})) {
-            // A name the previous request configured but the step tools lack was withheld by a processor.
-            const refresh =
-              name in previousStepTools
-                ? previousStepTools[name] === previousRequestTools?.[name]
-                : !previousRequestTools || !(name in previousRequestTools);
-            if (refresh) {
-              // Fork: the refreshed executor keeps the hook binding of the segment that
-              // suspended; the resumed segment's own hooks apply from its next model step.
-              stepTools[name] = retainToolHookBinding(
-                name,
-                tool as unknown as CoreTool,
-                previousStepTools[name] as unknown as CoreTool,
-              ) as unknown as (typeof stepTools)[string];
-            }
+          const stepTools = refreshStepToolsForCaller(previousStepTools, rest.tools ?? {}, requestContext);
+          // Keep the suspending segment's hooks on the resuming caller's executors.
+          for (const [name, tool] of Object.entries(stepTools)) {
+            stepTools[name] = retainToolHookBinding(
+              name,
+              tool as unknown as CoreTool,
+              previousStepTools[name] as unknown as CoreTool,
+            ) as unknown as (typeof stepTools)[string];
           }
           runScope!.set(STEP_TOOLS_KEY, stepTools);
         }
-        if (rest.tools) runScope?.set(REQUEST_TOOLS_KEY, rest.tools);
       }
 
       // Once the run reaches a terminal state its snapshot rows are no longer
@@ -514,15 +582,18 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
 
         if (typeof requireToolApproval === 'function') {
           // Store the function so the tool-call-step can evaluate it per call. RequestContext.toJSON()
-          // strips non-serializable values, so this never reaches the persisted suspend snapshot — that
-          // is fine because approval is only decided at call time, before any suspend/resume.
+          // strips non-serializable values, so the function never reaches the persisted snapshot; the
+          // stand-in does, so calls that start after a resume without the function still need approval.
           requestContext.set('__mastra_requireToolApproval', requireToolApproval);
+          requestContext.set(REQUIRE_TOOL_APPROVAL_FALLBACK_KEY, true);
         } else if (requireToolApproval) {
           requestContext.set('__mastra_requireToolApproval', true);
+          requestContext.delete(REQUIRE_TOOL_APPROVAL_FALLBACK_KEY);
         } else {
           // Clear any value left over from a prior call so a reused RequestContext can't leak a
           // stale function/`true` into a call where approval is no longer required.
           requestContext.delete('__mastra_requireToolApproval');
+          requestContext.delete(REQUIRE_TOOL_APPROVAL_FALLBACK_KEY);
         }
 
         if (rest.goal) {
@@ -575,11 +646,15 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             executionResult = await executionPromise;
           }
         } catch (err) {
+          flushPendingSuspensionChunks();
           if (!isMastraTimeoutError(err)) throw err;
 
           const error = getErrorFromUnknown(err, {
             fallbackMessage: 'Agent execution timed out',
           });
+          // A tool still running when the deadline aborted it records its result (or the abort notice)
+          // within the grace window. Wait that long, no longer, so memory saves the step it finishes.
+          await settledOrElapsed(executionPromise, TOOL_ABORT_GRACE_MS + TOOL_SETTLE_MARGIN_MS);
 
           safeEnqueue(controller, {
             type: 'error',
@@ -588,7 +663,11 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             payload: { error },
           });
 
-          await rest.options?.onError?.({ error });
+          try {
+            await rest.options?.onError?.({ error });
+          } finally {
+            reportTerminalTracingError(error);
+          }
           await deleteRunSnapshots();
           safeClose(controller);
           return;
@@ -596,6 +675,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
 
         if (executionResult.status !== 'success') {
           if (executionResult.status === 'failed') {
+            flushPendingSuspensionChunks();
             const error = getErrorFromUnknown(executionResult.error, {
               fallbackMessage: 'Unknown error in agent workflow stream',
             });
@@ -607,8 +687,10 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
               payload: { error },
             });
 
-            if (rest.options?.onError) {
+            try {
               await rest.options?.onError?.({ error });
+            } finally {
+              reportTerminalTracingError(error);
             }
           }
 
@@ -616,6 +698,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             await deleteRunSnapshots();
           } else {
             keepRegisteredForResume = true;
+            flushPendingSuspensionChunks();
           }
 
           safeClose(controller);
@@ -653,12 +736,19 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
           );
         }
 
-        await deleteRunSnapshots();
+        // Enqueuing finish does not await the agent's final memory save. Hand successful
+        // cleanup to the output's awaited finish lifecycle; bails retain immediate cleanup.
+        if (finalization && executionResult.result.stepResult.reason !== 'tripwire' && !upstreamAbortSignal?.aborted) {
+          finalization.register(deleteRunSnapshots);
+        } else {
+          await deleteRunSnapshots();
+        }
 
         // Always emit finish chunk, even for abort (tripwire) cases
         // This ensures the stream properly completes and all promises are resolved
         // The tripwire/abort status is communicated through the stepResult.reason
-        safeEnqueue(controller, {
+        const stopCause = rest.tracingScope?.get(CONTINUATION_STOP_CAUSE_KEY);
+        finishQueued = safeEnqueue(controller, {
           type: 'finish',
           runId,
           from: ChunkFrom.AGENT,
@@ -669,6 +759,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
               // @ts-expect-error - runtime reason can be 'tripwire' | 'retry' from processors, but zod schema infers as string
               reason: executionResult.result.stepResult.reason,
             },
+            ...(stopCause ? { stopCause } : {}),
           },
         });
 
@@ -697,7 +788,11 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
       try {
         await loopSource.start(streamController);
       } catch (error) {
+        // Also cover throws before the workflow returns a result. If finish was
+        // queued, its consumer still owns finalization after draining the queue.
+        reportTerminalTracingError(error);
         failure = { error };
+        void streamPublisher?.fail(error);
       }
     },
     pull: streamController => {

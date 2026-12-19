@@ -194,6 +194,9 @@ function createNestedResumeFixture(
     timeTravelRunId?: string;
     /** Lifecycle generation used to derive a fresh nested run identity. */
     executionGeneration?: string;
+    /** Resume labels stored on the nested snapshot, and the label the parent resumes with. */
+    resumeLabels?: Record<string, { stepId: string; foreachIndex?: number }>;
+    label?: string;
   } = {},
 ) {
   const {
@@ -207,6 +210,8 @@ function createNestedResumeFixture(
     timeTravel = false,
     timeTravelRunId,
     executionGeneration,
+    resumeLabels,
+    label,
   } = options;
   const inngest = new Inngest({ id: 'nested-resume-test' });
   const { createWorkflow, createStep } = init(inngest);
@@ -240,6 +245,7 @@ function createNestedResumeFixture(
     executionGeneration: 'nested-execution-generation',
     lifecycleResumeAttempt: 0,
     lifecycleStepStates: {},
+    resumeLabels,
   });
   const admitWorkflowResume = vi.fn().mockResolvedValue({ status: 'admitted' });
   const logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
@@ -298,7 +304,7 @@ function createNestedResumeFixture(
       step: nestedWorkflow as any,
       stepResults: { [nestedWorkflow.id]: parentStepResult },
       executionContext,
-      ...(mode === 'resume' ? { resume: { steps: [nestedWorkflow.id], resumePayload } } : {}),
+      ...(mode === 'resume' ? { resume: { steps: [nestedWorkflow.id], resumePayload, label } } : {}),
       ...(timeTravel
         ? {
             timeTravel: {
@@ -469,6 +475,25 @@ describe('InngestExecutionEngine.executeWorkflowStep', () => {
       resumePayload,
       resumePath: [1, 0],
     });
+  });
+
+  // Technical: without the iteration index the child's foreach hands the payload to every parked
+  // iteration, so approving one agent tool call ran the others too (#27925).
+  it('resumes only the parked tool call the approval names', async () => {
+    const { execute, invoke } = createNestedResumeFixture(
+      { 'suspended-child-step': [1, 0] },
+      {
+        label: 'call-b',
+        resumeLabels: {
+          'call-a': { stepId: 'suspended-child-step', foreachIndex: 0 },
+          'call-b': { stepId: 'suspended-child-step', foreachIndex: 1 },
+        },
+      },
+    );
+
+    await execute();
+
+    expect(invoke.mock.calls[0]?.[1].data.resume).toMatchObject({ label: 'call-b', forEachIndex: 1 });
   });
 
   it('replays the memoized invoke on the delivery pass when the child is no longer suspended', async () => {

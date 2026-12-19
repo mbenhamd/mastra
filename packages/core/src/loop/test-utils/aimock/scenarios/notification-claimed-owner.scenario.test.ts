@@ -2,6 +2,7 @@ import { createOpenAI } from '@ai-sdk/openai-v5';
 import { expect, it, vi } from 'vitest';
 import { Agent } from '../../../../agent';
 import { createDurableAgent, createEventedAgent } from '../../../../agent/durable';
+import { clearGlobalRunRegistry } from '../../../../agent/durable/run-registry';
 import { AgentThreadStreamRuntime } from '../../../../agent/thread-stream-runtime';
 import { EventEmitterPubSub } from '../../../../events';
 import { Mastra } from '../../../../mastra';
@@ -64,8 +65,9 @@ describeForAllEngines(
         // its own module graph, which mints the run's process-attempt lease token and keeps the
         // sender's pre-assigned run-id reservation. A plain claimed owner therefore needs its own
         // graph (as a separate process has) instead of a second runtime instance beside the
-        // sender's singleton. The durable engines own their execution outside that singleton.
-        const ownerGraph = engine === 'normal' ? await loadIsolatedOwnerGraph() : undefined;
+        // sender's singleton. The native variants also build a plain owner here. Only the
+        // wrapped durable and evented engines own their execution outside that singleton.
+        const ownerGraph = engine === 'durable' || engine === 'evented' ? undefined : await loadIsolatedOwnerGraph();
         const makeAgent = (identity: 'owner' | 'sender') => {
           const AgentClass = identity === 'owner' && ownerGraph ? ownerGraph.Agent : Agent;
           const agent = new AgentClass({
@@ -173,6 +175,9 @@ describeForAllEngines(
           await senderHost.shutdown();
           await ownerHost.shutdown();
           await pubsub.close();
+          // Run ids restart for every test, and a durable owner's run stays in the process-wide
+          // run registry after shutdown. Clear it so the next engine's owner can claim the same id.
+          clearGlobalRunRegistry();
         }
       }, 30_000);
     }

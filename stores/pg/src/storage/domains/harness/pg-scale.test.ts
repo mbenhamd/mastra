@@ -67,7 +67,7 @@ import { createSampleSessionRecord } from '@internal/storage-test-utils';
 import { HarnessStorageVersionConflictError } from '@mastra/core/storage';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 import { TEST_CONFIG } from '../../test-utils';
 
 // Real PG round-trips at volume are far slower than the in-memory suite.

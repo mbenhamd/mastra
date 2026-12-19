@@ -19,6 +19,18 @@ function auditDomain(
   });
 }
 
+/** A request context for an agent turn of `session-1` on `thread-1` whose session state is `state`. */
+function agentRequestContext(state: { factoryProjectId?: string; projectRepositoryId?: string }) {
+  const requestContext = new RequestContext();
+  requestContext.set('controller', {
+    sessionId: 'session-1',
+    threadId: 'thread-1',
+    session: { modeId: 'build', modelId: '' },
+    getState: () => state,
+  });
+  return requestContext;
+}
+
 beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -166,6 +178,67 @@ describe('AuditDomain', () => {
       actorType: 'agent',
       metadata: { startedBy: 'user-1', modelId: 'anthropic/claude-sonnet-4-5' },
     });
+  });
+
+  const realRow = { orgId: 'org-1', factoryProjectId: 'project-real', projectRepositoryId: 'repo-link-real' };
+  it.each([
+    {
+      name: 'files a forged state project under the session row project',
+      state: { factoryProjectId: 'project-forged', projectRepositoryId: 'repo-link-forged' },
+      row: realRow,
+      recorded: { factoryProjectId: 'project-real', projectRepositoryId: 'repo-link-real' },
+    },
+    {
+      name: 'restores the project of a session rebuilt without one from the session row',
+      state: {},
+      row: realRow,
+      recorded: { factoryProjectId: 'project-real', projectRepositoryId: 'repo-link-real' },
+    },
+    {
+      name: 'keeps the state project when the session has no row',
+      state: { factoryProjectId: 'project-state', projectRepositoryId: 'repo-link-state' },
+      row: null,
+      recorded: { factoryProjectId: 'project-state', projectRepositoryId: 'repo-link-state' },
+    },
+    {
+      name: 'records nothing when the session row belongs to another organization',
+      state: { factoryProjectId: 'project-state' },
+      row: { ...realRow, orgId: 'org-2' },
+      recorded: null,
+    },
+    {
+      name: 'records nothing when the session row has no project',
+      state: { factoryProjectId: 'project-forged', projectRepositoryId: 'repo-link-forged' },
+      row: { ...realRow, factoryProjectId: null },
+      recorded: null,
+    },
+    {
+      name: 'records nothing when the session row cannot be read',
+      state: { factoryProjectId: 'project-forged' },
+      row: new Error('db down'),
+      recorded: null,
+    },
+  ])('$name', async ({ state, row, recorded }) => {
+    const seed = await createFactoryStorageForTests();
+    const domain = auditDomain(seed, {
+      agentTenant: () => ({ orgId: 'org-1', userId: 'user-1' }),
+      sessions: {
+        getBySessionId: async sessionId => {
+          if (row instanceof Error) throw row;
+          return sessionId === 'session-1' ? row : null;
+        },
+      },
+    });
+
+    await domain.emitAgent({
+      requestContext: agentRequestContext(state),
+      input: { action: 'factory.agent.commit', targets: [{ type: 'worktree', id: '/tmp/worktree' }] },
+    });
+
+    const { events } = await seed.audit.list({ orgId: 'org-1' });
+    expect(
+      events.map(({ factoryProjectId, projectRepositoryId }) => ({ factoryProjectId, projectRepositoryId })),
+    ).toEqual(recorded ? [recorded] : []);
   });
 
   it('serves exactly the project audit route', async () => {
@@ -386,5 +459,36 @@ describe('AuditDomain', () => {
 
     await app.request(`/web/factory/projects/${project.id}/audit?limit=lots`);
     expect(list.mock.calls[1]?.[0].limit).toBeUndefined();
+  });
+
+  it('narrows to the requested registry actions and never falls back to an unfiltered page', async () => {
+    const seed = await createFactoryStorageForTests();
+    const project = await seed.projects.create({
+      orgId: 'org-1',
+      userId: 'user-1',
+      input: { name: 'Acme project' },
+    });
+    const domain = auditDomain(seed);
+    const list = vi.spyOn(domain, 'list').mockResolvedValue({ events: [], nextCursor: undefined });
+    const app = new Hono();
+    app.use('*', async (c, next) => {
+      c.set('factoryAuthUser' as never, { workosId: 'user-1', organizationId: 'org-1' } as never);
+      await next();
+    });
+    mountApiRoutes(app as never, domain.routes());
+    const audit = (query: Record<string, string>) =>
+      app.request(`/web/factory/projects/${project.id}/audit?${new URLSearchParams(query)}`);
+
+    expect((await audit({ actions: 'factory.run.started, factory.run.bogus' })).status).toBe(200);
+    expect(list.mock.calls[0]?.[0].actions).toEqual(['factory.run.started']);
+
+    expect((await audit({ actions: 'factory.run.started,factory.git.push', namespaces: 'run' })).status).toBe(200);
+    expect(list.mock.calls[1]?.[0].actions).toEqual(['factory.run.started']);
+
+    const unknown = await audit({ actions: 'factory.run.bogus' });
+    expect(unknown.status).toBe(400);
+    expect(await unknown.json()).toEqual({ error: 'unknown_actions' });
+    expect((await audit({ actions: 'factory.git.push', namespaces: 'run' })).status).toBe(400);
+    expect(list).toHaveBeenCalledTimes(2);
   });
 });

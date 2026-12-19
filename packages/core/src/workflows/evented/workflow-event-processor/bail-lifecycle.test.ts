@@ -3,7 +3,7 @@ import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
 import { createEmptyWorkflowSnapshot } from '../../../storage/workflow-snapshot';
 import { emitStepResultEvents } from '../../handlers/step';
-import { WorkflowEventProcessor } from '.';
+import { WorkflowEventProcessor } from './index';
 
 function lifecycleTypes(events: any[]) {
   return events

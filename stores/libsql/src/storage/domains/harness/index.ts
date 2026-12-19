@@ -222,6 +222,7 @@ export class HarnessLibSQL extends HarnessStorage {
       client,
       maxRetries: config.maxRetries,
       initialBackoffMs: config.initialBackoffMs,
+      getLogger: () => this.logger,
     });
   }
 

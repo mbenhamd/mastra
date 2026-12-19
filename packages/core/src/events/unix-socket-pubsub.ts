@@ -5,6 +5,7 @@ import net from 'node:net';
 import { basename, dirname, join, sep } from 'node:path';
 
 import { decode, encode } from './codec';
+import { PublisherQueueLimitError } from './publisher-queue-limit-error';
 import { PubSub } from './pubsub';
 import type { LeaseProvider, PubSubDeliveryMode } from './pubsub';
 import type { Event, EventCallback, PublishEvent, SubscribeOptions } from './types';
@@ -28,6 +29,8 @@ type LocalSubscription = {
 
 type UnixSocketPubSubOptions = {
   maxRemoteClientQueuedBytes?: number;
+  /** Maximum outstanding client-to-broker frame bytes, including a single frame. */
+  maxPublisherQueuedBytes?: number;
   /**
    * Maximum size in bytes of a single inbound newline-delimited frame,
    * including a partial frame that has not been terminated yet. A peer that
@@ -76,6 +79,7 @@ const ELECTION_LOCK_STALE_MS = 2000;
 const ELECTION_LOCK_LIVE_PROCESS_STALE_MS = 30_000;
 
 const DEFAULT_MAX_REMOTE_CLIENT_QUEUED_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_PUBLISHER_QUEUED_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_INBOUND_FRAME_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MEMBERSHIP_ACK_TIMEOUT_MS = 5_000;
 const DEFAULT_BROKER_PATH_CHECK_INTERVAL_MS = 2_000;
@@ -148,7 +152,8 @@ function closeServer(server: net.Server): Promise<void> {
 /**
  * Max number of times a local subscriber callback may be redelivered after a
  * nack. MUST be >= the consumer-side retry budget
- * (`WorkflowEventProcessor.MAX_DELIVERY_ATTEMPTS`) — otherwise the transport
+ * (`WorkflowEventProcessor.DEFAULT_MAX_DELIVERY_ATTEMPTS`, which applies
+ * because this transport reports no `maxDeliveryAttempts`) — otherwise the transport
  * gives up before the consumer can exhaust its budget and surface the terminal
  * failure, which would leave the run silently hung.
  *
@@ -326,6 +331,20 @@ function readFrames(socket: net.Socket, onFrame: (frame: any) => void, maxFrameB
   });
 }
 
+/**
+ * Delivers events between processes on one host over a Unix domain socket. One
+ * process is elected broker and the others connect to it; when the broker
+ * exits, the rest elect a new one. Leases are files next to the socket.
+ *
+ * It carries streams, signals and thread leases between local processes, such
+ * as several Mastra Code sessions on one machine.
+ *
+ * It is not a transport for evented workflows or evented agents spread over
+ * several processes. The broker is one of those processes and keeps no list of
+ * the events each consumer holds, so the step a stopped process was running is
+ * never handed to another one. Use a pubsub that redelivers unacknowledged
+ * events for that.
+ */
 export class UnixSocketPubSub extends PubSub implements LeaseProvider {
   readonly socketPath: string;
   readonly #leaseDirectory: string;
@@ -355,6 +374,9 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
   #pendingWrites = new Set<Promise<void>>();
   #recovering?: Promise<void>;
   #maxRemoteClientQueuedBytes: number;
+  #maxPublisherQueuedBytes: number;
+  #publisherQueuedBytes = 0;
+  #publisherCapacityWaiters = new Set<() => void>();
   #maxInboundFrameBytes: number;
   #membershipAckTimeoutMs: number;
   #leaseDirectoriesReady?: Promise<void>;
@@ -368,6 +390,11 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
     this.#leaseProcessDirectory = join(this.#leaseDirectory, 'processes');
     LIVE_LEASE_RECOVERY_OWNERS.add(this.#leaseRecoveryOwnerToken);
     this.#maxRemoteClientQueuedBytes = options.maxRemoteClientQueuedBytes ?? DEFAULT_MAX_REMOTE_CLIENT_QUEUED_BYTES;
+    const maxPublisherQueuedBytes = options.maxPublisherQueuedBytes ?? DEFAULT_MAX_PUBLISHER_QUEUED_BYTES;
+    if (!Number.isFinite(maxPublisherQueuedBytes) || maxPublisherQueuedBytes <= 0) {
+      throw new Error('UnixSocketPubSub maxPublisherQueuedBytes must be a positive finite number');
+    }
+    this.#maxPublisherQueuedBytes = maxPublisherQueuedBytes;
 
     const maxInboundFrameBytes = options.maxInboundFrameBytes ?? DEFAULT_MAX_INBOUND_FRAME_BYTES;
     if (!Number.isFinite(maxInboundFrameBytes) || maxInboundFrameBytes <= 0) {
@@ -390,6 +417,14 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
 
   override get supportedModes(): ReadonlyArray<PubSubDeliveryMode> {
     return ['push'];
+  }
+
+  /**
+   * A nack redelivers only to the subscriber that nacked. The broker keeps no
+   * pending list across processes, so a message a dead process held is lost.
+   */
+  override get redeliversUnacked(): boolean {
+    return false;
   }
 
   get isBroker(): boolean {
@@ -540,7 +575,11 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
     }
 
     const group = options?.group;
-    const hadMembership = this.#hasLocalMembership(topic, group);
+    // A subscription that is mid-unsubscribe no longer holds the broker
+    // membership, so it must not stop this one from subscribing.
+    const hadMembership = [...subscriptions.values()].some(
+      s => s.group === group && !this.#leavingSubscriptions.has(s),
+    );
     const wasConnected = Boolean(this.#clientSocket && !this.#clientSocket.destroyed);
     subscriptions.set(cb, { callback: cb, group });
     this.#subscriptions.set(topic, subscriptions);
@@ -623,8 +662,24 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
     }
   }
 
-  /** Creates the shared lease directories and records this process incarnation. */
+  /**
+   * Creates the shared lease directories and records this process incarnation.
+   * The marker is rewritten whenever it has gone missing: temp-directory cleaners
+   * (macOS deletes `/tmp` files left unmodified for days) remove it under a
+   * long-lived process, and without it every process, this one included, reads
+   * this process's leases and mutation locks as abandoned.
+   */
   async #ensureLeaseDirectories(): Promise<void> {
+    await this.#ensureLeaseDirectoriesOnce();
+    const marker = await this.#readJson<FileLeaseProcessMarker>(
+      join(this.#leaseProcessDirectory, `${process.pid}.json`),
+    );
+    if (marker?.processNonce === PROCESS_NONCE) return;
+    this.#leaseDirectoriesReady = undefined;
+    await this.#ensureLeaseDirectoriesOnce();
+  }
+
+  async #ensureLeaseDirectoriesOnce(): Promise<void> {
     if (!this.#leaseDirectoriesReady) {
       this.#leaseDirectoriesReady = (async () => {
         await Promise.all([
@@ -807,7 +862,7 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
     while (true) {
       throwIfAborted();
       if (!(await recoveryStillExists())) {
-        await rm(ownerDirectory, { recursive: true, force: true });
+        await this.#removeLeaseRecoveryOwners(ownerDirectory);
         return false;
       }
       let ownerNames: string[];
@@ -832,7 +887,7 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
       }
 
       if (!(await recoveryStillExists())) {
-        await rm(ownerDirectory, { recursive: true, force: true });
+        await this.#removeLeaseRecoveryOwners(ownerDirectory);
         return false;
       }
       const nextGeneration = latestName ? Number(latestName.slice(0, -5)) + 1 : 0;
@@ -907,7 +962,17 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
 
   async #removeLeaseMutationRecovery(recoveryPath: string): Promise<void> {
     await unlink(recoveryPath).catch(() => {});
-    await rm(`${recoveryPath}.owners`, { recursive: true, force: true });
+    await this.#removeLeaseRecoveryOwners(`${recoveryPath}.owners`);
+  }
+
+  /**
+   * A contender that saw the marker before it was unlinked can still be writing an owner candidate here.
+   * Leave the directory to it: its next marker check fails and it removes the directory itself.
+   */
+  async #removeLeaseRecoveryOwners(ownerDirectory: string): Promise<void> {
+    await rm(ownerDirectory, { recursive: true, force: true }).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error;
+    });
   }
 
   /** Releases this holder's immutable lock generation after any earlier recovery has completed. */
@@ -1505,7 +1570,7 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
     try {
       if (socket) {
         registerWaiter();
-        await writeFrame(socket, frame);
+        await this.#writePublisherFrame(socket, frame);
       } else {
         await this.#sendToBroker(frame, registerWaiter);
       }
@@ -1850,7 +1915,30 @@ export class UnixSocketPubSub extends PubSub implements LeaseProvider {
       // NOTE: keep this exact message in sync with isBrokerConnectionError.
       throw new Error('UnixSocketPubSub is not connected to a broker');
     }
-    await writeFrame(activeSocket, frame);
+    await this.#writePublisherFrame(activeSocket, frame);
+  }
+
+  async #writePublisherFrame(socket: net.Socket, frame: ClientFrame) {
+    const serialized = serializeFrame(frame);
+    const bytes = Buffer.byteLength(serialized);
+    if (this.#publisherQueuedBytes + bytes > this.#maxPublisherQueuedBytes) {
+      const waitForCapacity =
+        bytes <= this.#maxPublisherQueuedBytes
+          ? () =>
+              this.#publisherQueuedBytes + bytes <= this.#maxPublisherQueuedBytes
+                ? Promise.resolve()
+                : new Promise<void>(resolve => this.#publisherCapacityWaiters.add(resolve))
+          : undefined;
+      throw new PublisherQueueLimitError('UnixSocketPubSub publisher queue limit exceeded', waitForCapacity);
+    }
+    this.#publisherQueuedBytes += bytes;
+    try {
+      await writeSerializedFrame(socket, serialized);
+    } finally {
+      this.#publisherQueuedBytes -= bytes;
+      for (const resolve of this.#publisherCapacityWaiters) resolve();
+      this.#publisherCapacityWaiters.clear();
+    }
   }
 
   async #handlePromotedBrokerFrame(frame: ClientFrame) {

@@ -13,7 +13,13 @@
 import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-sdk-v5/test';
 import { MessageList } from '@mastra/core/agent';
 import type { MastraDBMessage, MastraMessageContentV2 } from '@mastra/core/agent';
-import { getThreadOMMetadata, setThreadOMMetadata } from '@mastra/core/memory';
+import {
+  MASTRA_THREAD_BRANCH_METADATA_KEY,
+  MASTRA_THREAD_BRANCH_PARENT_METADATA_KEY,
+  MASTRA_THREAD_BRANCH_STATE_METADATA_KEY,
+  getThreadOMMetadata,
+  setThreadOMMetadata,
+} from '@mastra/core/memory';
 import { createObservabilityContext } from '@mastra/core/observability';
 import { InMemoryMemory, InMemoryDB } from '@mastra/core/storage';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
@@ -23,6 +29,7 @@ import { Extractor } from '../extractor';
 import { skillResultRedactor } from '../hooks';
 import { getBufferedChunks } from '../message-utils';
 import { ModelByInputTokens } from '../model-by-input-tokens';
+import { ObservationStrategy } from '../observation-strategies';
 import { ObservationalMemory } from '../observational-memory';
 import { ObserverRunner } from '../observer-runner';
 import type { ActivationTTL, ContinuationHintsConfig, ObserveHooks } from '../types';
@@ -863,7 +870,10 @@ name: Tyler
       });
       const omResource = createOM(storage, {
         scope: 'resource',
-        observerModel: createMockObserverModel(undefined, gatewayMetadata),
+        observerModel: createMockObserverModel(
+          `<observations>\n<thread id="${threadId}">\n* User discussed various topics in the conversation\n</thread>\n</observations>`,
+          gatewayMetadata,
+        ),
       });
       const messages = createBulkMessages(10, threadId);
       const hooks = {
@@ -901,9 +911,21 @@ name: Tyler
       await transformOm.observe({ threadId, resourceId: 'res-1', messages });
 
       expect(beforeObservation).toHaveBeenCalledOnce();
+      // The hook gets the messages, without OM's stored token counts.
       expect(beforeObservation).toHaveBeenCalledWith(
-        expect.objectContaining({ threadId, resourceId: 'res-1', trigger: 'manual', messages }),
+        expect.objectContaining({
+          threadId,
+          resourceId: 'res-1',
+          trigger: 'manual',
+          messages: messages.map(m =>
+            expect.objectContaining({ id: m.id, content: expect.objectContaining({ format: m.content.format }) }),
+          ),
+        }),
       );
+      const received = beforeObservation.mock.calls[0]![0].messages;
+      const withoutMetadata = (list: MastraDBMessage[]) =>
+        list.map(m => m.content.parts.map(({ providerMetadata: _, ...part }: any) => part));
+      expect(withoutMetadata(received)).toEqual(withoutMetadata(messages));
       expect(prompts()).toContain('Message 0');
       expect(prompts()).not.toContain('SECRET-TOKEN');
       // Filtered messages are still marked as observed.
@@ -1059,7 +1081,13 @@ name: Tyler
       expect(result.observed).toBe(true);
       expect(beforeObservation).toHaveBeenCalledTimes(2);
       expect(prompts()).toBe('[]');
-      expect(result.record.observedMessageIds).toEqual(expect.arrayContaining(messages.map(message => message.id)));
+      // The first read of a never-observed resource is bounded to the newest window, so older
+      // rows in the other thread may be skipped; the current turn and each thread's tail are covered.
+      const covered = [
+        ...messages.filter(message => message.threadId === threadId),
+        ...ids.map(id => messages.filter(message => message.threadId === id).at(-1)!),
+      ].map(message => message.id);
+      expect(result.record.observedMessageIds).toEqual(expect.arrayContaining(covered));
       for (const id of ids) {
         const thread = await storage.getThreadById({ threadId: id });
         const lastMessage = messages.filter(message => message.threadId === id).at(-1)!;
@@ -2632,6 +2660,80 @@ describe('reflect()', () => {
     expect(getThreadOMMetadata(thread?.metadata)?.extracted).toMatchObject({ priority: 'high' });
   });
 
+  it('keeps thread metadata another writer saves while the Reflector is running', async () => {
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId: 'reflect-resource',
+        title: 'Reflect thread',
+        metadata: { custom: 'saved before the reflection' },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    const reflectorModel = createMockReflectorModel(
+      `<observations>
+* Condensed: User discussed priority.
+</observations>
+<extracted-values>
+{"priority":"high"}
+</extracted-values>`,
+    );
+    let reflectorStarted!: () => void;
+    const reflectorCalled = new Promise<void>(resolve => (reflectorStarted = resolve));
+    let releaseReflector!: () => void;
+    const reflectorReleased = new Promise<void>(resolve => (releaseReflector = resolve));
+    const generate = reflectorModel.doGenerate.bind(reflectorModel);
+    vi.spyOn(reflectorModel, 'doGenerate').mockImplementation(async options => {
+      reflectorStarted();
+      await reflectorReleased;
+      return generate(options);
+    });
+    const stream = reflectorModel.doStream.bind(reflectorModel);
+    vi.spyOn(reflectorModel, 'doStream').mockImplementation(async options => {
+      reflectorStarted();
+      await reflectorReleased;
+      return stream(options);
+    });
+    const reflectOm = createOM(storage, {
+      reflectionExtract: [new Extractor({ name: 'Priority', instructions: 'Extract the current priority.' })],
+      reflectorModel,
+    });
+    await storage.saveMessages({ messages: createBulkMessages(10, threadId) });
+    await reflectOm.observe({ threadId });
+    expect(getThreadOMMetadata((await storage.getThreadById({ threadId }))?.metadata)?.currentTask).toBeTruthy();
+
+    const reflecting = reflectOm.reflect(threadId);
+    await reflectorCalled;
+    await storage.updateThreadMetadata({
+      id: threadId,
+      update: thread => {
+        const mastra = thread.metadata?.mastra;
+        return {
+          ...thread.metadata,
+          custom: 'saved by the app',
+          mastra: { ...(typeof mastra === 'object' ? mastra : {}), other: 'saved by another feature' },
+        };
+      },
+    });
+    // An observation that lands meanwhile moves the task on; the Reflector extracted no task of its own.
+    await storage.updateThreadMetadata({
+      id: threadId,
+      update: thread => setThreadOMMetadata(thread.metadata, { currentTask: 'Task from a later observation' }),
+    });
+    releaseReflector();
+    const result = await reflecting;
+
+    expect(result.reflected).toBe(true);
+    const metadata = (await storage.getThreadById({ threadId }))?.metadata;
+    expect(metadata?.custom).toBe('saved by the app');
+    expect(metadata?.mastra).toMatchObject({ other: 'saved by another feature' });
+    expect(getThreadOMMetadata(metadata)).toMatchObject({
+      currentTask: 'Task from a later observation',
+      extracted: { priority: 'high' },
+    });
+  });
+
   it('should preserve history across multiple reflections', async () => {
     await storage.saveMessages({ messages: createBulkMessages(10, threadId) });
     await om.observe({ threadId });
@@ -2791,6 +2893,109 @@ describe('buildContextSystemMessage()', () => {
       // value keeps flowing until reflection disables it too.
       expect(result).toContain('<suggested-response>\nAsk about the deadline\n</suggested-response>');
       expect(result).toContain('<current-task>\nShip the report\n</current-task>');
+    });
+  });
+
+  describe('observations block boundaries', () => {
+    const resourceId = 'ctx-resource';
+    const twoChunks =
+      '- 🔴 Fact one' + ObservationalMemory.createMessageBoundary(new Date('2025-01-01T10:00:00Z')) + '- 🔴 Fact two';
+
+    const seed = async (target: ObservationalMemory, observations: string) => {
+      await storage.saveThread({
+        thread: {
+          id: threadId,
+          resourceId,
+          title: 'Context thread',
+          metadata: setThreadOMMetadata({}, { currentTask: 'Ship the report', suggestedResponse: 'Ask about it' }),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      const record = await target.getOrCreateRecord(threadId, resourceId);
+      await storage.updateActiveObservations({
+        id: record.id,
+        observations,
+        tokenCount: 10,
+        lastObservedAt: new Date('2025-01-02T00:00:00Z'),
+      });
+    };
+
+    // Each chunk is its own closed block, so the log ends on its newest chunk: a prompt-cache breakpoint on that
+    // message survives the next append, which only adds messages after it.
+    const expectChunkBlocks = (messages: string[], facts: string[]) => {
+      const blocks = messages.filter(m => m.startsWith('<observations>'));
+      expect(blocks).toHaveLength(facts.length);
+      blocks.forEach((block, i) => {
+        expect(block).toMatch(/^<observations>\n[\s\S]*\n<\/observations>$/);
+        expect(block).toContain(facts[i]!);
+      });
+      expect(messages).not.toContain('<observations>');
+      expect(messages).not.toContain('</observations>');
+
+      const lastBlock = messages.lastIndexOf(blocks.at(-1)!);
+      const task = messages.findIndex(m => m.startsWith('<current-task>'));
+      const suggested = messages.findIndex(m => m.startsWith('<suggested-response>'));
+      expect(task).toBe(lastBlock + 1);
+      expect(suggested).toBeGreaterThan(lastBlock);
+    };
+
+    it('wraps a single chunk before the continuation hints (thread scope)', async () => {
+      await seed(om, '- 🔴 Fact one');
+
+      const messages = await om.buildContextSystemMessages({ threadId, resourceId });
+
+      expectChunkBlocks(messages!, ['Fact one']);
+    });
+
+    it('wraps each chunk in its own block (thread scope)', async () => {
+      await seed(om, twoChunks);
+
+      const messages = await om.buildContextSystemMessages({ threadId, resourceId });
+
+      expectChunkBlocks(messages!, ['Fact one', 'Fact two']);
+    });
+
+    it('wraps each chunk in its own block (resource scope)', async () => {
+      om = createOM(storage, { scope: 'resource' });
+      await seed(om, twoChunks);
+
+      const messages = await om.buildContextSystemMessages({ threadId, resourceId });
+
+      expectChunkBlocks(messages!, ['Fact one', 'Fact two']);
+    });
+
+    it('keeps every earlier message unchanged when a chunk is appended', async () => {
+      await seed(om, twoChunks);
+      const before = (await om.buildContextSystemMessages({ threadId, resourceId }))!;
+
+      const record = await om.getOrCreateRecord(threadId, resourceId);
+      await storage.updateActiveObservations({
+        id: record.id,
+        observations:
+          twoChunks + ObservationalMemory.createMessageBoundary(new Date('2025-01-01T11:00:00Z')) + '- 🔴 Fact three',
+        tokenCount: 15,
+        lastObservedAt: new Date('2025-01-02T00:00:00Z'),
+      });
+      const after = (await om.buildContextSystemMessages({ threadId, resourceId }))!;
+
+      // Everything up to the end of the log (the message before the continuation hints) must still be in place.
+      const logEnd = before.findIndex(m => m.startsWith('<current-task>')) - 1;
+      expect(after.slice(0, logEnd + 1)).toEqual(before.slice(0, logEnd + 1));
+      expect(after[logEnd + 1]).toContain('Fact three');
+    });
+
+    it('closes every block in the joined single-string form', async () => {
+      await seed(om, twoChunks);
+
+      const result = (await om.buildContextSystemMessage({ threadId, resourceId }))!;
+
+      expect(result.split('<observations>')).toHaveLength(3);
+      expect(result.split('</observations>')).toHaveLength(3);
+      const lastClose = result.lastIndexOf('</observations>');
+      expect(lastClose).toBeGreaterThan(result.indexOf('Fact two'));
+      expect(lastClose).toBeLessThan(result.indexOf('<current-task>'));
+      expect(lastClose).toBeLessThan(result.indexOf('<suggested-response>'));
     });
   });
 });
@@ -3606,6 +3811,101 @@ describe('getOtherThreadsContext()', () => {
 
     expect(result).toContain('New sibling message');
     expect(result).not.toContain('Older sibling message');
+  });
+});
+
+describe('resource-scoped observation with more threads than one storage page', () => {
+  const resourceId = 'resource-many';
+  const threadCount = 150;
+  let storage: InMemoryMemory;
+
+  beforeEach(async () => {
+    storage = createInMemoryStorage();
+    for (let i = 0; i < threadCount; i++) {
+      const createdAt = new Date(Date.UTC(2026, 0, 1, 0, 0, i));
+      await storage.saveThread({
+        thread: { id: `thread-${i}`, resourceId, title: `Thread ${i}`, metadata: {}, createdAt, updatedAt: createdAt },
+      });
+    }
+  });
+
+  function spyReads() {
+    const listThreads = vi.spyOn(storage, 'listThreads');
+    const listMessages = vi.spyOn(storage, 'listMessages');
+    return {
+      unboundedThreadLists: () => listThreads.mock.calls.filter(([args]) => args.perPage === false).length,
+      messageReads: () => listMessages.mock.calls.length,
+    };
+  }
+
+  it('lists one page of sibling threads for other-thread context', async () => {
+    const om = createOM(storage, { scope: 'resource' });
+    const reads = spyReads();
+
+    await om.getOtherThreadsContext(resourceId, 'thread-0');
+
+    expect(reads.unboundedThreadLists()).toBe(0);
+    expect(reads.messageReads()).toBeLessThanOrEqual(100);
+  });
+
+  it('prepares a resource observation from one page of threads', async () => {
+    const om = createOM(storage, { scope: 'resource' });
+    const record = await om.getOrCreateRecord('thread-0', resourceId);
+    const strategy = ObservationStrategy.create(om, { record, threadId: 'thread-0', resourceId, messages: [] });
+    const reads = spyReads();
+
+    await strategy.prepare();
+
+    expect(reads.unboundedThreadLists()).toBe(0);
+    expect(reads.messageReads()).toBeLessThanOrEqual(100);
+  });
+
+  it('loads unobserved resource messages without listing every thread', async () => {
+    const om = createOM(storage, { scope: 'resource' });
+    await om.getOrCreateRecord('thread-0', resourceId);
+    const reads = spyReads();
+
+    await om.loadUnobservedMessages({ threadId: 'thread-0', resourceId });
+
+    expect(reads.unboundedThreadLists()).toBe(0);
+  });
+
+  it('still loads the current thread when a branched resource has more threads than one page', async () => {
+    await storage.saveThread({
+      thread: {
+        id: 'branch-1',
+        resourceId,
+        title: 'Branch',
+        metadata: {
+          [MASTRA_THREAD_BRANCH_METADATA_KEY]: {
+            parentThreadId: 'thread-149',
+            branchPointMessageId: 'fork-point',
+            branchPointCreatedAt: '2026-01-02T00:00:00.000Z',
+            branchCreatedAt: '2026-01-02T00:00:01.000Z',
+            state: 'ready',
+          },
+          [MASTRA_THREAD_BRANCH_PARENT_METADATA_KEY]: 'thread-149',
+          [MASTRA_THREAD_BRANCH_STATE_METADATA_KEY]: 'ready',
+        },
+        createdAt: new Date('2026-01-02T00:00:01.000Z'),
+        updatedAt: new Date('2026-01-02T00:00:01.000Z'),
+      },
+    });
+    await storage.saveMessages({
+      messages: [
+        {
+          ...createTestMessage('Oldest thread message', 'user', 'thread-0-new', new Date('2026-01-03T00:00:00.000Z')),
+          threadId: 'thread-0',
+          resourceId,
+        },
+      ],
+    });
+    const om = createOM(storage, { scope: 'resource' });
+    await om.getOrCreateRecord('thread-0', resourceId);
+
+    const messages = await om.loadUnobservedMessages({ threadId: 'thread-0', resourceId });
+
+    expect(messages.map(message => message.id)).toContain('thread-0-new');
   });
 });
 

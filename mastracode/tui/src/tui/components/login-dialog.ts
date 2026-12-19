@@ -8,6 +8,7 @@ import { getOAuthProviders } from '@mastra/code-sdk/auth/index';
 import { openUrlInBrowser } from '@mastra/code-sdk/utils/open-url';
 import { theme } from '../theme.js';
 import { MaskedInput } from './masked-input.js';
+import type { MenuChrome } from './menu-chrome.js';
 
 /**
  * Open a URL in the default browser without going through a shell.
@@ -30,7 +31,13 @@ function sanitizeTerminalText(value: string): string {
   return value.replace(/[\u0000-\u001F\u007F-\u009F]/g, '\uFFFD');
 }
 
-export class LoginDialogComponent extends Box implements Focusable {
+export class LoginDialogComponent extends Box implements Focusable, MenuChrome {
+  private readonly providerName: string;
+
+  menuTitle(): string {
+    return `Login to ${this.providerName}`;
+  }
+
   private contentContainer: Container;
   private input: MaskedInput;
   private tui: TUI;
@@ -55,16 +62,11 @@ export class LoginDialogComponent extends Box implements Focusable {
     providerId: string,
     private onComplete: (success: boolean, message?: string) => void,
   ) {
-    // Box with padding and background
-    super(2, 1, text => theme.bg('overlayBg', text));
+    super(0, 0);
     this.tui = tui;
 
     const providerInfo = getOAuthProviders().find(p => p.id === providerId);
-    const providerName = providerInfo?.name || providerId;
-
-    // Title
-    this.addChild(new Text(theme.fg('warning', `Login to ${providerName}`)));
-    this.addChild(new Spacer(1));
+    this.providerName = providerInfo?.name || providerId;
 
     // Dynamic content area
     this.contentContainer = new Container();
@@ -108,17 +110,17 @@ export class LoginDialogComponent extends Box implements Focusable {
 
     const parsedUrl = parseBrowserUrl(url);
     const displayUrl = parsedUrl?.href ?? sanitizeTerminalText(url);
-    this.contentContainer.addChild(new Text(theme.fg('accent', displayUrl)));
+    this.contentContainer.addChild(new Text(theme.fg('accent', displayUrl), 0, 0));
 
     if (parsedUrl) {
       const clickHint = process.platform === 'darwin' ? 'Cmd+click to open' : 'Ctrl+click to open';
       const link = hyperlink(clickHint, parsedUrl.href);
-      this.contentContainer.addChild(new Text(theme.fg('muted', link)));
+      this.contentContainer.addChild(new Text(theme.fg('muted', link), 0, 0));
     }
 
     if (instructions) {
       this.contentContainer.addChild(new Spacer(1));
-      this.contentContainer.addChild(new Text(theme.fg('warning', sanitizeTerminalText(instructions))));
+      this.contentContainer.addChild(new Text(theme.fg('warning', sanitizeTerminalText(instructions)), 0, 0));
     }
 
     // Try to open browser. The URL comes from the auth provider, so treat it
@@ -137,12 +139,11 @@ export class LoginDialogComponent extends Box implements Focusable {
    */
   showPrompt(message: string, placeholder?: string): Promise<string> {
     this.contentContainer.addChild(new Spacer(1));
-    this.contentContainer.addChild(new Text(theme.fg('text', sanitizeTerminalText(message))));
+    this.contentContainer.addChild(new Text(theme.fg('text', sanitizeTerminalText(message)), 0, 0));
     if (placeholder) {
-      this.contentContainer.addChild(new Text(theme.fg('muted', `e.g., ${sanitizeTerminalText(placeholder)}`)));
+      this.contentContainer.addChild(new Text(theme.fg('muted', `e.g., ${sanitizeTerminalText(placeholder)}`), 0, 0));
     }
     this.contentContainer.addChild(this.input);
-    this.contentContainer.addChild(new Text(theme.fg('muted', '(Escape to cancel, Enter to submit)')));
 
     this.input.setValue('');
     this.tui.requestRender();
@@ -163,9 +164,9 @@ export class LoginDialogComponent extends Box implements Focusable {
     // dialog's bounded height would otherwise clip the trailing prompt.
     this.contentContainer.clear();
     this.contentContainer.addChild(new Spacer(1));
-    this.contentContainer.addChild(new Text(theme.fg('text', message)));
+    this.contentContainer.addChild(new Text(theme.fg('text', sanitizeTerminalText(message)), 0, 0));
     this.contentContainer.addChild(this.input);
-    this.contentContainer.addChild(new Text(theme.fg('muted', '(Escape to keep current, Enter to submit)')));
+    this.contentContainer.addChild(new Text(theme.fg('muted', '(Escape to keep current, Enter to submit)'), 0, 0));
 
     this.input.setValue('');
     // The account name is not a secret — show the typed text (the OAuth
@@ -209,7 +210,7 @@ export class LoginDialogComponent extends Box implements Focusable {
    * Show progress message
    */
   showProgress(message: string): void {
-    this.contentContainer.addChild(new Text(theme.fg('muted', sanitizeTerminalText(message))));
+    this.contentContainer.addChild(new Text(theme.fg('muted', sanitizeTerminalText(message)), 0, 0));
     this.tui.requestRender();
   }
 

@@ -1,10 +1,11 @@
-import type { OutputResult, Processor, ProcessorSpanPhase } from '..';
 import { getLogicalMessageId, MessageList } from '../../agent/message-list';
 import type { MastraDBMessage } from '../../agent/message-list';
 import { isTransientSignalMessage, isUserAuthoredMessage } from '../../agent/signals';
-import { materializeTerminalToolResult } from '../../loop/shared/terminal-tool-result';
+import { noteThreadMessagesSaved } from '../../agent/thread-saves';
 // Direct modules, not the memory barrel: the barrel re-exports MockMemory, whose
 // `extends MastraMemory` breaks when this processor is reached mid-cycle.
+import { materializeTerminalToolResult } from '../../loop/shared/terminal-tool-result';
+import type { StorageThreadType } from '../../memory';
 import { loadMessageHistory } from '../../memory/load-message-history';
 import { getMemoryTokenBoundary, isAfterMemoryTokenBoundary } from '../../memory/message-history-config';
 import { parseMemoryRequestContext } from '../../memory/types';
@@ -18,9 +19,18 @@ import { SpanType } from '../../observability';
 import type { ObservabilityContext, MemoryOperationAttributes } from '../../observability';
 import { MASTRA_CONTINUATION_TOOL_CALL_IDS_KEY } from '../../request-context';
 import type { RequestContext } from '../../request-context';
-import { ObservationalMemorySourceWriteConflictError } from '../../storage';
-import type { MemoryStorage, ObservationalMemorySourceWriteGuard } from '../../storage';
+import {
+  assertObservationalMemorySourceWriteGuardSupported,
+  ObservationalMemorySourceWriteConflictError,
+} from '../../storage';
+import type {
+  MemoryStorage,
+  ObservationalMemorySourceWriteGuard,
+  StorageListMessagesInput,
+  StorageListMessagesOutput,
+} from '../../storage';
 import type { TerminalToolResult } from '../../tools';
+import type { OutputResult, Processor, ProcessorSpanPhase } from '../index';
 import {
   filterToolCallMessages,
   getSealedMessageBoundary,
@@ -109,6 +119,21 @@ export interface MessageHistoryOptions {
    * the record captured for the current execution.
    */
   requireObservationalMemorySourceWriteGuard?: boolean;
+  /** @internal Memory-level reader used to preserve logical history semantics. */
+  listMessages?: (input: StorageListMessagesInput) => Promise<StorageListMessagesOutput>;
+  /** @internal Framework persistence hook used to preserve Memory-level mutation guarantees. */
+  persistMessages?: (
+    input: {
+      messages: MastraDBMessage[];
+      thread?: StorageThreadType;
+      observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+      skipVectors?: boolean;
+      observabilityContext?: Partial<ObservabilityContext>;
+    },
+    generatedMessageIds: readonly string[],
+  ) => Promise<{ messages: MastraDBMessage[] }>;
+  /** @internal Whether the persistence hook atomically creates a supplied missing thread. */
+  persistMessagesCreatesThread?: boolean;
 }
 
 /**
@@ -159,6 +184,9 @@ export class MessageHistory implements Processor {
   private tokenLimit?: MessageHistoryOptions['tokenLimit'];
   private tokenCounter?: MessageHistoryOptions['tokenCounter'];
   private requireObservationalMemorySourceWriteGuard: boolean;
+  private listMessagesHook?: MessageHistoryOptions['listMessages'];
+  private persistMessagesHook?: MessageHistoryOptions['persistMessages'];
+  private persistMessagesCreatesThread: boolean;
 
   constructor(options: MessageHistoryOptions) {
     if (options.persistence !== undefined && options.toolCallFilter !== undefined) {
@@ -168,6 +196,9 @@ export class MessageHistory implements Processor {
     this.lastMessages = options.lastMessages;
     this.tokenLimit = options.tokenLimit;
     this.tokenCounter = options.tokenCounter;
+    this.listMessagesHook = options.listMessages;
+    this.persistMessagesHook = options.persistMessages;
+    this.persistMessagesCreatesThread = options.persistMessagesCreatesThread ?? false;
     this.toolCallFilter = options.toolCallFilter;
     this.persistence = options.persistence;
     this.retainFilteredMessageAnchors = options.retainFilteredMessageAnchors ?? false;
@@ -209,6 +240,7 @@ export class MessageHistory implements Processor {
   }
 
   private assertSourceWriteReady(guard: ObservationalMemorySourceWriteGuard | undefined): void {
+    if (guard) assertObservationalMemorySourceWriteGuardSupported(this.storage);
     if (!this.requireObservationalMemorySourceWriteGuard) return;
     if (!this.storage.supportsObservationalMemorySourceWriteGuards) {
       throw new ObservationalMemorySourceWriteConflictError(
@@ -318,7 +350,7 @@ export class MessageHistory implements Processor {
     const loadedIds = new Set(loaded.map(msg => msg.id));
     const found: MastraDBMessage[] = [];
     for (let page = 0; page < CONTINUATION_SCAN_MAX_PAGES && missing.size > 0; page++) {
-      const { messages, hasMore } = await this.storage.listMessages({
+      const { messages, hasMore } = await (this.listMessagesHook ?? (input => this.storage.listMessages(input)))({
         threadId,
         resourceId,
         page,
@@ -417,11 +449,12 @@ export class MessageHistory implements Processor {
           atMaxRemoveTokens: this.tokenLimit.atMaxRemoveTokens,
           tokenCounter: this.tokenCounter,
           includeOverflow: true,
+          listMessages: this.listMessagesHook,
         });
         return [...result.overflow, ...result.messages].reverse();
       }
 
-      const result = await this.storage.listMessages({
+      const result = await (this.listMessagesHook ?? (input => this.storage.listMessages(input)))({
         threadId,
         resourceId,
         page: 0,
@@ -458,9 +491,7 @@ export class MessageHistory implements Processor {
     // input copy onto the stored message so memory remains the authoritative base.
     const chronologicalMessages = filteredMessages.reverse();
 
-    for (const msg of chronologicalMessages) {
-      messageList.add(msg, 'memory');
-    }
+    messageList.add(chronologicalMessages, 'memory');
 
     span?.update({ attributes: { messageCount: chronologicalMessages.length } });
 
@@ -724,7 +755,17 @@ export class MessageHistory implements Processor {
     // providerMetadata. Persisting it untransformed would leak the raw
     // payload to storage whenever this save lands after the redacting
     // save-queue flush (last-writer-wins on the message id).
-    const messagesToSave = persistenceMessageList.transformMessagesForTranscript([...newInput, ...newOutput]);
+    // Stored messages OM marked for resave (their token counts changed) go back with them.
+    const resaveIds = new Set(persistenceMessageList.getMessagesToResave().map(message => message.id));
+    const newIds = new Set([...newInput, ...newOutput].map(message => message.id));
+    const resaved = persistenceMessageList.get.all
+      .db()
+      .filter(message => resaveIds.has(message.id) && !newIds.has(message.id));
+    const messagesToSave = persistenceMessageList.transformMessagesForTranscript([
+      ...newInput,
+      ...newOutput,
+      ...resaved,
+    ]);
 
     if (messagesToSave.length === 0) {
       return messageList;
@@ -745,12 +786,12 @@ export class MessageHistory implements Processor {
 
     await this.persistMessages({
       messages: messagesToSave,
+      generatedMessageIds: newOutput.map(message => message.id),
+      observabilityContext,
       threadId,
       resourceId,
       observationalMemorySourceWriteGuard: this.getSourceWriteGuard(messageList),
     });
-    // add extra 1ms latency to make sure the next generate has not the same input
-    await new Promise(resolve => setTimeout(resolve, 10));
 
     return messageList;
   }
@@ -764,6 +805,7 @@ export class MessageHistory implements Processor {
    */
   async persistMessages(args: {
     messages: MastraDBMessage[];
+    generatedMessageIds?: readonly string[];
     threadId: string;
     resourceId?: string;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
@@ -779,9 +821,19 @@ export class MessageHistory implements Processor {
      * were updated when `updateExistingOnly` routes through `storage.updateMessages`.
      */
     onUpdatedIds?: (updatedIds: ReadonlySet<string>) => void;
+    /** Parent of the save's span, which the persistence hook opens. */
+    observabilityContext?: Partial<ObservabilityContext>;
   }): Promise<void> {
-    const { messages, threadId, resourceId, observationalMemorySourceWriteGuard, updateExistingOnly, onUpdatedIds } =
-      args;
+    const {
+      messages,
+      observationalMemorySourceWriteGuard,
+      updateExistingOnly,
+      onUpdatedIds,
+      generatedMessageIds = [],
+      threadId,
+      resourceId,
+      observabilityContext,
+    } = args;
 
     if (messages.length === 0) {
       return;
@@ -843,27 +895,37 @@ export class MessageHistory implements Processor {
     // Nothing to write when it already exists: re-writing the row we just read
     // would clobber a title generated concurrently with this save.
     const thread = await this.storage.getThreadById({ threadId });
-    if (!thread) {
-      await this.storage.saveThread({
-        thread: {
+    const threadToCreate = thread
+      ? undefined
+      : {
           id: threadId,
           resourceId: resourceId || threadId,
           title: '',
           metadata: {},
           createdAt: new Date(),
           updatedAt: new Date(),
-        },
-        observationalMemorySourceWriteGuard,
-      });
+        };
+
+    const guard = observationalMemorySourceWriteGuard ? { observationalMemorySourceWriteGuard } : {};
+    const persistedIds = new Set(filtered.map(message => message.id));
+    const persistedGeneratedIds = generatedMessageIds.filter(messageId => persistedIds.has(messageId));
+    if (this.persistMessagesHook && (persistedGeneratedIds.length > 0 || this.persistMessagesCreatesThread)) {
+      await this.persistMessagesHook(
+        { messages: filtered, ...guard, thread: threadToCreate, observabilityContext },
+        persistedGeneratedIds,
+      );
+      return;
     }
 
-    // Persist messages after the guarded or unguarded thread has been ensured.
-    await this.storage.saveMessages({
-      messages: filtered,
-      observationalMemorySourceWriteGuard,
-    });
-    // These messages may be only an old row updated by another processor.
-    // No whole-thread saved-through cutoff can be inferred for replay trimming.
+    if (threadToCreate) await this.storage.saveThread({ thread: threadToCreate, ...guard });
+    if (this.persistMessagesHook) {
+      await this.persistMessagesHook({ messages: filtered, ...guard, observabilityContext }, persistedGeneratedIds);
+      return;
+    }
+    // Historical marker-only updates cannot establish a saved-through cutoff for live output.
+    const savedAt = Date.now();
+    await this.storage.saveMessages({ messages: filtered, ...guard });
+    if (persistedGeneratedIds.length > 0) noteThreadMessagesSaved({ threadId, resourceId, savedAt });
   }
 }
 

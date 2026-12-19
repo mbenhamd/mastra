@@ -5,7 +5,7 @@ import { encodeThreadStateScope } from '@mastra/core/storage';
 import type { ThreadStateKey, ThreadStateStorage } from '@mastra/core/storage';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { exportSchemas, PostgresStore } from '../..';
+import { exportSchemas, PostgresStore } from '../../index';
 import { TEST_CONFIG } from '../../test-utils';
 
 const SCHEMA = `ts_${randomUUID().slice(0, 8)}`;

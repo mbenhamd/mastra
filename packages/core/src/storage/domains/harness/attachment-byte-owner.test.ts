@@ -172,7 +172,7 @@ describe('InMemoryHarnessAttachmentByteOwner', () => {
     }
     const storedObject = objects.get(stored.blobRef);
     expect(storedObject).toBeDefined();
-    storedObject!.data[0] = storedObject!.data[0]! ^ 0xff;
+    storedObject!.data[0] ^= 0xff;
     await expect(owner.load(makeLoadInput({ blobRef: stored.blobRef }))).rejects.toBeInstanceOf(
       HarnessAttachmentByteOwnerIntegrityError,
     );

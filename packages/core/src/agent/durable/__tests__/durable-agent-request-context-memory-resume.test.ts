@@ -124,31 +124,6 @@ async function setup(memoryMode: 'per-tenant' | 'tenant-only') {
   return { durableAgent, stores, prompts, runId: stream.runId, toolCallId: toolCallId! };
 }
 
-async function collectText(stream: { fullStream: AsyncIterable<any> }) {
-  let text = '';
-  for await (const chunk of stream.fullStream) {
-    if (chunk.type === 'text-delta') text += chunk.payload.text;
-  }
-  return text;
-}
-
-async function threadTexts(storage: InMemoryStore) {
-  const memory = (await storage.getStore('memory'))!;
-  const { messages } = await memory.listMessages({ threadId, perPage: false });
-  return messages.flatMap(message => message.content.parts.flatMap(part => (part.type === 'text' ? [part.text] : [])));
-}
-
-async function expectResumedAgainstTenantMemory(
-  { stores, prompts }: { stores: Stores; prompts: string[] },
-  resumed: { fullStream: AsyncIterable<any> },
-) {
-  expect(await collectText(resumed)).toBe('done');
-  expect(prompts).toHaveLength(2);
-  for (let i = 0; i < 4; i++) expect(prompts[1]).toContain(historyText(i));
-  expect(await threadTexts(stores.tenant)).toContain('done');
-  expect(await threadTexts(stores.shared)).toEqual([]);
-}
-
 // PF-1875 (PF-5928 decision, option a): the fork refuses memory-backed cold recovery because request-local processor state is not persisted.
 const PROCESSOR_STATE_UNRECOVERABLE = {
   id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
@@ -156,7 +131,7 @@ const PROCESSOR_STATE_UNRECOVERABLE = {
 };
 
 describe('approving a durable agent whose memory is chosen from the request context', () => {
-  it('resumes against the run memory when approved in a fresh process without the request context', async () => {
+  it('refuses to recover request-local processor state in a fresh process without the request context', async () => {
     const run = await setup('per-tenant');
     const durableAgent = startProcess(run.stores, 'per-tenant', run.prompts);
 
@@ -189,7 +164,7 @@ describe('approving a durable agent whose memory is chosen from the request cont
     expect(run.prompts).toHaveLength(1);
   });
 
-  it('resumes with the recalled conversation when approved in a fresh process with a request context that chose other memory', async () => {
+  it('refuses cold approval when the caller context selects different memory', async () => {
     const run = await setup('per-tenant');
     const durableAgent = startProcess(run.stores, 'per-tenant', run.prompts);
 

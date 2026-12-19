@@ -1937,7 +1937,7 @@ describe('New Processor Features', () => {
               rawCall: { rawPrompt: null, rawSettings: {} },
               warnings: [],
             };
-          } else {
+          }
             // Second call after retry - generate acceptable response
             return {
               content: [{ type: 'text', text: 'improved response' }],
@@ -1946,7 +1946,7 @@ describe('New Processor Features', () => {
               rawCall: { rawPrompt: null, rawSettings: {} },
               warnings: [],
             };
-          }
+
         },
       });
 
@@ -2195,7 +2195,7 @@ describe('New Processor Features', () => {
               rawCall: { rawPrompt: null, rawSettings: {} },
               warnings: [],
             };
-          } else {
+          }
             return {
               content: [{ type: 'text', text: 'corrected response' }],
               finishReason: 'stop',
@@ -2203,7 +2203,7 @@ describe('New Processor Features', () => {
               rawCall: { rawPrompt: null, rawSettings: {} },
               warnings: [],
             };
-          }
+
         },
       });
 

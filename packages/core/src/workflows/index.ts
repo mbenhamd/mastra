@@ -35,3 +35,6 @@ export { WorkflowCancelRequestedError } from './cancel-request';
 export type { WorkflowCancelRequestInput, WorkflowCancelRequestOutcome } from './cancel-request';
 export * from './dynamic';
 export * from './predicate';
+
+/** @internal Framework outcome classification; custom spans may use their own values. */
+export { workflowTermination } from './execution-outcome';

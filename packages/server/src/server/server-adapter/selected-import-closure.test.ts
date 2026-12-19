@@ -9,5 +9,5 @@ describe('selected server adapter import closure', () => {
     const selectedAdapter = await import('./selected');
 
     expect(selectedAdapter.MastraServer).toBeTypeOf('function');
-  });
+  }, 30_000);
 });

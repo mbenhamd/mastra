@@ -28,7 +28,7 @@ function findPackageJsonFiles(dir, basePath = '') {
       throw error;
     }
 
-    if (entry === 'node_modules' || entry === 'dist' || entry === 'build' || entry === '.pnpm') {
+    if (entry === 'node_modules' || entry === 'dist' || entry === 'build' || entry.startsWith('.')) {
       continue;
     }
 

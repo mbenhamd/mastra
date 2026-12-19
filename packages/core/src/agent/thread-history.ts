@@ -168,6 +168,8 @@ const APPROVAL_PAYLOAD_KEYS = [
 ] as const;
 
 /** Rebuilds the `tool-call-approval` chunk the live stream emitted for a stored pending approval. */
+export const RESTORED_STORED_APPROVAL_CHUNK = Symbol.for('mastra.agent.restoredStoredApprovalChunk');
+
 export function toolCallApprovalChunkFromStored(approval: StoredPendingToolApproval): {
   type: 'tool-call-approval';
   runId: string;
@@ -180,5 +182,7 @@ export function toolCallApprovalChunkFromStored(approval: StoredPendingToolAppro
   }
   payload.type = 'approval';
   payload.toolCallId = approval.toolCallId;
-  return { type: 'tool-call-approval', runId: approval.runId, from: ChunkFrom.AGENT, payload };
+  const chunk = { type: 'tool-call-approval' as const, runId: approval.runId, from: ChunkFrom.AGENT, payload };
+  Object.defineProperty(chunk, RESTORED_STORED_APPROVAL_CHUNK, { value: true, enumerable: false });
+  return chunk;
 }

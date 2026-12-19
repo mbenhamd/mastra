@@ -26,7 +26,6 @@ describeForAllEngines(
   'AIMock loop scenario: subagent auto-resume',
   engine => {
     const getMock = useLoopScenarioAimock();
-    const itFailsOnInngest = engine === 'inngest' ? it.fails : it;
 
     async function setup(mock: LLMock) {
       const openai = createOpenAI({ apiKey: 'aimock-test-key', baseURL: `${mock.url.replace(/\/+$/, '')}/v1` });

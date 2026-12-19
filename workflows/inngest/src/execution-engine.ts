@@ -1,12 +1,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { emitSuspendedEvent } from '@mastra/core/agent/durable';
 import type { ActorSignal } from '@mastra/core/auth/ee';
 import type { RequestContext } from '@mastra/core/di';
 import { getErrorFromUnknown, MastraNonRetryableError } from '@mastra/core/error';
 import type { SerializedError } from '@mastra/core/error';
 import type { PubSub } from '@mastra/core/events';
 import type { Mastra } from '@mastra/core/mastra';
-import type { EntityType } from '@mastra/core/observability';
+import * as coreObservability from '@mastra/core/observability';
+import type { EntityType, SpanOutcomeFields, SpanSnapshot, SpanType } from '@mastra/core/observability';
+import * as coreContextStorage from '@mastra/core/observability/context-storage';
 import {
   DefaultExecutionEngine,
   createTimeTravelExecutionParams,
@@ -23,8 +26,8 @@ import type {
 } from '@mastra/core/workflows';
 import type { Inngest, BaseContext } from 'inngest';
 import { NonRetriableError, StepError } from 'inngest';
-import type { NestedWorkflowResult } from './nested-workflow-output';
 import { NESTED_WORKFLOW_OUTPUT_MODE } from './nested-workflow-output';
+import { workflowTermination } from './observability-compat';
 import { inngestWorkflowResumeOperationHash } from './resume-operation';
 import { InngestWorkflow } from './workflow';
 
@@ -101,18 +104,22 @@ const BUILTIN_ERROR_TYPES = [TypeError, RangeError, ReferenceError, SyntaxError,
 
 export class InngestExecutionEngine extends DefaultExecutionEngine {
   private inngestStep: BaseContext<Inngest>['step'];
-  private inngestAttempts: number;
+  /** A suspension in the failed nested run already ended the spans of the durable agent's segment. */
+  segmentEnded = false;
 
   constructor(
     mastra: Mastra,
     inngestStep: BaseContext<Inngest>['step'],
-    inngestAttempts: number = 0,
+    _inngestAttempts: number = 0,
     options: ExecutionEngineOptions,
     private parentStream?: { workflowId: string; runId: string },
+    /** Inngest's id for this function run: stable across its replays, new for each resume. */
+    private inngestRunId?: string,
+    /** The run's root span. Step spans start without a live parent, so they take its trace state. */
+    private workflowSpan?: Pick<SpanSnapshot<SpanType>, 'traceState'>,
   ) {
     super({ mastra, options });
     this.inngestStep = inngestStep;
-    this.inngestAttempts = inngestAttempts;
   }
 
   override getOrGenerateRetryCount(_stepId: string): number {
@@ -137,7 +144,10 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
       serializeStack: true, // Include stack in JSON for better debugging in Inngest
       fallbackMessage: 'Unknown workflow error',
     });
-    return errorInstance.toJSON();
+    const serialized = errorInstance.toJSON();
+    const origin = coreObservability.getSpanErrorOrigin?.(errorSource);
+    if (origin) coreObservability.setSpanErrorOrigin?.(serialized, origin);
+    return serialized;
   }
 
   /**
@@ -189,8 +199,11 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
         // to the next id without re-running the user callback. Each attempt
         // fails as NonRetriableError so Inngest never retries step code; this
         // loop owns the retries.
-        const result = await retryCountStorage.run(i, () =>
-          this.runDurably(`${stepId}.attempt.${i}`, () => runStep(i), NonRetriableError),
+        const attemptId = `${params.stepSpan?.id ?? stepId}:attempt:${i}`;
+        const runAttempt = () => this.runDurably(`${stepId}.attempt.${i}`, () => runStep(i), NonRetriableError);
+        const result = await retryCountStorage.run(
+          i,
+          () => coreContextStorage.withSpanErrorAttempt?.(attemptId, runAttempt) ?? runAttempt(),
         );
         return { ok: true, result };
       } catch (e) {
@@ -198,22 +211,41 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
         // transport error is always NonRetriableError (a StepError named
         // "NonRetriableError" under a real Inngest server), whatever the step threw.
         const cause = (e as any)?.cause;
+        // This catch runs for both a fresh attempt and its memoized failure. Rebuild
+        // the local count from that same attempt identity, without re-exporting children.
+        const failure = getErrorFromUnknown(cause?.status === 'failed' ? cause.error : e);
+        const transportedOrigin = coreObservability.getSpanErrorOrigin?.(e);
+        if (transportedOrigin) coreObservability.setSpanErrorOrigin?.(failure, transportedOrigin);
+        const attemptId = `${params.stepSpan?.id ?? stepId}:attempt:${i}`;
+        const record = () => params.stepSpan?.recordError?.(failure, { occurrenceId: attemptId });
+        if (coreContextStorage.withSpanErrorAttempt) coreContextStorage.withSpanErrorAttempt(attemptId, record);
+        else record();
+        if (cause?.status === 'failed') cause.error = failure;
         const isNonRetryable = isNonRetryableStepFailure(cause?.status === 'failed' ? cause : e);
 
         if (isNonRetryable || i === params.retries) {
           if (cause?.status === 'failed') {
-            params.stepSpan?.error({
-              error: e,
-              attributes: { status: 'failed' },
+            await this.errorStepSpan({
+              span: params.stepSpan,
+              operationId: `workflow.${params.workflowId}.run.${params.runId}.step.${stepId}.span.error`,
+              errorOptions: {
+                ...workflowTermination({
+                  status: 'failed',
+                  error: cause.error,
+                }),
+                error: failure,
+                attributes: { status: 'failed' },
+              },
             });
             // Ensure cause.error is an Error instance
             if (cause.error && !(cause.error instanceof Error)) {
               cause.error = getErrorFromUnknown(cause.error, { serializeStack: false });
             }
+            const { __mastraSpanErrorOrigin: _transportOrigin, ...publicFailure } = cause;
             return {
               ok: false,
               error: {
-                ...cause,
+                ...publicFailure,
                 retryCount: i,
                 ...(isNonRetryable && { nonRetryable: true as const }),
               },
@@ -225,9 +257,14 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
             serializeStack: false,
             fallbackMessage: 'Unknown step execution error',
           });
-          params.stepSpan?.error({
-            error: errorInstance,
-            attributes: { status: 'failed' },
+          await this.errorStepSpan({
+            span: params.stepSpan,
+            operationId: `workflow.${params.workflowId}.run.${params.runId}.step.${stepId}.span.error`,
+            errorOptions: {
+              ...workflowTermination({ status: 'failed', error: errorInstance }),
+              error: errorInstance,
+              attributes: { status: 'failed' },
+            },
           });
           return {
             ok: false,
@@ -307,6 +344,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
           cause: {
             status: 'failed',
             error: errorInstance,
+            __mastraSpanErrorOrigin: coreObservability.getSpanErrorOrigin?.(errorInstance),
             endedAt: Date.now(),
             ...(isNonRetryable && { nonRetryable: true as const }),
           },
@@ -335,7 +373,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
    * Provide Inngest step primitive in engine context
    */
   getEngineContext(): Record<string, any> {
-    return { step: this.inngestStep };
+    return { step: this.inngestStep, inngestRunId: this.inngestRunId };
   }
 
   /**
@@ -382,6 +420,15 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
   // =============================================================================
 
   /**
+   * The trace's hidden input/output and request context keys. A live parent hands them down;
+   * spans here start from ids, so they take them from the nearest parent.
+   */
+  private inheritedTraceState(parentSpan: any) {
+    const parent: typeof this.workflowSpan = parentSpan ?? this.workflowSpan;
+    return parent?.traceState;
+  }
+
+  /**
    * Create a step span durably - on first execution, creates and exports span.
    * On replay, returns cached span data without re-creating.
    */
@@ -389,7 +436,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
     parentSpan: any;
     stepId: string;
     operationId: string;
-    options: {
+    options: SpanOutcomeFields & {
       name: string;
       type: any;
       input?: unknown;
@@ -418,8 +465,10 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
       const span = observability.startSpan({
         ...options,
         entityType: options.entityType as EntityType | undefined,
-        traceId: executionContext.tracingIds?.traceId,
+        traceId: parentSpan?.traceId ?? executionContext.tracingIds?.traceId,
         parentSpanId,
+        samplingDecision: executionContext.tracingIds?.sampled,
+        traceState: this.inheritedTraceState(parentSpan),
       });
 
       // Return serializable form
@@ -441,7 +490,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
   async endStepSpan(params: {
     span: any;
     operationId: string;
-    endOptions: {
+    endOptions: SpanOutcomeFields & {
       output?: unknown;
       attributes?: Record<string, unknown>;
     };
@@ -460,17 +509,21 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
   async errorStepSpan(params: {
     span: any;
     operationId: string;
-    errorOptions: {
+    errorOptions: SpanOutcomeFields & {
       error: Error;
+      origin?: 'new' | 'propagated';
       attributes?: Record<string, unknown>;
     };
   }): Promise<void> {
     const { span, operationId, errorOptions } = params;
     if (!span) return;
 
-    await this.wrapDurableOperation(operationId, async () => {
+    const origin = await this.wrapDurableOperation(operationId, async () => {
       span.error(errorOptions);
+      return coreObservability.getSpanErrorOrigin?.(errorOptions.error);
     });
+    // Restore attribution even when the error operation was replayed from its memoized result.
+    if (origin) coreObservability.setSpanErrorOrigin?.(errorOptions.error, origin);
   }
 
   /**
@@ -480,7 +533,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
   async createChildSpan(params: {
     parentSpan: any;
     operationId: string;
-    options: {
+    options: SpanOutcomeFields & {
       name: string;
       type: any;
       input?: unknown;
@@ -504,8 +557,10 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
       // Create span using tracingIds for traceId, and actual parent span for parentSpanId
       const span = observability.startSpan({
         ...options,
-        traceId: executionContext.tracingIds?.traceId,
+        traceId: parentSpan?.traceId ?? executionContext.tracingIds?.traceId,
         parentSpanId,
+        samplingDecision: executionContext.tracingIds?.sampled,
+        traceState: this.inheritedTraceState(parentSpan),
         tracingPolicy: this.options?.tracingPolicy,
       });
 
@@ -528,7 +583,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
   async endChildSpan(params: {
     span: any;
     operationId: string;
-    endOptions?: {
+    endOptions?: SpanOutcomeFields & {
       output?: unknown;
       attributes?: Record<string, unknown>;
     };
@@ -547,17 +602,21 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
   async errorChildSpan(params: {
     span: any;
     operationId: string;
-    errorOptions: {
+    errorOptions: SpanOutcomeFields & {
       error: Error;
+      origin?: 'new' | 'propagated';
       attributes?: Record<string, unknown>;
     };
   }): Promise<void> {
     const { span, operationId, errorOptions } = params;
     if (!span) return;
 
-    await this.wrapDurableOperation(operationId, async () => {
+    const origin = await this.wrapDurableOperation(operationId, async () => {
       span.error(errorOptions);
+      return coreObservability.getSpanErrorOrigin?.(errorOptions.error);
     });
+    // Restore attribution even when the error operation was replayed from its memoized result.
+    if (origin) coreObservability.setSpanErrorOrigin?.(errorOptions.error, origin);
   }
 
   /**
@@ -575,6 +634,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
       steps: string[];
       resumePayload: any;
       runId?: string;
+      label?: string;
     };
     timeTravel?: TimeTravelExecutionParams;
     prevOutput: any;
@@ -610,11 +670,16 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
       ? this.serializeRequestContext(parentRequestContext)
       : (inputData?.requestContextEntries ?? {});
 
-    // Build trace context to propagate to nested workflow
+    // Build trace context to propagate to nested workflow. Its root span starts in another function
+    // run, so the trace's hidden input/output and request context keys travel with the ids.
+    const { hideInput, hideOutput, requestContextKeys } = this.inheritedTraceState(stepSpan) ?? {};
     const nestedTracingContext = executionContext.tracingIds?.traceId
       ? {
           traceId: executionContext.tracingIds.traceId,
           parentSpanId: stepSpan?.id,
+          hideInput,
+          hideOutput,
+          requestContextKeys,
         }
       : undefined;
 
@@ -628,6 +693,8 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
     const explicitNestedResume = resumeStepId === step.id && resumeStepIsSuspended;
     const resumeRunId = resumeStepResult?.suspendPayload?.__workflow_meta?.runId;
     let result: WorkflowResult<any, any, any, any>;
+    let isResume = false;
+    let nestedErrorOrigin: ReturnType<typeof coreObservability.getSpanErrorOrigin>;
     let runId: string;
 
     const isTimeTravel = !!(timeTravel && timeTravel.steps?.length > 1 && timeTravel.steps[0] === step.id);
@@ -682,7 +749,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
       // only when the referenced run and suspended path are owned by this
       // workflow. The status and ownership checks prevent stale resume metadata
       // from turning a later sibling or repeated occurrence into a resume.
-      const isResume =
+      isResume =
         resume !== undefined &&
         resume.steps.length > 0 &&
         (explicitNestedResume || (resumeRunId !== undefined && legacyNestedResumeOwned));
@@ -762,6 +829,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
               nestedWorkflowOutputMode: NESTED_WORKFLOW_OUTPUT_MODE.COMPACT,
               perStep,
               tracingOptions: nestedTracingContext,
+              parentSampled: executionContext.tracingIds?.sampled,
               actor,
             },
           })) as any;
@@ -778,6 +846,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
           const replayReceiptKey = `miwr:v1:${replayOperationHash.slice('sha256:'.length)}`;
           exactReceiptReplay =
             retainedReceipt.runId === runId &&
+            retainedReceipt.operationReplayContext.label === resume.label &&
             retainedReceipt.receiptKey === replayReceiptKey &&
             retainedReceipt.resumeOperationHash === replayOperationHash;
           if (exactReceiptReplay) {
@@ -820,6 +889,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
             operationReplayContext: {
               version: 1,
               steps: nestedResumeSteps,
+              ...(resume.label === undefined ? {} : { label: resume.label }),
               ...(resumePath === undefined ? {} : { resumePath }),
             },
             executionGeneration: lifecycleExecution.executionGeneration,
@@ -849,6 +919,8 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
                   steps: nestedResumeSteps,
                   resumePayload: resume.resumePayload,
                   resumePath,
+                  label: resume.label,
+                  forEachIndex: resume.label ? resumeSource?.resumeLabels?.[resume.label]?.foreachIndex : undefined,
                 },
                 receiptKey,
                 resumeOperationHash,
@@ -857,6 +929,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
                 nestedWorkflowOutputMode: NESTED_WORKFLOW_OUTPUT_MODE.COMPACT,
                 perStep,
                 tracingOptions: nestedTracingContext,
+                parentSampled: executionContext.tracingIds?.sampled,
                 actor,
                 ...lifecycleExecution,
               },
@@ -931,6 +1004,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
             nestedWorkflowOutputMode: NESTED_WORKFLOW_OUTPUT_MODE.COMPACT,
             perStep,
             tracingOptions: nestedTracingContext,
+            parentSampled: executionContext.tracingIds?.sampled,
             actor,
           },
         })) as any;
@@ -957,6 +1031,7 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
             nestedWorkflowOutputMode: NESTED_WORKFLOW_OUTPUT_MODE.COMPACT,
             perStep,
             tracingOptions: nestedTracingContext,
+            parentSampled: executionContext.tracingIds?.sampled,
             actor,
           },
         })) as any;
@@ -970,16 +1045,19 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
       const errorCause = e && typeof e === 'object' && 'cause' in e ? e.cause : undefined;
 
       // Try to extract runId from error cause or generate new one
-      if (
-        errorCause &&
-        typeof errorCause === 'object' &&
-        typeof (errorCause as { status?: unknown }).status === 'string'
-      ) {
-        const failedResult = errorCause as WorkflowResult<any, any, any, any> & { runId?: string };
-        result = failedResult;
-        // Compact nested failures carry the child run identifier beside the
-        // workflow result so cancellation and resume stay scoped to it.
-        runId = failedResult.runId || globalThis.crypto.randomUUID();
+      if (errorCause && typeof errorCause === 'object' && 'status' in errorCause && errorCause.status === 'failed') {
+        nestedErrorOrigin = coreObservability.getSpanErrorOrigin?.(errorCause);
+        const {
+          __mastraSpanErrorOrigin: _transportOrigin,
+          __mastraSegmentEnded: segmentEnded,
+          ...publicResult
+        } = errorCause as Record<string, unknown>;
+        this.segmentEnded ||= !!segmentEnded;
+        result = publicResult as WorkflowResult<any, any, any, any>;
+        runId =
+          'runId' in errorCause && typeof errorCause.runId === 'string'
+            ? errorCause.runId
+            : globalThis.crypto.randomUUID();
       } else {
         // Log before flattening: Error objects don't survive snapshot
         // serialization (JSON.stringify(new Error('x')) is `{}`), so without
@@ -1022,12 +1100,48 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
             },
           });
 
-          return { executionContext, result: { status: 'failed', error: result?.error, endedAt: Date.now() } };
+          return {
+            executionContext,
+            errorOrigin: nestedErrorOrigin,
+            result: { status: 'failed', error: result?.error, endedAt: Date.now() },
+          };
         } else if (result.status === 'suspended') {
           const suspendedSteps = Object.entries(result.steps).filter(([_stepName, stepResult]) => {
             const stepRes: StepResult<any, any, any, any> = stepResult as StepResult<any, any, any, any>;
             return stepRes?.status === 'suspended';
           });
+
+          // A labelled resume whose tool call finished while another stays parked suspends the run
+          // without any tool publishing a suspension, so the resumed stream would never end (#27925).
+          // Published here, before the parent persists the suspension and the next resume can claim it.
+          const agentInput: { __workflowKind?: string; runId?: string } | undefined = stepResults.input as any;
+          const resumedCallFinished = isResume && !!resume?.label && !(result as any).resumeLabels?.[resume.label];
+          const parked = (suspendedSteps[0]?.[1] as any)?.suspendPayload;
+          // An approval requested during execution (e.g. by a sub-agent) nests the call here.
+          const approval = parked?.requireToolApproval;
+          const parkedToolCallId = parked?.toolCallId ?? approval?.toolCallId;
+          // A call that first parked in this segment (approval tools run one at a time) published its
+          // own suspension. The parent still holds the labels it parked on until it persists this one.
+          let parkedBefore = false;
+          if (resumedCallFinished && agentInput?.__workflowKind === 'durable-agent' && parkedToolCallId) {
+            const store = await this.mastra?.getStorage()?.getStore('workflows');
+            const parent = await store?.loadWorkflowSnapshot({
+              workflowName: executionContext.workflowId,
+              runId: executionContext.runId,
+            });
+            parkedBefore = !!parent?.resumeLabels?.[parkedToolCallId];
+          }
+          if (parkedBefore && agentInput?.runId) {
+            // A tool's own suspension keeps no args; its call input is in the foreach output.
+            const meta = parked?.__workflow_meta;
+            await emitSuspendedEvent(pubsub, agentInput.runId, {
+              toolCallId: parkedToolCallId,
+              toolName: approval?.toolName ?? parked?.toolName,
+              args: approval?.args ?? parked?.args ?? meta?.foreachOutput?.[meta.foreachIndex]?.payload?.args,
+              suspendPayload: parked?.toolCallSuspended,
+              type: parked?.type === 'approval' ? 'approval' : 'suspension',
+            });
+          }
 
           for (const [stepName, stepResult] of suspendedSteps) {
             const suspendPath: string[] = [stepName, ...(stepResult?.suspendPayload?.__workflow_meta?.path ?? [])];
@@ -1175,6 +1289,11 @@ export class InngestExecutionEngine extends DefaultExecutionEngine {
     );
 
     Object.assign(executionContext, res.executionContext);
+    if (res.result.status === 'failed' && 'error' in res.result) {
+      const failure = getErrorFromUnknown(res.result.error);
+      if ('errorOrigin' in res && res.errorOrigin) coreObservability.setSpanErrorOrigin?.(failure, res.errorOrigin);
+      res.result.error = failure;
+    }
     return {
       ...res.result,
       metadata: {

@@ -3,6 +3,7 @@ import type { ActorSignal, MastraFGAPermissionInput } from '../../../auth/ee';
 import type { BackgroundTaskManager } from '../../../background-tasks';
 import type { AgentBackgroundConfig } from '../../../background-tasks/types';
 import type { SystemMessage } from '../../../llm';
+import { hydrateSuspendedStreamState } from '../../../loop/suspended-stream-state';
 import type { AgentLoopResumeClaim, ToolCallConcurrency } from '../../../loop/types';
 import { createRunScope } from '../../../mastra/run-scope';
 import type { MastraMemory } from '../../../memory/memory';
@@ -18,7 +19,8 @@ import type { Workspace } from '../../../workspace/workspace';
 import type { InnerAgentExecutionOptions } from '../../agent.types';
 import type { MastraDBMessage } from '../../message-list';
 import type { SaveQueueManager } from '../../save-queue';
-import type { CreatedAgentSignal } from '../../signals';
+import type { PendingSignalListener, CreatedAgentSignal } from '../../signals';
+import type { AgentStreamPublisher } from '../../streams/publisher';
 import type { AgentMethodType } from '../../types';
 import { createMapResultsStep } from './map-results-step';
 import { createPrepareMemoryStep } from './prepare-memory-step';
@@ -46,6 +48,7 @@ interface CreatePrepareStreamWorkflowOptions<OUTPUT = undefined> {
   requireToolApproval?: RequireToolApproval;
   toolCallConcurrency?: ToolCallConcurrency;
   eagerToolExecution?: boolean;
+  streamPublisher?: AgentStreamPublisher;
   resumeContext?: {
     resumeData: any;
     snapshot: any;
@@ -72,7 +75,7 @@ interface CreatePrepareStreamWorkflowOptions<OUTPUT = undefined> {
   drainPendingSignals?: (runId: string, scope?: 'pending' | 'pre-run') => CreatedAgentSignal[];
   /** Fork (PF-348): signal echoes replayed into the first LLM iteration of this run. */
   initialSignalEchoes?: CreatedAgentSignal[];
-  subscribePendingSignals?: (runId: string, listener: () => void) => () => void;
+  subscribePendingSignals?: (runId: string, listener: PendingSignalListener) => () => void;
 }
 
 export function createPrepareStreamWorkflow<OUTPUT = undefined>({
@@ -93,6 +96,7 @@ export function createPrepareStreamWorkflow<OUTPUT = undefined>({
   requireToolApproval,
   toolCallConcurrency,
   eagerToolExecution,
+  streamPublisher,
   resumeContext,
   agentId,
   actor,
@@ -126,9 +130,11 @@ export function createPrepareStreamWorkflow<OUTPUT = undefined>({
   if (initialSignalEchoes?.length) {
     runScope.set(INITIAL_SIGNAL_ECHOES_KEY, initialSignalEchoes);
   }
-  const memoryAuthorizationChecks = new Map<MastraFGAPermissionInput, Promise<void>>();
+  // Keyed by permission and thread: approval for one thread must not cover another.
+  const memoryAuthorizationChecks = new Map<string, Promise<void>>();
   const authorizeMemory = (permission: MastraFGAPermissionInput, threadId: string) => {
-    const existingCheck = memoryAuthorizationChecks.get(permission);
+    const key = JSON.stringify([permission, threadId]);
+    const existingCheck = memoryAuthorizationChecks.get(key);
     if (existingCheck) return existingCheck;
 
     const check = checkThreadFGA({
@@ -141,12 +147,23 @@ export function createPrepareStreamWorkflow<OUTPUT = undefined>({
       permission,
       actor,
     }).catch(error => {
-      memoryAuthorizationChecks.delete(permission);
+      memoryAuthorizationChecks.delete(key);
       throw error;
     });
-    memoryAuthorizationChecks.set(permission, check);
+    memoryAuthorizationChecks.set(key, check);
     return check;
   };
+
+  // Hydrated once: prepare-tools-step restores processor-loaded tools from the
+  // suspended transcript, and stream-step resumes the loop from it.
+  let resumeSnapshot: Promise<any> | undefined;
+  const getResumeSnapshot = resumeContext
+    ? () =>
+        (resumeSnapshot ??= hydrateSuspendedStreamState(resumeContext.snapshot, memory, {
+          logger: capabilities.logger,
+          runId,
+        }))
+    : undefined;
 
   const prepareToolsStep = createPrepareToolsStep({
     capabilities,
@@ -161,6 +178,7 @@ export function createPrepareStreamWorkflow<OUTPUT = undefined>({
     isResume: !!resumeContext,
     backgroundTaskEnabled: backgroundTaskManager?.config?.enabled,
     ...(processorResumeMessages !== undefined ? { processorResumeMessages } : {}),
+    getResumeSnapshot,
     runScope,
   });
 
@@ -189,7 +207,9 @@ export function createPrepareStreamWorkflow<OUTPUT = undefined>({
     requireToolApproval,
     toolCallConcurrency,
     eagerToolExecution,
+    streamPublisher,
     resumeContext,
+    getResumeSnapshot,
     agentId,
     agentVersionId,
     resolvedScopes,
@@ -253,6 +273,8 @@ export function createPrepareStreamWorkflow<OUTPUT = undefined>({
       // Direct execution is transient and performs no lifecycle storage I/O. Evented execution
       // must stay durable for dispatch, so it retains the no-write policy and cleanup below.
       shouldPersistSnapshot: () => false,
+      // Never stored, so only the agent call that owns it can cancel it.
+      localCancellationOnly: true,
       validateInputs: false,
     },
   })

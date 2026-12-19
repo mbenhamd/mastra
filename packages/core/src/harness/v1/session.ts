@@ -6682,7 +6682,7 @@ export class Session {
             isError: true,
           });
         }
-        return;
+        break;
       }
       default: {
         // §10.2 defines no tool-progress / shell-output / task-update built-in
@@ -6690,7 +6690,7 @@ export class Session {
         // (dotted `${string}.${string}` types), which flow through the custom
         // event path — the harness does not synthesize built-ins from `data-*`
         // writer chunks.
-        return;
+        break;
       }
     }
   }

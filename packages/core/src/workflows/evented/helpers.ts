@@ -6,7 +6,7 @@ import { TripWire } from '../../agent/trip-wire';
 import { MASTRA_AUTH_ORGANIZATION_KEY, MASTRA_AUTH_TOKEN_KEY } from '../../request-context';
 import type { StepResult, WorkflowOptions } from '../types';
 import type { Workflow } from '../workflow';
-import type { ParentWorkflow } from './workflow-event-processor';
+import type { ParentWorkflow, ProcessorArgs } from './workflow-event-processor';
 
 /**
  * Whether this run's durable snapshot row is expected to exist — the axis
@@ -45,7 +45,10 @@ export function runExpectsPersistedRow(
 /**
  * Keep authenticated selection live in events, but never recover it from a stored context.
  * The persisted copy also drops the framework bearer token (upstream #26638, `withoutAuthToken`),
- * and keeps only what the workflow's `persistedRequestContext` bound allows (PF-6182).
+ * keeps only what the workflow's `persistedRequestContext` bound allows (PF-6182), and
+ * materializes persisted values as plain JSON — matching SQL stores and storage v2 headers so
+ * live objects inside `RequestContext.toJSON()` entries (such as Harness v1's `abortSignal` and
+ * callback functions) do not leak across the durable persistence / canonical-JSON boundary.
  */
 export function getPersistedRequestContext(
   requestContext: Record<string, any>,
@@ -53,12 +56,22 @@ export function getPersistedRequestContext(
 ): Record<string, any> {
   const withoutToken = withoutAuthToken(requestContext);
   const bound = workflow?.options?.persistedRequestContext;
+  let persisted: Record<string, any>;
   if (!withoutToken || !Object.hasOwn(withoutToken, MASTRA_AUTH_ORGANIZATION_KEY)) {
-    return bound && withoutToken ? bound(withoutToken) : withoutToken;
+    persisted = bound && withoutToken ? bound(withoutToken) : withoutToken;
+  } else {
+    const copy = { ...withoutToken };
+    delete copy[MASTRA_AUTH_ORGANIZATION_KEY];
+    persisted = bound ? bound(copy) : copy;
   }
-  const persisted = { ...withoutToken };
-  delete persisted[MASTRA_AUTH_ORGANIZATION_KEY];
-  return bound ? bound(persisted) : persisted;
+  if (!persisted || typeof persisted !== 'object') {
+    return persisted;
+  }
+  try {
+    return JSON.parse(JSON.stringify(persisted));
+  } catch {
+    return persisted;
+  }
 }
 
 /**
@@ -103,6 +116,40 @@ export function markNonRedeliverable<T extends Error>(error: T): T {
 
 export function isNonRedeliverable(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as any)[NON_REDELIVERABLE] === true;
+}
+
+/** Errors that rejected a run's start before its dispatch. Kept apart from the errors, so a frozen one counts too. */
+const undispatchedErrors = new WeakSet<object>();
+
+/**
+ * Marks an error that rejected a run's start before its `workflow.start` event was published. No worker got the run,
+ * so a caller that leaves the run's end to the workers has to end it itself. A non-object error cannot be marked.
+ */
+export function markUndispatched(error: unknown): void {
+  if (typeof error === 'object' && error !== null) undispatchedErrors.add(error);
+}
+
+/** Whether `error` rejected a run's start before any worker got the run. See {@link markUndispatched}. */
+export function isUndispatched(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && undispatchedErrors.has(error);
+}
+
+/**
+ * Carries the run to fail when it can differ from the run of the event being handled:
+ * a loop condition runs while handling its nested body's `workflow.end`.
+ */
+export class RunFailure extends Error {
+  declare readonly run: Omit<ProcessorArgs, 'workflow'>;
+
+  constructor(
+    readonly error: Error,
+    run: Omit<ProcessorArgs, 'workflow'>,
+  ) {
+    super(error.message, { cause: error });
+    this.name = 'RunFailure';
+    // Non-enumerable so loggers don't serialize the request context (auth token) and step results.
+    Object.defineProperty(this, 'run', { value: run, enumerable: false });
+  }
 }
 
 /**

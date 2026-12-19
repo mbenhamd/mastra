@@ -9,7 +9,7 @@ import type { CreateIndexOptions, ChannelInstallation, ChannelConfig } from '@ma
 import { schemaNamePrefix } from '../../../shared/schema-name';
 import { PgDB, resolvePgConfig, generateTableSQL, generateIndexSQL } from '../../db';
 import type { PgDomainConfig } from '../../db';
-import { truncateIdentifierWithHash } from '../../db/constraint-utils';
+import { normalizeDefaultIndexNames } from '../../db/constraint-utils';
 import { toPgJson } from '../../db/sanitize-json';
 import { getTableName, getSchemaName } from '../utils';
 
@@ -44,19 +44,19 @@ export class ChannelsPG extends ChannelsStorage {
   }
 
   static getDefaultIndexDefs(schemaPrefix: string): CreateIndexOptions[] {
-    return [
+    return normalizeDefaultIndexNames([
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}idx_channel_installations_webhook`),
+        name: `${schemaPrefix}idx_channel_installations_webhook`,
         table: TABLE_CHANNEL_INSTALLATIONS,
         columns: ['webhookId'],
         unique: true,
       },
       {
-        name: truncateIdentifierWithHash(`${schemaPrefix}idx_channel_installations_platform_agent`),
+        name: `${schemaPrefix}idx_channel_installations_platform_agent`,
         table: TABLE_CHANNEL_INSTALLATIONS,
         columns: ['platform', 'agentId'],
       },
-    ];
+    ]);
   }
 
   static getExportDDL(schemaName?: string): string[] {

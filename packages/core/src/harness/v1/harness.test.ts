@@ -911,7 +911,11 @@ describe('Harness v1 — construction', () => {
     pubsub.releaseSubscribes();
     await shutdown;
 
-    expect(pubsub.subscribeCalls).toEqual(['background-tasks', expect.stringMatching(/^background-tasks:/)]);
+    expect(pubsub.subscribeCalls).toEqual([
+      'background-tasks',
+      expect.stringMatching(/^background-tasks:/),
+      'background-tasks-result',
+    ]);
     expect(pubsub.unsubscribeCalls).toEqual(expect.arrayContaining(pubsub.subscribeCalls));
     expect(pubsub.publishCalls).toEqual([]);
   });

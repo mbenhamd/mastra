@@ -19,7 +19,42 @@ const mcpMocks = vi.hoisted(() => {
 
 // Mock @mastra/mcp before importing manager
 vi.mock('@mastra/mcp', () => {
-  return mcpMocks;
+  /**
+   * The real client calls `onServerSettled` once per server as discovery settles.
+   * Emulate that from whatever aggregate result a test's listing mock returns, and
+   * keep the mock reachable so tests can still re-stub it after construction.
+   */
+  const settling = (listing: any) =>
+    new Proxy(listing, {
+      apply(target, thisArg, args) {
+        const onServerSettled = args[0]?.onServerSettled;
+        const only: string[] | undefined = args[0]?.serverNames;
+        return Promise.resolve(Reflect.apply(target, thisArg, args)).then((result: any) => {
+          const names = new Set([...Object.keys(result?.toolsets ?? {}), ...Object.keys(result?.errors ?? {})]);
+          for (const name of names) {
+            if (only && !only.includes(name)) continue;
+            const error = result.errors?.[name];
+            onServerSettled?.(
+              name,
+              error ? { error: { message: error }, duration: 0 } : { value: result.toolsets[name], duration: 0 },
+            );
+          }
+          return result;
+        });
+      },
+    });
+
+  const MCPClient = function (this: any, ...args: any[]) {
+    mcpMocks.MCPClient.apply(this, args);
+    let listing = this.listToolsetsWithErrors && settling(this.listToolsetsWithErrors);
+    Object.defineProperty(this, 'listToolsetsWithErrors', {
+      get: () => listing,
+      set: value => {
+        listing = settling(value);
+      },
+    });
+  };
+  return { ...mcpMocks, MCPClient, MCP_DISCOVERY_TIMEOUT_CODE: 'MCP_DISCOVERY_TIMEOUT' };
 });
 
 // Mock config module to control what loadMcpConfig returns
@@ -118,6 +153,7 @@ describe('createMcpManager', () => {
           },
         },
         timeout: 7 * 24 * 60 * 60 * 1000,
+        registerProcessHooks: true,
       });
     });
 
@@ -141,6 +177,77 @@ describe('createMcpManager', () => {
       expect(serverDef.url).toBeInstanceOf(URL);
       expect(serverDef.url.href).toBe('https://mcp.example.com/sse');
       expect(serverDef.requestInit).toEqual({ headers: { Authorization: 'Bearer tok' } });
+    });
+
+    it('passes tasks that fail on input, without an input-request handler, for an http server with tasks on', async () => {
+      setupConfig({ mcpServers: { remote: { url: 'https://mcp.example.com/mcp', tasks: { maxWaitMs: 60_000 } } } });
+
+      MockedMCPClient.mockImplementation(function (this: any) {
+        this.listToolsetsWithErrors = vi.fn().mockResolvedValue({ toolsets: { remote: {} }, errors: {} });
+        this.disconnect = vi.fn().mockResolvedValue(undefined);
+      } as any);
+
+      const manager = createMcpManager('/tmp/test');
+      await manager.init();
+
+      const serverDef = MockedMCPClient.mock.calls[0]![0]!.servers['remote']!;
+      expect(serverDef.tasks).toEqual({ maxWaitMs: 60_000, suspendOnInput: false });
+      // A handler would also advertise elicitation, inviting input requests Mastra Code can't answer.
+      expect(serverDef).not.toHaveProperty('inputRequests');
+    });
+
+    it('passes tasks for a stdio server with tasks on', async () => {
+      setupConfig({ mcpServers: { fs: { command: 'npx', tasks: true } } });
+
+      MockedMCPClient.mockImplementation(function (this: any) {
+        this.listToolsetsWithErrors = vi.fn().mockResolvedValue({ toolsets: { fs: {} }, errors: {} });
+        this.disconnect = vi.fn();
+      } as any);
+
+      const manager = createMcpManager('/tmp/test');
+      await manager.init();
+
+      const serverDef = MockedMCPClient.mock.calls[0]![0]!.servers['fs']!;
+      expect(serverDef.tasks).toEqual({ suspendOnInput: false });
+      expect(serverDef).not.toHaveProperty('inputRequests');
+    });
+
+    it('leaves tasks and inputRequests off when a server does not enable tasks', async () => {
+      setupConfig({
+        mcpServers: { fs: { command: 'npx' }, remote: { url: 'https://mcp.example.com/mcp' } },
+      });
+
+      MockedMCPClient.mockImplementation(function (this: any) {
+        this.listToolsetsWithErrors = vi.fn().mockResolvedValue({ toolsets: { fs: {}, remote: {} }, errors: {} });
+        this.disconnect = vi.fn().mockResolvedValue(undefined);
+      } as any);
+
+      const manager = createMcpManager('/tmp/test');
+      await manager.init();
+
+      const servers = MockedMCPClient.mock.calls[0]![0]!.servers;
+      for (const name of ['fs', 'remote']) {
+        expect(servers[name]).not.toHaveProperty('tasks');
+        expect(servers[name]).not.toHaveProperty('inputRequests');
+      }
+    });
+
+    it('passes tasks for programmatically registered servers', async () => {
+      setupConfig({});
+
+      MockedMCPClient.mockImplementation(function (this: any) {
+        this.listToolsetsWithErrors = vi.fn().mockResolvedValue({ toolsets: { sdk: {} }, errors: {} });
+        this.disconnect = vi.fn().mockResolvedValue(undefined);
+      } as any);
+
+      const manager = createMcpManager('/tmp/test', undefined, {
+        sdk: { url: 'https://mcp.example.com/mcp', tasks: { pollIntervalMs: 1000 } },
+      });
+      await manager.init();
+
+      const serverDef = MockedMCPClient.mock.calls[0]![0]!.servers['sdk']!;
+      expect(serverDef.tasks).toEqual({ pollIntervalMs: 1000, suspendOnInput: false });
+      expect(serverDef).not.toHaveProperty('inputRequests');
     });
 
     it('builds http server def without headers', async () => {
@@ -312,6 +419,55 @@ describe('createMcpManager', () => {
       expect(call.id).toBe('mastra-code-mcp');
       expect(call.servers).toHaveProperty('fs');
       expect(call.servers).toHaveProperty('remote');
+    });
+
+    it('returns tools in config order even when a later server settles first', async () => {
+      setupConfig({
+        mcpServers: {
+          fs: { command: 'npx' },
+          remote: { url: 'https://example.com/mcp' },
+        },
+      });
+
+      MockedMCPClient.mockImplementation(function (this: any) {
+        this.listToolsetsWithErrors = vi.fn().mockResolvedValue({
+          toolsets: { remote: { context: {} }, fs: { read: {}, write: {} } },
+          errors: {},
+        });
+        this.disconnect = vi.fn();
+      } as any);
+
+      const manager = createMcpManager('/tmp/test');
+      await manager.init();
+
+      expect(Object.keys(manager.getTools())).toEqual(['fs_read', 'fs_write', 'remote_context']);
+    });
+
+    it('keeps the tools of a server whose name starts with another server name', async () => {
+      setupConfig({
+        mcpServers: {
+          foo: { command: 'npx' },
+          foo_bar: { command: 'npx' },
+        },
+      });
+
+      // `foo_bar` settles first, so its tool is registered before `foo` settles.
+      MockedMCPClient.mockImplementation(function (this: any) {
+        this.listToolsetsWithErrors = vi.fn().mockResolvedValue({
+          toolsets: { foo_bar: { ping: {} }, foo: { ping: {} } },
+          errors: {},
+        });
+        this.disconnect = vi.fn();
+      } as any);
+
+      const manager = createMcpManager('/tmp/test');
+      await manager.init();
+
+      expect(Object.keys(manager.getTools())).toEqual(['foo_ping', 'foo_bar_ping']);
+      expect(manager.getServerStatuses().find(s => s.name === 'foo_bar')).toMatchObject({
+        connected: true,
+        toolNames: ['foo_bar_ping'],
+      });
     });
   });
 
@@ -819,6 +975,9 @@ describe('createMcpManager', () => {
       const result = await manager.reconnectServer('fs');
 
       expect(mockReconnectServer).toHaveBeenCalledWith('fs');
+      expect(mockInstance.listToolsetsWithErrors).toHaveBeenLastCalledWith(
+        expect.objectContaining({ serverNames: ['fs'] }),
+      );
       expect(result.connected).toBe(true);
       expect(result.toolCount).toBe(3);
       expect(result.toolNames).toEqual(['fs_read', 'fs_write', 'fs_list']);

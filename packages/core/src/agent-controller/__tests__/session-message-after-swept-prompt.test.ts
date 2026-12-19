@@ -9,10 +9,11 @@
  * block before the module graph is imported.
  *
  */
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import z from 'zod';
 import { Agent } from '../../agent';
 import { createDurableAgent } from '../../agent/durable';
+import { clearGlobalRunRegistry } from '../../agent/durable/run-registry';
 import { InMemoryServerCache } from '../../cache';
 import { EventEmitterPubSub } from '../../events';
 import { Mastra } from '../../mastra';
@@ -24,6 +25,8 @@ import { AgentController } from '../agent-controller';
 import { createMockWorkspace } from '../test-utils';
 
 const { SUSPENDED_RUN_TTL_MS, LEASE_TTL_MS } = vi.hoisted(() => {
+  // The durable registry setup can load the thread runtime before this file's environment overrides.
+  vi.resetModules();
   const suspendedRunTtlMs = 300;
   const leaseTtlMs = 2_000;
   process.env.MASTRA_SUSPENDED_RUN_TTL_MS = String(suspendedRunTtlMs);
@@ -31,6 +34,9 @@ const { SUSPENDED_RUN_TTL_MS, LEASE_TTL_MS } = vi.hoisted(() => {
   process.env.MASTRA_AGENT_THREAD_LEASE_RENEW_INTERVAL_MS = '100';
   return { SUSPENDED_RUN_TTL_MS: suspendedRunTtlMs, LEASE_TTL_MS: leaseTtlMs };
 });
+// Resetting modules also replaces the registry that the shared cleanup hook clears.
+afterEach(() => clearGlobalRunRegistry());
+
 // Vitest reuses a worker process across test files, so restore the defaults for
 // whichever file this worker picks up next.
 afterAll(() => {

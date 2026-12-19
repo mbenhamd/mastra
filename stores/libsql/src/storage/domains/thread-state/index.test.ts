@@ -1,3 +1,4 @@
+import { mkdtempSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +7,9 @@ import { createClient } from '@libsql/client';
 import { TABLE_THREAD_STATE } from '@mastra/core/storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import type { SqliteClient } from '../../db/client';
+import { inWriteTransaction } from '../../db/run-fencing';
+import { LibSQLStore } from '../../index';
 import { ThreadStateLibSQL } from './index';
 
 const TEST_DB_URL = 'file::memory:?cache=shared';
@@ -159,5 +163,57 @@ describe('ThreadStateLibSQL', () => {
       }),
     ).rejects.toThrow('mutation rejected');
     await expect(store.getState(key)).resolves.toBe(1);
+  });
+});
+
+// On a local file, a write that runs while the same store holds a write transaction open (a run lease claim
+// or renewal, a workflow snapshot update) spins SQLite's busy handler on the event loop, so the transaction
+// can't finish and the write fails with SQLITE_BUSY. The write has to wait for the transaction instead.
+describe('ThreadStateLibSQL on a local database file', () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'libsql-thread-state-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    [
+      'sets',
+      (store: ThreadStateLibSQL) =>
+        store.setState({ resourceId: RESOURCE_ID, threadId: 'thread-1', type: 'goal', value: 'next' }),
+      'next',
+    ],
+    [
+      'deletes',
+      (store: ThreadStateLibSQL) => store.deleteState({ resourceId: RESOURCE_ID, threadId: 'thread-1', type: 'goal' }),
+      undefined,
+    ],
+  ] as const)('%s state while another write transaction of the store is open', async (_, write, expected) => {
+    // A short busy timeout, so a write that doesn't wait fails fast.
+    const storage = new LibSQLStore({
+      id: 'thread-state-busy',
+      url: `file:${join(dir, 'mastra.db')}`,
+      connectionTimeoutMs: 200,
+    });
+    try {
+      await storage.init();
+      const store = (await storage.getStore('threadState')) as ThreadStateLibSQL;
+      await store.setState({ resourceId: RESOURCE_ID, threadId: 'thread-1', type: 'goal', value: 'first' });
+
+      let writing!: Promise<void>;
+      await inWriteTransaction((storage as unknown as { client: SqliteClient }).client, async tx => {
+        writing = write(store);
+        await tx.execute('SELECT 1');
+      });
+      await writing;
+
+      expect(await store.getState({ resourceId: RESOURCE_ID, threadId: 'thread-1', type: 'goal' })).toEqual(expected);
+    } finally {
+      await storage.close();
+    }
   });
 });

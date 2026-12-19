@@ -1,7 +1,7 @@
 import { PubSub as PubSubClient } from '@google-cloud/pubsub';
 import type { Event } from '@mastra/core/events';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { GoogleCloudPubSub } from '.';
+import { GoogleCloudPubSub } from './index';
 
 /**
  * These tests require the Google Cloud PubSub emulator running on localhost:8085.
@@ -47,7 +47,7 @@ function uniqueTopic() {
   return `test-group-${Date.now()}-${topicCounter++}`;
 }
 
-describe.sequential('GoogleCloudPubSub group support', () => {
+describe('GoogleCloudPubSub group support', { concurrent: false }, () => {
   // All instances created during tests, for cleanup
   const instances: GoogleCloudPubSub[] = [];
 
@@ -302,6 +302,32 @@ describe.sequential('GoogleCloudPubSub group support', () => {
       expect(collected.map(event => event.id)).toEqual(['stable-retry-id', 'stable-retry-id']);
       expect(collected.map(event => event.index)).toEqual([18, 18]);
       expect(collected[1]!.deliveryAttempt).toBeGreaterThanOrEqual(2);
+    });
+
+    // A client that kept holding the event would renew its lease for up to an hour, and its timers would keep the
+    // process alive that long. Watchers of evented runs leave other runs' events unacknowledged this way.
+    it('gives back an event its subscriber never acknowledged when it unsubscribes', async () => {
+      const pubsub = createPubSub();
+      const topic = uniqueTopic();
+
+      const held: Event[] = [];
+      const hold = (event: Event) => {
+        held.push(event);
+      };
+      await pubsub.subscribe(topic, hold);
+      await pubsub.publish(topic, makeEvent({ type: 'held' }));
+      await waitForMessages(1, held, 5000);
+      expect(held.length).toBe(1);
+      await pubsub.unsubscribe(topic, hold);
+
+      const redelivered: Event[] = [];
+      await pubsub.subscribe(topic, (event, ack) => {
+        redelivered.push(event);
+        ack?.();
+      });
+      await waitForMessages(1, redelivered, 3000);
+
+      expect(redelivered.map(event => event.type)).toEqual(['held']);
     });
   });
 

@@ -156,27 +156,18 @@ export function validateWorkflowSnapshotTimestampForFinalState(timestamp: unknow
   return Math.max(timestamp as number, now);
 }
 
-export function mergeWorkflowStepResult({
-  snapshot,
-  stepId,
-  result,
-  requestContext,
-  state,
-}: {
-  snapshot: WorkflowRunState;
-  stepId: string;
-  result: StepResult<any, any, any, any>;
-  requestContext: Record<string, any>;
-  state?: Record<string, any>;
-}): Record<string, StepResult<any, any, any, any>> {
-  if (!snapshot?.context) {
-    throw new Error(`Snapshot context not found for runId ${snapshot?.runId}`);
-  }
-
-  const existingDescriptor = Object.getOwnPropertyDescriptor(snapshot.context, stepId);
-  const existingResult =
-    existingDescriptor?.enumerable && 'value' in existingDescriptor ? existingDescriptor.value : undefined;
-  let nextResult: StepResult<any, any, any, any>;
+/**
+ * A step's stored result with a new write of it merged in: per element when both outputs are
+ * arrays (foreach iterations written one at a time, or pending markers resetting elements),
+ * otherwise the new result. A failed foreach keeps its first failure. Foreach child run ids from
+ * both are kept.
+ */
+export function mergeStepResult(
+  existingResult: StepResult<any, any, any, any> | undefined,
+  result: StepResult<any, any, any, any>,
+): StepResult<any, any, any, any> {
+  const failedResult = existingResult?.status === 'failed' ? existingResult : undefined;
+  let merged = result;
   if (
     existingResult &&
     typeof existingResult === 'object' &&
@@ -211,7 +202,7 @@ export function mergeWorkflowStepResult({
         }
       }
     }
-    nextResult = {
+    merged = {
       ...existingResult,
       // Pending-marker writes are reset commands built from an earlier snapshot,
       // so keep existing step-level fields and ignore sibling values they carry.
@@ -220,41 +211,76 @@ export function mergeWorkflowStepResult({
     };
     if (!hasPendingMarker) {
       const mergedSuspendPayload = mergeForeachProgress(existingResult, result as any, mergedOutput);
-      if (mergedSuspendPayload) nextResult.suspendPayload = mergedSuspendPayload;
+      if (mergedSuspendPayload) merged.suspendPayload = mergedSuspendPayload;
     }
-  } else {
-    nextResult = result;
+    // A failed foreach stays failed with its first failure. Siblings settling from a read taken
+    // before the failure landed would otherwise flip it back to running, and a later failure
+    // would replace the error (and the failed index) the run fails with. Once all retried items
+    // succeed and the foreach itself settles as `success`, allow the completion write to win.
+    if (failedResult && result.status !== 'success') {
+      const failedIndex = failedResult.metadata?.foreachFailedIndex;
+      merged = {
+        ...merged,
+        status: 'failed',
+        error: failedResult.error,
+        endedAt: failedResult.endedAt,
+        ...(failedIndex !== undefined ? { metadata: { ...merged.metadata, foreachFailedIndex: failedIndex } } : {}),
+      } as StepResult<any, any, any, any>;
+    }
   }
-  Object.defineProperty(snapshot.context, stepId, {
-    configurable: true,
-    enumerable: true,
-    writable: true,
-    value: nextResult,
-  });
 
   // Concurrent child starts and completions carry partial/stale foreach metadata.
   // Preserve the durable identity of every sibling, not just the last writer's child.
   if (existingResult?.metadata?.foreachNestedRunIds || result.metadata?.foreachNestedRunIds) {
-    snapshot.context[stepId]!.metadata = {
-      ...snapshot.context[stepId]!.metadata,
-      foreachNestedRunIds: {
-        ...existingResult?.metadata?.foreachNestedRunIds,
-        ...snapshot.context[stepId]!.metadata?.foreachNestedRunIds,
+    merged = {
+      ...merged,
+      metadata: {
+        ...merged.metadata,
+        foreachNestedRunIds: {
+          ...existingResult?.metadata?.foreachNestedRunIds,
+          ...merged.metadata?.foreachNestedRunIds,
+        },
       },
     };
   }
+  return merged;
+}
+
+/**
+ * Merges `result` into `snapshot` in place and returns `snapshot.context` itself, not a copy: the
+ * SQL stores only write the snapshot, so a store that hands the context out must copy it.
+ */
+export function mergeWorkflowStepResult({
+  snapshot,
+  stepId,
+  result,
+  requestContext,
+  state,
+}: {
+  snapshot: WorkflowRunState;
+  stepId: string;
+  result: StepResult<any, any, any, any>;
+  requestContext: Record<string, any>;
+  state?: Record<string, any>;
+}): Record<string, StepResult<any, any, any, any>> {
+  if (!snapshot?.context) {
+    throw new Error(`Snapshot context not found for runId ${snapshot?.runId}`);
+  }
+
+  const existingDescriptor = Object.getOwnPropertyDescriptor(snapshot.context, stepId);
+  const existingResult =
+    existingDescriptor?.enumerable && 'value' in existingDescriptor ? existingDescriptor.value : undefined;
+  Object.defineProperty(snapshot.context, stepId, {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: mergeStepResult(existingResult, result),
+  });
 
   if (state !== undefined) {
     (snapshot.context as Record<string, unknown>).__state = state;
   }
 
   snapshot.requestContext = { ...snapshot.requestContext, ...requestContext };
-  try {
-    return JSON.parse(JSON.stringify(snapshot.context));
-  } catch {
-    // Step results may contain non-serializable values (circular refs, functions, etc.)
-    // when the workflow opts out of full persistence. Return a shallow copy so the
-    // caller still gets a usable context without crashing.
-    return { ...snapshot.context };
-  }
+  return snapshot.context;
 }

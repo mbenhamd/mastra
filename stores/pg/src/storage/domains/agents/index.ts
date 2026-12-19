@@ -84,6 +84,7 @@ export class AgentsPG extends AgentsStorage {
    */
   async createDefaultIndexes(): Promise<void> {
     if (this.#skipDefaultIndexes) {
+      // oxlint-disable-next-line no-useless-return -- Preserve the explicit skip-index guard and its property read.
       return;
     }
     // No default indexes for agents domain
@@ -125,6 +126,7 @@ export class AgentsPG extends AgentsStorage {
         'durable',
         'browser',
         'toolProviders',
+        'modelList',
       ],
     });
 
@@ -203,10 +205,10 @@ export class AgentsPG extends AgentsStorage {
 
       await this.#db.client.none(
         `INSERT INTO ${fullVersionsTableName}
-         (id, "agentId", "versionNumber", name, description, instructions, model, tools,
+         (id, "agentId", "versionNumber", name, description, instructions, model, "modelList", tools,
           "defaultOptions", workflows, agents, "integrationTools", "toolProviders", "inputProcessors",
           "outputProcessors", memory, scorers, "changedFields", "changeMessage", "createdAt")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
          ON CONFLICT (id) DO NOTHING`,
         [
           versionId,
@@ -216,6 +218,7 @@ export class AgentsPG extends AgentsStorage {
           row.description ?? null,
           this.serializeInstructions(row.instructions ?? ''),
           row.model ? toPgJson(row.model) : '{}',
+          row.modelList ? toPgJson(row.modelList) : null,
           row.tools ? toPgJson(row.tools) : null,
           row.defaultOptions ? toPgJson(row.defaultOptions) : null,
           row.workflows ? toPgJson(row.workflows) : null,
@@ -796,22 +799,23 @@ export class AgentsPG extends AgentsStorage {
       const row = await this.#db.client.one(
         `INSERT INTO ${tableName} (
           id, "agentId", "versionNumber",
-          name, description, instructions, model, tools,
+          name, description, instructions, model, "modelList", tools,
           "defaultOptions", workflows, agents, "integrationTools", "toolProviders",
           "inputProcessors", "outputProcessors", memory, scorers,
           "mcpClients", "requestContextSchema", workspace, skills, "skillsFormat",
           durable, browser,
           "changedFields", "changeMessage",
           "createdAt", "createdAtZ"
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) RETURNING *`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29) RETURNING *`,
         [
           input.id,
           input.agentId,
           input.versionNumber,
           input.name,
           input.description ?? null,
-          this.serializeInstructions(input.instructions),
-          toPgJson(input.model),
+          this.serializeInstructions(input.instructions) ?? '',
+          toPgJson(input.model ?? {}),
+          input.modelList ? toPgJson(input.modelList) : null,
           input.tools ? toPgJson(input.tools) : null,
           input.defaultOptions ? toPgJson(input.defaultOptions) : null,
           input.workflows ? toPgJson(input.workflows) : null,
@@ -895,6 +899,43 @@ export class AgentsPG extends AgentsStorage {
           domain: ErrorDomain.STORAGE,
           category: ErrorCategory.THIRD_PARTY,
           details: { count: ids.length },
+        },
+        error,
+      );
+    }
+  }
+
+  /**
+   * One read of the latest version of every listed agent, keyed by agent id.
+   * `getVersions` batches by version id; this batches by agent, which is what a list of agents
+   * needs: one `DISTINCT ON` query instead of one `getLatestVersion` per agent.
+   */
+  async getLatestVersions(agentIds: string[]): Promise<Map<string, AgentVersion>> {
+    const latestVersions = new Map<string, AgentVersion>();
+    const uniqueIds = [...new Set(agentIds)];
+    if (uniqueIds.length === 0) {
+      return latestVersions;
+    }
+    try {
+      const tableName = getTableName({ indexName: TABLE_AGENT_VERSIONS, schemaName: getSchemaName(this.#schema) });
+      const placeholders = uniqueIds.map((_, i) => `$${i + 1}`).join(', ');
+      const rows = await this.#db.readClient.manyOrNone(
+        `SELECT DISTINCT ON ("agentId") * FROM ${tableName} WHERE "agentId" IN (${placeholders}) ORDER BY "agentId", "versionNumber" DESC`,
+        uniqueIds,
+      );
+      for (const row of rows) {
+        const version = this.parseVersionRow(row);
+        latestVersions.set(version.agentId, version);
+      }
+      return latestVersions;
+    } catch (error) {
+      if (error instanceof MastraError) throw error;
+      throw new MastraError(
+        {
+          id: createStorageErrorId('PG', 'GET_LATEST_VERSIONS', 'FAILED'),
+          domain: ErrorDomain.STORAGE,
+          category: ErrorCategory.THIRD_PARTY,
+          details: { count: uniqueIds.length },
         },
         error,
       );
@@ -1117,6 +1158,7 @@ export class AgentsPG extends AgentsStorage {
       description: row.description as string | undefined,
       instructions: this.deserializeInstructions(row.instructions as string),
       model: parseJsonResilient(row.model, 'model'),
+      modelList: parseJsonResilient(row.modelList, 'modelList'),
       tools: parseJsonResilient(row.tools, 'tools'),
       defaultOptions: parseJsonResilient(row.defaultOptions, 'defaultOptions'),
       workflows: parseJsonResilient(row.workflows, 'workflows'),

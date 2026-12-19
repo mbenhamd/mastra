@@ -751,6 +751,8 @@ function childResumeHost(
   const mastra = new Mastra({
     logger: false,
     storage,
+    // These hosts recover runs a crash left just now; a zero grace lets the sweep restart them at once.
+    recovery: { workflowGraceMs: 0 },
     workflows: {
       ...(registerParent ? { 'parent-flow': parent } : {}),
       ...(registerChild ? { 'child-flow': nested } : {}),

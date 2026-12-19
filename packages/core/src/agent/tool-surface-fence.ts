@@ -1,5 +1,6 @@
 import type { RequestContext } from '../request-context';
 import { getToolHookSnapshotTarget } from '../tools/tool-hooks';
+import { rawToolNamesOf, recordRawToolNames } from './tool-name';
 
 const DEFAULT_RUN_KEY = '__default__';
 const MAX_RETAINED_FENCES_PER_CONTEXT = 64;
@@ -1001,6 +1002,8 @@ function immutableFence(tools: Record<string, unknown>, allowedNames: Iterable<s
       defineRecordValue(originalToolSnapshots, name, snapshotToolImplementation(tool));
     }
   }
+  const rawToolNames = rawToolNamesOf(tools);
+  if (rawToolNames) recordRawToolNames(originalTools, rawToolNames);
   return Object.freeze({
     allowedNames: Object.freeze([...allowed]),
     originalTools: Object.freeze(originalTools),
@@ -1264,6 +1267,8 @@ export function enforceToolSurfaceFence(
     }
     defineRecordValue(providerTools, toolName, originalTool);
   }
+  const rawToolNames = rawToolNamesOf(fence.originalTools);
+  if (rawToolNames) recordRawToolNames(providerTools, rawToolNames);
   return providerTools;
 }
 
@@ -1355,6 +1360,8 @@ export function enforceReconstructibleToolSurface(
       `Durable input processors cannot ${violation.action} executable tool "${violation.toolName}". Durable tool surfaces must remain reconstructible from the registered agent; remove tools to narrow the surface, or use beforeToolCall/afterToolCall hooks for around-call behavior.`,
     );
   }
+  const rawToolNames = rawToolNamesOf(fence.originalTools);
+  if (rawToolNames) recordRawToolNames(providerTools, rawToolNames);
   return providerTools;
 }
 

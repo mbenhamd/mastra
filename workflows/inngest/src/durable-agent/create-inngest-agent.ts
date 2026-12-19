@@ -39,19 +39,25 @@
 import type { Agent, AgentExecutionOptions, StructuredOutputOptions } from '@mastra/core/agent';
 import {
   AGENT_STREAM_TOPIC,
-  DurableStepIds,
+  AgentStreamEventTypes,
   agentThreadStreamRuntime,
+  applyReservedMemoryContextKeys,
   prepareForDurableExecution,
+  persistDurableRunInput,
   createDurableAgentStream,
+  createRunAbortController,
   emitChunkEvent,
   emitErrorEvent,
   publishAbortRequest,
+  requestAcknowledgedAbort,
+  RUN_DEADLINE_KEY,
   runDurableStreamUntilIdle,
   runResumeDurableStreamUntilIdle,
   deleteBoundRunRegistryEntry as deleteCoreBoundRunRegistryEntry,
   getBoundRunRegistryEntry,
   getRunStreamSlot,
   getScopeStreamSlot,
+  untilIdleHandlesBackgroundTask,
   globalRunRegistry,
   ON_BEFORE_TOOL_EXECUTION_KEY,
   ON_BEFORE_TOOL_EXECUTION_REQUIRED_KEY,
@@ -61,21 +67,35 @@ import {
   getRunRegistryEntry,
   normalizeResumeGenerateArgs,
   validateModelTimeoutSettings,
+  DurableStepIds,
 } from '@mastra/core/agent/durable';
 import type {
   AgentStepFinishEventData,
   AgentSuspendedEventData,
+  RunDeadline,
+  SegmentSpanData,
   DurableToolPermissionResolver,
   RunRegistryEntry,
 } from '@mastra/core/agent/durable';
 import type { MessageListInput } from '@mastra/core/agent/message-list';
 import { InMemoryServerCache } from '@mastra/core/cache';
 import type { MastraServerCache } from '@mastra/core/cache';
-import { ErrorCategory, ErrorDomain, MastraError } from '@mastra/core/error';
+import { ErrorCategory, ErrorDomain, getErrorFromUnknown, MastraError } from '@mastra/core/error';
 import { CachingPubSub, isRunLocalTopic } from '@mastra/core/events';
-import type { Event, EventCallback, PubSub, SubscribeOptions } from '@mastra/core/events';
+import type { PubSub } from '@mastra/core/events';
+import { createTimeoutAbortSignal, isMastraTimeoutError } from '@mastra/core/loop';
 import type { Mastra } from '@mastra/core/mastra';
-import { RequestContext } from '@mastra/core/request-context';
+import {
+  EntityType,
+  getOrCreateSpan,
+  getResumeTracingContext,
+  resolveExportedSpanId,
+  SpanType,
+} from '@mastra/core/observability';
+import type { AIModelGenerationSpan, Span, SpanSnapshot } from '@mastra/core/observability';
+import { RequestContext, withoutLiveRequestKeys } from '@mastra/core/request-context';
+import { matchesRunFence } from '@mastra/core/storage';
+import type { RunFence } from '@mastra/core/storage';
 import { ChunkFrom } from '@mastra/core/stream';
 import type {
   MastraModelOutput,
@@ -84,11 +104,19 @@ import type {
   MastraOnFinishCallback,
   ToolCallChunk,
 } from '@mastra/core/stream';
-import { deepMerge } from '@mastra/core/utils';
-import type { ShouldPersistSnapshotFn, Workflow } from '@mastra/core/workflows';
+import type { CoreTool } from '@mastra/core/tools';
+import { deepMerge, rebindProcessorTools } from '@mastra/core/utils';
+import type { ShouldPersistSnapshotFn, Workflow, WorkflowRunState } from '@mastra/core/workflows';
 import { NonRetriableError } from 'inngest';
 import type { Inngest } from 'inngest';
 
+import { RESUME_CLAIM_DISPATCH_LEASE_MS } from '../durable-event-payload';
+import {
+  carriesSegmentSpans,
+  carrySegmentSpans,
+  endRunSpansWithError,
+  executionFailureTermination,
+} from '../observability-compat';
 import { InngestPubSub } from '../pubsub';
 import type { InngestRun } from '../run';
 import type { InngestFlowControlConfig } from '../types';
@@ -97,18 +125,13 @@ import {
   assertInngestResponseRecoveryDisabled,
   createInngestDurableAgenticWorkflow,
   createInngestDurableAgenticWorkflowIds,
+  resumeClaimKey,
+  resumeClaimStore,
 } from './create-inngest-agentic-workflow';
 import { keepSuspendedRunScopes } from './resume-scopes';
 
-/**
- * Internal sentinel used by {@link InngestAgent.generate} and
- * {@link InngestAgent.resumeGenerate} to ask the underlying `stream()` /
- * `resume()` implementation to close the consumer stream on a SUSPENDED
- * event, so `getFullOutput()` resolves promptly with `finishReason:
- * 'suspended'` instead of waiting for FINISH/ERROR.
- *
- * Modelled on `CLOSE_ON_SUSPEND` in core `DurableAgent`.
- */
+const DURABLE_CONTEXT_SEGMENT_KEY = '__mastra_durableContextSegment';
+
 function registerGlobalRunRegistryEntry(runId: string, entry: RunRegistryEntry): void {
   let occupied = false;
   try {
@@ -134,7 +157,7 @@ function deleteBoundRunRegistryEntry(
     return false;
   }
   if (!entry || entry.abortController !== expectedAbortController) return false;
-  return deleteCoreBoundRunRegistryEntry(runId, runtimeBindingId);
+  return deleteCoreBoundRunRegistryEntry(runId, runtimeBindingId, entry);
 }
 
 const pendingInngestResumeKeys = new Set<string>();
@@ -152,6 +175,15 @@ function reserveInngestResume(key: string): () => void {
   };
 }
 
+/**
+ * Internal sentinel used by {@link InngestAgent.generate} and
+ * {@link InngestAgent.resumeGenerate} to ask the underlying `stream()` /
+ * `resume()` implementation to close the consumer stream on a SUSPENDED
+ * event, so `getFullOutput()` resolves promptly with `finishReason:
+ * 'suspended'` instead of waiting for FINISH/ERROR.
+ *
+ * Modelled on `CLOSE_ON_SUSPEND` in core `DurableAgent`.
+ */
 const CLOSE_ON_SUSPEND = Symbol('mastra.durable.inngest.closeOnSuspend');
 
 /**
@@ -165,6 +197,46 @@ const STREAM_CLEANUP = Symbol('mastra.durable.inngest.streamCleanup');
 
 const RESUME_SNAPSHOT_WAIT_MS = 10_000;
 const RESUME_SNAPSHOT_POLL_MS = 100;
+
+/** runId -> toolCallId -> token of the resume of that tool call in flight in this process. */
+const inFlightToolCallResumes = new Map<string, Map<string, symbol>>();
+
+/** Names this process in resume claim owner ids, to recognize its own claims. */
+const RESUME_CLAIM_PROCESS_ID = crypto.randomUUID();
+
+/**
+ * Marks a resume of `toolCallId` as in flight. Returns `undefined` when another resume already
+ * holds the mark. The returned release only clears its own mark.
+ */
+function markToolCallResume(runId: string, toolCallId: string): (() => void) | undefined {
+  const token = Symbol(toolCallId);
+  const marks = inFlightToolCallResumes.get(runId) ?? new Map<string, symbol>();
+  if (marks.has(toolCallId)) return undefined;
+  marks.set(toolCallId, token);
+  inFlightToolCallResumes.set(runId, marks);
+  return () => {
+    if (marks.get(toolCallId) !== token) return;
+    marks.delete(toolCallId);
+    if (marks.size === 0) inFlightToolCallResumes.delete(runId);
+  };
+}
+
+function resumeAlreadyClaimedError(agentName: string, runId: string, toolCallId: string | undefined): MastraError {
+  return new MastraError({
+    id: 'AGENT_RESUME_ALREADY_CLAIMED',
+    domain: ErrorDomain.AGENT,
+    category: ErrorCategory.USER,
+    text: `InngestAgent "${agentName}" resume(${runId}) cannot resume the run because another resume of it is already running.`,
+    details: { agentName, runId, ...(toolCallId ? { toolCallId } : {}) },
+  });
+}
+
+/** A second approval of a tool call this process is already resuming fails right away (#27485). */
+function assertToolCallResumeNotInFlight(agentName: string, runId: string, toolCallId: string | undefined): void {
+  if (toolCallId && inFlightToolCallResumes.get(runId)?.has(toolCallId)) {
+    throw resumeAlreadyClaimedError(agentName, runId, toolCallId);
+  }
+}
 
 /**
  * Merges the wrapped agent's `defaultOptions` under the call options, matching
@@ -205,7 +277,7 @@ export interface CreateInngestAgentOptions {
    *
    * When provided, the pubsub is wrapped with CachingPubSub.
    */
-  cache?: MastraServerCache;
+  cache?: MastraServerCache | false;
   /**
    * Optional early Mastra reference. Durable execution still requires this
    * wrapper to be registered as an agent on the same Mastra instance and that
@@ -266,6 +338,12 @@ export interface InngestAgentStreamOptions<OUTPUT = undefined> {
   runId?: string;
   /** Request Context */
   requestContext?: AgentExecutionOptions<OUTPUT>['requestContext'];
+  /**
+   * Per-call tool lifecycle hooks. They take priority over `defaultOptions.hooks`
+   * and constructor hooks. Function hooks are not serialized, so a run recovered
+   * in a fresh process only runs constructor and `defaultOptions.hooks`.
+   */
+  hooks?: AgentExecutionOptions<OUTPUT>['hooks'];
   /** Maximum number of steps */
   maxSteps?: number;
   /**
@@ -389,6 +467,10 @@ export interface InngestAgentStreamResult<OUTPUT = undefined> {
   threadId?: string;
   /** Resource ID if using memory */
   resourceId?: string;
+  /** Trace ID of the run, when the run is traced */
+  traceId?: string;
+  /** ID of the agent run span, when the run is traced */
+  spanId?: string;
   /** Cleanup function */
   cleanup: () => void;
   /**
@@ -430,6 +512,10 @@ export interface InngestAgentResumeOptions<OUTPUT = undefined> {
    * closed.
    */
   requestContext?: AgentExecutionOptions<OUTPUT>['requestContext'];
+  /** Toolsets for this caller's warm resume. Call-time tool implementations are not persisted. */
+  toolsets?: AgentExecutionOptions<OUTPUT>['toolsets'];
+  /** Client tools for this caller's warm resume. */
+  clientTools?: AgentExecutionOptions<OUTPUT>['clientTools'];
   /**
    * Monotonically require current policy resolution for this resume. Omit when
    * the run has no host permission policy. There is intentionally no `false`
@@ -455,6 +541,12 @@ export interface InngestAgentResumeOptions<OUTPUT = undefined> {
    * iterations.
    */
   abortSignal?: AbortSignal;
+  /**
+   * Per-call tool lifecycle hooks for the resumed segment. Applied when the
+   * run's tools are still held in this process; function hooks are not
+   * serialized, so a resume in a fresh process cannot restore them.
+   */
+  hooks?: AgentExecutionOptions<OUTPUT>['hooks'];
   /**
    * When set, keep the resumed segment open after the workflow's initial
    * resume turn finishes and continue streaming follow-up turns until the
@@ -495,6 +587,9 @@ export interface InngestAgent<TOutput = undefined> {
    */
   readonly pubsub: PubSub;
 
+  /** Runs publish independently of the HTTP reader, even when the wrapped Agent has streams off. */
+  hasResumableStreams(): boolean;
+
   /**
    * Stream a response using Inngest's durable execution.
    */
@@ -532,18 +627,24 @@ export interface InngestAgent<TOutput = undefined> {
    *
    * @param runId - The run ID to observe
    * @param options.offset - Resume from this event index (0-based). If omitted, replays all events.
+   * @param options.idleTimeoutMs - End the observation after this much silence, unless `isAlive` reports the run is still live.
+   * @param options.isAlive - Liveness probe consulted when `idleTimeoutMs` elapses.
    */
   observe(
     runId: string,
     options?: {
       offset?: number;
+      idleTimeoutMs?: number;
+      isAlive?: () => boolean | Promise<boolean>;
       onChunk?: (chunk: ChunkType<TOutput>) => void | Promise<void>;
       onStepFinish?: (result: AgentStepFinishEventData & { runId: string }) => void | Promise<void>;
       onFinish?: MastraOnFinishCallback<TOutput>;
       onError?: ({ error }: { error: Error | string }) => void | Promise<void>;
       onSuspended?: (data: AgentSuspendedEventData) => void | Promise<void>;
     },
-  ): Promise<Omit<InngestAgentStreamResult<TOutput>, 'threadId' | 'resourceId'> & { runId: string }>;
+  ): Promise<
+    Omit<InngestAgentStreamResult<TOutput>, 'threadId' | 'resourceId'> & { runId: string; detach: () => void }
+  >;
 
   /**
    * Not supported. Inngest owns durability for this agent (see the `retries`
@@ -566,6 +667,14 @@ export interface InngestAgent<TOutput = undefined> {
    * agent recovery has nothing to re-drive and skips Inngest agents.
    */
   recoverActiveRuns(options?: unknown): Promise<{ recovered: never[]; succeeded: number; failed: number }>;
+
+  /**
+   * The owner and lifecycle of one of this agent's runs, read from its saved workflow
+   * row: `running`, `suspended`, or `finished`. Undefined when the run is unknown,
+   * belongs to another agent, or storage is not configured.
+   * @internal Used by resumable chat routes to reconnect to a run.
+   */
+  __getRunRecord: Agent<any, any, TOutput>['__getRunRecord'];
 
   /**
    * Get the durable workflows required by this agent.
@@ -673,8 +782,20 @@ export interface InngestAgent<TOutput = undefined> {
    * Returns `false` when there is no matching active run.
    */
   abortThreadStream: Agent<any, any, TOutput>['abortThreadStream'];
+  /** @internal Thread abort for the server route; runs the Inngest override above. */
+  __abortThreadStreamAcrossProcesses: Agent<any, any, TOutput>['__abortThreadStreamAcrossProcesses'];
+  /** @internal Whether an open `untilIdle` stream on this agent handles a finished background task. */
+  __untilIdleHandlesBackgroundTask: Agent<any, any, TOutput>['__untilIdleHandlesBackgroundTask'];
+  /** @internal Wakes the thread for a finished background task unless an `untilIdle` stream on this agent handles it. */
+  __notifyBackgroundTaskFinished: Agent<any, any, TOutput>['__notifyBackgroundTaskFinished'];
   /** Abort a run by id, including on the Inngest worker executing it. */
   abortRunStream: Agent<any, any, TOutput>['abortRunStream'];
+  /**
+   * Abort a run by id and resolve whether the abort was confirmed, locally or
+   * by the Inngest worker executing it. Used by the server's run abort route.
+   * @internal
+   */
+  __abortRunAcknowledged(runId: string): Promise<boolean>;
   /**
    * Resume a suspended durable run and return its streaming output. Routes
    * through {@link InngestAgent.resume}; requires `runId` in `streamOptions`.
@@ -819,19 +940,13 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
   });
 
   // Track whether user provided a custom cache (if not, we'll inherit from mastra)
-  let _customCache = cache;
+  let _customCache = cache || undefined;
 
   // Set up pubsub with lazy CachingPubSub creation
   // CachingPubSub is an internal implementation detail - users just configure cache and pubsub separately
-  let innerPubsub: PubSub = customPubsub ?? new InngestPubSub(inngest, workflowIds.AGENTIC_LOOP);
+  const innerPubsub: PubSub = customPubsub ?? new InngestPubSub(inngest, workflowIds.AGENTIC_LOOP);
   let _cachingPubsub: CachingPubSub | null = null;
 
-  // Resolve the cache that backs CachingPubSub history.
-  //
-  // Resolution order: user-provided > mastra's serverCache > InMemoryServerCache fallback.
-  // The fallback gives single-process observe replay parity with the in-memory durable agent.
-  // Cross-process observe still requires a shared cache backend (Redis, etc.) supplied via
-  // `cache` or `mastra.serverCache`.
   function resolveCache(): MastraServerCache {
     const resolved = _customCache ?? mastra?.serverCache ?? new InMemoryServerCache();
     _customCache = resolved;
@@ -861,6 +976,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       } else {
         _cachingPubsub = new CachingPubSub(innerPubsub, resolveCache(), {
           indexedReplay: INNGEST_WORKFLOW_LIFECYCLE_REPLAY,
+          shouldCache: topic => !isRunLocalTopic(topic) && (cache !== false || !topic.startsWith('agent.stream.')),
         });
       }
     }
@@ -869,7 +985,263 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
 
   async function getPubsubOffset(runId: string): Promise<number> {
     const history = await getPubsub().getHistory(AGENT_STREAM_TOPIC(runId));
-    return history.length;
+    // Event indices are cursors, not list positions, so the next one follows the newest.
+    return history.reduce((next, { index = -1 }) => Math.max(next, index + 1), 0);
+  }
+
+  /**
+   * Whether nothing will publish to the run again, so an observer can close.
+   * Mirrors core `DurableAgent.#isObservationComplete`, minus run fencing and
+   * execution leases, which the Inngest engine does not use.
+   */
+  async function isObservationComplete(runId: string): Promise<boolean> {
+    try {
+      const history = await getPubsub().getHistory(AGENT_STREAM_TOPIC(runId), 0);
+      const latest = history.at(-1);
+      if (latest) {
+        const type = latest.type === AgentStreamEventTypes.CHUNK ? latest.data?.type : latest.type;
+        return type === 'finish' || type === 'error' || type === 'abort';
+      }
+      if (getRunRegistryEntry(runId, mastra)) return false;
+      const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
+      if (!workflowsStore) return true;
+      for (const workflowName of [workflowIds.AGENTIC_LOOP, workflowIds.AGENTIC_EXECUTION]) {
+        const snapshot = await workflowsStore.loadWorkflowSnapshot({ runId, workflowName });
+        if (!snapshot) continue;
+        // Unknown statuses stay observable, including suspension.
+        if (!['success', 'failed', 'tripwire', 'canceled', 'bailed', 'skipped'].includes(snapshot.status)) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      // Unavailable lifecycle evidence cannot prove that the producer is gone.
+      return false;
+    }
+  }
+
+  /**
+   * The agent run span saved with a run that has no live span in this process (another process
+   * started it, or it already finished here), so an observer still names the run's trace.
+   * `undefined` when the run is untraced or its snapshot is gone. Never throws.
+   */
+  async function loadRunAgentSpan(runId: string): Promise<Span<SpanType.AGENT_RUN> | undefined> {
+    try {
+      const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
+      const snapshot = await workflowsStore?.loadWorkflowSnapshot({
+        runId,
+        workflowName: workflowIds.AGENTIC_LOOP,
+      });
+      const agentSpanData = (
+        snapshot?.context?.input as { agentSpanData?: SpanSnapshot<SpanType.AGENT_RUN> } | undefined
+      )?.agentSpanData;
+      return agentSpanData ? mastra?.observability?.getSelectedInstance({})?.rebuildSpan(agentSpanData) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Arm the total timeout for one execution session (stream or resume) and compose it into the registry
+   * entry's `abortSignal`, which co-located durable steps read. At the
+   * deadline the run is reported failed: the stream gets one
+   * `MastraTimeoutError` and the snapshot rows are deleted. A step on another
+   * worker stops at the same deadline through the timer it arms from the
+   * carried deadline. Mirrors core
+   * `DurableAgent.#installAbortWithTotalTimeout` + `settleExecution`.
+   * Returns the timer teardown (a no-op when no budget is configured) and the
+   * segment's absolute deadline, which the segment's event carries to workers.
+   */
+  function armTotalTimeout(
+    entry: { abortSignal?: AbortSignal; runtimeBindingId?: string },
+    abortController: AbortController,
+    runId: string,
+    timeoutMs: number | undefined,
+  ): { clear: () => void; deadline: RunDeadline | undefined } {
+    const totalTimeout = createTimeoutAbortSignal({
+      parentSignal: abortController.signal,
+      timeoutMs,
+      timeoutType: 'total',
+      // Steps already holding `entry.abortSignal` must still see a later abort().
+      detachParentOnCleanup: false,
+    });
+    entry.abortSignal = totalTimeout.signal;
+    const deadline = timeoutMs !== undefined && timeoutMs > 0 ? { at: Date.now() + timeoutMs, timeoutMs } : undefined;
+    void totalTimeout.timeoutPromise?.catch(async error => {
+      // A worker in this process can abort the shared controller with its own copy of the
+      // deadline a tick earlier; that is still this deadline, not a caller abort.
+      if (!isMastraTimeoutError(error) || !isMastraTimeoutError(totalTimeout.signal?.reason)) return;
+      // The worker owns span finalization and accumulated usage/output (OBS-754).
+      // Ending caller copies here races that finalization.
+      if (globalRunRegistry.get(runId) !== entry || entry.abortSignal !== totalTimeout.signal) return;
+      await emitError(runId, error);
+      await deleteRunSnapshots(runId, entry.runtimeBindingId);
+    });
+    return { clear: () => totalTimeout.cleanup(), deadline };
+  }
+
+  /**
+   * The AGENT_RUN + MODEL_GENERATION pair a resumed execution reports under, nested under the run's
+   * first pair in its trace, with its wire form for the workers' steps. `null` when the run is
+   * untraced, span creation fails, or this core's steps would not end a carried pair. Never throws.
+   */
+  function openResumeSegment(
+    runId: string,
+    snapshot: WorkflowRunState | undefined,
+    requestContext: RequestContext | undefined,
+  ): { agentSpan: Span<SpanType.AGENT_RUN>; modelSpan?: AIModelGenerationSpan; carried: SegmentSpanData } | null {
+    const input = snapshot?.context?.input as
+      | { agentSpanData?: SpanSnapshot<SpanType.AGENT_RUN>; modelSpanData?: SpanSnapshot<SpanType.MODEL_GENERATION> }
+      | undefined;
+    const previous = input?.agentSpanData;
+    if (!previous || !mastra?.observability || !carriesSegmentSpans()) return null;
+    // The pair travels in the resume event and in every step the worker memoizes, so it leaves the
+    // system prompt on the run's first span, as the core resume does.
+    const { instructions: _instructions, ...attributes } = (previous.attributes ?? {}) as Record<string, unknown>;
+    const { threadId, resourceId } = (previous.metadata ?? {}) as { threadId?: string; resourceId?: string };
+    try {
+      // An unsampled run saved a no-op span, which yields no lineage: its resume stays unsampled.
+      const resumeFrom = getResumeTracingContext(previous);
+      const resolvedVersionId = (
+        agent as { toRawConfig?: () => { resolvedVersionId?: unknown } | undefined }
+      ).toRawConfig?.()?.resolvedVersionId;
+      const agentSpan = getOrCreateSpan({
+        type: SpanType.AGENT_RUN,
+        outcome: null,
+        name: `agent run: '${agent.id}' (resumed)`,
+        entityType: EntityType.AGENT,
+        entityId: agent.id,
+        entityName: agent.name,
+        attributes,
+        metadata: {
+          runId,
+          resourceId,
+          threadId,
+          resumed: true,
+          ...(resumeFrom ? { resumedFromSpanId: previous.id } : {}),
+          ...(typeof resolvedVersionId === 'string' ? { entityVersionId: resolvedVersionId } : {}),
+        },
+        resumeFrom,
+        tracingPolicy: agent.getTracingPolicy?.(),
+        tracingOptions: { traceId: previous.traceId, ...previous.traceState },
+        traceState: previous.traceState,
+        samplingDecision: !!resumeFrom,
+        requestContext,
+        mastra,
+      });
+      if (!agentSpan) return null;
+      const modelSpan = agentSpan.createChildSpan({
+        type: SpanType.MODEL_GENERATION,
+        outcome: null,
+        name: input.modelSpanData?.name ?? "llm: ''",
+        attributes: input.modelSpanData?.attributes ?? {},
+        metadata: { runId, resumed: true },
+        tracingPolicy: agent.getTracingPolicy?.(),
+        requestContext,
+      });
+      return {
+        agentSpan,
+        modelSpan,
+        carried: {
+          agentSpanData: agentSpan.snapshot?.() ?? agentSpan.exportSpan(),
+          modelSpanData: modelSpan?.snapshot?.() ?? modelSpan?.exportSpan(),
+          stepParentId: resolveExportedSpanId(modelSpan ?? agentSpan),
+        },
+      };
+    } catch (error) {
+      mastra?.getLogger?.()?.warn?.(`[InngestAgent] resume(${runId}) failed to open its spans: ${error}`);
+      return null;
+    }
+  }
+
+  /**
+   * The request context a segment's event carries: the caller's, plus this segment's absolute
+   * deadline (or none), so a worker that subscribes after the deadline's abort request went out
+   * still stops at it.
+   */
+  function withSegmentDeadline(
+    requestContext: Record<string, any>,
+    deadline: RunDeadline | undefined,
+  ): Record<string, any> {
+    const { [RUN_DEADLINE_KEY]: _stale, ...rest } = requestContext;
+    return deadline ? { ...rest, [RUN_DEADLINE_KEY]: deadline } : rest;
+  }
+
+  async function deleteRunSnapshots(runId: string, runtimeBindingId: string | undefined): Promise<void> {
+    try {
+      const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
+      const snapshot = await workflowsStore?.loadWorkflowSnapshot({ workflowName: workflowIds.AGENTIC_LOOP, runId });
+      if (!runtimeBindingId || snapshot?.context?.input?.runtimeBindingId !== runtimeBindingId) return;
+      await workflowsStore?.deleteWorkflowRunById({ runId, workflowName: workflowIds.AGENTIC_LOOP });
+      await workflowsStore?.deleteWorkflowRunById({ runId, workflowName: workflowIds.AGENTIC_EXECUTION });
+    } catch (error) {
+      mastra?.getLogger?.()?.warn?.('Failed to delete Inngest durable agent snapshot rows', {
+        agentId,
+        runId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  /** The live lease of the resume holding the run's claim, if any. */
+  async function liveResumeClaim(runId: string) {
+    const owner = await (await resumeClaimStore(mastra))?.getRunOwnership({ runId: resumeClaimKey(runId, workflowIds.AGENTIC_LOOP) });
+    return owner?.live ? owner : undefined;
+  }
+
+  /**
+   * Claims a suspension read by `resume()` (`suspended` -> `running`) so no other resume, in this
+   * process or another, dispatches it again (#27485, #27925). The lease is taken first and is the
+   * mutex: a `running` snapshot without a live lease is a claim whose event never started, which
+   * this resume takes over. Returns `undefined` when another resume got there first.
+   */
+  async function claimSuspension(
+    runId: string,
+    snapshot: { status?: WorkflowRunState['status']; timestamp?: number },
+    toolCallId: string | undefined,
+  ): Promise<{ fence?: RunFence; release: () => Promise<void> } | undefined> {
+    const store = await resumeClaimStore(mastra);
+    if (!store || !snapshot.status) return { release: async () => {} };
+    const key = resumeClaimKey(runId, workflowIds.AGENTIC_LOOP);
+    const owner = await store.getRunOwnership({ runId: key });
+    if (owner?.live) return undefined;
+    const ownerId = `${RESUME_CLAIM_PROCESS_ID}/${crypto.randomUUID()}/${toolCallId ?? ''}`;
+    const lease = await store.claimRunOwnership({
+      runId: key,
+      ownerId,
+      leaseMs: RESUME_CLAIM_DISPATCH_LEASE_MS,
+      // Racing claimers read the same generation, so only one of them gets the lease.
+      expectedGeneration: owner?.generation ?? 0,
+    });
+    if (!lease.acquired) return undefined;
+    const fence = { runId: key, generation: lease.record.generation, ownerId };
+    // The lease serializes agent segments. The run admits the snapshot atomically
+    // with its operation hash and checkpoint, so it must still be suspended here.
+    const current = await store.loadWorkflowSnapshot({ workflowName: workflowIds.AGENTIC_LOOP, runId });
+    if (!current || current.timestamp !== snapshot.timestamp || current.status !== snapshot.status) {
+      await store.releaseRunOwnership(fence);
+      return undefined;
+    }
+    return {
+      fence,
+      release: async () => {
+        if (!matchesRunFence(await store.getRunOwnership({ runId: key }), fence)) return;
+        await store.releaseRunOwnership(fence);
+      },
+    };
+  }
+
+  /**
+   * Throws unless this resume may wait for the live one holding the run: one resuming a different
+   * call, or any resume once the holder's segment parked again in this process. Any other resume is a
+   * duplicate, and waiting would hand its resume data to whatever the run suspends on next.
+   */
+  function assertMayWaitFor(owner: { ownerId: string }, runId: string, toolCallId: string | undefined) {
+    const [ownerProcess, , ...label] = owner.ownerId.split('/');
+    const ownerToolCallId = label.join('/');
+    const parkedAgain =
+      ownerProcess === RESUME_CLAIM_PROCESS_ID && !inFlightToolCallResumes.get(runId)?.has(ownerToolCallId);
+    if (parkedAgain || (toolCallId && ownerToolCallId !== toolCallId)) return;
+    throw resumeAlreadyClaimedError(agent.name, runId, toolCallId);
   }
 
   /**
@@ -882,6 +1254,8 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
   async function loadSuspendedIteration(
     runId: string,
     suspendedSnapshot: { context?: Record<string, any>; resumeLabels?: Record<string, unknown> } | undefined,
+    /** Nested snapshot already read for `suspendedSnapshot`, reused instead of a second read. */
+    preloadedNestedSnapshot?: any,
   ): Promise<{ toolCalls: ToolCallChunk[]; resumedText?: { priorText: string; stepText: string } }> {
     const suspendedToolCallIds = Object.keys(suspendedSnapshot?.resumeLabels ?? {});
     if (suspendedToolCallIds.length === 0) return { toolCalls: [] };
@@ -899,7 +1273,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       });
     const isCurrent = (s: Awaited<ReturnType<typeof load>>) =>
       !!s && suspendedToolCallIds.every(id => !!s.resumeLabels?.[id]);
-    let snapshot = await load();
+    let snapshot = preloadedNestedSnapshot ?? (await load());
     const deadline = Date.now() + RESUME_SNAPSHOT_WAIT_MS;
     while (!isCurrent(snapshot) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, RESUME_SNAPSHOT_POLL_MS));
@@ -973,7 +1347,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       // they bypass retention while still being delivered live over Inngest
       // realtime (upstream #21572 / issue #20646). This mirrors the in-memory
       // DurableAgent wiring in packages/core/src/agent/durable/durable-agent.ts.
-      shouldCache: topic => !isRunLocalTopic(topic),
+      shouldCache: topic => !isRunLocalTopic(topic) && (cache !== false || !topic.startsWith('agent.stream.')),
     });
   });
 
@@ -1109,11 +1483,16 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
     tracingOptions?: { traceId: string; parentSpanId: string },
     resourceId?: string,
     actor?: AgentExecutionOptions<TOutput>['actor'],
+    deadline?: RunDeadline,
+    contextSegment?: string,
   ): Promise<void> {
     const run = await getAdmittedWorkflow().createRun({ runId, resourceId });
     await run.startAsync({
       inputData: workflowInput,
-      requestContext: requestContextFromEntries(workflowInput.requestContextEntries),
+      requestContext: requestContextFromEntries(withSegmentDeadline(
+        { ...workflowInput.requestContextEntries, [DURABLE_CONTEXT_SEGMENT_KEY]: contextSegment },
+        deadline,
+      )),
       tracingOptions,
       actor,
     });
@@ -1157,45 +1536,6 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       });
     }
     return localBinding;
-  }
-
-  async function resolveSuspendedRuntimeBindingId(
-    runId: string,
-    toolCallId?: string,
-  ): Promise<{ runtimeBindingId: string; snapshot: any }> {
-    const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
-    if (!workflowsStore) {
-      throw new TypeError('Cannot resume Inngest durable-agent run: workflow storage is unavailable');
-    }
-    const loadSnapshot = () =>
-      workflowsStore.loadWorkflowSnapshot({
-        workflowName: workflowIds.AGENTIC_LOOP,
-        runId,
-      });
-    // Upstream #24749: the suspension reaches the caller's stream before the
-    // loop's finalize step persists the suspended snapshot. Wait (bounded) for
-    // that write; the fence below still fails closed if the run never becomes
-    // suspended. The fork's lifecycle-tuple fence may still reject a resume
-    // dispatched inside that window (tracked in PF-4629). After a resume
-    // re-suspends, the stored snapshot is still the previous suspended one until
-    // the new suspension lands, so a named tool call also waits for its label
-    // (upstream #25158).
-    const isReady = (candidate: any) =>
-      candidate?.status === 'suspended' && (!toolCallId || !!candidate.resumeLabels?.[toolCallId]);
-    let snapshot = await loadSnapshot();
-    const deadline = Date.now() + RESUME_SNAPSHOT_WAIT_MS;
-    while (!isReady(snapshot) && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, RESUME_SNAPSHOT_POLL_MS));
-      snapshot = await loadSnapshot();
-    }
-    if (!snapshot || snapshot.status !== 'suspended') {
-      throw new TypeError(`Cannot resume Inngest durable-agent run ${runId}: suspended snapshot not found`);
-    }
-    const runtimeBindingId = snapshot.context?.input?.runtimeBindingId;
-    if (typeof runtimeBindingId !== 'string' || runtimeBindingId.length === 0) {
-      throw new TypeError(`Cannot resume Inngest durable-agent run ${runId}: runtime binding is unavailable`);
-    }
-    return { runtimeBindingId, snapshot };
   }
 
   /**
@@ -1252,16 +1592,17 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
    * worker. Mirrors the `abort()` handed out with a stream result.
    */
   function abortDurableRun(runId: string): void {
+    abortLocalController(runId);
+    void resolveRuntimeBindingId(runId)
+      .then(runtimeBindingId => requestRemoteAbort(runId, runtimeBindingId))
+      .catch(() => {});
+  }
+
+  function abortLocalController(runId: string): void {
     const controller = getRunRegistryEntry(runId, mastra)?.abortController;
     if (controller && !controller.signal.aborted) {
       controller.abort(new Error('Aborted'));
     }
-    // Abort requests are binding-scoped so a reused run ID cannot inherit a
-    // retained abort; resolve the run's binding first. Best-effort: the warning
-    // is recorded by requestRemoteAbort.
-    void resolveRuntimeBindingId(runId)
-      .then(runtimeBindingId => requestRemoteAbort(runId, runtimeBindingId))
-      .catch(() => {});
   }
 
   // Return the InngestAgent object (Agent methods are added by the Proxy below)
@@ -1273,6 +1614,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
     | 'inngest'
     | 'cache'
     | 'pubsub'
+    | 'hasResumableStreams'
     | 'stream'
     | 'resume'
     | 'prepare'
@@ -1280,6 +1622,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
     | 'recover'
     | 'listActiveRuns'
     | 'recoverActiveRuns'
+    | '__getRunRecord'
     | 'generate'
     | 'resumeGenerate'
     | 'resumeStream'
@@ -1291,7 +1634,11 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
     | 'approveToolCallGenerate'
     | 'declineToolCallGenerate'
     | 'abortThreadStream'
+    | '__abortThreadStreamAcrossProcesses'
+    | '__untilIdleHandlesBackgroundTask'
+    | '__notifyBackgroundTaskFinished'
     | 'abortRunStream'
+    | '__abortRunAcknowledged'
     | '__fork'
     | 'getDurableWorkflows'
     | 'durableLoopWorkflowName'
@@ -1325,7 +1672,13 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       return getPubsub();
     },
 
+    hasResumableStreams() {
+      return true;
+    },
+
     async stream(messages, streamOptions): Promise<InngestAgentStreamResult<TOutput>> {
+      // Reserved request-context keys win over `memory` options, as in core.
+      streamOptions = applyReservedMemoryContextKeys(streamOptions);
       // Delegate to the idle-loop wrapper when `untilIdle` is set.
       if (streamOptions?.untilIdle) {
         const { untilIdle, ...rest } = streamOptions;
@@ -1360,6 +1713,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
         options: streamOptions as AgentExecutionOptions<TOutput>,
         resolvedDefaultOptions: defaultOptions as AgentExecutionOptions<TOutput>,
         ...(requestContext ? { requestContext } : {}),
+        callScopes: (streamOptions as { scopes?: string[] } | undefined)?.scopes,
         runId: streamOptions?.runId,
         methodType: (streamOptions as any)?.__methodType ?? 'stream',
         durableRequestContextKeys,
@@ -1390,12 +1744,20 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       // controller so either source can cancel the run.
       const abortController = new AbortController();
       registryEntry.abortController = abortController;
-      registryEntry.abortSignal = abortController.signal;
+      const contextSegment = crypto.randomUUID();
+      registryEntry.requestContextSegment = contextSegment;
+      const { clear: clearTotalTimeout, deadline: segmentDeadline } = armTotalTimeout(
+        registryEntry,
+        abortController,
+        runId,
+        callbackOptions.modelSettings?.timeout?.totalMs,
+      );
 
       // 1b. Register non-serializable state on the global run registry so
       // workflow steps running in the same process can recover it. Admission
       // happens before external listener attachment so a duplicate run cannot
       // leak a listener or publish a tombstone for an execution that never won.
+      registryEntry.messageList = preparation.messageList;
       registerGlobalRunRegistryEntry(runId, registryEntry);
       let detachExternalAbort = () => {};
       if (streamOptions?.abortSignal) {
@@ -1421,6 +1783,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
         // Track cleanup state and global registry entry lifecycle.
         let cleanedUp = false;
         const finalizeGlobalRegistry = () => {
+          clearTotalTimeout();
           if (cleanedUp) return;
           cleanedUp = true;
           detachExternalAbort();
@@ -1448,6 +1811,11 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           threadId,
           resourceId,
           structuredOutput: registryEntry.structuredOutput as StructuredOutputOptions<TOutput> | undefined,
+          messageList: registryEntry.messageList,
+          outputProcessors: registryEntry.outputProcessors,
+          processorStates: registryEntry.processorStates,
+          requestContext: registryEntry.requestContext,
+          tracingContext: registryEntry.agentSpan ? { currentSpan: registryEntry.agentSpan } : undefined,
           onChunk: chunk => {
             // Upstream #27907: a parked segment is resumable; its observer's
             // signal must not abort the next segment.
@@ -1469,7 +1837,10 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
               finalizeGlobalRegistry();
             }
           },
-          onSuspended: callbackOptions.onSuspended,
+          onSuspended: async data => {
+            clearTotalTimeout();
+            await callbackOptions.onSuspended?.(data);
+          },
           onAbort: async data => {
             try {
               await (callbackOptions.onAbort as ((event: any) => void | Promise<void>) | undefined)?.(data);
@@ -1544,7 +1915,10 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
             output,
             threadStreamOptions,
             runtimePubSub,
-            closeStreamOnSuspend ? undefined : { continuation: 'across-suspension' },
+            {
+              continuation: closeStreamOnSuspend ? undefined : 'across-suspension',
+              stepOwner: () => getBoundRunRegistryEntry(runId, runtimeBindingId, mastra),
+            },
           );
           void threadRegistration?.catch(() => {});
         } catch (error) {
@@ -1587,7 +1961,13 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
               return;
             }
             try {
-              await triggerWorkflow(runId, workflowInput, tracingOptions, resourceId, streamOptions?.actor);
+              await persistDurableRunInput(runId, workflowInput, mastra);
+              const reason = registryEntry.abortSignal?.reason;
+              if (isMastraTimeoutError(reason) && reason !== abortController.signal.reason) {
+                endRunSpansWithError(runId, reason);
+                return;
+              }
+              await triggerWorkflow(runId, workflowInput, tracingOptions, resourceId, streamOptions?.actor, segmentDeadline, contextSegment);
             } catch (error) {
               // Dispatch acknowledgement can be ambiguous, so preserve the
               // binding and any abort tombstone for a possibly queued worker.
@@ -1630,6 +2010,8 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           runId,
           threadId,
           resourceId,
+          traceId: output.traceId,
+          spanId: output.spanId,
           cleanup,
           abort,
           // Also expose fullStream directly for server compatibility
@@ -1643,6 +2025,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
 
         return result as InngestAgentStreamResult<TOutput>;
       } catch (error) {
+        clearTotalTimeout();
         initialStreamCleanup?.();
         detachExternalAbort();
         deleteBoundRunRegistryEntry(runId, runtimeBindingId, abortController);
@@ -1675,66 +2058,107 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       }
 
       const releaseResumeReservation = reserveInngestResume(`${workflowIds.AGENTIC_LOOP}:${runId}`);
-      let resumeRegistryEntry: RunRegistryEntry | undefined;
-      let resumeAbortController: AbortController | undefined;
-      let resumeCreatedRegistryEntry = false;
-      let previousRuntimeBindingId: string | undefined;
-      let previousAbortController: AbortController | undefined;
-      let previousAbortSignal: AbortSignal | undefined;
-      let previousWorkflowExecution: RunRegistryEntry['workflowExecution'];
-      let detachResumeExternalAbort = () => {};
-      let resumeSetupRolledBack = false;
-      let resumeSubscriptionReady = false;
-      let resumeCancelledBeforeReady = false;
-      let resumeDispatchStarted = false;
-      let callerOnlyResumeRejection = false;
-      const rollbackResumeSetup = () => {
-        if (resumeSetupRolledBack) return;
-        resumeSetupRolledBack = true;
-        detachResumeExternalAbort();
-        if (
-          resumeRegistryEntry &&
-          resumeAbortController &&
-          globalRunRegistry.get(runId) === resumeRegistryEntry &&
-          resumeRegistryEntry.abortController === resumeAbortController
-        ) {
-          if (resumeCreatedRegistryEntry) {
-            globalRunRegistry.delete(runId);
-          } else {
-            if (previousRuntimeBindingId === undefined) {
-              delete (resumeRegistryEntry as Partial<RunRegistryEntry>).runtimeBindingId;
-            } else {
-              resumeRegistryEntry.runtimeBindingId = previousRuntimeBindingId;
-            }
-            resumeRegistryEntry.abortController = previousAbortController;
-            resumeRegistryEntry.abortSignal = previousAbortSignal;
-            resumeRegistryEntry.workflowExecution = previousWorkflowExecution;
-          }
-        }
-      };
       try {
-        const { runtimeBindingId, snapshot: suspendedSnapshot } = await resolveSuspendedRuntimeBindingId(
-          runId,
-          resumeOptions?.toolCallId,
-        );
-        const resumePubsub = getPubsub();
+        const markedToolCallId = resumeOptions?.toolCallId ?? '';
+        if (inFlightToolCallResumes.get(runId)?.has(markedToolCallId)) {
+          // A mark outlives its resume when the segment died without a terminal event reaching this
+          // process; its claim is no longer live then.
+          if (!(await resumeClaimStore(mastra)) || (await liveResumeClaim(runId))) {
+            throw resumeAlreadyClaimedError(agent.name, runId, resumeOptions?.toolCallId);
+          }
+          inFlightToolCallResumes.get(runId)?.delete(markedToolCallId);
+        }
 
-        // Upstream #24813: settle the prior segment before taking its event
-        // offset, then subscribe after it. Otherwise a late suspension event
-        // from the prior segment replays into this one and closes it early.
-        await getBoundRunRegistryEntry(runId, runtimeBindingId)?.workflowExecution?.catch(() => {
+        const existingRegistryEntry = getRunRegistryEntry(runId, mastra);
+        const priorExecution = existingRegistryEntry?.workflowExecution;
+
+        // Settle the prior segment before reading its snapshot or event offset. Otherwise a late
+        // suspension event can be replayed into the new segment and close it early.
+        await priorExecution?.catch(() => {
           /* errors already handled by the prior segment */
         });
-        const resumeOffset = await getPubsubOffset(runId);
+
+        // The suspension reaches the caller's stream before the loop's finalize step
+        // persists the suspended snapshot. Resuming inside that window used to find no
+        // suspended step and dispatch a fresh run whose input was the resume payload,
+        // crashing with "Cannot read properties of undefined (reading 'threadId')" (#24749).
+        // After a resume re-suspends, the stored snapshot is still the previous suspended
+        // one until the new suspension is persisted, so a named tool call must also wait
+        // for its label to appear rather than failing against the stale labels (#25158).
+        const resumableSnapshot = (async (): Promise<{
+          hasStore: boolean;
+          snapshot?: any;
+          nestedSnapshot?: any;
+          ready?: boolean;
+          held?: boolean;
+        }> => {
+          const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
+          if (!workflowsStore) return { hasStore: false };
+          const loadSnapshot = async (): Promise<any> =>
+            workflowsStore.loadWorkflowSnapshot({ workflowName: workflowIds.AGENTIC_LOOP, runId });
+          const toolCallId = resumeOptions?.toolCallId;
+          // Kept so loadSuspendedIteration reuses the nested read of the accepted snapshot.
+          let nestedSnapshot: any;
+          // Whether a live resume held the run at the last check.
+          let held = false;
+          // After a second suspension the nested execution snapshot can persist
+          // before the outer one, leaving the outer snapshot `suspended` on the
+          // previous call. Wait until the nested snapshot carries the outer labels.
+          const isReady = async (s: any) => {
+            nestedSnapshot = undefined;
+            held = false;
+            // A claim keeps the suspension paths it was taken on.
+            const claimed = s?.status === 'running' && Object.keys(s.suspendedPaths ?? {}).length > 0;
+            if (s?.status !== 'suspended' && !claimed) return false;
+            const owner = await liveResumeClaim(runId);
+            if (owner) {
+              held = true;
+              // A `suspended` run under a live claim parked again and is about to release it.
+              if (s.status !== 'suspended') assertMayWaitFor(owner, runId, toolCallId);
+              return false;
+            }
+            // A claim with no live lease never started its event, so this resume takes it over.
+            if (claimed && !(await resumeClaimStore(mastra))) return false;
+            if (toolCallId && !s.resumeLabels?.[toolCallId]) return false;
+            // The engine persists a suspension more than once before the finalize step writes it last
+            // with `activePaths: []`. A claim taken on an earlier write would be overwritten (#27925).
+            if (s.activePaths?.length) return false;
+            const labelIds = Object.keys(s.resumeLabels ?? {});
+            if (labelIds.length === 0) return true;
+            nestedSnapshot = await workflowsStore.loadWorkflowSnapshot({
+              workflowName: workflowIds.AGENTIC_EXECUTION,
+              runId:
+                s.context?.[workflowIds.AGENTIC_EXECUTION]?.suspendPayload?.__workflow_meta?.runId ?? runId,
+            });
+            return !nestedSnapshot || labelIds.every(id => !!nestedSnapshot.resumeLabels?.[id]);
+          };
+          let snapshot: any = await loadSnapshot();
+          const deadline = Date.now() + RESUME_SNAPSHOT_WAIT_MS;
+          let ready: boolean;
+          while (!(ready = await isReady(snapshot)) && Date.now() < deadline) {
+            // The tool call may have been claimed by a resume that started alongside this one.
+            assertToolCallResumeNotInFlight(agent.name, runId, toolCallId);
+            await new Promise(resolve => setTimeout(resolve, RESUME_SNAPSHOT_POLL_MS));
+            snapshot = await loadSnapshot();
+          }
+          return { hasStore: true, snapshot, nestedSnapshot, ready, held };
+        })();
+        // Storage failures surface through dispatch; don't let them go unhandled meanwhile.
+        resumableSnapshot.catch(() => {});
 
         // Resolve defaults against the run's saved request context with the
         // caller's values on top, matching core `DurableAgent.resume`, so dynamic
-        // defaults pick the same callbacks they did for the original run (upstream
-        // #26533). A resume in a fresh process has no registry entry, so the
-        // suspended snapshot supplies the saved context.
-        const savedRequestContext: Iterable<readonly [string, unknown]> =
-          getBoundRunRegistryEntry(runId, runtimeBindingId)?.requestContext?.entries() ??
-          Object.entries(suspendedSnapshot?.requestContext ?? {});
+        // defaults pick the same callbacks they did for the original run. A resume
+        // in a fresh process has no registry entry, so use the suspended snapshot
+        // that dispatch resumes from.
+        // The run's user and token are left out, so they come only from this resume.
+        const savedRequestContext = Object.entries(
+          withoutLiveRequestKeys(
+            existingRegistryEntry?.requestContext
+              ? Object.fromEntries(existingRegistryEntry.requestContext.entries())
+              : (await resumableSnapshot.catch(() => undefined))?.snapshot?.requestContext,
+          ),
+        );
         const callbackOptions = await withDefaultOptions(agent, {
           ...resumeOptions,
           requestContext: new RequestContext([
@@ -1742,41 +2166,151 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
             ...(resumeOptions?.requestContext?.entries() ?? []),
           ]),
         });
-        // Upstream #28030: resume validates timeouts like generation does.
         validateModelTimeoutSettings(callbackOptions.modelSettings?.timeout);
-        // Upstream #28080/#27582: the resumed segment only receives new pubsub
-        // chunks, so output state from before the suspension is restored from
-        // the suspended iteration snapshot.
-        const { toolCalls: initialToolCalls, resumedText } = await loadSuspendedIteration(runId, suspendedSnapshot);
+        const {
+          hasStore,
+          snapshot: suspendedSnapshot,
+          nestedSnapshot,
+          ready: snapshotReady,
+          held,
+        } = await resumableSnapshot;
+        // A ready `running` snapshot is a claim whose event never started, which this resume takes over.
+        const takeover = snapshotReady && suspendedSnapshot?.status === 'running';
+        // Another resume's claim keeps the suspension paths; a run that never suspended has none. A
+        // claim still held after the wait belongs to a live resume, so retrying later succeeds.
+        if (
+          held ||
+          (!takeover &&
+            suspendedSnapshot?.status === 'running' &&
+            Object.keys(suspendedSnapshot.suspendedPaths ?? {}).length)
+        ) {
+          throw resumeAlreadyClaimedError(agent.name, runId, resumeOptions?.toolCallId);
+        }
+        if (hasStore && !takeover && suspendedSnapshot?.status !== 'suspended') {
+          throw new NonRetriableError(
+            `Cannot resume run ${runId}: it is not suspended` +
+              (suspendedSnapshot?.status ? ` (status: ${suspendedSnapshot.status}).` : ' (no snapshot found).'),
+          );
+        }
+        const runtimeBindingId = suspendedSnapshot?.context?.input?.runtimeBindingId;
+        if (typeof runtimeBindingId !== 'string' || !runtimeBindingId) {
+          throw new TypeError(`Cannot resume Inngest durable-agent run ${runId}: runtime binding is unavailable`);
+        }
+        getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
+        // Resolve the suspended leaf before loading its history. Invalid or ambiguous
+        // tool IDs should fail as non-resumable, not as missing nested history.
+        const suspendedStepIds = suspendedSnapshot?.suspendedPaths ? Object.keys(suspendedSnapshot.suspendedPaths) : [];
+        const resumeLabels: Record<string, { stepId?: string } | undefined> = suspendedSnapshot?.resumeLabels ?? {};
+        const expandToLeafPath = (stepId: string): string[] => {
+          const stepResult = (suspendedSnapshot?.context ?? {})[stepId];
+          const nestedPath = stepResult?.suspendPayload?.__workflow_meta?.path;
+          return Array.isArray(nestedPath) ? [stepId, ...nestedPath] : [stepId];
+        };
+        const toolCallId = resumeOptions?.toolCallId;
+        let steps: string[];
+        if (toolCallId) {
+          const targetStepId = resumeLabels[toolCallId]?.stepId;
+          // The nested run picks the parked call by this label; without it every parked call resumes (#27925).
+          if (!targetStepId || (nestedSnapshot && !nestedSnapshot.resumeLabels?.[toolCallId])) {
+            const available = Object.keys(resumeLabels);
+            throw new NonRetriableError(
+              `Cannot resume run ${runId}: no suspended tool call with id "${toolCallId}". ` +
+                (available.length > 0
+                  ? `Suspended tool call ids: ${available.join(', ')}.`
+                  : `No tool calls are currently suspended.`),
+            );
+          }
+          steps = expandToLeafPath(targetStepId);
+        } else {
+          const available = Object.keys(resumeLabels);
+          if (suspendedStepIds.length > 1 || available.length > 1) {
+            throw new NonRetriableError(
+              `Cannot resume run ${runId}: more than one suspension is parked. ` +
+                `Pass "toolCallId" to choose which suspended tool call to resume.` +
+                (available.length > 0 ? ` Suspended tool call ids: ${available.join(', ')}.` : ''),
+            );
+          }
+          steps = suspendedStepIds[0] ? expandToLeafPath(suspendedStepIds[0]) : [];
+        }
+        const resumeOffset = await getPubsubOffset(runId);
+        // The resumed segment only receives new pubsub chunks, so output state from
+        // before the suspension is restored from the suspended iteration snapshot.
+        const { toolCalls: initialToolCalls, resumedText } = await loadSuspendedIteration(
+          runId,
+          suspendedSnapshot,
+          nestedSnapshot,
+        );
+
+        // A warm resume holds tools built for an earlier request, which close over that request's
+        // context and hooks (#25960). Build this caller's tools before claiming, so a failed build
+        // rejects the resume and leaves the run parked for another caller.
+        const callerTools =
+          existingRegistryEntry && !existingRegistryEntry.isPlaceholder
+            ? await (async () => {
+                const snapshotMemoryInfo = (await resumableSnapshot.catch(() => undefined))?.snapshot?.context?.input
+                  ?.messageListState?.memoryInfo as { threadId?: string; resourceId?: string } | undefined;
+                const execOptions = callbackOptions as AgentExecutionOptions<TOutput>;
+                return agent.getToolsForExecution({
+                  toolsets: execOptions.toolsets,
+                  clientTools: execOptions.clientTools,
+                  threadId: resumeOptions?.threadId ?? snapshotMemoryInfo?.threadId,
+                  resourceId: resumeOptions?.resourceId ?? snapshotMemoryInfo?.resourceId,
+                  runId,
+                  requestContext: callbackOptions.requestContext,
+                  memoryConfig: execOptions.memory?.options,
+                  autoResumeSuspendedTools: execOptions.autoResumeSuspendedTools,
+                  // Resume options carry no delegation, so execOptions.delegation is only the
+                  // agent default; the first call parked its own delegation on the entry.
+                  delegation: existingRegistryEntry.delegation ?? execOptions.delegation,
+                  hooks: resumeOptions?.hooks ?? execOptions.hooks,
+                  // Build for the method that started the run, not from `closeOnSuspend` (#29436).
+                  methodType: existingRegistryEntry.methodType ?? 'stream',
+                  backgroundTaskEnabled: Boolean(existingRegistryEntry.backgroundTaskManager),
+                  backgroundTaskPolicy: execOptions.backgroundTaskPolicy,
+                  model: existingRegistryEntry.model,
+                });
+              })()
+            : undefined;
+
+        // Claimed before this resume touches the run's registry entry, which a concurrent winner uses.
+        // Marked before claiming, so a resume in this process that sees the claim also sees the mark. A
+        // resume without a tool call id is only told apart through a claim, so without one it stays unmarked.
+        const markKey = toolCallId ?? ((await resumeClaimStore(mastra)) ? '' : undefined);
+        const releaseToolCallMarker = markKey === undefined ? () => {} : markToolCallResume(runId, markKey);
+        if (!releaseToolCallMarker) throw resumeAlreadyClaimedError(agent.name, runId, toolCallId);
+        const claim = await claimSuspension(runId, suspendedSnapshot, toolCallId).catch(error => {
+          releaseToolCallMarker();
+          throw error;
+        });
+        if (!claim) {
+          releaseToolCallMarker();
+          // Unless the winner resumes this same tool call, wait for the run to suspend again.
+          assertToolCallResumeNotInFlight(agent.name, runId, toolCallId);
+          releaseResumeReservation();
+          return proxyRef!.resume(runId, resumeData, resumeOptions);
+        }
 
         // Install a fresh abort controller scoped to the resumed segment and
         // attach it to the run-registry entry so the durable LLM step (when
         // co-located) can react. The previous run's controller is no longer
         // relevant.
-        const abortController = new AbortController();
-        resumeAbortController = abortController;
-        if (resumeOptions?.abortSignal) {
-          const external = resumeOptions.abortSignal;
-          const forwardExternalAbort = () => {
-            abortController.abort((external as AbortSignal & { reason?: unknown }).reason);
-            void requestRemoteAbort(runId, runtimeBindingId).catch(() => {});
-          };
-          if (external.aborted) {
-            forwardExternalAbort();
-          } else {
-            external.addEventListener('abort', forwardExternalAbort, { once: true });
-            detachResumeExternalAbort = () => external.removeEventListener('abort', forwardExternalAbort);
-          }
-        }
+        // Forward the caller's signal to the local controller and also publish the
+        // abort request: the step worker may be another process that never sees
+        // this controller (mirrors `result.abort()`).
+        const { controller: abortController, detach: stopForwardingAbort } = createRunAbortController(
+          resumeOptions?.abortSignal,
+          { onExternalAbort: () => void requestRemoteAbort(runId, runtimeBindingId).catch(() => {}) },
+        );
         // Ensure a registry entry exists for this resumed segment. On Inngest,
         // a resume frequently runs in a fresh process where no prior stream()
         // entry is in memory — without this, the abort controller would be
         // silently dropped and the durable LLM step (when co-located) would
         // have nothing to react to.
-        let existingEntry = getBoundRunRegistryEntry(runId, runtimeBindingId);
+        const previousEntry = existingRegistryEntry && { ...existingRegistryEntry };
+        let existingEntry = existingRegistryEntry;
         if (!existingEntry) {
-          resumeCreatedRegistryEntry = true;
           existingEntry = {
+            mastra,
             // Minimal placeholder fields. The durable LLM step recreates tools
             // and model from the workflow input; this slot exists primarily to
             // carry the abort controller across the resumed segment. The
@@ -1786,38 +2320,84 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
             runtimeBindingId,
             tools: {},
             model: undefined as any,
-          } as RunRegistryEntry;
+          };
           registerGlobalRunRegistryEntry(runId, existingEntry);
-        } else {
-          previousRuntimeBindingId = existingEntry.runtimeBindingId;
-          previousAbortController = existingEntry.abortController;
-          previousAbortSignal = existingEntry.abortSignal;
-          previousWorkflowExecution = existingEntry.workflowExecution;
-          if (existingEntry.runtimeBindingId === undefined) existingEntry.runtimeBindingId = runtimeBindingId;
         }
-        resumeRegistryEntry = existingEntry;
         existingEntry.abortController = abortController;
-        existingEntry.abortSignal = abortController.signal;
+        // Steps and stream-side processors on this segment see the merged
+        // context, as core `DurableAgent.resume` does.
+        existingEntry.requestContext = callbackOptions.requestContext;
+        existingEntry.requestContextRebuilt = false;
+        // An ambiguous send must retry with the admitted metadata and operation hash.
+        const admittedContext = takeover ? suspendedSnapshot.requestContext : undefined;
+        const contextSegment = admittedContext?.[DURABLE_CONTEXT_SEGMENT_KEY] ?? crypto.randomUUID();
+        existingEntry.requestContextSegment = contextSegment;
+        // The resumed execution reports under its own span pair. The claim is held, so this resume is
+        // the one the workers run; they end the pair where the run finishes or parks again.
+        const resumeSegment = takeover
+          ? undefined
+          : openResumeSegment(runId, suspendedSnapshot, callbackOptions.requestContext);
+        existingEntry.resumeAgentSpan = resumeSegment?.agentSpan;
+        existingEntry.resumeModelSpan = resumeSegment?.modelSpan;
+        // Fresh spans capture their own first-chunk clock, never an earlier resume's.
+        existingEntry.resumeCompletionStartTime = undefined;
+        existingEntry.resumeTimeToFirstTokenMs = undefined;
+        // Re-arm the run-level budget for the resumed session, as core does: a
+        // budget on the resume call wins, otherwise the original run's budget from
+        // its registry entry (warm) or persisted workflow input (cold).
+        const { clear: clearTotalTimeout, deadline: segmentDeadline } = armTotalTimeout(
+          existingEntry,
+          abortController,
+          runId,
+          callbackOptions.modelSettings?.timeout?.totalMs ??
+            existingRegistryEntry?.timeoutTotalMs ??
+            (await resumableSnapshot.catch(() => undefined))?.snapshot?.context?.input?.options?.modelSettings?.timeout
+              ?.totalMs,
+        );
+
+        // Replace the paused step's tools with the caller's, as core DurableAgent.resume does: keep
+        // processor-added tools rebuilt for this caller (#27544), take the caller's same-named tool
+        // otherwise, and drop what the caller's build lacks. Later steps start from the caller's build,
+        // and this process's steps adopt it rather than rebuilding for their segment.
+        if (existingRegistryEntry && callerTools) {
+          const stepTools = existingRegistryEntry.tools ?? {};
+          const rebound = rebindProcessorTools(stepTools, callbackOptions.requestContext);
+          const nextTools: Record<string, CoreTool> = {};
+          for (const [name, tool] of Object.entries(stepTools)) {
+            if (rebound[name] !== tool) nextTools[name] = rebound[name]!;
+            else if (name in callerTools) nextTools[name] = callerTools[name]!;
+          }
+          existingRegistryEntry.tools = nextTools;
+          existingRegistryEntry.baseTools = callerTools;
+          existingRegistryEntry.requestTools = callerTools;
+          existingRegistryEntry.toolsSegment = undefined;
+          existingRegistryEntry.toolsRequestContext = undefined;
+        }
 
         // Track cleanup state for the resumed segment so terminal events
         // (finish/error/abort/cleanup) always tear down the registry entry.
         let resumeCleanedUp = false;
         const finalizeResumeRegistry = () => {
+          clearTotalTimeout();
+          releaseToolCallMarker();
           if (resumeCleanedUp) return;
           resumeCleanedUp = true;
-          detachResumeExternalAbort();
+          stopForwardingAbort?.();
+          // A run stopped by its deadline keeps executing until its in-flight step
+          // returns. Keep its entry, whose signal is aborted, so the next
+          // co-located step stops instead of calling the model again; the
+          // registry TTL evicts it.
+          if (isMastraTimeoutError(existingEntry.abortSignal?.reason)) return;
           deleteBoundRunRegistryEntry(runId, runtimeBindingId, abortController);
         };
 
-        const closeResumeOnSuspend =
-          (resumeOptions as any)?.[CLOSE_ON_SUSPEND] === true || resumeOptions?.closeOnSuspend === true;
-
-        // Upstream #27372: the segment being resumed publishes its SUSPENDED event
-        // after its snapshot is saved, so it can land after `resumeOffset`. Every
-        // real re-suspension of this segment streams its own chunk first, so a
-        // SUSPENDED event seen before any chunk belongs to the earlier segment and
-        // must not close (or be reported by) this stream.
+        // The segment being resumed publishes its SUSPENDED event after its
+        // snapshot is saved, so it can land after `resumeOffset`. Every real
+        // re-suspension of this segment streams its own chunk first, so a
+        // SUSPENDED event seen before any chunk belongs to the earlier segment
+        // and must not close (or be reported by) this stream.
         let resumedChunkSeen = false;
+        const resumeSegmentSpan = existingEntry.resumeAgentSpan ?? existingEntry.agentSpan;
         // Re-subscribe to the stream
         const {
           output,
@@ -1825,9 +2405,11 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           detach: detachStream,
           ready,
         } = createDurableAgentStream<TOutput>({
-          pubsub: resumePubsub,
+          pubsub: getPubsub(),
           runId,
           offset: resumeOffset,
+          // Step-finish events carry only the response messages that changed; start from the full list.
+          replayResponseMessagesBeforeOffset: true,
           initialToolCalls,
           messageId: crypto.randomUUID(),
           resumedText,
@@ -1839,12 +2421,18 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           threadId: resumeOptions?.threadId,
           resourceId: resumeOptions?.resourceId,
           structuredOutput: existingEntry.structuredOutput as StructuredOutputOptions<TOutput> | undefined,
+          messageList: existingEntry.messageList,
+          outputProcessors: existingEntry.outputProcessors,
+          processorStates: existingEntry.processorStates,
+          requestContext: callbackOptions.requestContext,
+          tracingContext: resumeSegmentSpan ? { currentSpan: resumeSegmentSpan } : undefined,
           onChunk: chunk => {
             resumedChunkSeen = true;
-            // Upstream #27907: a parked segment is resumable; its observer's
-            // signal must not abort the next segment.
             if (chunk.type === 'tool-call-approval' || chunk.type === 'tool-call-suspended') {
-              detachResumeExternalAbort();
+              stopForwardingAbort?.();
+              // The call parked again, so approving it again is not a duplicate. This runs before the
+              // caller reads the chunk.
+              if (!toolCallId || chunk.payload.toolCallId === toolCallId) releaseToolCallMarker();
             }
             return callbackOptions.onChunk?.(chunk);
           },
@@ -1865,10 +2453,12 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           },
           onSuspended: async data => {
             if (!resumedChunkSeen) return;
+            clearTotalTimeout();
+            releaseToolCallMarker();
             try {
               await callbackOptions.onSuspended?.(data);
             } finally {
-              if (closeResumeOnSuspend) detachStream();
+              if (resumeOptions?.closeOnSuspend) detachStream();
             }
           },
           onAbort: async data => {
@@ -1878,145 +2468,120 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
               finalizeResumeRegistry();
             }
           },
-          // Closing on suspend (upstream's public option or the fork's internal
-          // symbol) is handled in onSuspended above (upstream #27372).
+          // Closing on suspend is handled in onSuspended above.
           closeOnSuspend: false,
         });
+
+        // Set when the run is not resumable: that rejection belongs to this caller only
+        // and must not be published to the run's shared stream topic, which would close
+        // the original run's stream too.
+        let notResumable = false;
+        let sendStarted = false;
         const didThreadRunPublishTerminal = agentThreadStreamRuntime.captureThreadRunTerminalPublish(
           runId,
           agent.getPubSub(),
         );
 
-        const dispatch = ready.then(
-          async () => {
-            if (resumeCancelledBeforeReady) return;
-            resumeSubscriptionReady = true;
-            const admittedWorkflow = getAdmittedWorkflow();
-            const workflowsStore = await mastra!.getStorage()!.getStore('workflows');
-            if (!workflowsStore) {
-              throw new TypeError('Cannot resume Inngest durable-agent run: workflow storage is unavailable');
-            }
-            const snapshot = await workflowsStore.loadWorkflowSnapshot({
-              workflowName: workflowIds.AGENTIC_LOOP,
-              runId,
-            });
-            if (!snapshot) {
-              throw new TypeError(`Cannot resume Inngest durable-agent run ${runId}: snapshot not found`);
-            }
-
-            // Resolve the exact suspended leaf. Tool calls use their call id as
-            // a resume label, and nested suspensions record the remaining path
-            // on the outer step's workflow metadata.
-            const suspendedStepIds = Object.keys(snapshot.suspendedPaths ?? {});
-            const resumeLabels = snapshot.resumeLabels ?? {};
-            const toolCallId = resumeOptions?.toolCallId;
-            const expandToLeafPath = (stepId: string): string[] => {
-              const stepResult = snapshot.context?.[stepId];
-              const nestedPath = stepResult?.suspendPayload?.__workflow_meta?.path;
-              return Array.isArray(nestedPath) ? [stepId, ...nestedPath] : [stepId];
-            };
-
-            let steps: string[];
-            if (toolCallId) {
-              const targetStepId = resumeLabels[toolCallId]?.stepId;
-              if (!targetStepId) {
-                const available = Object.keys(resumeLabels);
-                throw new NonRetriableError(
-                  `Cannot resume run ${runId}: no suspended tool call with id "${toolCallId}". ` +
-                    (available.length > 0
-                      ? `Suspended tool call ids: ${available.join(', ')}.`
-                      : 'No tool calls are currently suspended.'),
-                );
-              }
-              steps = expandToLeafPath(targetStepId);
-            } else {
-              const available = Object.keys(resumeLabels);
-              if (suspendedStepIds.length > 1 || available.length > 1) {
-                throw new NonRetriableError(
-                  `Cannot resume run ${runId}: more than one suspension is parked. ` +
-                    'Pass "toolCallId" to choose which suspended tool call to resume.' +
-                    (available.length > 0 ? ` Suspended tool call ids: ${available.join(', ')}.` : ''),
-                );
-              }
-              steps = suspendedStepIds[0] ? expandToLeafPath(suspendedStepIds[0]) : [];
-            }
-
-            // Continue the trace the run suspended in (upstream #21566). The
-            // anchor is persisted on the suspend snapshot, so it is stable across
-            // dispatch retries and hashes identically on the worker.
-            const suspendedTracingContext = snapshot.tracingContext;
-            const tracingOptions = suspendedTracingContext?.traceId
-              ? {
-                  traceId: suspendedTracingContext.traceId,
-                  ...(suspendedTracingContext.spanId === undefined
-                    ? {}
-                    : { parentSpanId: suspendedTracingContext.spanId }),
-                }
-              : undefined;
-            // A resumed run keeps the scopes it started with (upstream #26593).
-            // A rejection belongs to this caller only: the parked run stays
-            // resumable, so it is not published to the run's shared stream.
-            const resumeScopeEntries: Record<string, unknown> = {};
-            try {
-              keepSuspendedRunScopes(snapshot, resumeScopeEntries, resumeOptions);
-            } catch (error) {
-              callerOnlyResumeRejection = true;
-              throw error;
-            }
-            let resumeRequestContext = prepareResumeRequestContext(
-              resumeOptions?.requestContext,
-              resumeOptions?.requireToolPermissionPolicy,
-              snapshot.requestContext,
-            );
-            for (const [key, value] of Object.entries(resumeScopeEntries)) {
-              resumeRequestContext ??= new RequestContext();
-              resumeRequestContext.set(key, value);
-            }
-            const run = (await admittedWorkflow.createRun({
-              runId,
-              resourceId: resumeOptions?.resourceId,
-            })) as InngestRun;
-            resumeDispatchStarted = true;
-            await run.resumeAsync({
-              resumeData,
-              step: steps,
-              requestContext: resumeRequestContext,
-              // Generic workflows merge snapshot context. Durable agents replace
-              // it with the independently allowlisted snapshot/fresh subset above
-              // so pre-hardening snapshots can't reintroduce stored credentials.
-              __requestContextMode: 'replace',
-              actor: resumeOptions?.actor,
-              ...(tracingOptions === undefined ? {} : { tracingOptions }),
-            });
-          },
-          async error => {
-            rollbackResumeSetup();
-            releaseResumeReservation();
+        const dispatch = ready.then(async () => {
+          const snapshot = suspendedSnapshot;
+          const requestContext = prepareResumeRequestContext(
+            resumeOptions?.requestContext,
+            resumeOptions?.requireToolPermissionPolicy,
+            snapshot.requestContext,
+          )?.toJSON() ?? {};
+          try {
+            keepSuspendedRunScopes(snapshot, requestContext, resumeOptions);
+          } catch (error) {
+            // A scope rejection belongs to this caller; the parked run stays resumable.
+            notResumable = true;
             throw error;
-          },
-        );
+          }
+          carrySegmentSpans(
+            requestContext,
+            runId,
+            admittedContext?.mastra__durableSegments?.[runId] ?? resumeSegment?.carried ?? null,
+          );
+          const tracingOptions = snapshot?.tracingContext
+            ? {
+                traceId: snapshot.tracingContext.traceId,
+                parentSpanId: snapshot.tracingContext.spanId,
+              }
+            : undefined;
 
-        const workflowExecution = dispatch.catch(async error => {
-          if (callerOnlyResumeRejection) return;
-          await emitError(runId, error instanceof Error ? error : new Error(String(error))).catch(() => {});
+          const run = (await getAdmittedWorkflow().createRun({
+            runId,
+            resourceId: resumeOptions?.resourceId,
+          })) as InngestRun;
+          await run.resumeAsync({
+            __onResumeAdmitted: () => {
+              sendStarted = true;
+            },
+            resumeData,
+            step: steps,
+            label: toolCallId,
+            __resumeClaim: claim.fence,
+            requestContext: requestContextFromEntries(withSegmentDeadline(
+              { ...requestContext, [DURABLE_CONTEXT_SEGMENT_KEY]: contextSegment },
+              admittedContext?.[RUN_DEADLINE_KEY] ?? segmentDeadline,
+            )),
+            __requestContextMode: 'replace',
+            actor: resumeOptions?.actor,
+            tracingOptions,
+          });
         });
-        void dispatch.finally(releaseResumeReservation).catch(() => {});
 
+        // The registry tracks the whole dispatch, including pre-admission failures.
+        const workflowExecution = dispatch.catch(error => {
+          // A send without an acknowledgement may still execute. A terminal
+          // stream error would retire its binding before the worker can use it.
+          if (!notResumable && !sendStarted) void emitError(runId, error);
+        });
         existingEntry.workflowExecution = workflowExecution;
 
-        // A successful resume means Inngest accepted the dispatch. Surface
-        // selection, subscription, and send failures to the caller instead of
-        // returning a stream for a run that remains parked.
+        // Await the dispatch itself (not workflow completion) so a failure to hand the
+        // resume event to Inngest rejects the caller. Previously it was fire-and-forget:
+        // resume() resolved successfully while the run stayed parked and resumable, and
+        // the only signal was a terminal error on the stream.
         try {
           await dispatch;
         } catch (error) {
+          // A run that was never resumed must not keep its registry entry or stream
+          // subscription, otherwise a later resume of the same runId is blocked.
           streamCleanup();
+          if (sendStarted) {
+            // Keep the worker's binding and abort controller until the lease
+            // expires or that execution completes.
+            releaseToolCallMarker();
+          } else if (previousEntry && existingEntry.abortController === abortController) {
+            clearTotalTimeout();
+            releaseToolCallMarker();
+            stopForwardingAbort();
+            for (const key of Object.keys(existingEntry)) {
+              if (!Object.hasOwn(previousEntry, key)) Reflect.deleteProperty(existingEntry, key);
+            }
+            Object.assign(existingEntry, previousEntry);
+          } else {
+            finalizeResumeRegistry();
+          }
+          // A failed send may still have reached Inngest, so the claim stays until its lease lapses and a
+          // later resume takes it over, and the pair stays open for the worker that may yet end it. A
+          // failure before sending hands the suspension straight back and ends the pair here.
+          if (!sendStarted) {
+            const failure = getErrorFromUnknown(error);
+            for (const span of [resumeSegment?.modelSpan, resumeSegment?.agentSpan]) {
+              span?.error({ error: failure, ...executionFailureTermination(failure), endSpan: true });
+            }
+            await claim
+              .release()
+              .catch(releaseError =>
+                mastra
+                  ?.getLogger?.()
+                  ?.warn?.(`[InngestAgent] resume(${runId}) failed to release its claim`, releaseError),
+              );
+          }
           throw error;
         }
 
-        // Publish the resumed segment to the thread feed (upstream #25759):
-        // continue the thread's registered run, or register this segment when
-        // the original run is no longer tracked here.
         const resumeMemory = (
           resumeOptions as InngestAgentResumeOptions<TOutput> & {
             memory?: AgentExecutionOptions<TOutput>['memory'];
@@ -2042,14 +2607,17 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           resumeStreamOptions,
           agent.getPubSub(),
         );
-        const terminalPublishedDuringDispatch = !closeResumeOnSuspend && didThreadRunPublishTerminal?.();
+        const terminalPublishedDuringDispatch = !resumeOptions?.closeOnSuspend && didThreadRunPublishTerminal?.();
         if (!continued && !terminalPublishedDuringDispatch) {
           await agentThreadStreamRuntime.registerRun(
             proxyRef as unknown as Agent<any, any, any, any>,
             output,
             resumeStreamOptions,
             agent.getPubSub(),
-            closeResumeOnSuspend ? undefined : { continuation: 'across-suspension' },
+            {
+              continuation: resumeOptions?.closeOnSuspend ? undefined : 'across-suspension',
+              stepOwner: () => getBoundRunRegistryEntry(runId, runtimeBindingId, mastra),
+            },
           );
         }
 
@@ -2063,12 +2631,6 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
 
         const cleanup = () => {
           streamCleanup();
-          if (!resumeSubscriptionReady) {
-            resumeCancelledBeforeReady = true;
-            rollbackResumeSetup();
-            releaseResumeReservation();
-            return;
-          }
           finalizeResumeRegistry();
         };
 
@@ -2080,19 +2642,16 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           runId,
           threadId: resumeOptions?.threadId,
           resourceId: resumeOptions?.resourceId,
+          traceId: output.traceId,
+          spanId: output.spanId,
           cleanup,
           abort,
           // Internal: stream-only cleanup for resumeGenerate() to release the
           // subscription on suspend without dropping the resumed registry entry.
           [STREAM_CLEANUP]: streamCleanup,
         } as InngestAgentStreamResult<TOutput>;
-      } catch (error) {
-        // Once dispatch begins its acknowledgement can be ambiguous. Preserve
-        // the binding/abort tombstone for a possibly queued worker; definite
-        // pre-dispatch failures can release the provisional registry state.
-        if (!resumeDispatchStarted) rollbackResumeSetup();
+      } finally {
         releaseResumeReservation();
-        throw error;
       }
     },
 
@@ -2108,6 +2667,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
         agent: agent as Agent<string, any, TOutput>,
         messages,
         options: prepareOptions,
+        callScopes: (prepareOptions as { scopes?: string[] } | undefined)?.scopes,
         resolvedDefaultOptions: defaultOptions as AgentExecutionOptions<TOutput>,
         ...(requestContext ? { requestContext } : {}),
         durableRequestContextKeys,
@@ -2144,15 +2704,41 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       return { recovered: [], succeeded: 0, failed: 0 };
     },
 
+    async __getRunRecord(runId) {
+      // Inngest runs publish no core run record. Their loop row is written as `running`
+      // before dispatch and replaced by the engine once the run suspends or ends, so it
+      // carries the same owner and lifecycle a run record would.
+      const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
+      const snapshot = await workflowsStore?.loadWorkflowSnapshot({
+        workflowName: workflowIds.AGENTIC_LOOP,
+        runId,
+      });
+      const input = snapshot?.context?.input as
+        | { agentId?: string; state?: { threadId?: string; resourceId?: string } }
+        | undefined;
+      if (!snapshot || !input || input.agentId !== agentId) return undefined;
+      const parked =
+        snapshot.status === 'suspended' ||
+        (snapshot.status === 'running' && Object.keys(snapshot.suspendedPaths ?? {}).length > 0);
+      const live = ['running', 'waiting', 'pending'].includes(snapshot.status);
+      return {
+        agentId,
+        runId,
+        threadId: input.state?.threadId,
+        resourceId: input.state?.resourceId,
+        status: parked ? 'suspended' : live ? 'running' : 'finished',
+        updatedAt: snapshot.timestamp,
+      };
+    },
+
     async observe(runId, observeOptions) {
       const runtimeBindingId = await resolveRuntimeBindingId(runId);
+      const observedEntry = getRunRegistryEntry(runId, mastra);
+      const observedAgentSpan =
+        observedEntry?.resumeAgentSpan ?? observedEntry?.agentSpan ?? (await loadRunAgentSpan(runId));
 
       // Create the stream subscription with offset support
-      const {
-        output,
-        cleanup: streamCleanup,
-        ready,
-      } = createDurableAgentStream<TOutput>({
+      const stream = createDurableAgentStream<TOutput>({
         pubsub: getPubsub(),
         runId,
         messageId: crypto.randomUUID(),
@@ -2162,24 +2748,77 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           version: 'v3',
         },
         offset: observeOptions?.offset,
-        structuredOutput: getRunRegistryEntry(runId, mastra)?.structuredOutput as
-          | StructuredOutputOptions<TOutput>
-          | undefined,
+        replayResponseMessagesBeforeOffset: true,
+        idleTimeoutMs: observeOptions?.idleTimeoutMs,
+        isAlive: observeOptions?.isAlive,
+        structuredOutput: observedEntry?.structuredOutput as StructuredOutputOptions<TOutput> | undefined,
+        tracingContext: observedAgentSpan ? { currentSpan: observedAgentSpan } : undefined,
         onChunk: observeOptions?.onChunk,
         onStepFinish: observeOptions?.onStepFinish,
         onFinish: observeOptions?.onFinish,
         onError: observeOptions?.onError,
         onSuspended: observeOptions?.onSuspended,
       });
+      const { output, cleanup: streamCleanup, ready, detach } = stream;
 
-      await ready;
+      // As in core `DurableAgent.observe()`: this output belongs to this
+      // observer alone, so a consumer that stops reading fullStream detaches
+      // the pubsub subscription instead of leaving it open.
+      //
+      // Kept inline rather than using core's `detachFullStreamOnEnd`: the
+      // `@mastra/core` peer range admits published versions (1.83.0-alpha.7
+      // through .9) that do not export it, which would fail at module load.
+      // Migrate this call site once a released core supplies the export.
+      const baseFullStream = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(output), 'fullStream')!.get!;
+      Object.defineProperty(output, 'fullStream', {
+        configurable: true,
+        get(this: typeof output) {
+          // `this` is the real instance (the destructurable proxy reads getters
+          // with its target as receiver); the proxy itself can't reach private fields.
+          const reader = (baseFullStream.call(this) as ReadableStream<ChunkType<TOutput>>).getReader();
+          return new ReadableStream<ChunkType<TOutput>>({
+            async pull(controller) {
+              let result: Awaited<ReturnType<typeof reader.read>>;
+              try {
+                result = await reader.read();
+              } catch (error) {
+                detach();
+                throw error;
+              }
+              if (result.done) {
+                detach();
+                controller.close();
+              } else {
+                controller.enqueue(result.value);
+              }
+            },
+            cancel(reason) {
+              detach();
+              return reader.cancel(reason);
+            },
+          });
+        },
+      });
 
-      // `observe()` does not own the run, but it can still stop it: closing the
-      // local subscription and publishing an abort request, which reaches the
-      // worker actually executing it.
+      // Reconcile only after subscribing, so a completion racing attachment is
+      // not lost: close at once when nothing will publish to the run again.
+      try {
+        await ready;
+        await stream.waitForEventDelivery();
+        const reconciledVersion = stream.activityVersion;
+        if ((await isObservationComplete(runId)) && stream.activityVersion === reconciledVersion) detach();
+      } catch (error) {
+        detach();
+        throw error;
+      }
+
+      // `observe()` does not own the run, but it can still stop it by publishing
+      // an abort request, which reaches the worker actually executing it. The
+      // observation stays open until the run publishes its abort finish.
       const abort = async (_reason?: unknown) => {
         streamCleanup();
         await requestRemoteAbort(runId, runtimeBindingId);
+        if (agentThreadStreamRuntime.isRunParked(runId, agent.getPubSub())) agent.abortRunStream(runId);
       };
 
       return {
@@ -2188,7 +2827,10 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
           return output.fullStream as ReadableStream<any>;
         },
         runId,
+        traceId: output.traceId,
+        spanId: output.spanId,
         cleanup: streamCleanup,
+        detach,
         abort,
       };
     },
@@ -2539,6 +3181,40 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       return true;
     },
 
+    // Defined here so the proxy doesn't forward it to the wrapped Agent, whose
+    // version would call that Agent's abortThreadStream and skip the override above.
+    async __abortThreadStreamAcrossProcesses(abortOptions) {
+      const aborted = proxyRef!.abortThreadStream(abortOptions);
+      if (aborted || abortOptions.localOnly) return aborted;
+      // This server never saw the run: the thread lease names it wherever it
+      // started, as in DurableAgent (#28310).
+      const threadPubSub = agent.getPubSub();
+      const runId = await agentThreadStreamRuntime.getThreadLeaseOwnerRunId(threadPubSub, abortOptions);
+      if (!runId) return false;
+      if (abortOptions.expectedRunId !== undefined && abortOptions.expectedRunId !== runId) return false;
+      // Same split as DurableAgent: the thread request also releases a parked run.
+      await Promise.all([
+        agentThreadStreamRuntime.requestThreadRunAbort(threadPubSub, abortOptions, runId),
+        abortOptions.clearPendingSignals ? undefined : requestRemoteAbort(runId, await resolveRuntimeBindingId(runId)),
+      ]);
+      return true;
+    },
+
+    // untilIdle streams are tracked on this agent, not the wrapped one, so
+    // the wrapped Agent's check would never see them (#29785).
+    __untilIdleHandlesBackgroundTask(threadId, resourceId, taskId) {
+      return untilIdleHandlesBackgroundTask(activeStreamUntilIdle, threadId, resourceId, taskId);
+    },
+
+    // Defined here too: the proxy binds forwarded methods to the wrapped Agent,
+    // so its version would call its own check above instead of this agent's.
+    async __notifyBackgroundTaskFinished(params) {
+      if (untilIdleHandlesBackgroundTask(activeStreamUntilIdle, params.threadId, params.resourceId, params.taskId)) {
+        return;
+      }
+      return agent.__notifyBackgroundTaskFinished(params);
+    },
+
     abortRunStream(runId) {
       const wrapperClose = getRunStreamSlot(activeStreamUntilIdle, runId);
       if (wrapperClose) {
@@ -2552,6 +3228,25 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
       return aborted || getRunRegistryEntry(runId, mastra) !== undefined;
     },
 
+    // Mirrors DurableAgent.__abortRunAcknowledged: a registry entry is not
+    // confirmation, the run normally executes on an Inngest worker.
+    async __abortRunAcknowledged(runId) {
+      const wrapperClose = getRunStreamSlot(activeStreamUntilIdle, runId);
+      if (wrapperClose) {
+        wrapperClose();
+        return true;
+      }
+      if (agent.abortRunStream(runId)) {
+        abortDurableRun(runId);
+        return true;
+      }
+      try {
+        return await requestAcknowledgedAbort(getPubsub(), runId);
+      } finally {
+        abortLocalController(runId);
+      }
+    },
+
     __fork() {
       // Re-wrap a fork of the underlying agent so editor overrides keep
       // durable execution (mirrors DurableAgent.__fork, see #18106).
@@ -2561,7 +3256,7 @@ export function createInngestAgent<TOutput = undefined>(options: CreateInngestAg
         ...forkOptions,
         agent: agent.__fork(),
         pubsub: innerPubsub,
-        cache: _customCache,
+        cache: cache === false ? false : _customCache,
         mastra,
       });
     },

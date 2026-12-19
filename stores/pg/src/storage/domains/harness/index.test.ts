@@ -34,7 +34,7 @@ import type {
 import pg from 'pg';
 import { describe, expect, it, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 
-import { exportSchemas, HarnessPG, PostgresStore } from '../..';
+import { exportSchemas, HarnessPG, PostgresStore } from '../../index';
 import { TEST_CONFIG } from '../../test-utils';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });

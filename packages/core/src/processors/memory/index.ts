@@ -8,7 +8,13 @@ export type {
 export { filterToolCallMessages, preserveSealedMessageBoundary } from '../tool-call-filter-utils';
 
 export { prepareWorkingMemoryPromptData, WorkingMemory } from './working-memory';
-export type { WorkingMemoryTemplate, WorkingMemoryConfig } from './working-memory';
+export type {
+  WorkingMemoryTemplate,
+  WorkingMemoryConfig,
+  WorkingMemoryInstructionArgs,
+  WorkingMemoryInstructionKind,
+  WorkingMemoryInstructionProvider,
+} from './working-memory';
 
 export { SemanticRecall } from './semantic-recall';
 export type { SemanticRecallOptions } from './semantic-recall';

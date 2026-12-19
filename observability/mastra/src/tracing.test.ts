@@ -33,12 +33,11 @@ expect.extend({
         message: () => `expected ${received} not to be a valid OpenTelemetry span ID (64-bit, 16 hex chars)`,
         pass: true,
       };
-    } else {
-      return {
-        message: () => `expected ${received} to be a valid OpenTelemetry span ID (64-bit, 16 hex chars)`,
-        pass: false,
-      };
     }
+    return {
+      message: () => `expected ${received} to be a valid OpenTelemetry span ID (64-bit, 16 hex chars)`,
+      pass: false,
+    };
   },
 
   toBeValidTraceId(received: string) {
@@ -50,24 +49,19 @@ expect.extend({
         message: () => `expected ${received} not to be a valid OpenTelemetry trace ID (128-bit, 32 hex chars)`,
         pass: true,
       };
-    } else {
-      return {
-        message: () => `expected ${received} to be a valid OpenTelemetry trace ID (128-bit, 32 hex chars)`,
-        pass: false,
-      };
     }
+    return {
+      message: () => `expected ${received} to be a valid OpenTelemetry trace ID (128-bit, 32 hex chars)`,
+      pass: false,
+    };
   },
 });
 
 // TypeScript declarations for custom matchers
 declare module 'vitest' {
-  interface Assertion<T = any> {
-    toBeValidSpanId(): T;
-    toBeValidTraceId(): T;
-  }
-  interface AsymmetricMatchersContaining {
-    toBeValidSpanId(): any;
-    toBeValidTraceId(): any;
+  interface Matchers<R, T> {
+    toBeValidSpanId(): R;
+    toBeValidTraceId(): R;
   }
 }
 
@@ -695,6 +689,26 @@ describe('Tracing', () => {
         attributes: {},
       });
       expect(span2.id).toBe('no-op');
+
+      mockRandom.mockRestore();
+    });
+
+    it('accepts the string sampling type from the docs', () => {
+      const mockRandom = vi.spyOn(Math, 'random');
+      const tracing = new DefaultObservabilityInstance({
+        serviceName: 'test-tracing',
+        name: 'test-instance',
+        sampling: { type: 'ratio', probability: 0.5 },
+        exporters: [testExporter],
+      });
+
+      expect(tracing.getConfig().sampling).toEqual({ type: SamplingStrategyType.RATIO, probability: 0.5 });
+
+      mockRandom.mockReturnValueOnce(0.3);
+      expect(tracing.startSpan({ type: SpanType.GENERIC, name: 'kept', attributes: {} }).id).toBeValidSpanId();
+
+      mockRandom.mockReturnValueOnce(0.8);
+      expect(tracing.startSpan({ type: SpanType.GENERIC, name: 'dropped', attributes: {} }).id).toBe('no-op');
 
       mockRandom.mockRestore();
     });

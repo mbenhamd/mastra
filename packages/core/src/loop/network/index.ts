@@ -1,6 +1,5 @@
 import { parsePartialJson } from '@internal/ai-sdk-v5';
 import { z } from 'zod/v4';
-import type { Mastra } from '../..';
 import type { MultiPrimitiveExecutionOptions, NetworkOptions } from '../../agent/agent.types';
 import { Agent, tryGenerateWithJsonFallback } from '../../agent/index';
 import { MessageList } from '../../agent/message-list';
@@ -8,8 +7,11 @@ import type { MastraDBMessage, MessageListInput } from '../../agent/message-list
 import { DEFAULT_TOOL_DECLINE_REASON, resolveDeclineReason } from '../../agent/tool-approval';
 import type { StructuredOutputOptions } from '../../agent/types';
 import { ErrorCategory, ErrorDomain, MastraError } from '../../error';
+import type { Mastra } from '../../index';
 import type { MastraLLMVNext } from '../../llm/model/model.loop';
 import { noopLogger } from '../../logger';
+import { persistGeneratedMessages } from '../../memory/internal';
+import type { MemoryConfigInternal } from '../../memory/types';
 import type { ObservabilityContext } from '../../observability';
 import { createObservabilityContext, InternalSpans, resolveObservabilityContext } from '../../observability';
 import { ProcessorRunner } from '../../processors/runner';
@@ -17,13 +19,14 @@ import type { RequestContext } from '../../request-context';
 import type { PublicSchema } from '../../schema';
 import { isStandardSchemaWithJSON, toStandardSchema, standardSchemaToJSONSchema } from '../../schema';
 import { ChunkFrom } from '../../stream';
-import type { ChunkType } from '../../stream';
+import type { ChunkType, DataChunkType } from '../../stream';
 import { escapeUnescapedControlCharsInJsonStrings } from '../../stream/base/output-format-handlers';
 import { MastraAgentNetworkStream } from '../../stream/MastraAgentNetworkStream';
 import { resolveToolRequiresApproval } from '../../tools/approval';
 import type { IdGeneratorContext } from '../../types';
 import { safeStringify } from '../../utils/safe-stringify';
 import { createWorkflow } from '../../workflows/create';
+import { loadStepResults } from '../../workflows/run-journal';
 import type { Step, SuspendOptions } from '../../workflows/step';
 import { createStep } from '../../workflows/workflow';
 import { PRIMITIVE_TYPES } from '../types';
@@ -74,8 +77,17 @@ function assertNetworkSupportsMemory(memory: Awaited<ReturnType<Agent['getMemory
       ? (memoryConfig as { observationalMemory?: unknown }).observationalMemory
       : undefined;
 
+  // A call-level OM opt-in counts only if it is still on after merging with the Memory instance's config.
+  const runtimeObservationalMemoryEnabled =
+    isObservationalMemoryEnabled(runtimeObservationalMemory) &&
+    isObservationalMemoryEnabled(
+      memory
+        ? memory.getMergedThreadConfig(memoryConfig as MemoryConfigInternal).observationalMemory
+        : runtimeObservationalMemory,
+    );
+
   if (
-    isObservationalMemoryEnabled(runtimeObservationalMemory) ||
+    runtimeObservationalMemoryEnabled ||
     (runtimeObservationalMemory === undefined && isObservationalMemoryEnabled(configuredObservationalMemory))
   ) {
     throw new MastraError({
@@ -287,7 +299,7 @@ export function getLastMessage(messages: MessageListInput) {
       const parts = lastMessage.parts;
       if (Array.isArray(parts)) {
         const lastPart = parts[parts.length - 1];
-        if (lastPart?.type === 'text' && lastPart?.text) {
+        if (lastPart?.type === 'text' && 'text' in lastPart && typeof lastPart.text === 'string' && lastPart.text) {
           message = lastPart.text;
         }
       }
@@ -334,28 +346,22 @@ export async function prepareMemoryStep({
   if (typeof messages === 'string') {
     userMessage = messages;
     if (memory) {
-      promises.push(
-        memory.saveMessages({
-          messages: [
-            {
-              id: generateId({
-                idType: 'message',
-                source: 'agent',
-                threadId: thread?.id,
-                resourceId: thread?.resourceId,
-                role: 'user',
-              }),
-              type: 'text',
-              role: 'user',
-              content: { parts: [{ type: 'text', text: messages }], format: 2 },
-              createdAt: new Date(),
-              threadId: thread?.id,
-              resourceId: thread?.resourceId,
-            },
-          ] as MastraDBMessage[],
-          observabilityContext,
+      const message: MastraDBMessage = {
+        id: generateId({
+          idType: 'message',
+          source: 'agent',
+          threadId: thread?.id,
+          resourceId: thread?.resourceId,
+          role: 'user',
         }),
-      );
+        type: 'text',
+        role: 'user',
+        content: { parts: [{ type: 'text', text: messages }], format: 2 },
+        createdAt: new Date(),
+        threadId: thread?.id,
+        resourceId: thread?.resourceId,
+      };
+      promises.push(persistGeneratedMessages(memory, { messages: [message], observabilityContext }, [message.id]));
     }
   } else {
     const messageList = new MessageList({
@@ -369,10 +375,14 @@ export async function prepareMemoryStep({
 
     if (memory) {
       promises.push(
-        memory.saveMessages({
-          messages: messagesToSave,
-          observabilityContext,
-        }),
+        persistGeneratedMessages(
+          memory,
+          {
+            messages: messagesToSave,
+            observabilityContext,
+          },
+          [],
+        ),
       );
     }
 
@@ -444,14 +454,7 @@ export async function prepareMemoryStep({
  * are applied to all messages saved during network execution.
  */
 async function saveMessagesWithProcessors(
-  memory:
-    | {
-        saveMessages: (params: {
-          messages: MastraDBMessage[];
-          observabilityContext?: Partial<ObservabilityContext>;
-        }) => Promise<{ messages: MastraDBMessage[] }>;
-      }
-    | undefined,
+  memory: Awaited<ReturnType<Agent['getMemory']>>,
   messages: MastraDBMessage[],
   processorRunner: ProcessorRunner | null,
   context?: {
@@ -464,7 +467,11 @@ async function saveMessagesWithProcessors(
   const resolved = resolveObservabilityContext(observabilityContext);
 
   if (!processorRunner || messages.length === 0) {
-    await memory.saveMessages({ messages, observabilityContext: resolved });
+    await persistGeneratedMessages(
+      memory,
+      { messages, observabilityContext: resolved },
+      messages.map(message => message.id),
+    );
     return;
   }
 
@@ -478,7 +485,11 @@ async function saveMessagesWithProcessors(
 
   // Get the processed messages and save them
   const processedMessages = messageList.get.response.db();
-  await memory.saveMessages({ messages: processedMessages, observabilityContext: resolved });
+  await persistGeneratedMessages(
+    memory,
+    { messages: processedMessages, observabilityContext: resolved },
+    processedMessages.map(message => message.id),
+  );
 }
 
 async function saveFinalResultIfProvided({
@@ -600,6 +611,7 @@ export async function createNetworkLoop({
           inputProcessors: [],
           logger: agent.getMastraInstance()?.getLogger() || noopLogger,
           agentName: agent.name,
+          agent,
         })
       : null;
 
@@ -1040,7 +1052,7 @@ export async function createNetworkLoop({
 
       let finalText = await result.text;
       if (toolCallDeclined) {
-        finalText = finalText + `\n\n${declineReason}`;
+        finalText += `\n\n${declineReason}`;
       }
 
       // When the sub-agent was aborted, skip saving partial results to memory
@@ -1137,35 +1149,34 @@ export async function createNetworkLoop({
             : {}),
           runId: stepId,
         });
-      } else {
-        const endPayload = {
-          task: inputData.task,
-          agentId,
-          result: finalText,
-          isComplete: false,
-          iteration: inputData.iteration,
-          runId: stepId,
-        };
-
-        await writer.write({
-          type: 'agent-execution-end',
-          payload: {
-            ...endPayload,
-            usage: await result.usage,
-          },
-          from: ChunkFrom.NETWORK,
-          runId,
-        });
-
-        return {
-          task: inputData.task,
-          primitiveId: inputData.primitiveId,
-          primitiveType: inputData.primitiveType,
-          result: finalText,
-          isComplete: false,
-          iteration: inputData.iteration,
-        };
       }
+      const endPayload = {
+        task: inputData.task,
+        agentId,
+        result: finalText,
+        isComplete: false,
+        iteration: inputData.iteration,
+        runId: stepId,
+      };
+
+      await writer.write({
+        type: 'agent-execution-end',
+        payload: {
+          ...endPayload,
+          usage: await result.usage,
+        },
+        from: ChunkFrom.NETWORK,
+        runId,
+      });
+
+      return {
+        task: inputData.task,
+        primitiveId: inputData.primitiveId,
+        primitiveType: inputData.primitiveType,
+        result: finalText,
+        isComplete: false,
+        iteration: inputData.iteration,
+      };
     },
   });
 
@@ -1253,7 +1264,12 @@ export async function createNetworkLoop({
 
       // listen for the network-level abort signal
       const networkAbortCb = async () => {
-        await run.cancel();
+        // run.cancel() rejects when the cancel can't be published; an event listener has no caller to surface it to.
+        try {
+          await run.cancel();
+        } catch (err) {
+          mastra?.getLogger()?.error(`Failed to cancel workflow "${wf.id}" run ${runId} after network abort`, err);
+        }
         await onAbort?.({
           primitiveType: 'workflow',
           primitiveId: inputData.primitiveId,
@@ -1299,7 +1315,7 @@ export async function createNetworkLoop({
       // let result: any;
       // let stepResults: Record<string, any> = {};
       let workflowCancelled = false;
-      let chunks: ChunkType[] = [];
+      let chunks: (ChunkType | DataChunkType)[] = [];
       for await (const chunk of stream.fullStream) {
         chunks.push(chunk);
         await writer?.write({
@@ -1318,7 +1334,21 @@ export async function createNetworkLoop({
 
       let runSuccess = true;
 
-      const workflowState = await stream.result;
+      const runResult = await stream.result;
+      // Aborted runs do not need their step history or a result saved to memory.
+      if (workflowCancelled && abortSignal?.aborted) {
+        return handleAbort({
+          writer,
+          eventType: 'workflow-execution-abort',
+          primitiveType: 'workflow',
+          primitiveId: inputData.primitiveId,
+          iteration: inputData.iteration,
+          task: inputData.task,
+        });
+      }
+
+      // The whole run result goes to memory and the stream, so a storage v2 result's steps are loaded back.
+      const workflowState = runResult && { ...runResult, steps: await loadStepResults(runResult.steps) };
 
       if (!workflowState?.status || workflowState?.status === 'failed') {
         runSuccess = false;
@@ -1368,18 +1398,6 @@ export async function createNetworkLoop({
 
       const memory = await agent.getMemory({ requestContext: requestContext });
       const initData = await getInitData<{ threadId: string; threadResourceId: string }>();
-
-      // When the workflow was cancelled due to abort, skip saving results to memory
-      if (workflowCancelled && abortSignal?.aborted) {
-        return handleAbort({
-          writer,
-          eventType: 'workflow-execution-abort',
-          primitiveType: 'workflow',
-          primitiveId: inputData.primitiveId,
-          iteration: inputData.iteration,
-          task: inputData.task,
-        });
-      }
 
       await saveMessagesWithProcessors(
         memory,
@@ -1448,31 +1466,30 @@ export async function createNetworkLoop({
           runId,
         });
         return suspend({ ...toolData, workflowSuspended: suspendPayload });
-      } else {
-        const endPayload = {
-          task: inputData.task,
-          primitiveId: inputData.primitiveId,
-          primitiveType: inputData.primitiveType,
-          result: finalResult,
-          isComplete: false,
-          iteration: inputData.iteration,
-        };
-
-        await writer?.write({
-          type: 'workflow-execution-end',
-          payload: {
-            ...endPayload,
-            result: workflowState,
-            name: wf.name,
-            runId: stepId,
-            usage: await stream.usage,
-          },
-          from: ChunkFrom.NETWORK,
-          runId,
-        });
-
-        return endPayload;
       }
+      const endPayload = {
+        task: inputData.task,
+        primitiveId: inputData.primitiveId,
+        primitiveType: inputData.primitiveType,
+        result: finalResult,
+        isComplete: false,
+        iteration: inputData.iteration,
+      };
+
+      await writer?.write({
+        type: 'workflow-execution-end',
+        payload: {
+          ...endPayload,
+          result: workflowState,
+          name: wf.name,
+          runId: stepId,
+          usage: await stream.usage,
+        },
+        from: ChunkFrom.NETWORK,
+        runId,
+      });
+
+      return endPayload;
     },
   });
 
@@ -2639,14 +2656,13 @@ export async function networkLoop<OUTPUT = undefined>({
           validationPassed: true,
           completionReason: completionResult.completionReason || 'Task complete',
         };
-      } else {
-        return {
-          ...inputData,
-          isComplete: false,
-          validationPassed: false,
-          validationFeedback: feedback,
-        };
       }
+      return {
+        ...inputData,
+        isComplete: false,
+        validationPassed: false,
+        validationFeedback: feedback,
+      };
     },
   });
 

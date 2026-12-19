@@ -6,15 +6,16 @@ export type { MastraDBMessage } from '../agent';
 import type { EmbeddingModelId } from '../llm/model/index.js';
 import type { ModelRouterModelId } from '../llm/model/provider-registry.js';
 import type { MastraLanguageModel, MastraModelConfig } from '../llm/model/shared.types';
+import type { InputProcessorOrWorkflow } from '../processors';
 import type { MessageHistoryToolCallFilterOptions } from '../processors/memory';
 import type { RequestContext } from '../request-context';
 import type { PublicSchema } from '../schema';
-import type { MastraCompositeStore, ObservationalMemorySourceWriteGuard } from '../storage';
+import type { MastraCompositeStore, ObservationalMemoryRecord, ObservationalMemorySourceWriteGuard } from '../storage';
 import type { DynamicArgument } from '../types';
 import type { MastraEmbeddingModel, MastraEmbeddingOptions, MastraVector } from '../vector';
 import type { VectorFilter } from '../vector/filter/base';
 import type { MemoryRunStateAccessor } from './run-state';
-import type { MemoryProcessor } from '.';
+import type { MemoryProcessor } from './index';
 
 export type { Message as AiMessageType } from '@internal/ai-sdk-v4';
 export type { MastraLanguageModel };
@@ -445,6 +446,27 @@ export type SemanticRecall = {
    * ```
    */
   indexName?: string;
+
+  /**
+   * Largest number of characters of message text sent to the embedder in one input. Longer
+   * messages are split into chunks, each stored as its own vector row.
+   *
+   * Measured in characters because no single tokenizer matches every embedder. The default of
+   * 16,384 is about 4096 English tokens. Chinese, Japanese and Korean text, and code, use more
+   * tokens per character, so lower it when your embedder's input limit is close. When unset and
+   * the embedder declares `maxInputTokens` (as `@mastra/fastembed` models do), the limit is
+   * derived from that instead.
+   *
+   * Only read from the options passed to the `Memory` constructor. Memory options given per
+   * request (for example through `agent.stream(..., { memory: { options } })`) don't change it.
+   *
+   * @default 16384
+   * @example
+   * ```typescript
+   * maxChunkChars: 6000 // Mostly Japanese text with an 8192-token embedder
+   * ```
+   */
+  maxChunkChars?: number;
 };
 
 /**
@@ -473,8 +495,7 @@ export type ObservationalMemoryActivationTTLByProvider = {
 };
 
 export type ObservationalMemoryActivationTTL =
-  | ObservationalMemoryActivationTTLValue
-  | ObservationalMemoryActivationTTLByProvider;
+  ObservationalMemoryActivationTTLValue | ObservationalMemoryActivationTTLByProvider;
 
 /**
  * Configuration for the observation step in Observational Memory.
@@ -488,7 +509,10 @@ export interface ObservationalMemoryObservationConfig {
    *
    * Cannot be set if a top-level `model` is also provided.
    *
-   * @default 'google/gemini-2.5-flash'
+   * @default the top-level `model`, else `reflection.model`, else `'auto'` — Google's low-cost Gemini
+   * model when Google is usable (`canUseProvider('google')`, or `GOOGLE_GENERATIVE_AI_API_KEY`
+   * when no callback is configured), otherwise a low-cost model from the main model's provider,
+   * otherwise the main model itself.
    */
   model?: AgentConfig['model'];
 
@@ -529,11 +553,11 @@ export interface ObservationalMemoryObservationConfig {
    * @example
    * ```ts
    * providerOptions: {
-   *   google: { thinkingConfig: { thinkingBudget: 215 } }
+   *   google: { thinkingConfig: { thinkingLevel: 'minimal' } }
    * }
    * ```
    *
-   * @default { google: { thinkingConfig: { thinkingBudget: 215 } } }
+   * @default { google: { thinkingConfig: { thinkingLevel: 'low' } } } (Gemini 2.x models get `thinkingBudget: 215` instead)
    */
   providerOptions?: Record<string, Record<string, unknown> | undefined>;
 
@@ -685,6 +709,11 @@ export interface ObservationalMemoryObservationConfig {
   instruction?: string;
 
   /**
+   * Input processors run on the Observer agent's model calls. None by default.
+   */
+  inputProcessors?: InputProcessorOrWorkflow[];
+
+  /**
    * When enabled, the Observer suggests a short thread title based on the conversation.
    * The title is updated on the thread whenever the Observer runs.
    *
@@ -694,13 +723,48 @@ export interface ObservationalMemoryObservationConfig {
 
   /**
    * Whether image/file attachment parts are forwarded to the Observer LLM.
-   * - `true` forwards attachments
+   * - `true` forwards every attachment
    * - `false` drops attachments and leaves placeholder text
    * - `'auto'` checks model capabilities to decide
+   * - a `string[]` forwards only attachments whose MIME type matches an entry; entries may be
+   *   exact (`'application/pdf'`) or a wildcard (`'image/*'`)
+   *
+   * @default ['image/*', 'application/pdf']
+   */
+  observeAttachments?: 'auto' | boolean | string[];
+
+  /**
+   * Token counting for attachments (images and PDFs).
+   *
+   * Attachments for OpenAI, Anthropic and Google models are counted with the provider's
+   * token-count endpoint (OpenAI `input_tokens`, Anthropic `count_tokens`, Gemini `countTokens`)
+   * when a key is available. The key comes from `apiKeys`, else the key the main model calls its
+   * provider with (models given as a Mastra model ID such as `'openai/gpt-5'`), else the
+   * provider's env var. Without a key, or if the call fails or times out, attachments are
+   * estimated locally. Models behind `mastra/` and `openrouter/`, and models with a custom `url` or
+   * `<PROVIDER>_BASE_URL`, always use the local estimate.
+   */
+  tokenCounting?: {
+    /** API keys for provider token-count endpoints. A key set here is used instead of the main model's key. */
+    apiKeys?: {
+      openai?: string;
+      anthropic?: string;
+      google?: string;
+    };
+  };
+
+  /**
+   * Whether assistant reasoning parts are sent to the Observer LLM.
+   * The Observer sees reasoning labeled `assistant private thought:` to distinguish it
+   * from user speech. Set to `false` to leave
+   * reasoning out of the Observer's input and out of context from other threads of the resource.
+   *
+   * In v2 this option will be removed and reasoning will always be left out of the Observer's
+   * input, as if it were set to `false`.
    *
    * @default true
    */
-  observeAttachments?: 'auto' | boolean;
+  observeReasoning?: boolean;
 }
 
 /**
@@ -715,7 +779,10 @@ export interface ObservationalMemoryReflectionConfig {
    *
    * Cannot be set if a top-level `model` is also provided.
    *
-   * @default 'google/gemini-2.5-flash'
+   * @default the top-level `model`, else `observation.model`, else `'auto'` — Google's low-cost Gemini
+   * model when Google is usable (`canUseProvider('google')`, or `GOOGLE_GENERATIVE_AI_API_KEY`
+   * when no callback is configured), otherwise a low-cost model from the main model's provider,
+   * otherwise the main model itself.
    */
   model?: AgentConfig['model'];
 
@@ -746,11 +813,11 @@ export interface ObservationalMemoryReflectionConfig {
    * @example
    * ```ts
    * providerOptions: {
-   *   google: { thinkingConfig: { thinkingBudget: 1024 } }
+   *   google: { thinkingConfig: { thinkingLevel: 'medium' } }
    * }
    * ```
    *
-   * @default { google: { thinkingConfig: { thinkingBudget: 1024 } } }
+   * @default { google: { thinkingConfig: { thinkingLevel: 'low' } } } (Gemini 2.x models get `thinkingBudget: 1024` instead)
    */
   providerOptions?: Record<string, Record<string, unknown> | undefined>;
 
@@ -824,6 +891,11 @@ export interface ObservationalMemoryReflectionConfig {
    * ```
    */
   instruction?: string;
+
+  /**
+   * Input processors run on the Reflector agent's model calls. None by default.
+   */
+  inputProcessors?: InputProcessorOrWorkflow[];
 }
 
 /**
@@ -876,7 +948,9 @@ export interface ObservationalMemoryOptions {
    * Sets the model for both agents at once. Cannot be used together with
    * `observation.model` or `reflection.model` — an error will be thrown.
    *
-   * @default 'google/gemini-2.5-flash'
+   * @default 'auto' — Google's low-cost Gemini model when Google is usable (`canUseProvider('google')`,
+   * or `GOOGLE_GENERATIVE_AI_API_KEY` when no callback is configured), otherwise a low-cost model
+   * from the main model's provider, otherwise the main model itself.
    */
   model?: AgentConfig['model'];
 
@@ -1103,6 +1177,10 @@ type BaseMemoryConfig = {
    * that maintains context across many conversations.
    *
    * Set to `true` to enable with defaults, `false` to disable, or an object to customize.
+   *
+   * Observational memory must be configured on the `Memory` instance. A per-call value in
+   * `memory.options` can turn it off for that call, but cannot turn it on for an instance that
+   * does not configure it; such a call falls back to message history.
    *
    * @example
    * ```typescript
@@ -1560,7 +1638,9 @@ export type SerializedObservationalMemoryObservationConfig = {
   /** Whether the Observer should suggest thread titles */
   threadTitle?: boolean;
   /** Whether image/file attachment parts are forwarded to the Observer LLM */
-  observeAttachments?: 'auto' | boolean;
+  observeAttachments?: 'auto' | boolean | string[];
+  /** Whether assistant reasoning parts are sent to the Observer LLM. Removed in v2, where reasoning is always left out. */
+  observeReasoning?: boolean;
 };
 
 /** Serializable subset of ObservationalMemoryReflectionConfig */
@@ -1585,4 +1665,36 @@ export type SerializedObservationalMemoryReflectionConfig = {
   activateOnProviderChange?: boolean;
   /** Ratio for async reflection buffering */
   bufferActivation?: number;
+};
+
+/**
+ * Observational Memory settings reported by a memory implementation that runs Observational
+ * Memory itself instead of through an `observational-memory` processor (for example a hosted
+ * backend).
+ */
+export type ObservationalMemorySettings = {
+  enabled: boolean;
+  scope: 'thread' | 'resource';
+  /** Unobserved message tokens that trigger an observation. */
+  messageTokens?: number;
+  /** Observation tokens that trigger a reflection. */
+  observationTokens?: number;
+};
+
+export type GetObservationalMemoryRecordsInput = {
+  threadId?: string;
+  resourceId?: string;
+  /** Number of past generations to return, newest first. */
+  historyLimit?: number;
+  from?: Date;
+  to?: Date;
+  offset?: number;
+  requestContext?: RequestContext;
+};
+
+export type ObservationalMemoryRecords = {
+  /** Current record, or null before the first observation. */
+  record: ObservationalMemoryRecord | null;
+  /** Past generations, newest first. */
+  history: ObservationalMemoryRecord[];
 };

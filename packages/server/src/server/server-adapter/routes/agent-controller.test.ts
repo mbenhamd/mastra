@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { AGENT_CONTROLLER_ROUTES } from './agent-controller';
 import { HARNESS_ROUTES } from './harness';
-import { SERVER_ROUTES } from '.';
+import { SERVER_ROUTES } from './index';
 
 const routeKey = (route: { method: string; path: string }) => `${route.method} ${route.path}`;
 

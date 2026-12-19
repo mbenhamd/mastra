@@ -213,7 +213,9 @@ const jsonValueSchema: z.ZodType = z.lazy(() =>
 );
 const workflowScheduleConfigSchema = z.strictObject({
   id: z.string().min(1).optional(),
-  cron: z.string().min(1),
+  cron: z.string().min(1).optional(),
+  runAt: z.union([z.date(), z.number()]).optional(),
+  endAt: z.union([z.date(), z.number()]).optional(),
   timezone: z.string().min(1).optional(),
   inputData: jsonValueSchema.optional(),
   initialState: jsonValueSchema.optional(),
@@ -238,20 +240,41 @@ const workflowScheduleSchema = z
         }
         if (entry.id) ids.add(entry.id);
       }
-      try {
-        validateCron(entry.cron, entry.timezone);
-      } catch (error) {
-        if (
-          !(error instanceof Error) ||
-          (!error.message.startsWith('Invalid cron expression') && !error.message.startsWith('Invalid timezone'))
-        ) {
-          throw error;
-        }
+      if (entry.cron && entry.runAt !== undefined) {
         ctx.addIssue({
           code: 'custom',
-          path: [...path, error.message.startsWith('Invalid timezone') ? 'timezone' : 'cron'],
-          message: error.message,
+          path: [...path, 'runAt'],
+          message: 'Schedule cannot specify both cron and runAt.',
         });
+      } else if (!entry.cron && entry.runAt === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [...path, 'cron'],
+          message: 'Schedule must specify either cron or runAt.',
+        });
+      } else if (!entry.cron && entry.endAt !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [...path, 'endAt'],
+          message: 'endAt is only valid together with cron.',
+        });
+      }
+      if (entry.cron) {
+        try {
+          validateCron(entry.cron, entry.timezone);
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            (!error.message.startsWith('Invalid cron expression') && !error.message.startsWith('Invalid timezone'))
+          ) {
+            throw error;
+          }
+          ctx.addIssue({
+            code: 'custom',
+            path: [...path, error.message.startsWith('Invalid timezone') ? 'timezone' : 'cron'],
+            message: error.message,
+          });
+        }
       }
     }
   });

@@ -3,9 +3,9 @@ import type { ObservationalMemoryRecord, StorageCloneThreadOutput } from '@mastr
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { PostgresStore } from '../..';
+import { PostgresStore } from '../../index';
 import { connectionString } from '../../test-utils';
-import type { MemoryPG } from '.';
+import type { MemoryPG } from './index';
 
 describe('MemoryPG conditional clone rollback', () => {
   const schemaName = `clone_rollback_${Date.now()}`;

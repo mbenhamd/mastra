@@ -9,7 +9,9 @@ import { APICallError } from '@internal/ai-sdk-v5';
 import type { IdGenerator, ToolChoice, ToolSet } from '@internal/ai-sdk-v5';
 import { prepareJsonSchemaForOpenAIStrictMode } from '@mastra/schema-compat';
 import type { StructuredOutputOptions, StructuredOutputSourceDecision } from '../../../agent/types';
+import { getErrorFromUnknown } from '../../../error';
 import { AISDKV5LanguageModel, applyStrictForV2 } from '../../../llm/model/aisdk/v5/model';
+import { hasFreeFormObject } from '../../../llm/model/free-form-object';
 import { validateModelTimeoutSettings } from '../../../llm/model/model-settings';
 import type { ModelMethodType } from '../../../llm/model/model.loop.types';
 import { modelSupportsStructuredOutput, modelSupportsTemperature } from '../../../llm/model/provider-registry';
@@ -36,6 +38,7 @@ import {
 } from '../../base/schema';
 import type { ChunkType, LanguageModelV2StreamResult, OnResult } from '../../types';
 import { attachModelStreamTransport, readModelStreamTransport } from '../../types';
+import { emitsCitationMarkup } from './citation-markup';
 import { prepareToolsAndToolChoice, preparedToolKey } from './compat';
 import type { ModelSpecVersion } from './compat';
 import { AISDKV5InputStream } from './input';
@@ -69,11 +72,17 @@ function isContentChunk(chunk: unknown): boolean {
   );
 }
 
+const normalizedNonErrorThrows = new WeakSet<object>();
+
 /**
  * Whether a failed model call will be retried. Used by both `onFailedAttempt` and
  * `shouldRetry` so a terminal error never waits out a provider delay it will not use.
  */
 function isRetryableModelError(error: unknown): boolean {
+  // Non-Error throws are normalized only to keep their fields; p-retry never retried them.
+  if (normalizedNonErrorThrows.has(error as object)) {
+    return false;
+  }
   try {
     // A step budget covers the whole attempt, so burning what is left of it on retries
     // against the same model would only delay the fallback to the next one.
@@ -87,46 +96,13 @@ function isRetryableModelError(error: unknown): boolean {
   if (APICallError.isInstance(error)) {
     return error.isRetryable;
   }
+  // Errors outside APICallError (e.g. AI Gateway's GatewayAuthenticationError) can still
+  // declare their retryability; only retry by default when they don't.
+  const isRetryable = (error as { isRetryable?: unknown } | null)?.isRetryable;
+  if (typeof isRetryable === 'boolean') {
+    return isRetryable;
+  }
   return true;
-}
-
-/**
- * Whether a JSON schema has an object with free-form keys (e.g. `z.record()`), which OpenAI
- * strict mode cannot express: it requires every object to list fixed keys with
- * `additionalProperties: false`.
- */
-export function hasFreeFormObject(schema: unknown): boolean {
-  return someSchemaNode(schema, declaresFreeFormKeys);
-}
-
-function declaresFreeFormKeys(node: Record<string, unknown>): boolean {
-  const additional = node.additionalProperties;
-  if (additional === true || (additional && typeof additional === 'object')) return true;
-  return Boolean(node.patternProperties || node.propertyNames);
-}
-
-/** Whether `predicate` holds for the schema or any of its subschemas. */
-function someSchemaNode(schema: unknown, predicate: (node: Record<string, unknown>) => boolean): boolean {
-  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return false;
-  const node = schema as Record<string, unknown>;
-  if (predicate(node)) return true;
-
-  // Only descend into keywords that hold subschemas. Data keywords (`default`, `const`,
-  // `enum`, `examples`) and property names are not schemas and must not trigger a match.
-  const subschemas: unknown[] = [];
-  for (const key of ['properties', '$defs', 'definitions'] as const) {
-    const map = node[key];
-    if (map && typeof map === 'object' && !Array.isArray(map)) subschemas.push(...Object.values(map));
-  }
-  for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
-    const list = node[key];
-    if (Array.isArray(list)) subschemas.push(...list);
-  }
-  const items = node.items;
-  if (Array.isArray(items)) subschemas.push(...items);
-  else if (items) subschemas.push(items);
-  if (Array.isArray(node.prefixItems)) subschemas.push(...node.prefixItems);
-  return subschemas.some(subschema => someSchemaNode(subschema, predicate));
 }
 
 /**
@@ -389,7 +365,8 @@ function strictToolInputSchemas({ tools, activeTools, toolChoice }: StrictToolSo
   // in this count.
   const sent =
     model instanceof AISDKV5LanguageModel
-      ? (applyStrictForV2({ prompt: [], tools: prepared.tools } as unknown as LanguageModelV2CallOptions).tools ?? [])
+      ? (applyStrictForV2({ prompt: [], tools: prepared.tools } as unknown as LanguageModelV2CallOptions, model.provider)
+          .tools ?? [])
       : (prepared.tools ?? []);
   return sent
     .filter(tool => (tool as { strict?: unknown }).strict === true)
@@ -459,11 +436,42 @@ function readStrictJsonSchemaOption(options: unknown): boolean | undefined {
 // Native @ai-sdk/openai ids are 'openai.chat', 'openai.responses', ...; 'openai-compatible.*' reads its own provider options.
 const isNativeOpenAIProvider = (provider: string) => /^openai(\.|$)/.test(provider);
 
+// @ai-sdk/azure wraps the @ai-sdk/openai Chat and Responses models; `azure-openai` is the AzureOpenAIGateway router id.
+const isAzureOpenAIProvider = (provider: string) =>
+  provider === 'azure-openai' || provider === 'azure.chat' || provider === 'azure.responses';
+
+/**
+ * Whether @ai-sdk/azure sends this request as strict json_schema.
+ * AI SDK 5 (`v2`) defaults to non-strict; AI SDK 6+ defaults to strict.
+ */
+function azureSendsStrictJsonSchema(
+  model: { provider: string; specificationVersion?: unknown },
+  providerOptions: SharedProviderOptions | undefined,
+): boolean {
+  const options = providerOptions as Record<string, unknown> | undefined;
+  let strictJsonSchema: boolean | undefined;
+  if (model.provider === 'azure-openai') {
+    // AzureOpenAIGateway copies `azure` over `openai` before calling the Responses model.
+    strictJsonSchema = readStrictJsonSchemaOption(options?.azure) ?? readStrictJsonSchemaOption(options?.openai);
+  } else if (model.provider === 'azure.responses' && model.specificationVersion !== 'v2') {
+    // AI SDK 6+ Responses reads `azure`, and falls back to `openai` only when `azure` is absent.
+    strictJsonSchema = readStrictJsonSchemaOption(options?.azure ?? options?.openai);
+  } else {
+    // Chat models, and AI SDK 5 Responses models, read `openai` only.
+    strictJsonSchema = readStrictJsonSchemaOption(options?.openai);
+  }
+  return strictJsonSchema ?? model.specificationVersion !== 'v2';
+}
+
 export function usesOpenAIStrictJsonSchema(
-  model: Pick<MastraLanguageModel, 'provider'> & { supportsStructuredOutputs?: unknown },
+  model: Pick<MastraLanguageModel, 'provider'> & {
+    supportsStructuredOutputs?: unknown;
+    specificationVersion?: unknown;
+  },
   providerOptions?: SharedProviderOptions,
 ): boolean {
   if (isNativeOpenAIProvider(model.provider)) return true;
+  if (isAzureOpenAIProvider(model.provider)) return azureSendsStrictJsonSchema(model, providerOptions);
   if (model instanceof ModelRouterLanguageModel || model.supportsStructuredOutputs !== true) return false;
 
   const providerKey = model.provider.split('.')[0]!;
@@ -480,6 +488,47 @@ export function usesOpenAIStrictJsonSchema(
 
   // @ai-sdk/openai-compatible sends strict json_schema by default.
   return true;
+}
+
+/**
+ * Azure rejects a strict json_schema that contains a free-form object (`z.record()`), and the AI SDK 6+
+ * Azure models send strict by default, so such a schema would go out strict and be rejected. Mastra cannot
+ * prepare it for strict mode (that would strip every free-form key), so the request falls back to non-strict
+ * through the record the model reads: an existing `azure` record on the gateway and AI SDK 6 Responses,
+ * otherwise `openai`.
+ *
+ * An explicit `strictJsonSchema` is left alone: the caller asked for strict, so the request is sent as asked,
+ * matching an explicit `strictJsonSchema: true` with a free-form schema on native OpenAI (#25235).
+ *
+ * Returns `providerOptions` unchanged when no fallback applies.
+ *
+ * @see https://github.com/mastra-ai/mastra/issues/29628
+ */
+function withAzureNonStrictFreeFormSchema(
+  model: { provider: string; specificationVersion?: unknown },
+  providerOptions: SharedProviderOptions | undefined,
+): SharedProviderOptions | undefined {
+  // AI SDK 5 Azure models already default to non-strict, and the flag also relaxes tool schemas there.
+  if (model.specificationVersion === 'v2') return providerOptions;
+
+  // Mirrors the lookup in azureSendsStrictJsonSchema: the gateway and AI SDK 6 Responses read `azure`
+  // (falling back to `openai` only when the `azure` record is absent); Chat models read `openai`.
+  const options = providerOptions as Record<string, unknown> | undefined;
+  const readsAzureKey = model.provider === 'azure-openai' || model.provider === 'azure.responses';
+  const explicit = readStrictJsonSchemaOption(readsAzureKey ? (options?.azure ?? options?.openai) : options?.openai);
+  if (explicit !== undefined) return providerOptions;
+
+  // Write into the record the model reads. Responses reads `openai` as a whole only while `azure` is
+  // absent, so creating an `azure` record would hide every option the caller set under `openai`.
+  return readsAzureKey && typeof options?.azure === 'object' && options.azure !== null
+    ? {
+        ...providerOptions,
+        azure: { ...providerOptions?.azure, strictJsonSchema: false },
+      }
+    : {
+        ...(providerOptions ?? {}),
+        openai: { ...(providerOptions?.openai ?? {}), strictJsonSchema: false },
+      };
 }
 
 export function resolveJsonPromptInjection(
@@ -1021,6 +1070,16 @@ type ExecutionProps<OUTPUT = undefined> = {
   shouldThrowError?: boolean;
   methodType: ModelMethodType;
   generateId?: IdGenerator;
+  /**
+   * Called when a provider request fails, before it is retried. A run that lost its thread lease while the
+   * request was out stops here, so the failed request is its last.
+   */
+  onRequestFailed?: () => void;
+  /**
+   * Called when a failed request is about to be sent again, after the retry delay. A run that lost its thread
+   * lease during that delay has already stopped, so this is only reached by a run that still holds it.
+   */
+  onRequestRetry?: () => void;
 };
 
 export function execute<OUTPUT = undefined>({
@@ -1048,6 +1107,8 @@ export function execute<OUTPUT = undefined>({
   shouldThrowError,
   methodType,
   generateId,
+  onRequestFailed,
+  onRequestRetry,
 }: ExecutionProps<OUTPUT>) {
   const preparationStartedAtMs = Date.now();
   const v5 = new AISDKV5InputStream({
@@ -1057,6 +1118,7 @@ export function execute<OUTPUT = undefined>({
     onProviderFirstContent,
     onProviderChunk,
     onProviderFinish,
+    stripCitationMarkup: emitsCitationMarkup(model.provider),
   });
 
   // Determine target version based on model's specificationVersion
@@ -1166,32 +1228,40 @@ export function execute<OUTPUT = undefined>({
   const isOpenAIProvider = isNativeOpenAIProvider(model.provider);
   // OpenAI rejects free-form objects in strict mode, so send those schemas non-strict instead of
   // rewriting them into objects that can hold no keys. Mastra still validates the result against the schema.
-  const sendNonStrict =
-    isOpenAIProvider &&
-    providerOptions?.openai?.strictJsonSchema !== true &&
-    hasFreeFormObject(responseFormat?.type === 'json' ? responseFormat.schema : undefined);
+  const hasFreeFormOutput = hasFreeFormObject(responseFormat?.type === 'json' ? responseFormat.schema : undefined);
+  const sendNonStrict = isOpenAIProvider && providerOptions?.openai?.strictJsonSchema !== true && hasFreeFormOutput;
+  // A free-form schema is sent unprepared for Azure, and falls back to non-strict below (#29628):
+  // preparing it would remove every free-form key, and a strict Azure request carrying one is rejected.
+  const keepAzureFreeFormSchema = isAzureOpenAIProvider(model.provider) && hasFreeFormOutput;
   const isStrictJsonSchemaMode =
     responseFormat?.type === 'json' &&
     !injectionMode &&
     !sendNonStrict &&
+    !keepAzureFreeFormSchema &&
     usesOpenAIStrictJsonSchema(model, providerOptions);
 
   if (isStrictJsonSchemaMode && responseFormat?.schema) {
     responseFormat.schema = prepareJsonSchemaForOpenAIStrictMode(responseFormat.schema);
   }
 
+  // Only relax Azure strictness for a request that carries a native response format; `responseFormat`
+  // exists in processor and prompt-injection modes too, where it is never sent to the model.
+  const azureNonStrictFreeForm = keepAzureFreeFormSchema && structuredOutputMode === 'direct' && !injectionMode;
+
   // Only OpenAI providers read `providerOptions.openai`; OpenAI-compatible providers send strict by default
   // and read their own provider key.
-  const providerOptionsToUse: SharedProviderOptions | undefined =
-    (isStrictJsonSchemaMode || sendNonStrict) && isOpenAIProvider
-      ? {
-          ...(providerOptions ?? {}),
-          openai: {
-            strictJsonSchema: isStrictJsonSchemaMode,
-            ...(providerOptions?.openai ?? {}),
-          },
-        }
-      : providerOptions;
+  let providerOptionsToUse: SharedProviderOptions | undefined = providerOptions;
+  if ((isStrictJsonSchemaMode || sendNonStrict) && isOpenAIProvider) {
+    providerOptionsToUse = {
+      ...(providerOptions ?? {}),
+      openai: {
+        strictJsonSchema: isStrictJsonSchemaMode,
+        ...(providerOptions?.openai ?? {}),
+      },
+    };
+  } else if (azureNonStrictFreeForm) {
+    providerOptionsToUse = withAzureNonStrictFreeFormSchema(model, providerOptions);
+  }
 
   const providerResponseFormat = structuredOutputMode === 'direct' && !injectionMode ? responseFormat : undefined;
   const responseSchema = responseFormat?.type === 'json' ? responseFormat.schema : undefined;
@@ -1242,6 +1312,10 @@ export function execute<OUTPUT = undefined>({
           .default(
             async attemptNumber => {
               const providerAttempt = providerAttemptOffset + attemptNumber;
+              if (attemptNumber > 1) {
+                onRequestRetry?.();
+                abortSignal?.throwIfAborted();
+              }
               const firstChunkTimeout = createTimeoutAbortSignal({
                 parentSignal: abortSignal,
                 timeoutMs: methodType === 'stream' ? timeout?.firstChunkMs : undefined,
@@ -1375,7 +1449,14 @@ export function execute<OUTPUT = undefined>({
                   // Tracing must never change retry or terminal error behavior.
                 }
                 cleanupFirstChunkTimeout();
-                throw error;
+                onRequestFailed?.();
+                abortSignal?.throwIfAborted();
+                // p-retry rejects non-Error values as a TypeError containing String(error),
+                // discarding provider status and response fields needed downstream.
+                if (error instanceof Error) throw error;
+                const normalized = getErrorFromUnknown(error, { supportSerialization: false });
+                normalizedNonErrorThrows.add(normalized);
+                throw normalized;
               }
             },
             {

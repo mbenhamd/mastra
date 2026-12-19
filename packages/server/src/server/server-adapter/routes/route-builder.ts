@@ -4,7 +4,21 @@ import type { ZodRawShape, ZodTypeAny } from 'zod/v4';
 import { z, ZodObject, ZodOptional, ZodNullable, ZodArray, ZodRecord } from 'zod/v4';
 import type { HarnessRouteAuthConfig } from '../../auth/helpers';
 import { generateRouteOpenAPI } from '../openapi-utils';
-import type { InferParams, ResponseType, RouteSchemas, ServerRoute, ServerRouteHandler } from './index';
+import type { InferParams, ResponseType, RouteMCPConfig, RouteSchemas, ServerRoute, ServerRouteHandler } from './index';
+
+const optInBuiltInRoutes = new WeakSet<object>();
+
+/** Register built-in opt-in routes by exact object identity without eagerly loading their modules. */
+export function registerOptInRoutes(routes: readonly object[]): void {
+  for (const route of routes) {
+    optInBuiltInRoutes.add(route);
+  }
+}
+
+/** Whether `route` is one of the package's opt-in built-in route objects (matched strictly by identity). */
+export function isOptInBuiltInRoute(route: unknown): boolean {
+  return typeof route === 'object' && route !== null && optInBuiltInRoutes.has(route);
+}
 
 /**
  * Extracts parameters matching a Zod schema's shape from a params object.
@@ -191,6 +205,10 @@ interface RouteConfig<
   fga?: FGARouteConfig;
   harnessAuth?: HarnessRouteAuthConfig;
   onValidationError?: ValidationErrorHook;
+  /** Exposes this route as a tool on the built-in Mastra MCP server. */
+  mcp?: RouteMCPConfig;
+  /** Accept credentials only from the `Authorization` header (see `ServerRoute.authTransport`). */
+  authTransport?: 'bearer';
 }
 
 /**

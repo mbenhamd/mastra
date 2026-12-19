@@ -3,7 +3,7 @@ import { z } from 'zod/v4';
 import { EventEmitterPubSub } from '../../events/event-emitter';
 import { Mastra } from '../../mastra';
 import { MockStore } from '../../storage/mock';
-import { createStep, createWorkflow } from '.';
+import { createStep, createWorkflow } from './index';
 
 function createSleepingWorkflow({
   id,
@@ -12,6 +12,7 @@ function createSleepingWorkflow({
   afterSleep,
   autoRestartActiveRuns,
   until = false,
+  untilDate,
 }: {
   id: string;
   duration: number;
@@ -19,6 +20,7 @@ function createSleepingWorkflow({
   afterSleep: (args: { inputData: { value: string } }) => Promise<{ value: string }>;
   autoRestartActiveRuns?: boolean;
   until?: boolean;
+  untilDate?: Date;
 }) {
   const workflow = createWorkflow({
     id,
@@ -34,7 +36,9 @@ function createSleepingWorkflow({
     }),
   );
 
-  const sleepingWorkflow = until ? workflow.sleepUntil(new Date(Date.now() + duration)) : workflow.sleep(duration);
+  const sleepingWorkflow = until
+    ? workflow.sleepUntil(untilDate ?? new Date(Date.now() + duration))
+    : workflow.sleep(duration);
   return sleepingWorkflow
     .then(
       createStep({
@@ -78,18 +82,16 @@ describe('evented workflow durable sleep recovery', () => {
     const storage = new MockStore();
     const beforeSleep = vi.fn(async () => ({ value: 'persist me' }));
     const afterSleep = vi.fn(async ({ inputData }: { inputData: { value: string } }) => inputData);
-    const workflow = createSleepingWorkflow({
-      id: 'sleep-restart-workflow',
-      duration: 5_000,
-      beforeSleep,
-      afterSleep,
-    });
+    const definition = { id: 'sleep-restart-workflow', duration: 5_000, beforeSleep, afterSleep };
+    const workflow = createSleepingWorkflow(definition);
     const workflowsStore = await startSleepingRun({ storage, workflow, runId: 'sleep-restart-run' });
+    // The replacement process builds its own workflow object, as a real restart does.
+    const rebuilt = createSleepingWorkflow(definition);
     const replacementRuntime = new Mastra({
       logger: false,
       storage,
       pubsub: new EventEmitterPubSub(),
-      workflows: { [workflow.id]: workflow },
+      workflows: { [rebuilt.id]: rebuilt },
     });
     await replacementRuntime.startWorkers();
     await replacementRuntime.restartAllActiveWorkflowRuns();
@@ -103,6 +105,7 @@ describe('evented workflow durable sleep recovery', () => {
     });
     expect(beforeSleep).toHaveBeenCalledTimes(1);
     expect(afterSleep).toHaveBeenCalledTimes(1);
+    expect(afterSleep.mock.calls[0]![0].inputData).toEqual({ value: 'persist me' });
     await replacementRuntime.stopWorkers();
   });
 
@@ -110,20 +113,23 @@ describe('evented workflow durable sleep recovery', () => {
     const storage = new MockStore();
     const beforeSleep = vi.fn(async () => ({ value: 'persist me' }));
     const afterSleep = vi.fn(async ({ inputData }: { inputData: { value: string } }) => inputData);
-    const workflow = createSleepingWorkflow({
+    const definition = {
       id: 'sleep-until-restart-workflow',
       duration: 5_000,
       beforeSleep,
       afterSleep,
       until: true,
-    });
+      untilDate: new Date(Date.now() + 5_000),
+    };
+    const workflow = createSleepingWorkflow(definition);
     const workflowsStore = await startSleepingRun({ storage, workflow, runId: 'sleep-until-restart-run' });
 
+    const rebuilt = createSleepingWorkflow(definition);
     const replacementRuntime = new Mastra({
       logger: false,
       storage,
       pubsub: new EventEmitterPubSub(),
-      workflows: { [workflow.id]: workflow },
+      workflows: { [rebuilt.id]: rebuilt },
     });
     await replacementRuntime.startWorkers();
     await replacementRuntime.restartAllActiveWorkflowRuns();
@@ -137,6 +143,7 @@ describe('evented workflow durable sleep recovery', () => {
     });
     expect(beforeSleep).toHaveBeenCalledTimes(1);
     expect(afterSleep).toHaveBeenCalledTimes(1);
+    expect(afterSleep.mock.calls[0]![0].inputData).toEqual({ value: 'persist me' });
     await replacementRuntime.stopWorkers();
   });
 

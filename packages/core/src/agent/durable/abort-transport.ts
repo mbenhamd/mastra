@@ -13,15 +13,17 @@
  * event is ever published, leaving stream consumers hanging forever.
  */
 import type { PubSub } from '../../events';
+import { isMastraTimeoutError, MastraTimeoutError } from '../../loop/timeout';
 import type { Mastra } from '../../mastra';
+import { abortAckTopic, publishSignalAvailable, requestAcknowledgedAbort } from '../streams/abort-transport';
 import { AGENT_CONTROL_TOPIC, AgentControlEventTypes } from './constants';
 import {
   getBoundRunRegistryEntry,
-  getGlobalRunRegistryEntry,
   getRunRegistryEntry,
   isRuntimeBindingRetired,
   setRunRegistryEntry,
 } from './run-registry';
+import { getRunStreamPublisher } from './run-stream-publisher';
 import type { RunRegistryEntry } from './types';
 
 /**
@@ -52,15 +54,28 @@ export async function subscribeToAbortRequests(
   pubsub: PubSub,
   runId: string,
   runtimeBindingId: string,
-  onAbortRequested: () => void,
+  onAbortRequested: () => boolean | void,
 ): Promise<() => Promise<void>> {
   const topic = AGENT_CONTROL_TOPIC(runId, runtimeBindingId);
   // Every delivery is acknowledged, including control events this listener
   // ignores. An ignored delivery is still a delivery, and a durable transport
   // keeps unacknowledged entries pending for the life of the subscription.
-  const handler = async (event: { type?: string; data?: { runtimeBindingId?: string } }, ack?: () => Promise<void>) => {
+  const handler = async (
+    event: { type?: string; data?: { runtimeBindingId?: string; requestId?: string } },
+    ack?: () => Promise<void>,
+  ) => {
     if (event?.type === AgentControlEventTypes.ABORT_REQUEST && event.data?.runtimeBindingId === runtimeBindingId) {
-      onAbortRequested();
+      const stopped = onAbortRequested() !== false;
+      const requestId = event.data?.requestId;
+      if (requestId && stopped) {
+        await pubsub
+          .publish(abortAckTopic(runId), {
+            type: ABORT_ACK,
+            runId,
+            data: { requestId, runtimeBindingId },
+          })
+          .catch(() => {});
+      }
     }
     await ack?.();
   };
@@ -70,6 +85,84 @@ export async function subscribeToAbortRequests(
   return async () => {
     await pubsub.unsubscribe(topic, handler as Parameters<PubSub['subscribe']>[1]);
   };
+}
+
+/**
+ * Ask whichever process executes `(runId, runtimeBindingId)` to abort it over the
+ * exact-binding control topic and wait for that worker's acknowledgement.
+ */
+export async function requestBoundAcknowledgedAbort(
+  pubsub: PubSub,
+  runId: string,
+  runtimeBindingId: string,
+  timeoutMs: number = BOUND_ABORT_ACK_TIMEOUT_MS,
+): Promise<boolean> {
+  const requestId = globalThis.crypto.randomUUID();
+  const ackTopic = abortAckTopic(runId);
+  let acknowledge!: () => void;
+  const acknowledged = new Promise<boolean>(resolve => {
+    acknowledge = () => resolve(true);
+  });
+  const handler = async (
+    event: { type?: string; data?: { requestId?: string; runtimeBindingId?: string } },
+    ack?: () => Promise<void>,
+  ): Promise<void> => {
+    if (
+      event?.type === ABORT_ACK &&
+      event.data?.requestId === requestId &&
+      event.data?.runtimeBindingId === runtimeBindingId
+    ) {
+      acknowledge();
+    }
+    await ack?.();
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const deadline = new Promise<boolean>(resolve => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve(false);
+    }, timeoutMs);
+  });
+  const subscribed = pubsub.subscribe(ackTopic, handler as Parameters<PubSub['subscribe']>[1], {
+    startFrom: 'latest',
+  });
+  const exchange = (async () => {
+    await subscribed;
+    await pubsub.publish(AGENT_CONTROL_TOPIC(runId, runtimeBindingId), {
+      type: AgentControlEventTypes.ABORT_REQUEST,
+      runId,
+      data: { runtimeBindingId, requestId },
+    });
+    return acknowledged;
+  })();
+  exchange.catch(() => {});
+  try {
+    return await Promise.race([exchange, deadline]);
+  } finally {
+    clearTimeout(timer);
+    const cleanup = subscribed
+      .then(() => pubsub.unsubscribe(ackTopic, handler as Parameters<PubSub['subscribe']>[1]))
+      .catch(() => {});
+    if (!timedOut) await cleanup;
+  }
+}
+
+export { publishSignalAvailable, requestAcknowledgedAbort };
+
+const ABORT_ACK = 'abort-ack';
+const BOUND_ABORT_ACK_TIMEOUT_MS = 2_000;
+
+/** Entries `ensureRemoteAbortListener` seeded only so a step could hear aborts before anything filled them. */
+const abortListenerSeeds = new WeakSet<RunRegistryEntry>();
+
+/**
+ * Whether `entry` is a placeholder seeded only to hear aborts. A tool step seeds one before it waits for a
+ * rebuild; a rebuild that fills it removes the mark, so the entry reads as one the rebuild created.
+ */
+export function isAbortListenerSeed(entry: RunRegistryEntry): boolean {
+  return abortListenerSeeds.has(entry);
 }
 
 /**
@@ -90,104 +183,209 @@ export async function ensureRemoteAbortListener(
   runId: string,
   runtimeBindingId?: string,
   mastra?: Mastra,
+  deadline?: RunDeadline,
 ): Promise<void> {
-  if (!runtimeBindingId) {
-    throw new Error(`Durable run ${runId} cannot install remote abort transport without a runtime binding.`);
-  }
-  // Validate before subscribing or replaying. A stale step must never attach
-  // to (or abort) a newer execution that reused the same caller-supplied ID.
-  getBoundRunRegistryEntry(runId, runtimeBindingId);
-  let entry = getGlobalRunRegistryEntry(runId);
-  // An entry owned by another Mastra instance in this process is not ours.
-  if (entry && mastra && !getRunRegistryEntry(runId, mastra)) return;
-  if (entry?.isPlaceholder) {
-    if (entry.runtimeBindingId && entry.runtimeBindingId !== runtimeBindingId) {
-      throw new Error(
-        `Durable run ${runId} no longer matches its registered runtime dependencies. Refusing to execute a rebound run identifier.`,
-      );
-    }
-    entry.runtimeBindingId = runtimeBindingId;
-  }
+  let entry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
+  if (entry?.isPlaceholder && runtimeBindingId) entry.runtimeBindingId = runtimeBindingId;
+  if (!entry && runtimeBindingId && isRuntimeBindingRetired(runtimeBindingId)) return;
 
   if (!entry) {
-    // PF-5928: a late step of an execution this process released while it still ran must not
-    // resurrect the released run id (see isRuntimeBindingRetired). A worker that never ran the
-    // execution has not retired its binding and still seeds one.
-    if (isRuntimeBindingRetired(runtimeBindingId)) return;
     // A worker can reach its first step before anything has populated the
     // registry for this run. Returning early here would leave that run
     // permanently deaf to remote aborts, so seed a minimal entry instead. It is
     // marked as a placeholder (and carries no model) so `resolveRuntimeDependencies`
     // still rebuilds the real runtime state into it rather than trusting it.
     entry = { isPlaceholder: true, runtimeBindingId } as RunRegistryEntry;
-    // The bound read above includes active pinned entries, so reaching this
-    // branch proves no execution currently owns the identifier in this process.
-    // Store the placeholder in the TTL cache; active steps pin it later.
-    // Another instance's live run holds this runId; don't wire our abort to it.
+    abortListenerSeeds.add(entry);
     if (!setRunRegistryEntry(runId, entry, mastra)) return;
   }
-
-  if (entry.remoteAbortListenerInstalled) return;
-
-  // Claim before awaiting: two steps starting concurrently in this process
-  // would otherwise both pass the check and install duplicate subscriptions.
-  entry.remoteAbortListenerInstalled = true;
 
   // The owner process already has a controller wired to its `abort()`. A worker
   // rebuilding state from storage has none, so give it one — flipping it is
   // what actually stops the model call.
   if (!entry.abortController) {
-    const existingSignal = entry.abortSignal;
-    const controller = new AbortController();
-    if (existingSignal?.aborted) {
-      controller.abort(existingSignal.reason);
-    }
-    entry.abortController = controller;
-    entry.abortSignal = controller.signal;
+    const existing = entry.abortSignal;
+    giveWorkerController(entry);
+    if (existing?.aborted) entry.abortController!.abort(existing.reason);
   }
 
-  let unsubscribe: () => Promise<void>;
+  // The deadline's abort request is published once, live. A worker that subscribes after it went
+  // out never hears it, so the run's deadline also travels with the run and is armed here. It is
+  // armed whether or not the subscription below succeeds, and re-armed when a resumed segment
+  // on a warm worker carries a new deadline.
+  syncRunDeadline(entry, deadline);
+
+  if (entry.remoteAbortListener) return;
+
+  // Set before awaiting: two steps starting concurrently in this process
+  // would otherwise both pass the check and install duplicate subscriptions.
+  const abort = () => {
+    const current = getRunRegistryEntry(runId, mastra);
+    if (!current || current.runtimeBindingId !== runtimeBindingId) return false;
+    const controller = current.abortController;
+    if (controller && !controller.signal.aborted) controller.abort(new Error('Aborted'));
+    return true;
+  };
+  const listener = runtimeBindingId
+    ? listenForBoundAbort(pubsub, runId, runtimeBindingId, abort, entry)
+    : getRunStreamPublisher(runId, entry, mastra).listenForAbort(pubsub, abort, signalId =>
+        getRunRegistryEntry(runId, mastra)?.onSignalAvailable?.(signalId),
+      );
+  entry.remoteAbortListener = listener;
   try {
-    unsubscribe = await subscribeToAbortRequests(pubsub, runId, runtimeBindingId, () => {
-      // Subscription setup can overlap run-ID reuse. Re-check at delivery time
-      // and ignore the old binding instead of aborting the newer controller.
-      let currentEntry: RunRegistryEntry | undefined;
-      try {
-        currentEntry = getBoundRunRegistryEntry(runId, runtimeBindingId);
-      } catch {
-        return;
-      }
-      // Another Mastra instance's live run holds this runId; don't abort it.
-      if (currentEntry && mastra && !getRunRegistryEntry(runId, mastra)) return;
-      const controller = currentEntry?.abortController ?? entry.abortController;
-      if (controller && !controller.signal.aborted) {
-        controller.abort(new Error('Aborted'));
-      }
-    });
+    await listener.ready;
   } catch (error) {
-    // Release the claim so the next step in this run can retry. Leaving it set
-    // would make the run permanently deaf to remote aborts after one transient
-    // pubsub failure.
-    entry.remoteAbortListenerInstalled = false;
+    // Clear it so the next step retries a transient subscription failure.
+    if (entry.remoteAbortListener === listener) entry.remoteAbortListener = undefined;
+    await listener.detach();
     throw error;
   }
+}
 
-  // Chain onto the entry's existing cleanup rather than replacing it: the
-  // registry's dispose hook only calls `cleanup()`, and other owners of the
-  // entry have their own teardown registered there.
+/**
+ * Stop listening for remote abort requests for `runId` in this process once the
+ * run has reached a final status (success, failed, canceled). Nothing is left to
+ * stop, and a listener left in place would keep its subscription (a dedicated
+ * connection on Redis Streams) until the registry entry is cleaned up, and would
+ * acknowledge aborts of the finished run as if it had stopped it. Removing it
+ * makes an abort of a finished durable run report `false`, like one of a
+ * finished plain run.
+ *
+ * Only the listener is released: the registry entry, the run's stream history
+ * and its run record stay until cleanupTimeoutMs. Must not be called for a
+ * suspended run, which still needs to hear aborts once resumed. See #30479.
+ */
+export async function releaseRemoteAbortListener(runId: string, mastra?: Mastra): Promise<void> {
+  const entry = getRunRegistryEntry(runId, mastra);
+  const listener = entry?.remoteAbortListener;
+  if (!entry || !listener) return;
+  entry.remoteAbortListener = undefined;
+  await listener.detach();
+}
+
+function listenForBoundAbort(
+  pubsub: PubSub,
+  runId: string,
+  binding: string,
+  abort: () => boolean | void,
+  entry: RunRegistryEntry,
+) {
+  const subscription = subscribeToAbortRequests(pubsub, runId, binding, abort);
+  let detaching: Promise<void> | undefined;
+  const detach = () =>
+    (detaching ??= subscription.then(
+      unsubscribe => unsubscribe(),
+      () => {},
+    ));
   const previousCleanup = entry.cleanup;
   entry.cleanup = () => {
     try {
       previousCleanup?.();
     } finally {
-      const reportUnsubscribeFailure = (error: unknown) => {
+      void detach().catch(error => {
         console.error(`[DurableAgent] Failed to unsubscribe the cross-process abort listener for ${runId}:`, error);
-      };
-      try {
-        void unsubscribe().catch(reportUnsubscribeFailure);
-      } catch (error) {
-        reportUnsubscribeFailure(error);
-      }
+      });
     }
   };
+  return { ready: subscription, detach };
+}
+
+/** Controllers this module created for a worker that had none, as opposed to an owner's controller wired to its `abort()`. */
+const workerControllers = new WeakSet<AbortController>();
+
+function giveWorkerController(entry: RunRegistryEntry): void {
+  const controller = new AbortController();
+  workerControllers.add(controller);
+  entry.abortController = controller;
+  entry.abortSignal = controller.signal;
+}
+
+/**
+ * A new segment is starting on a warm worker. If the previous segment's total deadline already
+ * stopped the worker's own controller (e.g. it passed while the run was suspended), the resumed
+ * segment gets a fresh one instead of inheriting that abort. Any other abort is kept.
+ */
+function replaceTimedOutWorkerController(entry: RunRegistryEntry): void {
+  const controller = entry.abortController;
+  if (!controller || !workerControllers.has(controller) || !controller.signal.aborted) return;
+  const reason: unknown = controller.signal.reason;
+  if (!isMastraTimeoutError(reason) || reason.timeoutType !== 'total') return;
+  giveWorkerController(entry);
+}
+
+/** The deadline each entry currently has armed, and the controller it stops, so a later segment can replace it. */
+const armedDeadlines = new WeakMap<
+  RunRegistryEntry,
+  { at: number; controller?: AbortController; timer?: ReturnType<typeof setTimeout> }
+>();
+
+/** Arm the entry's deadline, replacing a timer armed for a different deadline. */
+function syncRunDeadline(entry: RunRegistryEntry, deadline: RunDeadline | undefined): void {
+  const armed = armedDeadlines.get(entry);
+  if (armed && armed.at !== deadline?.at) replaceTimedOutWorkerController(entry);
+  if (!deadline) {
+    // A segment without a deadline (e.g. resumed without totalMs) must not inherit the last one's.
+    if (armed) {
+      clearTimeout(armed.timer);
+      armedDeadlines.delete(entry);
+    }
+    return;
+  }
+  // A warm resume swaps a fresh controller onto the entry, so the timer is re-armed for it too.
+  if (armed?.at === deadline.at && armed.controller === entry.abortController) return;
+  if (armed) {
+    clearTimeout(armed.timer);
+  } else {
+    const previousCleanup = entry.cleanup;
+    entry.cleanup = () => {
+      try {
+        previousCleanup?.();
+      } finally {
+        clearTimeout(armedDeadlines.get(entry)?.timer);
+        armedDeadlines.delete(entry);
+      }
+    };
+  }
+  const controller = entry.abortController;
+  armedDeadlines.set(entry, { at: deadline.at, controller, timer: armRunDeadline(controller, deadline) });
+}
+
+/**
+ * Request-context key the caller sets to the run's absolute total deadline for one execution
+ * segment (stream or resume), so every worker can stop at it on its own clock.
+ */
+export const RUN_DEADLINE_KEY = '__mastra_runDeadline';
+
+/** The run's total deadline: when it fires (epoch ms) and the budget it enforces. */
+export type RunDeadline = { at: number; timeoutMs: number };
+
+/** The run deadline a step's request context carries, if any. */
+export function readRunDeadline(requestContext?: { get(key: string): unknown }): RunDeadline | undefined {
+  const value = requestContext?.get(RUN_DEADLINE_KEY) as Partial<RunDeadline> | undefined;
+  if (typeof value?.at !== 'number' || typeof value.timeoutMs !== 'number') return undefined;
+  return { at: value.at, timeoutMs: value.timeoutMs };
+}
+
+/**
+ * Abort the controller with the deadline's timeout error now, or when the deadline arrives.
+ * The timer is bound to the controller it was armed for: a warm resume swaps a fresh controller
+ * onto the entry, and the previous segment's timer must not stop the resumed segment.
+ */
+function armRunDeadline(
+  controller: AbortController | undefined,
+  deadline: RunDeadline,
+): ReturnType<typeof setTimeout> | undefined {
+  const expire = () => {
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: deadline.timeoutMs }));
+    }
+  };
+  const remaining = deadline.at - Date.now();
+  if (remaining <= 0) {
+    expire();
+    return undefined;
+  }
+  const timer = setTimeout(expire, remaining);
+  timer.unref?.();
+  return timer;
 }

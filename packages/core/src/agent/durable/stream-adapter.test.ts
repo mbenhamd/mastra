@@ -5,7 +5,7 @@ import type { IMastraLogger } from '../../logger';
 import { createTerminalToolResultPartId } from '../message-list';
 import { AGENT_STREAM_TOPIC, AgentStreamEventTypes } from './constants';
 import { createDurableAgentStream } from './stream-adapter';
-import type { DurableAgentStreamOptions } from './stream-adapter';
+import type { DurableStreamAdapterOptions } from './stream-adapter';
 
 class AwaitablePubSub extends PubSub {
   private callbacks = new Map<string, Set<EventCallback>>();
@@ -54,7 +54,7 @@ function createStream(
   runId: string,
   callbacks: Partial<
     Pick<
-      DurableAgentStreamOptions,
+      DurableStreamAdapterOptions,
       'closeOnSuspend' | 'logger' | 'onChunk' | 'onError' | 'onFinish' | 'onStreamFinished' | 'onSuspended'
     >
   > = {},

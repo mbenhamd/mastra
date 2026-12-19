@@ -32,6 +32,9 @@ vi.mock('../../utils/resolve-runtime', async () => ({
   toolApprovalRequirement: vi.fn().mockResolvedValue({ required: false, reasons: [] }),
   toolRequiresApproval: vi.fn().mockResolvedValue(false),
   rebuildRunToolsFromMastra: vi.fn().mockResolvedValue(undefined),
+  restoreWorkerApprovalPolicy: (
+    await vi.importActual<typeof import('../../utils/resolve-runtime')>('../../utils/resolve-runtime')
+  ).restoreWorkerApprovalPolicy,
 }));
 
 vi.mock('../../stream-adapter', () => ({
@@ -66,6 +69,7 @@ function makeInitData() {
 function runToolCallStep(inputData: Record<string, unknown>) {
   const step = createDurableToolCallStep();
   return (step as any).execute({
+    getState: async () => ({}),
     inputData,
     mastra: { getLogger: () => undefined },
     suspend: vi.fn(),
@@ -168,6 +172,7 @@ describe('durable llm-mapping: provider-executed commit gate', () => {
 
     const step = createDurableLLMMappingStep();
     const output = await (step as any).execute({
+      getState: async () => ({}),
       inputData: {
         llmOutput: {
           messageListState: messageList.serialize(),

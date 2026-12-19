@@ -9,12 +9,15 @@ import {
   useRequiredMessageScrollerVisibilityContext,
 } from './message-scroller-context';
 
+const subscribeNowhere = () => () => {};
+const noVisibility = () => undefined;
+
 export const useMessageScroller = () => {
-  const { scrollToEnd, scrollToMessage, scrollToStart } =
+  const { scrollToEnd, scrollToMessage, scrollToStart, stopFollowing } =
     useRequiredMessageScrollerActionsContext('useMessageScroller');
   return React.useMemo(
-    () => ({ scrollToEnd, scrollToMessage, scrollToStart }),
-    [scrollToEnd, scrollToMessage, scrollToStart],
+    () => ({ scrollToEnd, scrollToMessage, scrollToStart, stopFollowing }),
+    [scrollToEnd, scrollToMessage, scrollToStart, stopFollowing],
   );
 };
 
@@ -26,6 +29,7 @@ export const useOptionalMessageScroller = () => {
       scrollToEnd: context.scrollToEnd,
       scrollToMessage: context.scrollToMessage,
       scrollToStart: context.scrollToStart,
+      stopFollowing: context.stopFollowing,
     };
   }, [context]);
 };
@@ -41,21 +45,12 @@ export const useOptionalMessageScrollerScrollable = () => {
 };
 
 export const useMessageScrollerVisibility = () => {
-  const { currentAnchorId, visibleMessageIds } =
-    useRequiredMessageScrollerVisibilityContext('useMessageScrollerVisibility');
-  return React.useMemo(() => ({ currentAnchorId, visibleMessageIds }), [currentAnchorId, visibleMessageIds]);
+  const store = useRequiredMessageScrollerVisibilityContext('useMessageScrollerVisibility');
+  return React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 };
 
 export const useOptionalMessageScrollerVisibility = () => {
-  const context = React.useContext(MessageScrollerVisibilityContext);
-  return React.useMemo(
-    () =>
-      context
-        ? {
-            currentAnchorId: context.currentAnchorId,
-            visibleMessageIds: context.visibleMessageIds,
-          }
-        : undefined,
-    [context],
-  );
+  const store = React.useContext(MessageScrollerVisibilityContext);
+  const getSnapshot = store?.getSnapshot ?? noVisibility;
+  return React.useSyncExternalStore(store?.subscribe ?? subscribeNowhere, getSnapshot, getSnapshot);
 };
