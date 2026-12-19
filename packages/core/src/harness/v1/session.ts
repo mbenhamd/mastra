@@ -46,6 +46,7 @@ import {
   AgentThreadSignalAdmissionError,
   isAgentThreadOutputDrainTeardownError,
 } from '../../agent/thread-stream-runtime';
+import { DEFAULT_TOOL_DECLINE_REASON } from '../../agent/tool-approval';
 import type { ToolApprovalDecision } from '../../agent/tool-call-identity';
 import {
   ON_BEFORE_TOOL_EXECUTION_KEY,
@@ -6581,6 +6582,43 @@ export class Session {
               'tool_start.input',
               this._harness._internalMaxEventPayloadBytes,
             ),
+          });
+        }
+        return;
+      }
+      case 'tool-output-denied': {
+        // A declined approval ends its call with this chunk instead of a
+        // `tool-result`. Close the call with one `tool_end` whose output is the
+        // decline reason the model reads. The tool never ran, so the receipt is
+        // an error: delegated-run evidence cannot cite a declined call as a
+        // success.
+        const payload = chunk.payload as {
+          toolCallId: string;
+          toolName?: string;
+          approval?: { reason?: string };
+        };
+        const toolName = payload.toolName || this._activeTools.get(payload.toolCallId)?.toolName || '';
+        this._activeTools.delete(payload.toolCallId);
+        // One-shot suppression of a late real terminal after a synthetic abort (S1).
+        if (runId !== undefined && this._abortedToolTombstones.delete(`${runId}:${payload.toolCallId}`)) {
+          return;
+        }
+        if (runId !== undefined) {
+          this._recordRunToolReceipt(runId, { toolCallId: payload.toolCallId, toolName, status: 'error' });
+          // The decline answered the resumed call, so a failure later in the
+          // segment closes that interaction instead of offering it again.
+          this._noteResumedCallExecuted(runId, payload.toolCallId);
+          this._emitTurnEvent({
+            type: 'tool_end',
+            runId,
+            toolCallId: payload.toolCallId,
+            toolName,
+            output: projectToolEventPayloadForJson(
+              payload.approval?.reason ?? DEFAULT_TOOL_DECLINE_REASON,
+              'tool_end.output',
+              this._harness._internalMaxEventPayloadBytes,
+            ),
+            isError: false,
           });
         }
         return;
