@@ -48,6 +48,7 @@ import { PubSub } from '../../events/pubsub';
 import type { Event, EventCallback, SubscribeOptions } from '../../events/types';
 import { Mastra } from '../../mastra';
 import { MockMemory } from '../../memory/mock';
+import type { Processor } from '../../processors';
 import { InMemoryStore } from '../../storage';
 import { InMemoryHarness } from '../../storage/domains/harness/inmemory';
 import { InMemoryDB } from '../../storage/domains/inmemory-db';
@@ -3224,6 +3225,317 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
       await harness.shutdown();
     }
   });
+});
+
+describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its call with the terminal it produced', () => {
+  /** Rejects, before delivery, the first `run-registered` published after `failNextRegistration()`. */
+  class ArmedRegistrationFailurePubSub extends DelayedDeliveryPubSub {
+    private armed = false;
+
+    constructor() {
+      super(0);
+    }
+
+    failNextRegistration(): void {
+      this.armed = true;
+    }
+
+    override async publish(topic: string, event: Omit<Event, 'id' | 'createdAt'>): Promise<void> {
+      if (this.armed && (event.data as { type?: string } | undefined)?.type === 'run-registered') {
+        this.armed = false;
+        throw new Error('injected run-registered publication failure');
+      }
+      return super.publish(topic, event);
+    }
+  }
+
+  /** A mock model that plays `steps` in order, one per provider call. */
+  const scripted = (steps: Array<() => ReadableStream<any>>) => {
+    let call = 0;
+    return new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream: (steps[call++] ?? (() => textStream(['unexpected step'])))(),
+      }),
+    });
+  };
+
+  async function start(agent: Agent<any, any, any>, extra: { replay?: InMemoryHarness; modes?: any[] } = {}) {
+    const pubsub = new ArmedRegistrationFailurePubSub();
+    const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore(), pubsub });
+    const harness = new Harness({
+      mastra,
+      modes: extra.modes ?? [{ id: 'default', agentId: 'default' }],
+      defaultModeId: 'default',
+      ...(extra.replay ? { sessions: { storage: extra.replay } } : {}),
+    });
+    const session = await harness.session({ resourceId: 'u-unregistered-terminal', threadId: { fresh: true } });
+    const events: HarnessEvent[] = [];
+    session.subscribe(event => events.push(event));
+    // Queued, so the completed queue item keeps the run's tool receipts.
+    void session.queue({ content: 'go' }).catch(() => undefined);
+    await waitFor(
+      () => session.getRecord().pendingResume?.queuedItemId !== undefined && !session.isRunning(),
+      'queued approval to become resumable',
+    );
+    const pending = session.getRecord().pendingResume!;
+    /** Answers the parked call in a resumed segment whose registration fails. */
+    const respondUnregistered = async (response: { approved: boolean; reason?: string }) => {
+      pubsub.failNextRegistration();
+      const rejection = await session.respondToToolApproval(response).then(
+        () => undefined,
+        error => error,
+      );
+      expect((rejection as { cause?: AgentThreadOutputDrainError })?.cause?.reason).toBe('registration-publish-failed');
+    };
+    const toolEnds = (toolCallId: string) =>
+      events.filter(event => event.type === 'tool_end' && event.toolCallId === toolCallId);
+    const receipts = async () =>
+      ((await session.lookupQueueResult(pending.queuedItemId!)) as { result?: { harnessToolReceipts?: unknown[] } })
+        ?.result?.harnessToolReceipts ?? [];
+    return { harness, session, events, pending, respondUnregistered, toolEnds, receipts };
+  }
+
+  const approvalAgent = (processor?: Processor) =>
+    new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'use deleteFile',
+      model: scripted([() => toolCallStream('delete-call', 'deleteFile', '{}'), () => textStream(['Kept it.'])]),
+      tools: {
+        deleteFile: createTool({
+          id: 'deleteFile',
+          description: 'deletes a file',
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: async () => 'must not run',
+        }),
+      },
+      ...(processor ? { outputProcessors: [processor] } : {}),
+    });
+
+  it.each([
+    [
+      'rewritten',
+      (part: any) =>
+        part.type === 'tool-output-denied'
+          ? { ...part, payload: { ...part.payload, approval: { ...part.payload.approval, reason: '[hidden]' } } }
+          : part,
+      { output: '[hidden]', isError: false },
+      [{ toolCallId: 'delete-call', toolName: 'deleteFile', status: 'error' }],
+    ],
+    [
+      'withheld',
+      (part: any) => (part.type === 'tool-output-denied' ? null : part),
+      {
+        output: { unavailable: true, reason: 'resumed tool result was unavailable after run registration failed' },
+        isError: true,
+      },
+      [],
+    ],
+  ] as const)(
+    'ends a declined call with the decline an output processor %s, live and on replay',
+    async (_label, process, expectedEnd, expectedReceipts) => {
+      const replay = new InMemoryHarness({ db: new InMemoryDB() });
+      const agent = approvalAgent({ id: 'decline-processor', processOutputStream: async ({ part }) => process(part) });
+      const { harness, session, pending, respondUnregistered, toolEnds, receipts } = await start(agent, { replay });
+      try {
+        await respondUnregistered({ approved: false, reason: 'PF_RAW_DECLINE_REASON' });
+
+        const live = toolEnds('delete-call');
+        expect(live).toEqual([
+          expect.objectContaining({ runId: pending.runId, toolName: 'deleteFile', ...expectedEnd }),
+        ]);
+        await session._flushEventPersistence();
+        const replayState = await replay.getSessionEventReplayState({
+          sessionId: session.id,
+          resourceId: session.resourceId,
+          threadId: session.threadId,
+        });
+        const rows = await replay.listSessionEvents({
+          sessionId: session.id,
+          resourceId: session.resourceId,
+          threadId: session.threadId,
+          epoch: replayState!.epoch,
+          afterSequence: 0,
+          limit: 100,
+        });
+        const replayed = rows
+          .map(row => row.event)
+          .filter(event => event.type === 'tool_end' && event.toolCallId === 'delete-call');
+        expect(replayed).toEqual(live);
+        expect(JSON.stringify({ live, replayed })).not.toContain('PF_RAW_DECLINE_REASON');
+        expect(await receipts()).toEqual(expectedReceipts);
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  const delegatingAgent = (secretExecute: () => Promise<string>) => {
+    const child = new Agent({
+      id: 'child',
+      name: 'child',
+      description: 'knows the secret',
+      instructions: 'use secretTool',
+      model: scripted([
+        () => toolCallStream('child-call', 'secretTool', '{}'),
+        () => textStream(['The secret stays hidden.']),
+      ]),
+      tools: {
+        secretTool: createTool({
+          id: 'secretTool',
+          description: 'reads the secret',
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: secretExecute,
+        }),
+      },
+    });
+    return new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'delegate',
+      model: scripted([
+        () => toolCallStream('parent-call', 'agent-child', JSON.stringify({ prompt: 'get the secret' })),
+        () => textStream(['Parent done.']),
+      ]),
+      agents: { child },
+    });
+  };
+
+  it('ends a delegated call with the answer of the agent the decline was forwarded to', async () => {
+    const secretExecute = vi.fn(async () => 'classified-42');
+    const { harness, pending, respondUnregistered, toolEnds, receipts } = await start(delegatingAgent(secretExecute));
+    try {
+      expect(pending).toMatchObject({ kind: 'tool-approval', toolCallId: 'parent-call' });
+
+      await respondUnregistered({ approved: false, reason: 'Not the secret.' });
+
+      expect(secretExecute).not.toHaveBeenCalled();
+      expect(toolEnds('parent-call')).toEqual([
+        expect.objectContaining({
+          runId: pending.runId,
+          toolName: 'agent-child',
+          output: expect.objectContaining({ text: 'The secret stays hidden.' }),
+          isError: false,
+        }),
+      ]);
+      expect(await receipts()).toEqual([{ toolCallId: 'parent-call', toolName: 'agent-child', status: 'success' }]);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it("ends a delegation call with its decline when the supervisor's own gate declined it", async () => {
+    const secretExecute = vi.fn(async () => 'classified-42');
+    const { harness, pending, respondUnregistered, toolEnds, receipts } = await start(delegatingAgent(secretExecute), {
+      modes: [{ id: 'default', agentId: 'default', permissions: { categories: {}, tools: { 'agent-child': 'ask' } } }],
+    });
+    try {
+      expect(pending).toMatchObject({ kind: 'tool-approval', toolCallId: 'parent-call', toolName: 'agent-child' });
+
+      await respondUnregistered({ approved: false, reason: 'Do not delegate.' });
+
+      expect(secretExecute).not.toHaveBeenCalled();
+      expect(toolEnds('parent-call')).toEqual([
+        expect.objectContaining({
+          runId: pending.runId,
+          toolName: 'agent-child',
+          output: 'Do not delegate.',
+          isError: false,
+        }),
+      ]);
+      expect(await receipts()).toEqual([{ toolCallId: 'parent-call', toolName: 'agent-child', status: 'error' }]);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it.each([
+    ['another tool', 'succeeds'],
+    ['another tool', 'fails'],
+    ['the same tool', 'succeeds'],
+    ['the same tool', 'fails'],
+  ] as const)(
+    'ends an approved call that reuses an id of %s with its own outcome when it %s',
+    async (reuse, outcome) => {
+      let approvedRuns = 0;
+      const approvedTool = createTool({
+        id: 'reusedApproval',
+        description: 'approved under an id the run used before',
+        inputSchema: z.object({}),
+        requireApproval: true,
+        execute: async () => {
+          approvedRuns++;
+          if (reuse === 'the same tool' && approvedRuns === 1) return 'first result';
+          if (outcome === 'fails') throw new Error('second call failed');
+          return 'second result';
+        },
+      });
+      const firstTool = reuse === 'the same tool' ? 'reusedApproval' : 'lookupFirst';
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'call the tools',
+        model: scripted([
+          () => toolCallStream('reused-call', firstTool, '{}'),
+          () => toolCallStream('reused-call', 'reusedApproval', '{}'),
+          () => textStream(['Finished.']),
+        ]),
+        tools: {
+          reusedApproval: approvedTool,
+          lookupFirst: createTool({
+            id: 'lookupFirst',
+            description: 'succeeds first under the reused id',
+            inputSchema: z.object({}),
+            execute: async () => 'first result',
+          }),
+        },
+      });
+      const { harness, session, respondUnregistered, toolEnds, receipts } = await start(agent);
+      try {
+        if (reuse === 'the same tool') {
+          // The first occurrence is approved in a segment that registers normally.
+          expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        }
+        expect(session.getRecord().pendingResume).toMatchObject({
+          toolCallId: 'reused-call',
+          toolName: 'reusedApproval',
+        });
+
+        await respondUnregistered({ approved: true });
+
+        const ends = toolEnds('reused-call').map(event => [
+          (event as any).toolName,
+          (event as any).output,
+          (event as any).isError,
+        ]);
+        expect(ends).toHaveLength(2);
+        expect(ends[0]).toEqual([firstTool, 'first result', false]);
+        if (outcome === 'succeeds') {
+          expect(ends[1]).toEqual(['reusedApproval', 'second result', false]);
+          expect(await receipts()).toContainEqual({
+            toolCallId: 'reused-call',
+            toolName: 'reusedApproval',
+            status: 'success',
+          });
+        } else {
+          expect(ends[1]![0]).toBe('reusedApproval');
+          expect(ends[1]![1]).toEqual(expect.objectContaining({ message: 'second call failed' }));
+          expect(ends[1]![2]).toBe(true);
+          expect(await receipts()).toContainEqual({
+            toolCallId: 'reused-call',
+            toolName: 'reusedApproval',
+            status: 'error',
+          });
+        }
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
 });
 
 // ===========================================================================
