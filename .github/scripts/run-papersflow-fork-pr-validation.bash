@@ -350,8 +350,8 @@ pf11637_config() {
   PF11637_FORK_PARENT="${PAPERSFLOW_PF11637_FORK_PARENT:-ce0c22c061a3528abb07c158b7eb4db799892eb8}"
   PF11637_UPSTREAM_PARENT="${PAPERSFLOW_PF11637_UPSTREAM_PARENT:-a8c2f95baadc92c4d2832993ecd99a2c50a78278}"
   PF11637_REVIEWED_TREE="${PAPERSFLOW_PF11637_REVIEWED_TREE:-553b908eef76b6ade805b98fc1eb99d9c3ecb313}"
-  PF11637_CORRECTION_HEAD="${PAPERSFLOW_PF11637_CORRECTION_HEAD:-d041a3fb72913dc1f99c18ac8dc1ba5803488547}"
-  PF11637_CORRECTION_TREE="${PAPERSFLOW_PF11637_CORRECTION_TREE:-11c4fda604379b50c5b7467c6d1b0b78183fe51b}"
+  PF11637_CORRECTION_HEAD="${PAPERSFLOW_PF11637_CORRECTION_HEAD:-4f4fc89db4bda2b00ab38aef25a3a140b8dd8ae0}"
+  PF11637_CORRECTION_TREE="${PAPERSFLOW_PF11637_CORRECTION_TREE:-659db0c55d3545a2c93abcc3431b184ed157d2e4}"
   readonly \
     PF11637_HEAD_REPOSITORY PF11637_HEAD_REF PF11637_BASE_REF PF11637_MERGE_COMMIT \
     PF11637_FORK_PARENT PF11637_UPSTREAM_PARENT PF11637_REVIEWED_TREE \
@@ -14112,6 +14112,38 @@ run_pf11637_upstream_sync_validation() {
       src/storage/domains/workflows/terminal-recovery.test.ts \
       src/tools/tool-builder/schema-compat-validation.test.ts \
       src/tools/validation.test.ts
+  # The correction's merge-breakage fixes: test files it changed that pass in every core
+  # project with the shared module cache. The rest are PF-11637 follow-up.
+  run_with_validation_budget 1800 \
+    pnpm --dir packages/core exec vitest run --reporter=dot \
+      src/agent/__tests__/delegation-source-write-fence.test.ts \
+      src/agent/__tests__/goal.test.ts \
+      src/agent/__tests__/input-step-tripwire-after-abort.test.ts \
+      src/agent/__tests__/save-and-errors.test.ts \
+      src/agent/__tests__/signals-pending-cancellation.test.ts \
+      src/agent/__tests__/thread-lease-loss-tool-scope.test.ts \
+      src/agent/durable/__tests__/channel-unsent-answer.test.ts \
+      src/agent/durable/__tests__/durable-agent-snapshot-request-context.test.ts \
+      src/agent/durable/__tests__/evented-processor-tool-split.test.ts \
+      src/agent/durable/__tests__/wrapper-forwarding.test.ts \
+      src/agent/durable/utils/resolve-runtime-background-tasks.test.ts \
+      src/agent/durable/workflows/create-durable-agentic-workflow.test.ts \
+      src/agent/durable/workflows/steps/background-task-check.test.ts \
+      src/agent/durable/workflows/steps/llm-mapping-background-race.test.ts \
+      src/agent/durable/workflows/steps/llm-mapping-pending-client-tool.test.ts \
+      src/agent/durable/workflows/steps/signal-drain.test.ts \
+      src/agent/durable/workflows/steps/tool-approval-recall.test.ts \
+      src/agent/durable/workflows/steps/tool-call-result-processors.test.ts \
+      src/agent/streams/__tests__/durable-shared-bus.test.ts \
+      src/loop/test-utils/aimock/scenarios/abort-during-tool-execution.scenario.test.ts \
+      src/loop/test-utils/aimock/scenarios/concurrent-task-tools.scenario.test.ts \
+      src/loop/test-utils/aimock/scenarios/controller-tool-errors.scenario.test.ts \
+      src/loop/test-utils/aimock/scenarios/evented-fail-publish-after-exhaustion.scenario.test.ts \
+      src/loop/test-utils/aimock/scenarios/fresh-tool-call-approval.scenario.test.ts \
+      src/loop/test-utils/aimock/scenarios/mcp-server-guidance.scenario.test.ts \
+      src/loop/test-utils/aimock/scenarios/structured-output-validation-failure.scenario.test.ts \
+      src/loop/test-utils/aimock/scenarios/subagent-tool-approval.scenario.test.ts \
+      src/workflows/workflow-start-async.test.ts
   run_with_validation_budget 600 pnpm --dir packages/memory exec vitest run --reporter=dot \
     src/processors/observational-memory/__tests__/lineage-reset.test.ts
   run_with_validation_budget 600 pnpm --dir packages/mcp exec vitest run --reporter=dot \
