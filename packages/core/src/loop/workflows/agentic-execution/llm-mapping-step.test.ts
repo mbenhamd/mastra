@@ -28,6 +28,7 @@ type ToolCallOutput = {
   resumeTargetToolCallId?: string;
   approvedArgs?: Record<string, any>;
   approval?: { id: string; approved: boolean; reason?: string };
+  declinePublished?: true;
 };
 
 describe('createLLMMappingStep HITL behavior', () => {
@@ -304,6 +305,7 @@ describe('createLLMMappingStep HITL behavior', () => {
           approved: false,
           reason: 'Tool call was not approved by the user',
         },
+        declinePublished: true,
       },
     ];
 
@@ -321,6 +323,57 @@ describe('createLLMMappingStep HITL behavior', () => {
       }),
     );
     expect(controller.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-output-denied' }));
+    expect(result.stepResult.isContinued).toBe(true);
+  });
+
+  it('publishes once, with its transform metadata, a decline restored without the published mark', async () => {
+    // A batch that suspended before the tool-call step published its declines resumes from a
+    // snapshot whose decline has no mark: nothing has published that decline yet.
+    llmMappingStep = createLLMMappingStep(
+      {
+        models: {} as any,
+        controller,
+        messageList,
+        runId: 'test-run',
+        tools: { 'sensitive-op': { transform: { transcript: { input: () => ({ action: '[redacted]' }) } } } },
+        _internal: { generateId: () => 'test-message-id' },
+      } as any,
+      llmExecutionStep,
+    );
+    const approval = { id: 'approval-1', approved: false, reason: 'Not now' };
+    const inputData: ToolCallOutput[] = [
+      { toolCallId: 'call-denied', toolName: 'sensitive-op', args: { action: 'delete' }, approval },
+    ];
+
+    const result = await llmMappingStep.execute(createExecuteParams(inputData));
+
+    expect(messageList.updateToolInvocation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolInvocation: expect.objectContaining({
+          state: 'output-denied',
+          toolCallId: 'call-denied',
+          args: { action: 'delete' },
+          approval,
+        }),
+        providerMetadata: {
+          mastra: {
+            toolPayloadTransform: expect.objectContaining({
+              transcript: {
+                'input-available': expect.objectContaining({ transformed: { action: '[redacted]' } }),
+              },
+            }),
+          },
+        },
+      }),
+    );
+    expect(
+      controller.enqueue.mock.calls.map(([chunk]) => chunk).filter(chunk => chunk.type === 'tool-output-denied'),
+    ).toEqual([
+      expect.objectContaining({
+        runId: 'test-run',
+        payload: { toolCallId: 'call-denied', toolName: 'sensitive-op', args: { action: 'delete' }, approval },
+      }),
+    ]);
     expect(result.stepResult.isContinued).toBe(true);
   });
 
@@ -886,6 +939,7 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
         toolName: 'sensitiveTool',
         args: { operation: 'delete' },
         approval: { id: 'approval-denied', approved: false, reason: 'Not safe' },
+        declinePublished: true,
       },
     ];
 
@@ -949,6 +1003,7 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
         toolName: 'sensitiveTool',
         args: { operation: 'delete' },
         approval: { id: 'approval-denied', approved: false, reason: 'Not safe' },
+        declinePublished: true,
       },
       {
         toolCallId: 'call-pending',
@@ -1017,6 +1072,7 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
         args: { token: 'PRIVATE-ORIGINAL-TOKEN' },
         approvedArgs: { token: 'PRIVATE-APPROVED-TOKEN' },
         approval: { id: 'approval-original', approved: false, reason: 'Not safe' },
+        declinePublished: true,
         // The input transform metadata the tool-call step computed when it published the decline.
         providerMetadata: {
           mastra: {
@@ -1257,6 +1313,7 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
         toolName: 'sensitiveTool',
         args: { operation: 'delete' },
         approval: { id: 'approval-original', approved: false, reason: 'Not safe' },
+        declinePublished: true,
       },
     ];
 
@@ -2306,6 +2363,7 @@ describe('createLLMMappingStep StepResult reconciliation', () => {
       label: 'approval denial',
       input: {
         approval: { id: 'approval-1', approved: false, reason: 'User denied this call.' },
+        declinePublished: true,
       },
     },
   ])('refreshes the latest StepResult after a $label', async ({ input }) => {

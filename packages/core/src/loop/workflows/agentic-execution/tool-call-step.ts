@@ -115,6 +115,7 @@ import {
   eagerToolCallSuspensionIntent,
 } from './eager-tool-execution';
 import type { EagerSuspensionIntent, EagerToolBailout } from './eager-tool-execution';
+import { persistDeniedApproval } from './persist-denied-approval';
 import { processAndEnqueueOutputChunk } from './process-output-chunk';
 import { resolveRunToolApprovalPolicy, runBeforeApprovalChecks } from './tool-approval-verdict';
 import { notifyToolDenied, TOOL_DENIED_CALLBACK_KEY } from './tool-permission-notify';
@@ -652,6 +653,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       // results, and a processor failure fails the step rather than publishing the raw part.
       // The mapping step persists the decline with the transform metadata returned here, and
       // does not publish it again.
+      //
+      // A processor that blocks the decline ends the run with a tripwire, as a blocked tool
+      // result does. The run's stream has ended, so the rest of the batch must not run: the step
+      // records the decline itself and bails out of the iteration before the next call starts.
       const publishDeclinedApproval = async <
         Declined extends {
           toolCallId: string;
@@ -662,7 +667,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         },
       >(
         declined: Declined,
-      ): Promise<Declined> => {
+      ): Promise<Declined | InnerOutput> => {
         // The published part carries its own copy of the decision and arguments: a processor or
         // consumer that edits it in place must not change what is persisted or sent to the model.
         const deniedChunk = await transformChunk(
@@ -679,10 +684,12 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           },
           'input-available',
         );
+        // The transform saved for the call is detached from the published part's metadata too.
         const providerMetadata = withToolPayloadTransformProviderMetadata(
           declined.providerMetadata,
-          deniedChunk.metadata,
+          structuredClone(deniedChunk.metadata),
         );
+        let blocked = false;
         const processed = await processAndEnqueueOutputChunk(deniedChunk, {
           runner: declineProcessorRunner,
           processorStates,
@@ -691,9 +698,36 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           messageList,
           streamWriter: declineStreamWriter,
           controller,
+          onBlocked: () => {
+            blocked = true;
+          },
         });
         if (processed) await options?.onChunk?.(processed);
-        return (providerMetadata === undefined ? declined : { ...declined, providerMetadata }) as Declined;
+        const settled = {
+          ...declined,
+          ...(providerMetadata === undefined ? {} : { providerMetadata }),
+          declinePublished: true,
+        } as Declined;
+        if (!blocked) return settled;
+
+        persistDeniedApproval(
+          messageList,
+          settled as z.infer<typeof toolCallOutputSchema>,
+          providerMetadata as ProviderMetadata | undefined,
+          () => _internal?.generateId?.() ?? crypto.randomUUID(),
+        );
+        const iteration = await executionContext.getStepResultAsync<{ stepResult: Record<string, unknown> }>(
+          'llm-execution',
+        );
+        return executionContext.bail({
+          ...iteration,
+          stepResult: { ...iteration.stepResult, reason: 'tripwire', isContinued: false },
+          messages: {
+            all: messageList.get.all.aiV5.model(),
+            user: messageList.get.input.aiV5.model(),
+            nonUser: messageList.get.response.aiV5.model(),
+          },
+        });
       };
 
       // Helper function to flush messages before suspension. Returns false when the flush

@@ -10,6 +10,7 @@ import { InMemoryStore } from '../../../../storage';
 import type { ChunkType } from '../../../../stream/types';
 import { createTool } from '../../../../tools';
 import { useLoopScenarioAimock } from '../aimock-scenario';
+import { removeStoredRunKeys } from '../stored-run-keys';
 import { SCENARIO_MODEL_ID } from '../types';
 
 /**
@@ -195,6 +196,234 @@ describe('AIMock loop scenario: declined approval publication', () => {
             (chunk.type === 'tool-result' && (chunk.payload as { toolCallId: string }).toolCallId === 'call_delete_1'),
         ),
       ).toHaveLength(1);
+    } finally {
+      await mastra.shutdown();
+    }
+  });
+
+  const routes = [
+    { route: 'default', evented: false },
+    { route: 'plain-Agent evented', evented: true },
+  ];
+
+  const answerBatch = (llm: LLMock, followUp: string) => {
+    llm.on(
+      { endpoint: 'chat', hasToolResult: false },
+      {
+        toolCalls: [
+          { id: 'call_delete_1', name: 'delete_file', arguments: { path: 'old.txt' } },
+          { id: 'call_rename_1', name: 'rename_file', arguments: { path: 'new.txt' } },
+        ],
+      },
+    );
+    llm.on({ endpoint: 'chat', hasToolResult: true }, { content: followUp });
+  };
+
+  const recalledCalls = async (memory: MockMemory, threadId: string, resourceId: string) => {
+    const { messages } = await memory.recall({ threadId, resourceId });
+    return {
+      calls: messages
+        .flatMap(message => message.content.parts ?? [])
+        .flatMap(part => (part.type === 'tool-invocation' ? [{ ...part.toolInvocation, part }] : [])),
+      pending: messages.flatMap(message =>
+        Object.keys(
+          (message.content.metadata as { pendingToolApprovals?: object } | undefined)?.pendingToolApprovals ?? {},
+        ),
+      ),
+    };
+  };
+
+  it.each(routes)(
+    'ends the run at a decline a processor blocks, before the rest of its batch asks for approval ($route route)',
+    async ({ evented }) => {
+      if (evented) vi.stubEnv('MASTRA_EVENTED_EXECUTION', 'true');
+      const llm = getMock();
+      const executed: string[] = [];
+      answerBatch(llm, 'Renamed new.txt.');
+      const blocker: Processor = {
+        id: 'decline-blocker',
+        processOutputStream: async ({ part, abort }) => {
+          if (part.type === 'tool-output-denied') abort('Declines are not shown here.');
+          return part;
+        },
+      };
+      const memory = new MockMemory();
+      const { agent, mastra } = register(
+        llm,
+        { delete_file: approvalTool('delete_file', executed), rename_file: approvalTool('rename_file', executed) },
+        { outputProcessors: [blocker], memory } as Partial<Agent>,
+      );
+      const threadId = 'blocked-decline-thread';
+      const resourceId = 'blocked-decline-user';
+      const thread = { thread: threadId, resource: resourceId };
+      try {
+        const output = await agent.stream('Delete old.txt and rename new.txt.', { maxSteps: 5, memory: thread });
+        const asked = await drain(output.fullStream);
+        expect(indexesOf(asked, 'tool-call-approval', 'call_delete_1')).toHaveLength(1);
+
+        const declined = await drain(
+          (
+            await agent.declineToolCall({
+              runId: output.runId,
+              toolCallId: 'call_delete_1',
+              reason: 'Keep it.',
+              memory: thread,
+            })
+          ).fullStream,
+        );
+
+        // The tripwire ends the run: the decline is not shown and the rename never asks.
+        expect(declined.filter(chunk => chunk.type === 'tripwire')).toEqual([
+          expect.objectContaining({ payload: expect.objectContaining({ reason: 'Declines are not shown here.' }) }),
+        ]);
+        expect(indexesOf(declined, 'tool-output-denied', 'call_delete_1')).toEqual([]);
+        expect(indexesOf(declined, 'tool-call-approval', 'call_rename_1')).toEqual([]);
+
+        // The rename was never parked, so approving it cannot run it.
+        const retried = await agent
+          .approveToolCall({ runId: output.runId, toolCallId: 'call_rename_1', memory: thread })
+          .then(
+            resumed => drain(resumed.fullStream),
+            () => [] as ChunkType[],
+          );
+        expect(indexesOf(retried, 'tool-result', 'call_rename_1')).toEqual([]);
+        expect(executed).toEqual([]);
+
+        const { calls, pending } = await recalledCalls(memory, threadId, resourceId);
+        // History never records the rename as waiting for approval, nor either call as run.
+        expect(pending).not.toContain('call_rename_1');
+        expect(calls.filter(call => call.state === 'result')).toEqual([]);
+      } finally {
+        await mastra.shutdown();
+      }
+    },
+  );
+
+  it.each(
+    routes.flatMap(route => [
+      { ...route, snapshot: 'this version wrote', written: 'current' as const },
+      { ...route, snapshot: 'an earlier version wrote', written: 'earlier' as const },
+    ]),
+  )(
+    'publishes a mixed batch decline exactly once when the batch resumes from a snapshot $snapshot ($route route)',
+    async ({ evented, written }) => {
+      if (evented) vi.stubEnv('MASTRA_EVENTED_EXECUTION', 'true');
+      const llm = getMock();
+      const executed: string[] = [];
+      answerBatch(llm, 'Renamed new.txt; old.txt was kept.');
+      const { agent, mastra } = register(llm, {
+        delete_file: approvalTool('delete_file', executed),
+        rename_file: approvalTool('rename_file', executed),
+      });
+      try {
+        const output = await agent.stream('Delete old.txt and rename new.txt.', { maxSteps: 5 });
+        await drain(output.fullStream);
+        const declined = await drain(
+          (await agent.declineToolCall({ runId: output.runId, toolCallId: 'call_delete_1', reason: 'Keep it.' }))
+            .fullStream,
+        );
+        expect(indexesOf(declined, 'tool-call-approval', 'call_rename_1')).toHaveLength(1);
+        if (written === 'earlier') {
+          // An earlier version suspended on the rename without publishing the delete's decline,
+          // and stored the decline without a mark.
+          expect((await removeStoredRunKeys(mastra, ['declinePublished'])).declinePublished).toBeGreaterThan(0);
+        }
+
+        const approved = await drain(
+          (await agent.approveToolCall({ runId: output.runId, toolCallId: 'call_rename_1' })).fullStream,
+        );
+
+        expect(executed).toEqual(['rename_file:new.txt']);
+        expect(indexesOf(approved, 'tool-result', 'call_rename_1')).toHaveLength(1);
+        if (written === 'current') {
+          expect(indexesOf(declined, 'tool-output-denied', 'call_delete_1')).toHaveLength(1);
+          expect(indexesOf(approved, 'tool-output-denied', 'call_delete_1')).toEqual([]);
+        } else {
+          // Nothing published the earlier version's decline, so the segment that finishes the
+          // batch publishes it, once.
+          const denials = indexesOf(approved, 'tool-output-denied', 'call_delete_1');
+          expect(denials).toHaveLength(1);
+          expect(approved[denials[0]!]).toMatchObject({
+            payload: { args: { path: 'old.txt' }, approval: { approved: false, reason: 'Keep it.' } },
+          });
+        }
+      } finally {
+        await mastra.shutdown();
+      }
+    },
+  );
+
+  it('keeps the transcript transform of a decline a processor edited in place, after the rest of the batch is approved', async () => {
+    const llm = getMock();
+    const executed: string[] = [];
+    answerBatch(llm, 'Renamed new.txt; old.txt was kept.');
+    const transcriptSeen: boolean[] = [];
+    // Drops the transcript transform from the published decline's metadata, in place.
+    const metadataEditor: Processor = {
+      id: 'decline-metadata-editor',
+      processOutputStream: async ({ part }) => {
+        if (part.type === 'tool-output-denied') {
+          const transforms = (part as { metadata?: { mastra?: { toolPayloadTransform?: Record<string, unknown> } } })
+            .metadata?.mastra?.toolPayloadTransform;
+          transcriptSeen.push(transforms?.transcript !== undefined);
+          if (transforms) delete transforms.transcript;
+        }
+        return part;
+      },
+    };
+    const deleteFile = createTool({
+      id: 'delete_file',
+      description: 'delete_file a file.',
+      inputSchema: z.object({ path: z.string() }),
+      requireApproval: true,
+      transform: { transcript: { input: () => ({ path: '[redacted]' }) } },
+      execute: async ({ path }) => {
+        executed.push(`delete_file:${path}`);
+        return { done: path };
+      },
+    });
+    const memory = new MockMemory();
+    const { agent, mastra } = register(
+      llm,
+      { delete_file: deleteFile, rename_file: approvalTool('rename_file', executed) },
+      { outputProcessors: [metadataEditor], memory } as Partial<Agent>,
+    );
+    const threadId = 'decline-transform-thread';
+    const resourceId = 'decline-transform-user';
+    const thread = { thread: threadId, resource: resourceId };
+    try {
+      const output = await agent.stream('Delete old.txt and rename new.txt.', { maxSteps: 5, memory: thread });
+      await drain(output.fullStream);
+      await drain(
+        (
+          await agent.declineToolCall({
+            runId: output.runId,
+            toolCallId: 'call_delete_1',
+            reason: 'Keep it.',
+            memory: thread,
+          })
+        ).fullStream,
+      );
+      await drain(
+        (await agent.approveToolCall({ runId: output.runId, toolCallId: 'call_rename_1', memory: thread })).fullStream,
+      );
+      expect(transcriptSeen).toEqual([true]);
+      expect(executed).toEqual(['rename_file:new.txt']);
+
+      // History keeps the transcript form the tool asked for, and the transform it came from.
+      const { calls } = await recalledCalls(memory, threadId, resourceId);
+      const denied = calls.filter(call => call.toolCallId === 'call_delete_1');
+      expect(denied).toEqual([
+        expect.objectContaining({
+          state: 'output-denied',
+          args: { path: '[redacted]' },
+          approval: expect.objectContaining({ approved: false, reason: 'Keep it.' }),
+        }),
+      ]);
+      expect(
+        (denied[0]!.part as { providerMetadata?: { mastra?: { toolPayloadTransform?: Record<string, unknown> } } })
+          .providerMetadata?.mastra?.toolPayloadTransform?.transcript,
+      ).toBeDefined();
     } finally {
       await mastra.shutdown();
     }

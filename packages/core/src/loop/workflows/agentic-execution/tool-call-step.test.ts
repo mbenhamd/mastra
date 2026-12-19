@@ -3520,6 +3520,7 @@ describe('createToolCallStep tool approval workflow', () => {
     // The verified marker lets persistence replace the original invocation args with the
     // edited args that were approved before the tool requested this later approval.
     expect(result).toEqual({
+      declinePublished: true,
       ...inputData,
       args: approvedArgs,
       approvedArgs,
@@ -3594,6 +3595,7 @@ describe('createToolCallStep tool approval workflow', () => {
     );
 
     expect(result).toEqual({
+      declinePublished: true,
       approval: {
         id: inputData.toolCallId,
         approved: false,
@@ -3621,7 +3623,10 @@ describe('createToolCallStep tool approval workflow', () => {
   });
 
   describe('publishing a decline through the output processors', () => {
-    const declineWith = (processOutputStream?: (args: { part: any; abort: (reason?: string) => never }) => any) => {
+    const declineWith = (
+      processOutputStream?: (args: { part: any; abort: (reason?: string) => never }) => any,
+      executeOverrides: Record<string, unknown> = {},
+    ) => {
       const onChunk = vi.fn();
       const declineStep = createToolCallStep({
         tools,
@@ -3649,6 +3654,7 @@ describe('createToolCallStep tool approval workflow', () => {
           inputData: makeInputData(),
           resumeData: { approved: false, reason: 'Not safe' },
           suspendData: makeSuspendData(),
+          ...executeOverrides,
         }),
       );
       return { execution, onChunk };
@@ -3658,6 +3664,7 @@ describe('createToolCallStep tool approval workflow', () => {
     const declinedResult = {
       ...makeInputData(),
       approval: { id: 'test-call-id', approved: false, reason: 'Not safe' },
+      declinePublished: true,
     };
 
     it('publishes the part a processor returns, and gives onChunk that part only', async () => {
@@ -3694,9 +3701,58 @@ describe('createToolCallStep tool approval workflow', () => {
     });
 
     it('publishes a tripwire instead of a decline a processor blocks', async () => {
-      const { execution, onChunk } = declineWith(({ abort }) => abort('decline blocked'));
+      messageList = new MessageList({ threadId: 'thread', resourceId: 'resource' });
+      messageList.add(
+        {
+          id: 'assistant-call',
+          role: 'assistant',
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: {
+                  state: 'call',
+                  toolCallId: 'test-call-id',
+                  toolName: 'test-tool',
+                  args: { param: 'test' },
+                },
+              },
+            ],
+          },
+          createdAt: new Date(),
+        },
+        'response',
+      );
+      const iteration = {
+        messageId: 'message-1',
+        stepResult: { reason: 'tool-calls', isContinued: true, warnings: [] },
+      };
+      const getStepResultAsync = vi.fn(async () => iteration);
+      const bail = vi.fn((result: unknown) => result);
+      const { execution, onChunk } = declineWith(({ abort }) => abort('decline blocked'), { getStepResultAsync, bail });
 
-      await expect(execution).resolves.toEqual(declinedResult);
+      // The tripwire ends the run: the step bails out of the batch with the iteration stopped, so
+      // no later call in the batch starts or asks for approval.
+      const bailed = await execution;
+      expect(getStepResultAsync).toHaveBeenCalledWith('llm-execution');
+      expect(bail).toHaveBeenCalledTimes(1);
+      expect(bailed).toMatchObject({
+        messageId: 'message-1',
+        stepResult: { reason: 'tripwire', isContinued: false, warnings: [] },
+      });
+      // The user's decision is still recorded for the call.
+      const recorded = messageList.get.response
+        .db()
+        .flatMap(message => message.content.parts ?? [])
+        .flatMap(part => (part.type === 'tool-invocation' ? [part.toolInvocation] : []));
+      expect(recorded).toEqual([
+        expect.objectContaining({
+          toolCallId: 'test-call-id',
+          state: 'output-denied',
+          approval: expect.objectContaining({ approved: false, reason: 'Not safe' }),
+        }),
+      ]);
 
       expect(published('tool-output-denied')).toEqual([]);
       expect(published('tripwire')).toEqual([
@@ -4165,6 +4221,7 @@ describe('createToolCallStep tool approval workflow', () => {
     // A declined approval returns the decision (not a `result` string) so it persists as
     // `output-denied` with the approval object; the reason carries the existing message.
     expect(result).toEqual({
+      declinePublished: true,
       ...inputData,
       approval: {
         id: inputData.toolCallId,
@@ -5107,6 +5164,7 @@ describe('createToolCallStep tool approval workflow', () => {
     );
 
     expect(result).toEqual({
+      declinePublished: true,
       approval: {
         id: inputData.toolCallId,
         approved: false,
@@ -5255,6 +5313,7 @@ describe('createToolCallStep tool approval workflow', () => {
     );
 
     expect(result).toEqual({
+      declinePublished: true,
       approval: {
         id: inputData.toolCallId,
         approved: false,

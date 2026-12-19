@@ -47,6 +47,7 @@ import { takeEndRunAfterStep } from '../../shared/tool-ended-run';
 import type { OuterLLMRun } from '../../types';
 import { deserializeToolError, getSubAgentErrorResult } from '../errors';
 import { llmIterationOutputSchema, toolCallOutputSchema } from '../schema';
+import { persistDeniedApproval } from './persist-denied-approval';
 import { processAndEnqueueOutputChunk } from './process-output-chunk';
 
 export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = undefined>(
@@ -434,82 +435,48 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       // pending HITL/deferred tool call (which would otherwise suspend or stall the loop).
       const isDeniedApproval = (toolCall: { approval?: { approved?: boolean } }) =>
         toolCall?.approval?.approved === false;
-      const persistDeniedApproval = (
-        toolCall: z.infer<typeof toolCallOutputSchema>,
-        providerMetadata?: ProviderMetadata,
-      ) => {
-        const deniedToolCallId = toolCall.resumeTargetToolCallId ?? toolCall.toolCallId;
-        const hasVerifiedApprovedArgs = toolCall.approvedArgs !== undefined;
-        const deniedPart = {
-          type: 'tool-invocation' as const,
-          toolInvocation: {
-            state: 'output-denied' as const,
-            toolCallId: deniedToolCallId,
-            toolName: sanitizeToolName(toolCall.toolName),
-            args: hasVerifiedApprovedArgs ? toolCall.approvedArgs : toolCall.args,
-            approval: {
-              id: toolCall.approval!.id,
-              approved: false,
-              reason: toolCall.approval!.reason,
-            },
-          },
-          ...(providerMetadata !== undefined ? { providerMetadata } : {}),
-        };
-
-        const updated = hasVerifiedApprovedArgs
-          ? rest.messageList.updateToolInvocation(deniedPart, undefined, { replaceArgs: true })
-          : rest.messageList.updateToolInvocation(deniedPart);
-        if (!updated) {
-          // A recalled or provider-shaped history can be missing the original call part. Retain
-          // the resolved denial as a response instead of silently dropping the user decision.
-          rest.messageList.add(
-            {
-              id: _internal?.generateId?.() ?? crypto.randomUUID(),
-              role: 'assistant',
-              content: { format: 2, parts: [deniedPart] },
-              createdAt: new Date(),
-            },
-            'response',
-          );
-        }
-
-        if (deniedToolCallId !== toolCall.toolCallId) {
-          // The model created a new provider call to communicate the decision. Resolve that
-          // technical invocation too; otherwise the next provider request contains an orphan call.
-          const syntheticResultPart = {
-            type: 'tool-invocation',
-            toolInvocation: {
-              state: 'result' as const,
-              toolCallId: toolCall.toolCallId,
-              toolName: sanitizeToolName(toolCall.toolName),
-              args: toolCall.args,
-              result: toolCall.approval?.reason ?? 'Tool call was not approved by the user',
-            },
-            ...(providerMetadata !== undefined ? { providerMetadata } : {}),
-          } as const;
-          if (!rest.messageList.updateToolInvocation(syntheticResultPart)) {
-            // Normalized/provider-shaped history may omit the current invocation too. Store a
-            // complete resolved part so the next model prompt never contains an unmatched call.
-            rest.messageList.add(
-              {
-                id: _internal?.generateId?.() ?? crypto.randomUUID(),
-                role: 'assistant',
-                content: { format: 2, parts: [syntheticResultPart] },
-                createdAt: new Date(),
-              },
-              'response',
-            );
-          }
-        }
-      };
       // A declined approval has no `result`: persist it as `output-denied` with the approval
       // decision. The tool-call step published the terminal `tool-output-denied` chunk when it
       // resolved the decline (#20880), and returned the input transform metadata it computed in
       // the call's `providerMetadata`. Persist that as is: the transform does not run again here,
       // where a resume after the rest of the batch parked may no longer have the same policy.
       // Never invoke toModelOutput or output-phase transforms that expect the tool's output schema.
-      const processDeniedApproval = (toolCall: z.infer<typeof toolCallOutputSchema>) => {
-        persistDeniedApproval(toolCall, toolCall.providerMetadata as ProviderMetadata | undefined);
+      const generateMessageId = () => _internal?.generateId?.() ?? crypto.randomUUID();
+      const processDeniedApproval = async (toolCall: z.infer<typeof toolCallOutputSchema>) => {
+        if (toolCall.declinePublished) {
+          persistDeniedApproval(
+            rest.messageList,
+            toolCall,
+            toolCall.providerMetadata as ProviderMetadata | undefined,
+            generateMessageId,
+          );
+          return;
+        }
+        // A decline without the mark comes from a batch that suspended before the tool-call step
+        // published declines, and is restored from that snapshot without running the step again.
+        // Nothing published it: transform, persist and publish it here, once.
+        const chunk = await transformToolChunk(
+          {
+            type: 'tool-output-denied',
+            runId: rest.runId,
+            from: ChunkFrom.AGENT,
+            payload: {
+              toolCallId: toolCall.toolCallId,
+              toolName: toolCall.toolName,
+              args: structuredClone(toolCall.args),
+              approval: { id: toolCall.approval!.id, approved: false as const, reason: toolCall.approval!.reason },
+            },
+          },
+          toolCall,
+          'input-available',
+        );
+        const providerMetadata = withToolPayloadTransformProviderMetadata(
+          toolCall.providerMetadata as ProviderMetadata | undefined,
+          structuredClone(chunk.metadata),
+        ) as ProviderMetadata | undefined;
+        persistDeniedApproval(rest.messageList, toolCall, providerMetadata, generateMessageId);
+        const processed = await processAndEnqueueChunk(chunk, terminalResolutionState);
+        if (processed) await rest.options?.onChunk?.(processed);
       };
       const persistResolvedToolCall = (
         toolCall: z.infer<typeof toolCallOutputSchema>,
@@ -669,7 +636,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         // A decline is resolved even though it has no result. Persist every denial
         // before either the error-recovery return or the pending-HITL bail path.
         for (const toolCall of inputData.filter(isDeniedApproval)) {
-          processDeniedApproval(toolCall);
+          await processDeniedApproval(toolCall);
         }
 
         // Check for pending HITL tool calls (tools with no result and no error).
@@ -842,7 +809,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           // A declined approval has no step `result`: persist it as `output-denied`. The
           // tool-call step already published its terminal `tool-output-denied` chunk.
           if (isDeniedApproval(toolCall)) {
-            processDeniedApproval(toolCall);
+            await processDeniedApproval(toolCall);
             continue;
           }
 
