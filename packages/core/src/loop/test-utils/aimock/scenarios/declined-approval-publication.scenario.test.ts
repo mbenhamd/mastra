@@ -279,14 +279,21 @@ describe('AIMock loop scenario: declined approval publication', () => {
         expect(indexesOf(declined, 'tool-output-denied', 'call_delete_1')).toEqual([]);
         expect(indexesOf(declined, 'tool-call-approval', 'call_rename_1')).toEqual([]);
 
-        // The rename was never parked, so approving it cannot run it.
-        const retried = await agent
-          .approveToolCall({ runId: output.runId, toolCallId: 'call_rename_1', memory: thread })
-          .then(
-            resumed => drain(resumed.fullStream),
-            () => [] as ChunkType[],
-          );
-        expect(indexesOf(retried, 'tool-result', 'call_rename_1')).toEqual([]);
+        // A run that went on past the tripwire parks the rename after the stream closed; this is
+        // long enough for it to be stored.
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const workflows = (await mastra.getStorage()!.getStore('workflows'))!;
+        const stored = await Promise.all(
+          (await workflows.listWorkflowRuns({})).runs.map(run =>
+            workflows.loadWorkflowSnapshot({ workflowName: run.workflowName, runId: run.runId }),
+          ),
+        );
+        expect(stored.filter(snapshot => snapshot?.status === 'suspended')).toEqual([]);
+
+        // The rename was never parked, so it cannot be approved or run.
+        await expect(
+          agent.approveToolCall({ runId: output.runId, toolCallId: 'call_rename_1', memory: thread }),
+        ).rejects.toThrow(/suspended/);
         expect(executed).toEqual([]);
 
         const { calls, pending } = await recalledCalls(memory, threadId, resourceId);
