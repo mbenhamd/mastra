@@ -873,7 +873,7 @@ export async function createNetworkLoop({
       isComplete: z.boolean().optional(),
       iteration: z.number(),
     }),
-    execute: async ({ inputData, writer, getInitData, suspend, resumeData }) => {
+    execute: async ({ inputData, writer, getInitData, suspend, resumeData, suspendData }) => {
       // Check if aborted before executing
       if (abortSignal?.aborted) {
         return handleAbort({
@@ -976,8 +976,15 @@ export async function createNetworkLoop({
       let requireApprovalMetadata: Record<string, any> | undefined;
       let suspendedTools: Record<string, any> | undefined;
 
-      let toolCallDeclined = false;
-      let declineReason = DEFAULT_TOOL_DECLINE_REASON;
+      // A call declined in an earlier segment of this sub-agent run was published
+      // there, and the network suspended again for the rest of its batch: its
+      // decision travels in that suspension, so the result still reports it.
+      const carriedDecline = resumeData
+        ? (suspendData as { toolCallDeclined?: { reason?: unknown } } | undefined)?.toolCallDeclined
+        : undefined;
+      let toolCallDeclined = carriedDecline !== undefined;
+      let declineReason =
+        typeof carriedDecline?.reason === 'string' ? carriedDecline.reason : DEFAULT_TOOL_DECLINE_REASON;
 
       let agentCallAborted = false;
 
@@ -1147,6 +1154,7 @@ export async function createNetworkLoop({
                 agentId,
               }
             : {}),
+          ...(toolCallDeclined ? { toolCallDeclined: { reason: declineReason } } : {}),
           runId: stepId,
         });
       }

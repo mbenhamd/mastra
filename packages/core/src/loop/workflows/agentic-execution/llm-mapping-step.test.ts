@@ -1017,6 +1017,15 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
         args: { token: 'PRIVATE-ORIGINAL-TOKEN' },
         approvedArgs: { token: 'PRIVATE-APPROVED-TOKEN' },
         approval: { id: 'approval-original', approved: false, reason: 'Not safe' },
+        // The input transform metadata the tool-call step computed when it published the decline.
+        providerMetadata: {
+          mastra: {
+            toolPayloadTransform: {
+              display: { 'input-available': { transformed: { token: '[redacted]' } } },
+              transcript: { 'input-available': { transformed: { token: '[redacted]' } } },
+            },
+          },
+        },
       },
     ];
 
@@ -1095,20 +1104,11 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
         }),
       ]),
     );
-    // The tool-call step published the decline; this step only persists it.
+    // The tool-call step published the decline; this step only persists it, with the transform
+    // metadata the step carried, without running any transform again.
     expect(controller.enqueue).not.toHaveBeenCalled();
-    expect(displayInputTransform).toHaveBeenCalledWith(
-      expect.objectContaining({
-        phase: 'input-available',
-        input: { token: 'PRIVATE-ORIGINAL-TOKEN' },
-      }),
-    );
-    expect(transcriptInputTransform).toHaveBeenCalledWith(
-      expect.objectContaining({
-        phase: 'input-available',
-        input: { token: 'PRIVATE-ORIGINAL-TOKEN' },
-      }),
-    );
+    expect(displayInputTransform).not.toHaveBeenCalled();
+    expect(transcriptInputTransform).not.toHaveBeenCalled();
     expect(displayOutputTransform).not.toHaveBeenCalled();
     expect(toModelOutput).not.toHaveBeenCalled();
   });

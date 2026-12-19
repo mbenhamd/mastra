@@ -11,6 +11,7 @@ import {
   TOOL_PERMISSION_DENIED_ERROR_NAME,
 } from '../../../agent/tool-permission-prefilter';
 import { BackgroundTaskWaitAbortedError } from '../../../background-tasks/wait-aborted-error';
+import { noopLogger } from '../../../logger';
 import { RequestContext } from '../../../request-context';
 import { toStandardSchema } from '../../../schema';
 import { ChunkFrom } from '../../../stream/types';
@@ -3619,51 +3620,139 @@ describe('createToolCallStep tool approval workflow', () => {
     expectNoToolExecution();
   });
 
-  it('publishes a decline through the run output writer with its display transform metadata', async () => {
-    const outputWriter = vi.fn(async () => {});
-    const onChunk = vi.fn();
-    tools['test-tool'].transform = { display: { input: () => ({ param: '[redacted]' }) } };
-    const writerToolCallStep = createToolCallStep({
-      tools,
-      messageList,
-      controller,
-      outputWriter,
-      options: { onChunk },
-      requireToolApproval: true,
-      runId: 'test-run',
-      streamState,
-    } as any);
-    const inputData = makeInputData();
+  describe('publishing a decline through the output processors', () => {
+    const declineWith = (processOutputStream?: (args: { part: any; abort: (reason?: string) => never }) => any) => {
+      const onChunk = vi.fn();
+      const declineStep = createToolCallStep({
+        tools,
+        messageList,
+        controller,
+        outputWriter: vi.fn(async () => {}),
+        options: { onChunk },
+        logger: noopLogger,
+        outputProcessors: processOutputStream
+          ? [
+              {
+                id: 'decline-processor',
+                processOutputStream: async (args: { part: any; abort: (reason?: string) => never }) =>
+                  args.part.type === 'tool-output-denied' ? processOutputStream(args) : args.part,
+              },
+            ]
+          : [],
+        processorStates: new Map(),
+        requireToolApproval: true,
+        runId: 'test-run',
+        streamState,
+      } as any);
+      const execution = declineStep.execute(
+        makeExecuteParams({
+          inputData: makeInputData(),
+          resumeData: { approved: false, reason: 'Not safe' },
+          suspendData: makeSuspendData(),
+        }),
+      );
+      return { execution, onChunk };
+    };
+    const published = (type: string) =>
+      controller.enqueue.mock.calls.map(([chunk]) => chunk).filter(chunk => chunk.type === type);
+    const declinedResult = {
+      ...makeInputData(),
+      approval: { id: 'test-call-id', approved: false, reason: 'Not safe' },
+    };
 
-    await writerToolCallStep.execute(
-      makeExecuteParams({
-        inputData,
-        resumeData: { approved: false, reason: 'Not safe' },
-        suspendData: makeSuspendData(),
-      }),
-    );
-
-    const expectedChunk = expect.objectContaining({
-      type: 'tool-output-denied',
-      payload: expect.objectContaining({
-        toolCallId: inputData.toolCallId,
-        approval: { id: inputData.toolCallId, approved: false, reason: 'Not safe' },
-      }),
-      metadata: {
-        mastra: {
-          toolPayloadTransform: {
-            display: { 'input-available': { transformed: { param: '[redacted]' } } },
-          },
+    it('publishes the part a processor returns, and gives onChunk that part only', async () => {
+      const { execution, onChunk } = declineWith(({ part }) => ({
+        ...part,
+        payload: {
+          ...part.payload,
+          args: { param: '[hidden]' },
+          approval: { ...part.payload.approval, reason: '[hidden]' },
         },
-      },
+      }));
+
+      await expect(execution).resolves.toEqual(declinedResult);
+
+      const replaced = expect.objectContaining({
+        type: 'tool-output-denied',
+        payload: expect.objectContaining({
+          args: { param: '[hidden]' },
+          approval: { id: 'test-call-id', approved: false, reason: '[hidden]' },
+        }),
+      });
+      expect(published('tool-output-denied')).toEqual([replaced]);
+      expect(onChunk.mock.calls).toEqual([[replaced]]);
+      expectNoToolExecution();
     });
-    // The writer routes the chunk through the run's output processors before it reaches the stream.
-    expect(outputWriter.mock.calls.filter(([chunk]) => (chunk as any).type === 'tool-output-denied')).toEqual([
-      [expectedChunk],
-    ]);
-    expect(controller.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-output-denied' }));
-    expect(onChunk.mock.calls.filter(([chunk]) => chunk.type === 'tool-output-denied')).toEqual([[expectedChunk]]);
-    expectNoToolExecution();
+
+    it('publishes nothing for a decline a processor filters out', async () => {
+      const { execution, onChunk } = declineWith(() => null);
+
+      await expect(execution).resolves.toEqual(declinedResult);
+
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(onChunk).not.toHaveBeenCalled();
+    });
+
+    it('publishes a tripwire instead of a decline a processor blocks', async () => {
+      const { execution, onChunk } = declineWith(({ abort }) => abort('decline blocked'));
+
+      await expect(execution).resolves.toEqual(declinedResult);
+
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(published('tripwire')).toEqual([
+        expect.objectContaining({ payload: expect.objectContaining({ reason: 'decline blocked' }) }),
+      ]);
+      expect(onChunk).not.toHaveBeenCalled();
+    });
+
+    it('fails the step, and never publishes the unprocessed decline, when a processor throws', async () => {
+      const { execution, onChunk } = declineWith(() => {
+        throw new Error('redactor failed');
+      });
+
+      await expect(execution).rejects.toThrow('redactor failed');
+
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(onChunk).not.toHaveBeenCalled();
+      expectNoToolExecution();
+    });
+
+    it('keeps the decision and arguments it returns when a processor edits the published part in place', async () => {
+      const { execution, onChunk } = declineWith(({ part }) => {
+        part.payload.approval.reason = '[hidden]';
+        part.payload.args.param = '[hidden]';
+        return part;
+      });
+
+      await expect(execution).resolves.toEqual(declinedResult);
+
+      const edited = expect.objectContaining({
+        payload: expect.objectContaining({
+          args: { param: '[hidden]' },
+          approval: { id: 'test-call-id', approved: false, reason: '[hidden]' },
+        }),
+      });
+      expect(published('tool-output-denied')).toEqual([edited]);
+      expect(onChunk.mock.calls).toEqual([[edited]]);
+    });
+
+    it('returns the display transform metadata it published, so the decline is persisted with it', async () => {
+      tools['test-tool'].transform = { display: { input: () => ({ param: '[redacted]' }) } };
+      const transformMetadata = {
+        mastra: { toolPayloadTransform: { display: { 'input-available': { transformed: { param: '[redacted]' } } } } },
+      };
+      const { execution, onChunk } = declineWith();
+
+      await expect(execution).resolves.toEqual({ ...declinedResult, providerMetadata: transformMetadata });
+
+      const withMetadata = expect.objectContaining({
+        type: 'tool-output-denied',
+        payload: expect.objectContaining({ args: { param: 'test' } }),
+        metadata: transformMetadata,
+      });
+      expect(published('tool-output-denied')).toEqual([withMetadata]);
+      expect(onChunk.mock.calls).toEqual([[withMetadata]]);
+    });
   });
 
   it('should reject a model-driven decline against the original pending tool call', async () => {

@@ -1654,6 +1654,93 @@ describe('Session synthetic tool_end on unsettled tools (§10.2)', () => {
         await harness.shutdown();
       }
     });
+
+    const endsOf = (events: HarnessEvent[], toolCallId: string) =>
+      toolEndsFor(events, toolCallId).map(e => [(e as { runId?: string }).runId, (e as { output?: unknown }).output]);
+
+    it("leaves another run's call with the same id active when a stale decline arrives", async () => {
+      const { harness } = setup();
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        (session as any)._emitForChunk({
+          type: 'tool-call',
+          payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+          runId: 'run-b',
+        });
+
+        (session as any)._emitForChunk({ ...decline('tc-x', 'Stale no.'), runId: 'run-a' });
+        expect(endsOf(events, 'tc-x')).toEqual([]);
+
+        (session as any)._emitForChunk({ ...decline('tc-x', 'Run B no.'), runId: 'run-b' });
+        expect(endsOf(events, 'tc-x')).toEqual([['run-b', 'Run B no.']]);
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    it("leaves another run's call with the same id active when a stale decline meets its own abort tombstone", async () => {
+      const { harness } = setup();
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        // Run A's call was active when its turn ended → synthetic abort and a tombstone.
+        (session as any)._currentRunId = 'run-a';
+        (session as any)._emitForChunk({
+          type: 'tool-call',
+          payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+          runId: 'run-a',
+        });
+        (session as any)._emitAbortedToolEnds();
+        // Run B starts a call under the same id.
+        (session as any)._emitForChunk({
+          type: 'tool-call',
+          payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+          runId: 'run-b',
+        });
+
+        (session as any)._emitForChunk({ ...decline('tc-x', 'Stale no.'), runId: 'run-a' });
+        (session as any)._emitForChunk({ ...decline('tc-x', 'Run B no.'), runId: 'run-b' });
+
+        expect(endsOf(events, 'tc-x')).toEqual([
+          ['run-a', expect.objectContaining({ aborted: true })],
+          ['run-b', 'Run B no.'],
+        ]);
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    it('ends a parked call only with the decline of the resume that answers it', async () => {
+      const { harness, agent } = setup();
+      agent.chunks = [{ type: 'tool-call', payload: { toolCallId: 'tc-p', toolName: 'lookup', args: {} } }];
+      agent.fullOutput = {
+        ...agent.fullOutput,
+        finishReason: 'suspended',
+        suspendPayload: { toolCallId: 'tc-p', toolName: 'lookup', args: {} },
+      };
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        await session.message({ content: 'hi' });
+        const runId = session.getRecord().pendingResume!.runId;
+
+        // A decline for the parked call before any resume was admitted answers nothing.
+        (session as any)._emitForChunk({ ...decline('tc-p', 'Early no.'), runId });
+        expect(endsOf(events, 'tc-p')).toEqual([]);
+
+        agent.chunks = [decline('tc-p')];
+        agent.fullOutput = { ...agent.fullOutput, finishReason: 'stop', suspendPayload: undefined };
+        await session.respondToToolApproval({ approved: false, reason: 'Not now.' });
+
+        expect(endsOf(events, 'tc-p')).toEqual([[runId, 'Not now.']]);
+      } finally {
+        await harness.shutdown();
+      }
+    });
   });
 
   it('does NOT synthesize a tool_end when the tool settled normally (no duplicate)', async () => {

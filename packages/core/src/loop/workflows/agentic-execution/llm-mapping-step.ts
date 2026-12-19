@@ -3,7 +3,6 @@ import { z } from 'zod/v4';
 import { sanitizeToolName } from '../../../agent/message-list/utils/tool-name';
 import { TripWire } from '../../../agent/trip-wire';
 import { createObservabilityContext } from '../../../observability';
-import type { ProcessorState } from '../../../processors';
 import {
   ProcessorRunner,
   outputProcessorsSupportStream,
@@ -48,6 +47,7 @@ import { takeEndRunAfterStep } from '../../shared/tool-ended-run';
 import type { OuterLLMRun } from '../../types';
 import { deserializeToolError, getSubAgentErrorResult } from '../errors';
 import { llmIterationOutputSchema, toolCallOutputSchema } from '../schema';
+import { processAndEnqueueOutputChunk } from './process-output-chunk';
 
 export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = undefined>(
   { models, _internal, ...rest }: OuterLLMRun<Tools, OUTPUT>,
@@ -101,73 +101,18 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     chunk: ChunkType<OUTPUT>,
     terminalResolutionState: { toolResultBlocked: boolean },
   ): Promise<ChunkType<OUTPUT> | null> {
-    if (processorRunner && processorsSupportStream && rest.processorStates) {
-      const {
-        part: processed,
-        blocked,
-        reason,
-        tripwireOptions,
-        processorId,
-      } = await processorRunner.processPart(
-        chunk,
-        rest.processorStates as Map<string, ProcessorState<OUTPUT>>,
-        observabilityContext,
-        rest.requestContext,
-        rest.messageList,
-        0,
-        streamWriter,
-      );
-
-      const enqueueTripwire = (r?: string, opts?: { retry?: boolean; metadata?: unknown }, pid?: string) => {
-        safeEnqueue(rest.controller, {
-          type: 'tripwire',
-          payload: {
-            reason: r || 'Output processor blocked content',
-            retry: opts?.retry,
-            metadata: opts?.metadata,
-            processorId: pid,
-          },
-        } as ChunkType<OUTPUT>);
-      };
-
-      if (blocked) {
-        // Emit a tripwire chunk so downstream knows about the abort
+    return processAndEnqueueOutputChunk(chunk, {
+      runner: processorsSupportStream ? processorRunner : undefined,
+      processorStates: rest.processorStates,
+      observabilityContext,
+      requestContext: rest.requestContext,
+      messageList: rest.messageList,
+      streamWriter,
+      controller: rest.controller,
+      onBlocked: () => {
         terminalResolutionState.toolResultBlocked = true;
-        enqueueTripwire(reason, tripwireOptions, processorId);
-        return null;
-      }
-
-      if (processed) {
-        safeEnqueue(rest.controller, processed as ChunkType<OUTPUT>);
-      }
-
-      // Emit any parts a processor stashed for reprocessing (e.g. the non-text
-      // part that triggered a BatchPartsProcessor flush), pushing each back
-      // through the whole chain so it gets downstream processing.
-      const reprocessed = await processorRunner.drainReprocessParts(
-        rest.processorStates as Map<string, ProcessorState<OUTPUT>>,
-        observabilityContext,
-        rest.requestContext,
-        rest.messageList,
-        0,
-        streamWriter,
-      );
-      for (const r of reprocessed) {
-        if (r.blocked) {
-          terminalResolutionState.toolResultBlocked = true;
-          enqueueTripwire(r.reason, r.tripwireOptions, r.processorId);
-          return processed ? (processed as ChunkType<OUTPUT>) : null;
-        }
-        if (r.part != null) {
-          safeEnqueue(rest.controller, r.part as ChunkType<OUTPUT>);
-        }
-      }
-
-      return processed ? (processed as ChunkType<OUTPUT>) : null;
-    }
-    // No processor runner, just enqueue the chunk directly
-    safeEnqueue(rest.controller, chunk);
-    return chunk;
+      },
+    });
   }
 
   /**
@@ -557,38 +502,14 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           }
         }
       };
-      const processDeniedApproval = async (toolCall: z.infer<typeof toolCallOutputSchema>) => {
-        const approval = {
-          id: toolCall.approval!.id,
-          approved: false as const,
-          reason: toolCall.approval!.reason,
-        };
-        // A declined approval has no `result`: persist it as `output-denied` with the approval
-        // decision. The tool-call step already published the terminal `tool-output-denied`
-        // chunk when it resolved the decline (#20880), so this step does not publish it again.
-        // Do not invoke toModelOutput or output-phase transforms that legitimately expect the
-        // tool's output schema; run input-only transforms so the same transcript redaction
-        // metadata is persisted on both denial parts before the step bails.
-        const chunk = await transformToolChunk(
-          {
-            type: 'tool-output-denied',
-            runId: rest.runId,
-            from: ChunkFrom.AGENT,
-            payload: {
-              toolCallId: toolCall.toolCallId,
-              toolName: toolCall.toolName,
-              args: toolCall.args,
-              approval,
-            },
-          },
-          toolCall,
-          'input-available',
-        );
-        const providerMetadata = withToolPayloadTransformProviderMetadata(
-          toolCall.providerMetadata as ProviderMetadata | undefined,
-          chunk.metadata,
-        ) as ProviderMetadata | undefined;
-        persistDeniedApproval(toolCall, providerMetadata);
+      // A declined approval has no `result`: persist it as `output-denied` with the approval
+      // decision. The tool-call step published the terminal `tool-output-denied` chunk when it
+      // resolved the decline (#20880), and returned the input transform metadata it computed in
+      // the call's `providerMetadata`. Persist that as is: the transform does not run again here,
+      // where a resume after the rest of the batch parked may no longer have the same policy.
+      // Never invoke toModelOutput or output-phase transforms that expect the tool's output schema.
+      const processDeniedApproval = (toolCall: z.infer<typeof toolCallOutputSchema>) => {
+        persistDeniedApproval(toolCall, toolCall.providerMetadata as ProviderMetadata | undefined);
       };
       const persistResolvedToolCall = (
         toolCall: z.infer<typeof toolCallOutputSchema>,
@@ -748,7 +669,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         // A decline is resolved even though it has no result. Persist every denial
         // before either the error-recovery return or the pending-HITL bail path.
         for (const toolCall of inputData.filter(isDeniedApproval)) {
-          await processDeniedApproval(toolCall);
+          processDeniedApproval(toolCall);
         }
 
         // Check for pending HITL tool calls (tools with no result and no error).
@@ -921,7 +842,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           // A declined approval has no step `result`: persist it as `output-denied`. The
           // tool-call step already published its terminal `tool-output-denied` chunk.
           if (isDeniedApproval(toolCall)) {
-            await processDeniedApproval(toolCall);
+            processDeniedApproval(toolCall);
             continue;
           }
 

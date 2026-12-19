@@ -2990,6 +2990,240 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
       await harness.shutdown();
     }
   });
+
+  it('ends a declined call with its decline when the batch parks again in a segment that cannot register', async () => {
+    const declinedExecute = vi.fn(async () => 'must not run');
+    const pendingExecute = vi.fn(async () => 'must not run');
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream:
+          ++callCount === 1
+            ? convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                {
+                  type: 'tool-call',
+                  toolCallId: 'unregistered-declined-call',
+                  toolName: 'declinedBatchApproval',
+                  input: '{}',
+                  providerExecuted: false,
+                },
+                {
+                  type: 'tool-call',
+                  toolCallId: 'unregistered-pending-call',
+                  toolName: 'pendingBatchApproval',
+                  input: '{}',
+                  providerExecuted: false,
+                },
+                { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+              ])
+            : textStream(['unexpected continuation']),
+      }),
+    });
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'request both approvals in one response',
+      model,
+      tools: {
+        declinedBatchApproval: createTool({
+          id: 'declinedBatchApproval',
+          description: 'first approval of the batch, declined',
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: declinedExecute,
+        }),
+        pendingBatchApproval: createTool({
+          id: 'pendingBatchApproval',
+          description: 'second approval of the batch, parks the run again',
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: pendingExecute,
+        }),
+      },
+    });
+    // The second `run-registered` is the resumed segment's: it fails before any delivery.
+    const pubsub = new DelayedDeliveryPubSub(0, 'run-registered', 2);
+    const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore(), pubsub });
+    const harness = new Harness({ mastra, modes: [{ id: 'default', agentId: 'default' }], defaultModeId: 'default' });
+    try {
+      const session = await harness.session({ resourceId: 'u-unregistered-batch', threadId: { fresh: true } });
+      const events: HarnessEvent[] = [];
+      session.subscribe(event => events.push(event));
+      const suspended = (await session.message({ content: 'run both actions' })) as any;
+      expect(suspended.finishReason).toBe('suspended');
+      const pending = session.getRecord().pendingResume!;
+      expect(pending).toMatchObject({ toolCallId: 'unregistered-declined-call' });
+
+      const rejection = await session.respondToToolApproval({ approved: false, reason: 'Not this one.' }).then(
+        () => undefined,
+        error => error,
+      );
+
+      expect((rejection as { cause?: AgentThreadOutputDrainError })?.cause?.reason).toBe('registration-publish-failed');
+      expect(declinedExecute).not.toHaveBeenCalled();
+      expect(pendingExecute).not.toHaveBeenCalled();
+      expect(
+        events.filter(event => event.type === 'tool_end' && event.toolCallId === 'unregistered-declined-call'),
+      ).toEqual([
+        expect.objectContaining({
+          runId: pending.runId,
+          toolName: 'declinedBatchApproval',
+          output: 'Not this one.',
+          isError: false,
+        }),
+      ]);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('ends a declined call with its decline, not an earlier result under the same id, when its segment cannot register', async () => {
+    const approvalExecute = vi.fn(async () => 'must not run');
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream:
+          ++callCount === 1
+            ? toolCallStream('reused-call', 'lookupBeforeApproval', '{}')
+            : callCount === 2
+              ? toolCallStream('reused-call', 'reusedIdApproval', '{}')
+              : textStream(['Not done, as you asked.']),
+      }),
+    });
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'look up, then use reusedIdApproval',
+      model,
+      tools: {
+        lookupBeforeApproval: createTool({
+          id: 'lookupBeforeApproval',
+          description: 'an ordinary call that succeeds first under the reused id',
+          inputSchema: z.object({}),
+          execute: async () => 'first result',
+        }),
+        reusedIdApproval: createTool({
+          id: 'reusedIdApproval',
+          description: 'approval declined under an id the run used before',
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: approvalExecute,
+        }),
+      },
+    });
+    // The second `run-registered` is the resumed segment's: it fails before any delivery.
+    const pubsub = new DelayedDeliveryPubSub(0, 'run-registered', 2);
+    const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore(), pubsub });
+    const harness = new Harness({ mastra, modes: [{ id: 'default', agentId: 'default' }], defaultModeId: 'default' });
+    try {
+      const session = await harness.session({ resourceId: 'u-unregistered-reuse', threadId: { fresh: true } });
+      const events: HarnessEvent[] = [];
+      session.subscribe(event => events.push(event));
+      const suspended = (await session.message({ content: 'look up, then act' })) as any;
+      expect(suspended.finishReason).toBe('suspended');
+      const pending = session.getRecord().pendingResume!;
+      expect(pending).toMatchObject({ toolCallId: 'reused-call', toolName: 'reusedIdApproval' });
+
+      const rejection = await session.respondToToolApproval({ approved: false, reason: 'Not again.' }).then(
+        () => undefined,
+        error => error,
+      );
+
+      expect((rejection as { cause?: AgentThreadOutputDrainError })?.cause?.reason).toBe('registration-publish-failed');
+      expect(approvalExecute).not.toHaveBeenCalled();
+      expect(
+        events
+          .filter(event => event.type === 'tool_end' && event.toolCallId === 'reused-call')
+          .map(event => [(event as any).toolName, (event as any).output, (event as any).isError]),
+      ).toEqual([
+        ['lookupBeforeApproval', 'first result', false],
+        ['reusedIdApproval', 'Not again.', false],
+      ]);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('does not end an approved call with a recalled decline under the same id when its segment cannot register', async () => {
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream:
+          ++callCount === 1
+            ? toolCallStream('reused-call', 'declinedEarlier', '{}')
+            : callCount === 3
+              ? toolCallStream('reused-call', 'failingApproval', '{}')
+              : textStream(['Understood.']),
+      }),
+    });
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'use the approval tools',
+      model,
+      memory: new MockMemory(),
+      tools: {
+        declinedEarlier: createTool({
+          id: 'declinedEarlier',
+          description: 'declined in the first turn under the id the second turn reuses',
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: async () => 'must not run',
+        }),
+        failingApproval: createTool({
+          id: 'failingApproval',
+          description: 'approved in the second turn, then fails',
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: async () => {
+            throw new Error('tool failed');
+          },
+        }),
+      },
+    });
+    // Turn 1 registers twice (message, resume); the fourth `run-registered` is
+    // turn 2's resumed segment, and it fails before any delivery.
+    const pubsub = new DelayedDeliveryPubSub(0, 'run-registered', 4);
+    const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore(), pubsub });
+    const harness = new Harness({ mastra, modes: [{ id: 'default', agentId: 'default' }], defaultModeId: 'default' });
+    try {
+      const session = await harness.session({ resourceId: 'u-unregistered-recalled', threadId: { fresh: true } });
+      const events: HarnessEvent[] = [];
+      session.subscribe(event => events.push(event));
+      expect(((await session.message({ content: 'first turn' })) as any).finishReason).toBe('suspended');
+      await session.respondToToolApproval({ approved: false, reason: 'Old no.' });
+      expect(((await session.message({ content: 'second turn' })) as any).finishReason).toBe('suspended');
+      expect(session.getRecord().pendingResume).toMatchObject({
+        toolCallId: 'reused-call',
+        toolName: 'failingApproval',
+      });
+
+      const rejection = await session.respondToToolApproval({ approved: true }).then(
+        () => undefined,
+        error => error,
+      );
+
+      expect((rejection as { cause?: AgentThreadOutputDrainError })?.cause?.reason).toBe('registration-publish-failed');
+      const ends = events
+        .filter(event => event.type === 'tool_end' && event.toolCallId === 'reused-call')
+        .map(event => [(event as any).toolName, (event as any).output, (event as any).isError]);
+      expect(ends).toHaveLength(2);
+      expect(ends[0]).toEqual(['declinedEarlier', 'Old no.', false]);
+      expect(ends[1]![0]).toBe('failingApproval');
+      expect(ends[1]![1]).not.toBe('Old no.');
+      expect(ends[1]![2]).toBe(true);
+    } finally {
+      await harness.shutdown();
+    }
+  });
 });
 
 // ===========================================================================

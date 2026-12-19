@@ -24,7 +24,9 @@ import { sanitizeToolArguments } from '../../../background-tasks/resolve-config'
 import type { BackgroundTaskProgressChunk, ToolBackgroundConfig } from '../../../background-tasks/types';
 import { BackgroundTaskWaitAbortedError } from '../../../background-tasks/wait-aborted-error';
 import type { MastraDBMessage } from '../../../memory';
+import { createObservabilityContext } from '../../../observability';
 import { BACKGROUND_WORK_CONTEXT, notifyBackgroundWorkTerminal } from '../../../processors/background-work-signals';
+import { ProcessorRunner, outputProcessorsSupportStream } from '../../../processors/runner';
 import { RequestContext } from '../../../request-context';
 import {
   toStandardSchema,
@@ -113,6 +115,7 @@ import {
   eagerToolCallSuspensionIntent,
 } from './eager-tool-execution';
 import type { EagerSuspensionIntent, EagerToolBailout } from './eager-tool-execution';
+import { processAndEnqueueOutputChunk } from './process-output-chunk';
 import { resolveRunToolApprovalPolicy, runBeforeApprovalChecks } from './tool-approval-verdict';
 import { notifyToolDenied, TOOL_DENIED_CALLBACK_KEY } from './tool-permission-notify';
 import type { ToolDeniedCallback } from './tool-permission-notify';
@@ -214,6 +217,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
   actor,
   mcp,
   agent,
+  outputProcessors,
+  processorStates,
 }: OuterLLMRun<Tools, OUTPUT>) {
   // Function-valued requestContext entries do not survive `RequestContext.toJSON()`
   // across the evented engine's event bus. The factory closure captured the live
@@ -231,6 +236,24 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
     | undefined;
   // Shared by every suspension of the run, so parallel suspends verify recalled messages once.
   const memoryMessageRefs = new MemoryMessageRefs();
+  // A declined approval's terminal chunk is published by this step (see publishDeclinedApproval),
+  // so it gets the output stream processing the mapping step gives tool results: the same
+  // processors and shared per-run processor states.
+  const declineProcessorRunner =
+    outputProcessorsSupportStream(outputProcessors) && logger
+      ? new ProcessorRunner({
+          inputProcessors: [],
+          outputProcessors,
+          logger,
+          agentName: 'ToolCallStep',
+          processorStates,
+          agent,
+        })
+      : undefined;
+  const declineObservabilityContext = createObservabilityContext(modelSpanTracker?.getTracingContext());
+  const declineStreamWriter = outputWriter
+    ? { custom: async (data: { type: string }) => outputWriter(data as ChunkType<OUTPUT>) }
+    : undefined;
   return createStep({
     id: 'toolCallStep',
     inputSchema: toolCallInputSchema,
@@ -625,17 +648,23 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       // A decline settles its call here, with no tool result. Publish the call's terminal
       // `tool-output-denied` chunk now: the mapping step runs only after the whole batch, and
       // another call of the batch can park the run before then, leaving this call open. The
-      // mapping step still persists the decline, but does not publish it again.
+      // chunk goes through the run's output stream processors like the mapping step's tool
+      // results, and a processor failure fails the step rather than publishing the raw part.
+      // The mapping step persists the decline with the transform metadata returned here, and
+      // does not publish it again.
       const publishDeclinedApproval = async <
         Declined extends {
           toolCallId: string;
           toolName: string;
-          args?: unknown;
+          args?: Record<string, unknown>;
+          providerMetadata?: Record<string, unknown>;
           approval: { id: string; approved: false; reason?: string };
         },
       >(
         declined: Declined,
       ): Promise<Declined> => {
+        // The published part carries its own copy of the decision and arguments: a processor or
+        // consumer that edits it in place must not change what is persisted or sent to the model.
         const deniedChunk = await transformChunk(
           {
             type: 'tool-output-denied',
@@ -644,24 +673,27 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             payload: {
               toolCallId: declined.toolCallId,
               toolName: declined.toolName,
-              args: declined.args as Record<string, unknown> | undefined,
-              approval: declined.approval,
+              args: structuredClone(declined.args),
+              approval: { ...declined.approval },
             },
           },
           'input-available',
         );
-        try {
-          if (outputWriter) {
-            await outputWriter(deniedChunk);
-          } else {
-            safeEnqueue(controller, deniedChunk);
-          }
-        } catch (error) {
-          logger?.error('Error publishing a declined approval; delivering it directly instead:', error);
-          safeEnqueue(controller, deniedChunk);
-        }
-        await options?.onChunk?.(deniedChunk);
-        return declined;
+        const providerMetadata = withToolPayloadTransformProviderMetadata(
+          declined.providerMetadata,
+          deniedChunk.metadata,
+        );
+        const processed = await processAndEnqueueOutputChunk(deniedChunk, {
+          runner: declineProcessorRunner,
+          processorStates,
+          observabilityContext: declineObservabilityContext,
+          requestContext: factoryRequestContext,
+          messageList,
+          streamWriter: declineStreamWriter,
+          controller,
+        });
+        if (processed) await options?.onChunk?.(processed);
+        return (providerMetadata === undefined ? declined : { ...declined, providerMetadata }) as Declined;
       };
 
       // Helper function to flush messages before suspension. Returns false when the flush
