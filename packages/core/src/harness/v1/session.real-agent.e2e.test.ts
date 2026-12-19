@@ -2698,6 +2698,67 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
       await harness.shutdown();
     }
   });
+
+  it('ends a declined approval call with one tool_end carrying the decline reason', async () => {
+    const execute = vi.fn(async () => 'must not run');
+    const approvalTool = createTool({
+      id: 'declinedApproval',
+      description: 'approval tool the user declines',
+      inputSchema: z.object({}),
+      requireApproval: true,
+      execute,
+    });
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => {
+        callCount++;
+        return {
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream:
+            callCount === 1
+              ? toolCallStream('declined-approval-call', 'declinedApproval', '{}')
+              : textStream(['Not done, as you asked.']),
+        };
+      },
+    });
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'use declinedApproval',
+      model,
+      tools: { declinedApproval: approvalTool },
+    });
+    const harness = newHarness(agent);
+    try {
+      const session = await harness.session({ resourceId: 'u-declined', threadId: { fresh: true } });
+      const events: HarnessEvent[] = [];
+      session.subscribe(event => events.push(event));
+      const suspended = (await session.message({ content: 'run the declined action' })) as any;
+      expect(suspended.finishReason).toBe('suspended');
+      const eventsAtSuspend = events.length;
+
+      await session.respondToToolApproval({ approved: false });
+
+      expect(execute).not.toHaveBeenCalled();
+      const toolEnds = events.filter(event => event.type === 'tool_end');
+      expect(toolEnds).toEqual([
+        expect.objectContaining({
+          toolCallId: 'declined-approval-call',
+          toolName: 'declinedApproval',
+          output: 'Tool call was not approved by the user',
+          isError: false,
+        }),
+      ]);
+      const resumedTypes = events.slice(eventsAtSuspend).map(event => event.type);
+      expect(resumedTypes.indexOf('tool_end')).toBeGreaterThanOrEqual(0);
+      expect(resumedTypes.indexOf('tool_end')).toBeLessThan(resumedTypes.indexOf('text_delta'));
+      expect(events.filter(event => event.type === 'tool_start')).toHaveLength(1);
+      expect(session.getRecord().pendingResume).toBeUndefined();
+    } finally {
+      await harness.shutdown();
+    }
+  });
 });
 
 // ===========================================================================

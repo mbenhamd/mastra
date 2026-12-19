@@ -46,6 +46,7 @@ import {
   AgentThreadSignalAdmissionError,
   isAgentThreadOutputDrainTeardownError,
 } from '../../agent/thread-stream-runtime';
+import { DEFAULT_TOOL_DECLINE_REASON } from '../../agent/tool-approval';
 import type { ToolApprovalDecision } from '../../agent/tool-call-identity';
 import {
   ON_BEFORE_TOOL_EXECUTION_KEY,
@@ -6583,6 +6584,26 @@ export class Session {
             ),
           });
         }
+        return;
+      }
+      case 'tool-output-denied': {
+        // A declined approval ends its call with this chunk instead of a
+        // `tool-result`. Close the call as the decline's result, the reason the
+        // model reads, so its `tool_start` keeps exactly one `tool_end`.
+        const payload = chunk.payload as {
+          toolCallId: string;
+          toolName?: string;
+          approval?: { reason?: string };
+        };
+        this._emitForChunk({
+          ...chunk,
+          type: 'tool-result',
+          payload: {
+            toolCallId: payload.toolCallId,
+            toolName: payload.toolName,
+            result: payload.approval?.reason ?? DEFAULT_TOOL_DECLINE_REASON,
+          },
+        });
         return;
       }
       case 'tool-result': {
