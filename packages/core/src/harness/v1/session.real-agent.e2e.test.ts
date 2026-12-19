@@ -2741,24 +2741,32 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
         session.subscribe(event => events.push(event));
         const suspended = (await session.message({ content: 'run the declined action' })) as any;
         expect(suspended.finishReason).toBe('suspended');
+        const runId = session.getRecord().pendingResume!.runId;
         const eventsAtSuspend = events.length;
 
         const resumed = (await session.respondToToolApproval(decision)) as any;
 
         expect(execute).not.toHaveBeenCalled();
+        expect(events.filter(event => event.type === 'tool_start')).toEqual([
+          expect.objectContaining({ runId, toolCallId: 'declined-approval-call', toolName: 'declinedApproval' }),
+        ]);
         const toolEnds = events.filter(event => event.type === 'tool_end');
         expect(toolEnds).toEqual([
           expect.objectContaining({
+            runId,
             toolCallId: 'declined-approval-call',
             toolName: 'declinedApproval',
             output,
             isError: false,
           }),
         ]);
-        const resumedTypes = events.slice(eventsAtSuspend).map(event => event.type);
+        const resumedEvents = events.slice(eventsAtSuspend);
+        const resumedTypes = resumedEvents.map(event => event.type);
         expect(resumedTypes.indexOf('tool_end')).toBeGreaterThanOrEqual(0);
         expect(resumedTypes.indexOf('tool_end')).toBeLessThan(resumedTypes.indexOf('text_delta'));
-        expect(events.filter(event => event.type === 'tool_start')).toHaveLength(1);
+        // The resumed run ends once, after its text, under the same run id.
+        expect(resumedEvents.filter(event => event.type === 'agent_end')).toEqual([expect.objectContaining({ runId })]);
+        expect(resumedTypes.indexOf('agent_end')).toBeGreaterThan(resumedTypes.lastIndexOf('text_delta'));
         expect(session.getRecord().pendingResume).toBeUndefined();
         // The tool never ran, so its receipt cannot serve as evidence of success.
         expect(resumed.harnessToolReceipts).toEqual([
@@ -2769,6 +2777,219 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
       }
     },
   );
+
+  it.each(['discarded', 'expires'] as const)(
+    'ends a declined call once when the next approval in its batch suspends and is then %s',
+    async settle => {
+      const declinedExecute = vi.fn(async () => 'must not run');
+      const pendingExecute = vi.fn(async () => 'must not run');
+      const declinedBatchApproval = createTool({
+        id: 'declinedBatchApproval',
+        description: 'first approval of the batch, declined',
+        inputSchema: z.object({}),
+        requireApproval: true,
+        execute: declinedExecute,
+      });
+      const pendingBatchApproval = createTool({
+        id: 'pendingBatchApproval',
+        description: 'second approval of the batch, never answered',
+        inputSchema: z.object({}),
+        requireApproval: true,
+        execute: pendingExecute,
+      });
+      let callCount = 0;
+      const model = new MockLanguageModelV2({
+        doStream: async () => ({
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream:
+            ++callCount === 1
+              ? convertArrayToReadableStream([
+                  { type: 'stream-start', warnings: [] },
+                  { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                  {
+                    type: 'tool-call',
+                    toolCallId: 'declined-batch-call',
+                    toolName: 'declinedBatchApproval',
+                    input: '{}',
+                    providerExecuted: false,
+                  },
+                  {
+                    type: 'tool-call',
+                    toolCallId: 'pending-batch-call',
+                    toolName: 'pendingBatchApproval',
+                    input: '{}',
+                    providerExecuted: false,
+                  },
+                  { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+                ])
+              : textStream(['unexpected continuation']),
+        }),
+      });
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'request both approvals in one response',
+        model,
+        tools: { declinedBatchApproval, pendingBatchApproval },
+      });
+      const harness = new Harness({
+        agents: { default: agent } as any,
+        storage: new InMemoryStore(),
+        modes: [{ id: 'default', agentId: 'default' }],
+        defaultModeId: 'default',
+        ...(settle === 'expires' ? { sessions: { pendingInteractionTtlMs: 1_000 } } : {}),
+      } as any);
+      try {
+        const session = await harness.session({ resourceId: `u-declined-batch-${settle}`, threadId: { fresh: true } });
+        const events: HarnessEvent[] = [];
+        session.subscribe(event => events.push(event));
+        const suspended = (await session.message({ content: 'run both actions' })) as any;
+        expect(suspended.finishReason).toBe('suspended');
+        expect(session.getRecord().pendingResume).toMatchObject({ toolCallId: 'declined-batch-call' });
+        const runId = session.getRecord().pendingResume!.runId;
+        const eventsAtSuspend = events.length;
+
+        const resumed = (await session.respondToToolApproval({ approved: false, reason: 'Not this one.' })) as any;
+
+        // The decline did not end the batch: its second approval parked the run again.
+        expect(resumed.finishReason).toBe('suspended');
+        const pending = session.getRecord().pendingResume!;
+        expect(pending).toMatchObject({ runId, toolCallId: 'pending-batch-call' });
+        expect(resumed.harnessToolReceipts).toEqual([
+          { toolCallId: 'declined-batch-call', toolName: 'declinedBatchApproval', status: 'error' },
+        ]);
+        const resumedEvents = events.slice(eventsAtSuspend);
+        const declinedEndIndex = resumedEvents.findIndex(
+          event => event.type === 'tool_end' && event.toolCallId === 'declined-batch-call',
+        );
+        const nextApprovalIndex = resumedEvents.findIndex(
+          event => event.type === 'tool_approval_required' && event.toolCallId === 'pending-batch-call',
+        );
+        expect(declinedEndIndex).toBeGreaterThanOrEqual(0);
+        expect(nextApprovalIndex).toBeGreaterThan(declinedEndIndex);
+
+        if (settle === 'discarded') {
+          await expect(
+            session.discardPendingInteraction({
+              kind: pending.kind,
+              itemId: pending.itemId ?? pending.toolCallId,
+              runId: pending.runId,
+              toolCallId: pending.toolCallId,
+              pendingRequestedAt: pending.requestedAt,
+              responseId: 'discard-pending-batch-call',
+              reason: 'declined',
+            } as any),
+          ).resolves.toMatchObject({ status: 'discarded' });
+        } else {
+          await waitFor(() => session.getRecord().pendingResume === undefined, 'second approval expiry', 5_000);
+        }
+
+        expect(session.getRecord().pendingResume).toBeUndefined();
+        expect(declinedExecute).not.toHaveBeenCalled();
+        expect(pendingExecute).not.toHaveBeenCalled();
+        // The run started each call once and never offered the declined call again.
+        expect(
+          events
+            .filter(event => event.type === 'tool_start')
+            .map(event => [(event as { runId?: string }).runId, (event as { toolCallId?: string }).toolCallId]),
+        ).toEqual([
+          [runId, 'declined-batch-call'],
+          [runId, 'pending-batch-call'],
+        ]);
+        expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'declined-batch-call')).toEqual(
+          [
+            expect.objectContaining({
+              runId,
+              toolName: 'declinedBatchApproval',
+              output: 'Not this one.',
+              isError: false,
+            }),
+          ],
+        );
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it('keeps a declined call classified as declined when its resumed segment cannot register', async () => {
+    const execute = vi.fn(async () => 'must not run');
+    const approvalTool = createTool({
+      id: 'unregisteredDecline',
+      description: 'approval declined in a segment whose registration cannot be published',
+      inputSchema: z.object({}),
+      requireApproval: true,
+      execute,
+    });
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream:
+          ++callCount === 1
+            ? toolCallStream('unregistered-decline-call', 'unregisteredDecline', '{}')
+            : textStream(['Not done, as you asked.']),
+      }),
+    });
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'use unregisteredDecline',
+      model,
+      tools: { unregisteredDecline: approvalTool },
+    });
+    // The second `run-registered` is the resumed segment's: it fails before any delivery.
+    const pubsub = new DelayedDeliveryPubSub(0, 'run-registered', 2);
+    const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore(), pubsub });
+    const harness = new Harness({
+      mastra,
+      modes: [{ id: 'default', agentId: 'default' }],
+      defaultModeId: 'default',
+    });
+    try {
+      const session = await harness.session({ resourceId: 'u-unregistered-decline', threadId: { fresh: true } });
+      const events: HarnessEvent[] = [];
+      session.subscribe(event => events.push(event));
+      void session.queue({ content: 'run the declined action' }).catch(() => undefined);
+      await waitFor(
+        () => session.getRecord().pendingResume?.queuedItemId !== undefined && !session.isRunning(),
+        'queued approval to become resumable',
+      );
+      const pending = session.getRecord().pendingResume!;
+
+      const rejection = await session.respondToToolApproval({ approved: false, reason: 'Not this time.' }).then(
+        () => undefined,
+        error => error,
+      );
+
+      expect(rejection).toMatchObject({ name: 'HarnessExecutionError' });
+      expect((rejection as { cause: AgentThreadOutputDrainError }).cause.reason).toBe('registration-publish-failed');
+      expect(execute).not.toHaveBeenCalled();
+      expect(
+        events.filter(event => event.type === 'tool_end' && event.toolCallId === 'unregistered-decline-call'),
+      ).toEqual([
+        expect.objectContaining({
+          runId: pending.runId,
+          toolName: 'unregisteredDecline',
+          output: 'Not this time.',
+          isError: false,
+        }),
+      ]);
+      // The completed queue item keeps the run's tool evidence: the declined call never ran.
+      expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({
+        status: 'completed',
+        result: {
+          harnessToolReceipts: [
+            { toolCallId: 'unregistered-decline-call', toolName: 'unregisteredDecline', status: 'error' },
+          ],
+        },
+      });
+    } finally {
+      await harness.shutdown();
+    }
+  });
 });
 
 // ===========================================================================

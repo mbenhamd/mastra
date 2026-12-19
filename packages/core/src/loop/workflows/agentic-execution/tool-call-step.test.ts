@@ -3528,6 +3528,20 @@ describe('createToolCallStep tool approval workflow', () => {
         reason: 'Tool call was not approved by the user',
       },
     });
+    // The decline settles the call here, so the step publishes its terminal chunk once.
+    expect(
+      controller.enqueue.mock.calls.map(([chunk]) => chunk).filter(chunk => chunk.type === 'tool-output-denied'),
+    ).toEqual([
+      expect.objectContaining({
+        runId: 'test-run',
+        payload: {
+          toolCallId: inputData.toolCallId,
+          toolName: inputData.toolName,
+          args: approvedArgs,
+          approval: { id: inputData.toolCallId, approved: false, reason: 'Tool call was not approved by the user' },
+        },
+      }),
+    ]);
     expectNoToolExecution();
     expect(beforeToolCall).not.toHaveBeenCalled();
     expect(afterToolCall).not.toHaveBeenCalled();
@@ -3588,6 +3602,67 @@ describe('createToolCallStep tool approval workflow', () => {
       toolName: inputData.toolName,
       args: inputData.args,
     });
+    // The decline settles the call here, so the step publishes its terminal chunk once.
+    expect(
+      controller.enqueue.mock.calls.map(([chunk]) => chunk).filter(chunk => chunk.type === 'tool-output-denied'),
+    ).toEqual([
+      expect.objectContaining({
+        runId: 'test-run',
+        payload: {
+          toolCallId: inputData.toolCallId,
+          toolName: inputData.toolName,
+          args: inputData.args,
+          approval: { id: inputData.toolCallId, approved: false, reason: 'Not safe' },
+        },
+      }),
+    ]);
+    expectNoToolExecution();
+  });
+
+  it('publishes a decline through the run output writer with its display transform metadata', async () => {
+    const outputWriter = vi.fn(async () => {});
+    const onChunk = vi.fn();
+    tools['test-tool'].transform = { display: { input: () => ({ param: '[redacted]' }) } };
+    const writerToolCallStep = createToolCallStep({
+      tools,
+      messageList,
+      controller,
+      outputWriter,
+      options: { onChunk },
+      requireToolApproval: true,
+      runId: 'test-run',
+      streamState,
+    } as any);
+    const inputData = makeInputData();
+
+    await writerToolCallStep.execute(
+      makeExecuteParams({
+        inputData,
+        resumeData: { approved: false, reason: 'Not safe' },
+        suspendData: makeSuspendData(),
+      }),
+    );
+
+    const expectedChunk = expect.objectContaining({
+      type: 'tool-output-denied',
+      payload: expect.objectContaining({
+        toolCallId: inputData.toolCallId,
+        approval: { id: inputData.toolCallId, approved: false, reason: 'Not safe' },
+      }),
+      metadata: {
+        mastra: {
+          toolPayloadTransform: {
+            display: { 'input-available': { transformed: { param: '[redacted]' } } },
+          },
+        },
+      },
+    });
+    // The writer routes the chunk through the run's output processors before it reaches the stream.
+    expect(outputWriter.mock.calls.filter(([chunk]) => (chunk as any).type === 'tool-output-denied')).toEqual([
+      [expectedChunk],
+    ]);
+    expect(controller.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-output-denied' }));
+    expect(onChunk.mock.calls.filter(([chunk]) => chunk.type === 'tool-output-denied')).toEqual([[expectedChunk]]);
     expectNoToolExecution();
   });
 

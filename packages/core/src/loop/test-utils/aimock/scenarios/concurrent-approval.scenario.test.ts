@@ -172,6 +172,42 @@ describeForAllEngines('AIMock loop scenario: concurrent approval requests', engi
     }
   });
 
+  it('publishes a declined call once, before the next approval in its batch is requested', async () => {
+    const { chunks, approvals } = await runApprovalScenario({
+      llm: getMock(),
+      engine,
+      prompt: 'Delete old.txt and rename new.txt to final.txt.',
+      tools: { delete_file: makeDeleteTool(), rename_file: makeRenameTool() },
+      stopWhen: stepCountIs(5),
+      decision: ({ toolCallId }: { toolCallId: string }) => toolCallId === 'call_rename_1',
+      requireToolApproval: false,
+      fixtures: llm => {
+        llm.on(
+          { endpoint: 'chat', hasToolResult: false },
+          {
+            toolCalls: [
+              { id: 'call_delete_1', name: 'delete_file', arguments: { path: 'old.txt' } },
+              { id: 'call_rename_1', name: 'rename_file', arguments: { from: 'new.txt', to: 'final.txt' } },
+            ],
+          },
+        );
+        llm.on({ endpoint: 'chat', hasToolResult: true }, { content: 'Renamed new.txt; old.txt was kept.' });
+      },
+    });
+
+    expect(approvals).toEqual(['decline:call_delete_1', 'approve:call_rename_1']);
+    const denials = chunks.flatMap((chunk, index) =>
+      chunk.type === 'tool-output-denied' && chunk.payload.toolCallId === 'call_delete_1' ? [index] : [],
+    );
+    expect(denials).toHaveLength(1);
+    // The decline settles its call in the resume that answered it, not after the rest of
+    // the batch: a later approval in the batch may never be answered.
+    const renameApprovalRequests = chunks.flatMap((chunk, index) =>
+      chunk.type === 'tool-call-approval' && chunk.payload.toolCallId === 'call_rename_1' ? [index] : [],
+    );
+    expect(denials[0]).toBeLessThan(renameApprovalRequests.at(-1)!);
+  });
+
   it('three concurrent approval-gated tool calls all surface individually', async () => {
     const makeArchiveTool = () =>
       createTool({

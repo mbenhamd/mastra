@@ -292,7 +292,7 @@ describe('createLLMMappingStep HITL behavior', () => {
     expect(result.stepResult.isContinued).toBe(false);
   });
 
-  it('should persist output-denied and enqueue tool-output-denied when approval is declined (#20880)', async () => {
+  it('should persist output-denied without publishing the decline the tool-call step already published (#20880)', async () => {
     const inputData: ToolCallOutput[] = [
       {
         toolCallId: 'call-denied',
@@ -320,16 +320,7 @@ describe('createLLMMappingStep HITL behavior', () => {
         }),
       }),
     );
-    expect(controller.enqueue).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: 'tool-output-denied',
-        payload: expect.objectContaining({
-          toolCallId: 'call-denied',
-          toolName: 'sensitive-op',
-          approval: expect.objectContaining({ approved: false }),
-        }),
-      }),
-    );
+    expect(controller.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-output-denied' }));
     expect(result.stepResult.isContinued).toBe(true);
   });
 
@@ -925,15 +916,7 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
       }),
       'response',
     );
-    expect(controller.enqueue).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: 'tool-output-denied',
-        payload: expect.objectContaining({
-          toolCallId: 'call-denied',
-          approval: expect.objectContaining({ approved: false, reason: 'Not safe' }),
-        }),
-      }),
-    );
+    expect(controller.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'tool-output-denied' }));
     expect(bail).not.toHaveBeenCalled();
     expect(result.stepResult.isContinued).toBe(true);
   });
@@ -1112,25 +1095,8 @@ describe('createLLMMappingStep tool execution error self-recovery (issue #9815)'
         }),
       ]),
     );
-    expect(controller.enqueue).toHaveBeenCalledTimes(1);
-    const publicToolResultChunk = controller.enqueue.mock.calls[0]?.[0];
-    expect(publicToolResultChunk).toMatchObject({
-      type: 'tool-output-denied',
-      payload: {
-        args: { token: 'PRIVATE-ORIGINAL-TOKEN' },
-        toolCallId: 'provider-resume-call',
-        approval: { approved: false, reason: 'Not safe' },
-      },
-      metadata: {
-        mastra: {
-          toolPayloadTransform: {
-            display: {
-              'input-available': { transformed: { token: '[redacted]' } },
-            },
-          },
-        },
-      },
-    });
+    // The tool-call step published the decline; this step only persists it.
+    expect(controller.enqueue).not.toHaveBeenCalled();
     expect(displayInputTransform).toHaveBeenCalledWith(
       expect.objectContaining({
         phase: 'input-available',

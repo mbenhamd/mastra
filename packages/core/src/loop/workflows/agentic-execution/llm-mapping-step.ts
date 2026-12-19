@@ -165,10 +165,9 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
 
       return processed ? (processed as ChunkType<OUTPUT>) : null;
     }
-      // No processor runner, just enqueue the chunk directly
-      safeEnqueue(rest.controller, chunk);
-      return chunk;
-
+    // No processor runner, just enqueue the chunk directly
+    safeEnqueue(rest.controller, chunk);
+    return chunk;
   }
 
   /**
@@ -565,11 +564,11 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           reason: toolCall.approval!.reason,
         };
         // A declined approval has no `result`: persist it as `output-denied` with the approval
-        // decision and enqueue a terminal `tool-output-denied` chunk so live stream clients
-        // resolve the pending tool call (#20880). Do not invoke toModelOutput or output-phase
-        // transforms that legitimately expect the tool's output schema; run input-only
-        // transforms first so the same transcript redaction metadata is persisted on both
-        // denial parts before either the chunk is enqueued or the step bails.
+        // decision. The tool-call step already published the terminal `tool-output-denied`
+        // chunk when it resolved the decline (#20880), so this step does not publish it again.
+        // Do not invoke toModelOutput or output-phase transforms that legitimately expect the
+        // tool's output schema; run input-only transforms so the same transcript redaction
+        // metadata is persisted on both denial parts before the step bails.
         const chunk = await transformToolChunk(
           {
             type: 'tool-output-denied',
@@ -590,9 +589,6 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           chunk.metadata,
         ) as ProviderMetadata | undefined;
         persistDeniedApproval(toolCall, providerMetadata);
-
-        const processed = await processAndEnqueueChunk(chunk, terminalResolutionState);
-        if (processed) await rest.options?.onChunk?.(processed);
       };
       const persistResolvedToolCall = (
         toolCall: z.infer<typeof toolCallOutputSchema>,
@@ -922,8 +918,8 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         const stepNumberForToolResults = (initialResult?.output?.steps?.length ?? 0) as number;
         const stepsForToolResults = (initialResult?.output?.steps ?? []) as Array<StepResult<ToolSet>>;
         for (const toolCall of inputData) {
-          // A declined approval has no step `result`: persist it as `output-denied` while still
-          // emitting the denial result expected by the public stream/toolResults contract.
+          // A declined approval has no step `result`: persist it as `output-denied`. The
+          // tool-call step already published its terminal `tool-output-denied` chunk.
           if (isDeniedApproval(toolCall)) {
             await processDeniedApproval(toolCall);
             continue;

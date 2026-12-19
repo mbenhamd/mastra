@@ -3224,8 +3224,10 @@ export class Session {
    * A resumed segment is broadcast only after its `run-registered` publication
    * succeeds. If that registration rejects, the provider can still finish and
    * return a concrete FullOutput, but subscribers never see the segment's
-   * `tool-result`. Project the consumed pending tool's real result directly so
-   * the `tool_start` emitted before suspension still has exactly one terminal.
+   * `tool-result` or `tool-output-denied`. Project the consumed pending tool's
+   * real result, or its decline, directly so the `tool_start` emitted before
+   * suspension still has exactly one terminal. The resume calls this before it
+   * materializes the run output, so a decline's error receipt is part of it.
    *
    * Other drain failures happen after registration and may already have
    * delivered the result, so they must continue through the normal stream path
@@ -3244,8 +3246,28 @@ export class Session {
     if (this._hasEmittedToolTerminal(pending.runId, pending.toolCallId)) return;
     const resultChunk = full.toolResults.find(chunk => chunk.payload.toolCallId === pending.toolCallId);
     const result = resultChunk?.payload;
-    const toolName = result?.toolName ?? pending.toolName;
+    // A declined call has no tool result: the run's messages hold the decline as
+    // the call's `output-denied` invocation, with the approval decision.
+    const declined =
+      result === undefined
+        ? full.messages
+            .flatMap(message => message.content.parts)
+            .map(part => (part.type === 'tool-invocation' ? part.toolInvocation : undefined))
+            .findLast(
+              call =>
+                call?.toolCallId === pending.toolCallId &&
+                call.state === 'output-denied' &&
+                call.approval?.approved === false,
+            )
+        : undefined;
+    const toolName = declined?.toolName ?? result?.toolName ?? pending.toolName;
     if (toolName === undefined) return;
+    if (declined !== undefined) {
+      // As on the stream path: the declined call never ran, so its receipt is an
+      // error, and the decline answered the resumed call.
+      this._recordRunToolReceipt(pending.runId, { toolCallId: pending.toolCallId, toolName, status: 'error' });
+      this._noteResumedCallExecuted(pending.runId, pending.toolCallId);
+    }
 
     this._emitTurnEvent({
       type: 'tool_end',
@@ -3253,16 +3275,18 @@ export class Session {
       toolCallId: pending.toolCallId,
       toolName,
       output: projectToolEventPayloadForJson(
-        result !== undefined
-          ? harnessDisplayToolPayload(resultChunk?.metadata, 'output-available', result.result)
-          : {
-              unavailable: true,
-              reason: 'resumed tool result was unavailable after run registration failed',
-            },
+        declined !== undefined
+          ? (declined.approval?.reason ?? DEFAULT_TOOL_DECLINE_REASON)
+          : result !== undefined
+            ? harnessDisplayToolPayload(resultChunk?.metadata, 'output-available', result.result)
+            : {
+                unavailable: true,
+                reason: 'resumed tool result was unavailable after run registration failed',
+              },
         'tool_end.output',
         this._harness._internalMaxEventPayloadBytes,
       ),
-      isError: result?.isError ?? result === undefined,
+      isError: declined === undefined && (result?.isError ?? result === undefined),
     });
     // If the subscription drain races this fallback and delivers the already-
     // buffered real terminal afterwards, suppress that late copy once.
@@ -6569,6 +6593,8 @@ export class Session {
         this._toolInputBuffers.delete(payload.toolCallId);
         this._subagentAnswerDecoders.delete(payload.toolCallId);
         if (runId !== undefined) {
+          // A call reusing an earlier call's id is a new occurrence that has not settled.
+          this._emittedToolTerminals.delete(this._toolTerminalKey(runId, payload.toolCallId));
           // §10.2: project `input` to its JSON-safe replay shape AT EMIT so the
           // live subscriber and the durable/replayed row carry the identical
           // value (the raw `args` may hold Date/Map/Set/class/bigint/cycles).
@@ -6597,13 +6623,24 @@ export class Session {
           toolName?: string;
           approval?: { reason?: string };
         };
-        const toolName = payload.toolName || this._activeTools.get(payload.toolCallId)?.toolName || '';
+        const activeTool = this._activeTools.get(payload.toolCallId);
+        const toolName = payload.toolName || activeTool?.toolName || '';
         this._activeTools.delete(payload.toolCallId);
         // One-shot suppression of a late real terminal after a synthetic abort (S1).
         if (runId !== undefined && this._abortedToolTombstones.delete(`${runId}:${payload.toolCallId}`)) {
           return;
         }
         if (runId !== undefined) {
+          // A decline settles one call occurrence: a call this run started, or the
+          // parked call a resume answered (its active entry was cleared when the
+          // turn suspended). A replayed decline for a settled call, or one for a
+          // call the run never started, ends nothing.
+          const pending = this._record.pendingResume;
+          const answersParkedCall =
+            pending !== undefined && pending.runId === runId && pending.toolCallId === payload.toolCallId;
+          const settles =
+            activeTool !== undefined || (answersParkedCall && !this._hasEmittedToolTerminal(runId, payload.toolCallId));
+          if (!settles) return;
           this._recordRunToolReceipt(runId, { toolCallId: payload.toolCallId, toolName, status: 'error' });
           // The decline answered the resumed call, so a failure later in the
           // segment closes that interaction instead of offering it again.
@@ -12892,6 +12929,10 @@ export class Session {
           }
         }
       }
+      // Before materializing: an undelivered decline's error receipt belongs in the output.
+      if (outputDrainError) {
+        this._emitUndeliveredResumedToolEnd(pending, full, outputDrainError);
+      }
       // Mirror ordinary-run finalization: a resumed segment can start a new
       // tool before it is aborted or otherwise terminates without a result.
       // Close that tool while the run's receipt state can still be projected.
@@ -13025,10 +13066,6 @@ export class Session {
       // terminalization paths below. A HarnessSessionDeletedError from the
       // response-failed write passes through unchanged.
       throw redactPublicBoundaryRejection(thrown);
-    }
-
-    if (outputDrainError) {
-      this._emitUndeliveredResumedToolEnd(pending, full, outputDrainError);
     }
 
     if (outputDrainError && full.finishReason === 'suspended') {

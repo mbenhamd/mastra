@@ -622,6 +622,48 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         safeEnqueue(controller, resumedChunk);
       };
 
+      // A decline settles its call here, with no tool result. Publish the call's terminal
+      // `tool-output-denied` chunk now: the mapping step runs only after the whole batch, and
+      // another call of the batch can park the run before then, leaving this call open. The
+      // mapping step still persists the decline, but does not publish it again.
+      const publishDeclinedApproval = async <
+        Declined extends {
+          toolCallId: string;
+          toolName: string;
+          args?: unknown;
+          approval: { id: string; approved: false; reason?: string };
+        },
+      >(
+        declined: Declined,
+      ): Promise<Declined> => {
+        const deniedChunk = await transformChunk(
+          {
+            type: 'tool-output-denied',
+            runId,
+            from: ChunkFrom.AGENT,
+            payload: {
+              toolCallId: declined.toolCallId,
+              toolName: declined.toolName,
+              args: declined.args as Record<string, unknown> | undefined,
+              approval: declined.approval,
+            },
+          },
+          'input-available',
+        );
+        try {
+          if (outputWriter) {
+            await outputWriter(deniedChunk);
+          } else {
+            safeEnqueue(controller, deniedChunk);
+          }
+        } catch (error) {
+          logger?.error('Error publishing a declined approval; delivering it directly instead:', error);
+          safeEnqueue(controller, deniedChunk);
+        }
+        await options?.onChunk?.(deniedChunk);
+        return declined;
+      };
+
       // Helper function to flush messages before suspension. Returns false when the flush
       // failed: the caller then skips publishing the suspension chunk, because a consumer
       // reacting to it would look for a parked call that memory never received. The run must
@@ -1392,7 +1434,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         if (isApprovalResumeData && approvalDecision.approved === false) {
           await removeToolMetadata({ toolCallId: metadataToolCallId, toolName: inputData.toolName }, 'approval');
 
-          return {
+          return publishDeclinedApproval({
             ...inputData,
             args: identityArgs,
             // Keep the provider's current call ID so its invocation receives a result, and carry
@@ -1401,10 +1443,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             ...(verifiedApprovedArgs ? { approvedArgs: structuredClone(verifiedApprovedArgs) } : {}),
             approval: {
               id: metadataToolCallId,
-              approved: false,
+              approved: false as const,
               reason: approvalDeclineReason,
             },
-          };
+          });
         }
 
         const validateInput = (
@@ -2121,16 +2163,16 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             // caller-supplied reason when one was provided, otherwise the default string
             // so downstream consumers/UI keep the same message.
             if (!hasApprovalResumeShape || approvalDecision.approved === false) {
-              return {
+              return publishDeclinedApproval({
                 ...inputData,
                 args: identityArgs,
                 ...(metadataToolCallId !== inputData.toolCallId ? { resumeTargetToolCallId: metadataToolCallId } : {}),
                 approval: {
                   id: metadataToolCallId,
-                  approved: false,
+                  approved: false as const,
                   reason: approvalDeclineReason,
                 },
-              };
+              });
             }
           }
         }
