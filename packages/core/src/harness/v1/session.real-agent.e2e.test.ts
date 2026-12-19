@@ -2743,7 +2743,7 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
         expect(suspended.finishReason).toBe('suspended');
         const eventsAtSuspend = events.length;
 
-        await session.respondToToolApproval(decision);
+        const resumed = (await session.respondToToolApproval(decision)) as any;
 
         expect(execute).not.toHaveBeenCalled();
         const toolEnds = events.filter(event => event.type === 'tool_end');
@@ -2760,6 +2760,10 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
         expect(resumedTypes.indexOf('tool_end')).toBeLessThan(resumedTypes.indexOf('text_delta'));
         expect(events.filter(event => event.type === 'tool_start')).toHaveLength(1);
         expect(session.getRecord().pendingResume).toBeUndefined();
+        // The tool never ran, so its receipt cannot serve as evidence of success.
+        expect(resumed.harnessToolReceipts).toEqual([
+          { toolCallId: 'declined-approval-call', toolName: 'declinedApproval', status: 'error' },
+        ]);
       } finally {
         await harness.shutdown();
       }

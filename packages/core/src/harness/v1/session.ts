@@ -6588,22 +6588,39 @@ export class Session {
       }
       case 'tool-output-denied': {
         // A declined approval ends its call with this chunk instead of a
-        // `tool-result`. Close the call as the decline's result, the reason the
-        // model reads, so its `tool_start` keeps exactly one `tool_end`.
+        // `tool-result`. Close the call with one `tool_end` whose output is the
+        // decline reason the model reads. The tool never ran, so the receipt is
+        // an error: delegated-run evidence cannot cite a declined call as a
+        // success.
         const payload = chunk.payload as {
           toolCallId: string;
           toolName?: string;
           approval?: { reason?: string };
         };
-        this._emitForChunk({
-          ...chunk,
-          type: 'tool-result',
-          payload: {
+        const toolName = payload.toolName || this._activeTools.get(payload.toolCallId)?.toolName || '';
+        this._activeTools.delete(payload.toolCallId);
+        // One-shot suppression of a late real terminal after a synthetic abort (S1).
+        if (runId !== undefined && this._abortedToolTombstones.delete(`${runId}:${payload.toolCallId}`)) {
+          return;
+        }
+        if (runId !== undefined) {
+          this._recordRunToolReceipt(runId, { toolCallId: payload.toolCallId, toolName, status: 'error' });
+          // The decline answered the resumed call, so a failure later in the
+          // segment closes that interaction instead of offering it again.
+          this._noteResumedCallExecuted(runId, payload.toolCallId);
+          this._emitTurnEvent({
+            type: 'tool_end',
+            runId,
             toolCallId: payload.toolCallId,
-            toolName: payload.toolName,
-            result: payload.approval?.reason ?? DEFAULT_TOOL_DECLINE_REASON,
-          },
-        });
+            toolName,
+            output: projectToolEventPayloadForJson(
+              payload.approval?.reason ?? DEFAULT_TOOL_DECLINE_REASON,
+              'tool_end.output',
+              this._harness._internalMaxEventPayloadBytes,
+            ),
+            isError: false,
+          });
+        }
         return;
       }
       case 'tool-result': {
