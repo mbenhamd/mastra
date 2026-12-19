@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 import { z } from 'zod/v4';
 import { MessageList } from '../../../agent/message-list';
+import { noopLogger } from '../../../logger';
 import { RequestContext } from '../../../request-context';
 import { DefaultStepResult } from '../../../stream/aisdk/v5/output-helpers';
 import { ToolStream } from '../../../tools/stream';
@@ -29,6 +30,7 @@ type ToolCallOutput = {
   approvedArgs?: Record<string, any>;
   approval?: { id: string; approved: boolean; reason?: string };
   declinePublished?: true;
+  declineBlocked?: { reason: string; retry?: boolean; metadata?: unknown; processorId?: string };
 };
 
 describe('createLLMMappingStep HITL behavior', () => {
@@ -375,6 +377,88 @@ describe('createLLMMappingStep HITL behavior', () => {
       }),
     ]);
     expect(result.stepResult.isContinued).toBe(true);
+  });
+
+  describe('a batch stopped at a decline a processor blocked', () => {
+    const declineTripwire = { reason: 'decline blocked', processorId: 'decline-processor' };
+    // A ran after its approval; the processor blocked B's decline, so C never started.
+    const stoppedBatch = (): ToolCallOutput[] => [
+      {
+        toolCallId: 'call-a',
+        toolName: 'approved-op',
+        args: { n: 1 },
+        result: { secret: 'a' },
+        approval: { id: 'call-a', approved: true },
+      },
+      {
+        toolCallId: 'call-b',
+        toolName: 'sensitive-op',
+        args: { n: 2 },
+        approval: { id: 'call-b', approved: false, reason: 'No' },
+        declinePublished: true,
+        declineBlocked: declineTripwire,
+      },
+      { toolCallId: 'call-c', toolName: 'sensitive-op', args: { n: 3 } },
+    ];
+    const withOutputProcessor = (
+      processOutputStream: (args: { part: any; abort: (reason?: string) => never }) => any,
+    ) =>
+      createLLMMappingStep(
+        {
+          models: {} as any,
+          controller,
+          messageList,
+          runId: 'test-run',
+          logger: noopLogger,
+          processorStates: new Map(),
+          outputProcessors: [{ id: 'result-processor', processOutputStream }],
+          _internal: { generateId: () => 'test-message-id' },
+        } as any,
+        llmExecutionStep,
+      );
+    const enqueued = () => controller.enqueue.mock.calls.map(([chunk]) => chunk);
+    const recordedCallIds = () =>
+      (messageList.updateToolInvocation as Mock).mock.calls.map(([part]) => [
+        part.toolInvocation.toolCallId,
+        part.toolInvocation.state,
+      ]);
+
+    it('maps the calls before the decline through the processors, then ends the run with its tripwire', async () => {
+      const step = withOutputProcessor(({ part }) =>
+        part.type === 'tool-result' ? { ...part, payload: { ...part.payload, result: '[redacted]' } } : part,
+      );
+
+      await step.execute(createExecuteParams(stoppedBatch()));
+
+      // A is published as the processor returned it, then the decline's tripwire ends the stream.
+      expect(enqueued()).toEqual([
+        expect.objectContaining({
+          type: 'tool-result',
+          payload: expect.objectContaining({ toolCallId: 'call-a', result: '[redacted]' }),
+        }),
+        { type: 'tripwire', payload: declineTripwire },
+      ]);
+      // A is recorded; the tool-call step recorded B, and C never ran.
+      expect(recordedCallIds()).toEqual([['call-a', 'result']]);
+      expect(bail).toHaveBeenCalledTimes(1);
+      const [ended] = bail.mock.calls[0]!;
+      expect(ended.stepResult).toMatchObject({ reason: 'tripwire', isContinued: false });
+      expect(ended).not.toHaveProperty('terminalToolResult');
+    });
+
+    it('publishes one tripwire when a call before the decline already ended the run', async () => {
+      const step = withOutputProcessor(({ part, abort }) =>
+        part.type === 'tool-result' ? abort('result blocked') : part,
+      );
+
+      await step.execute(createExecuteParams(stoppedBatch()));
+
+      expect(enqueued()).toEqual([
+        expect.objectContaining({ type: 'tripwire', payload: expect.objectContaining({ reason: 'result blocked' }) }),
+      ]);
+      expect(bail).toHaveBeenCalledTimes(1);
+      expect(bail.mock.calls[0]![0].stepResult).toMatchObject({ reason: 'tripwire', isContinued: false });
+    });
   });
 
   it('should emit tool-error for tools with errors and continue the loop for self-recovery', async () => {

@@ -255,6 +255,17 @@ export const toolCallOutputSchema = toolCallInputSchema.extend({
   // withheld). A decline restored from a run that suspended before the step published declines
   // has no mark: the mapping step publishes that one.
   declinePublished: z.literal(true).optional(),
+  // Set on a decline whose published chunk an output processor blocked: the tripwire that ends the
+  // run. The mapping step publishes it once it has mapped the calls before this one; the calls
+  // after it never start.
+  declineBlocked: z
+    .object({
+      reason: z.string(),
+      retry: z.boolean().optional(),
+      metadata: z.unknown().optional(),
+      processorId: z.string().optional(),
+    })
+    .optional(),
   // Preserve general suspension provenance through workflow serialization so
   // a resumed result can never be mistaken for an uninterrupted terminal tool.
   resumedFromSuspension: z.literal(true).optional(),

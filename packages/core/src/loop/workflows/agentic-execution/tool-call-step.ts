@@ -37,7 +37,7 @@ import {
 import { safeEnqueue } from '../../../stream/base';
 import { toPendingStepUsage } from '../../../stream/pending-step-usage';
 import { ChunkFrom } from '../../../stream/types';
-import type { ChunkType, ProviderMetadata } from '../../../stream/types';
+import type { ChunkType, ProviderMetadata, TripwirePayload } from '../../../stream/types';
 import { resolveToolApprovalRequirement } from '../../../tools/approval';
 import {
   getTransformedToolPayload,
@@ -255,11 +255,17 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
   const declineStreamWriter = outputWriter
     ? { custom: async (data: { type: string }) => outputWriter(data as ChunkType<OUTPUT>) }
     : undefined;
+  // Set when an output processor blocks a decline (see publishDeclinedApproval). That tripwire ends
+  // the run once the mapping step has mapped the calls before the decline, so no later call of the
+  // batch may start.
+  let batchStoppedAtBlockedDecline = false;
   return createStep({
     id: 'toolCallStep',
     inputSchema: toolCallInputSchema,
     outputSchema: toolCallOutputSchema,
     execute: async executionContext => {
+      // A later call of a batch stopped at a blocked decline neither runs nor asks for approval.
+      if (batchStoppedAtBlockedDecline) return executionContext.inputData;
       const { suspend, resumeData: workflowResumeData, requestContext } = executionContext;
       let inputData = executionContext.inputData;
       // Eager dispatch invokes this step with its own signal, chained to the run's, so a
@@ -655,8 +661,9 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       // does not publish it again.
       //
       // A processor that blocks the decline ends the run with a tripwire, as a blocked tool
-      // result does. The run's stream has ended, so the rest of the batch must not run: the step
-      // records the decline itself and bails out of the iteration before the next call starts.
+      // result does. The step records the decline, holds the tripwire and returns it with the
+      // decline, and stops the batch: no later call starts. The mapping step maps the calls before
+      // this one, which ran and are published and recorded as usual, then publishes the tripwire.
       const publishDeclinedApproval = async <
         Declined extends {
           toolCallId: string;
@@ -667,7 +674,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         },
       >(
         declined: Declined,
-      ): Promise<Declined | InnerOutput> => {
+      ): Promise<Declined> => {
         // The published part carries its own copy of the decision and arguments: a processor or
         // consumer that edits it in place must not change what is persisted or sent to the model.
         const deniedChunk = await transformChunk(
@@ -689,7 +696,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           declined.providerMetadata,
           structuredClone(deniedChunk.metadata),
         );
-        let blocked = false;
+        let blocked = undefined as TripwirePayload | undefined;
         const processed = await processAndEnqueueOutputChunk(deniedChunk, {
           runner: declineProcessorRunner,
           processorStates,
@@ -698,9 +705,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           messageList,
           streamWriter: declineStreamWriter,
           controller,
-          onBlocked: () => {
-            blocked = true;
+          onBlocked: tripwire => {
+            blocked = tripwire;
           },
+          holdTripwire: true,
         });
         if (processed) await options?.onChunk?.(processed);
         const settled = {
@@ -716,18 +724,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           providerMetadata as ProviderMetadata | undefined,
           () => _internal?.generateId?.() ?? crypto.randomUUID(),
         );
-        const iteration = await executionContext.getStepResultAsync<{ stepResult: Record<string, unknown> }>(
-          'llm-execution',
-        );
-        return executionContext.bail({
-          ...iteration,
-          stepResult: { ...iteration.stepResult, reason: 'tripwire', isContinued: false },
-          messages: {
-            all: messageList.get.all.aiV5.model(),
-            user: messageList.get.input.aiV5.model(),
-            nonUser: messageList.get.response.aiV5.model(),
-          },
-        });
+        batchStoppedAtBlockedDecline = true;
+        return { ...settled, declineBlocked: blocked };
       };
 
       // Helper function to flush messages before suspension. Returns false when the flush

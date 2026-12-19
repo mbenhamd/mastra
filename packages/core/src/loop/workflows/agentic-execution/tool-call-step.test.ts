@@ -3657,7 +3657,7 @@ describe('createToolCallStep tool approval workflow', () => {
           ...executeOverrides,
         }),
       );
-      return { execution, onChunk };
+      return { execution, onChunk, declineStep };
     };
     const published = (type: string) =>
       controller.enqueue.mock.calls.map(([chunk]) => chunk).filter(chunk => chunk.type === type);
@@ -3700,7 +3700,7 @@ describe('createToolCallStep tool approval workflow', () => {
       expect(onChunk).not.toHaveBeenCalled();
     });
 
-    it('publishes a tripwire instead of a decline a processor blocks', async () => {
+    it('holds the tripwire of a decline a processor blocks, and starts no later call of the batch', async () => {
       messageList = new MessageList({ threadId: 'thread', resourceId: 'resource' });
       messageList.add(
         {
@@ -3724,23 +3724,19 @@ describe('createToolCallStep tool approval workflow', () => {
         },
         'response',
       );
-      const iteration = {
-        messageId: 'message-1',
-        stepResult: { reason: 'tool-calls', isContinued: true, warnings: [] },
-      };
-      const getStepResultAsync = vi.fn(async () => iteration);
       const bail = vi.fn((result: unknown) => result);
-      const { execution, onChunk } = declineWith(({ abort }) => abort('decline blocked'), { getStepResultAsync, bail });
+      const { execution, onChunk, declineStep } = declineWith(({ abort }) => abort('decline blocked'), { bail });
 
-      // The tripwire ends the run: the step bails out of the batch with the iteration stopped, so
-      // no later call in the batch starts or asks for approval.
-      const bailed = await execution;
-      expect(getStepResultAsync).toHaveBeenCalledWith('llm-execution');
-      expect(bail).toHaveBeenCalledTimes(1);
-      expect(bailed).toMatchObject({
-        messageId: 'message-1',
-        stepResult: { reason: 'tripwire', isContinued: false, warnings: [] },
+      // The step returns the decline with its tripwire for the mapping step, which publishes it
+      // after the calls before this one: the step neither publishes it nor ends the iteration.
+      await expect(execution).resolves.toEqual({
+        ...declinedResult,
+        declineBlocked: expect.objectContaining({ reason: 'decline blocked', processorId: 'decline-processor' }),
       });
+      expect(bail).not.toHaveBeenCalled();
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(published('tripwire')).toEqual([]);
+      expect(onChunk).not.toHaveBeenCalled();
       // The user's decision is still recorded for the call.
       const recorded = messageList.get.response
         .db()
@@ -3754,11 +3750,24 @@ describe('createToolCallStep tool approval workflow', () => {
         }),
       ]);
 
-      expect(published('tool-output-denied')).toEqual([]);
-      expect(published('tripwire')).toEqual([
-        expect.objectContaining({ payload: expect.objectContaining({ reason: 'decline blocked' }) }),
-      ]);
-      expect(onChunk).not.toHaveBeenCalled();
+      // The tripwire ends the run, so a later call of the batch neither runs nor asks for approval.
+      suspend.mockResolvedValueOnce(undefined);
+      const laterCall = { toolCallId: 'later-call-id', toolName: 'test-tool', args: { param: 'later' } };
+      await expect(
+        declineStep.execute(
+          makeExecuteParams({
+            inputData: laterCall,
+            writer: new ToolStream({
+              prefix: 'tool',
+              callId: 'later-call-id',
+              name: 'test-tool',
+              runId: 'test-run-id',
+            }),
+          }),
+        ),
+      ).resolves.toEqual(laterCall);
+      expect(suspend).not.toHaveBeenCalled();
+      expectNoToolExecution();
     });
 
     it('fails the step, and never publishes the unprocessed decline, when a processor throws', async () => {

@@ -315,6 +315,102 @@ describe('AIMock loop scenario: declined approval publication', () => {
     },
   );
 
+  it.each(routes)(
+    'publishes and records an approved call that ran before a decline a processor blocks ($route route)',
+    async ({ evented }) => {
+      if (evented) vi.stubEnv('MASTRA_EVENTED_EXECUTION', 'true');
+      const llm = getMock();
+      const executed: string[] = [];
+      llm.on(
+        { endpoint: 'chat', hasToolResult: false },
+        {
+          toolCalls: [
+            { id: 'call_copy_1', name: 'copy_file', arguments: { path: 'a.txt' } },
+            { id: 'call_delete_1', name: 'delete_file', arguments: { path: 'old.txt' } },
+            { id: 'call_rename_1', name: 'rename_file', arguments: { path: 'new.txt' } },
+          ],
+        },
+      );
+      llm.on({ endpoint: 'chat', hasToolResult: true }, { content: 'Copied a.txt.' });
+      const blocker: Processor = {
+        id: 'decline-blocker',
+        processOutputStream: async ({ part, abort }) => {
+          if (part.type === 'tool-output-denied') abort('Declines are not shown here.');
+          // Marks the results the output processors handled.
+          if (part.type === 'tool-result')
+            return { ...part, payload: { ...part.payload, result: { processed: true } } };
+          return part;
+        },
+      };
+      const memory = new MockMemory();
+      const { agent, mastra } = register(
+        llm,
+        {
+          copy_file: approvalTool('copy_file', executed),
+          delete_file: approvalTool('delete_file', executed),
+          rename_file: approvalTool('rename_file', executed),
+        },
+        { outputProcessors: [blocker], memory } as Partial<Agent>,
+      );
+      const threadId = 'blocked-decline-prefix-thread';
+      const resourceId = 'blocked-decline-prefix-user';
+      const thread = { thread: threadId, resource: resourceId };
+      try {
+        const output = await agent.stream('Copy a.txt, delete old.txt and rename new.txt.', {
+          maxSteps: 5,
+          memory: thread,
+        });
+        const asked = await drain(output.fullStream);
+        expect(indexesOf(asked, 'tool-call-approval', 'call_copy_1')).toHaveLength(1);
+
+        const approved = await drain(
+          (await agent.approveToolCall({ runId: output.runId, toolCallId: 'call_copy_1', memory: thread })).fullStream,
+        );
+        expect(executed).toEqual(['copy_file:a.txt']);
+        expect(indexesOf(approved, 'tool-call-approval', 'call_delete_1')).toHaveLength(1);
+
+        const declined = await drain(
+          (
+            await agent.declineToolCall({
+              runId: output.runId,
+              toolCallId: 'call_delete_1',
+              reason: 'Keep it.',
+              memory: thread,
+            })
+          ).fullStream,
+        );
+
+        // The copy that ran is published once, as the output processors returned it, and then the
+        // decline's tripwire ends the run: the decline is not shown and the rename never asks.
+        const segments = [...asked, ...approved, ...declined];
+        expect(indexesOf(segments, 'tool-result', 'call_copy_1')).toHaveLength(1);
+        const copyResult = indexesOf(declined, 'tool-result', 'call_copy_1');
+        expect(copyResult).toHaveLength(1);
+        expect(declined[copyResult[0]!]).toMatchObject({ payload: { result: { processed: true } } });
+        const tripwires = declined.flatMap((chunk, index) => (chunk.type === 'tripwire' ? [index] : []));
+        expect(tripwires).toHaveLength(1);
+        expect(declined[tripwires[0]!]).toMatchObject({ payload: { reason: 'Declines are not shown here.' } });
+        expect(copyResult[0]!).toBeLessThan(tripwires[0]!);
+        expect(indexesOf(segments, 'tool-output-denied', 'call_delete_1')).toEqual([]);
+        expect(indexesOf(segments, 'tool-call-approval', 'call_rename_1')).toEqual([]);
+
+        await settled(mastra, output.runId);
+        await expect(
+          agent.approveToolCall({ runId: output.runId, toolCallId: 'call_rename_1', memory: thread }),
+        ).rejects.toThrow(/suspended/);
+        expect(executed).toEqual(['copy_file:a.txt']);
+
+        // A run a stream tripwire ends saves no reply, so history keeps what the suspensions
+        // flushed: it never records the rename as waiting for approval, nor as run.
+        const { calls, pending } = await recalledCalls(memory, threadId, resourceId);
+        expect(calls.filter(call => call.toolCallId === 'call_rename_1' && call.state === 'result')).toEqual([]);
+        expect(pending).not.toContain('call_rename_1');
+      } finally {
+        await mastra.shutdown();
+      }
+    },
+  );
+
   it.each(
     routes.flatMap(route => [
       { ...route, snapshot: 'this version wrote', written: 'current' as const },

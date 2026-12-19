@@ -4,15 +4,16 @@ import type { ProcessorState, ProcessorStreamWriter } from '../../../processors'
 import type { ProcessorRunner } from '../../../processors/runner';
 import type { RequestContext } from '../../../request-context';
 import { safeEnqueue } from '../../../stream/base';
-import type { ChunkType } from '../../../stream/types';
+import type { ChunkType, TripwirePayload } from '../../../stream/types';
 
 /**
  * Publish a chunk a workflow step created itself (a tool result, tool error or declined
  * approval) through the run's output stream processors, as the model's own chunks are.
  *
  * Returns the part the processors accepted, or null when they filtered it out or blocked it;
- * a block publishes a tripwire chunk instead and calls `onBlocked`. A processor error
- * propagates: the unprocessed part is never published in its place.
+ * a block publishes a tripwire chunk instead and calls `onBlocked` with it. With `holdTripwire`
+ * the caller publishes that tripwire itself. A processor error propagates: the unprocessed part is
+ * never published in its place.
  */
 export async function processAndEnqueueOutputChunk<OUTPUT>(
   chunk: ChunkType<OUTPUT>,
@@ -25,6 +26,7 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
     streamWriter,
     controller,
     onBlocked,
+    holdTripwire,
   }: {
     /** Absent when no output processor implements `processOutputStream`. */
     runner: ProcessorRunner | undefined;
@@ -34,7 +36,9 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
     messageList?: MessageList;
     streamWriter?: ProcessorStreamWriter;
     controller: ReadableStreamDefaultController<any>;
-    onBlocked?: () => void;
+    onBlocked?: (tripwire: TripwirePayload) => void;
+    /** Leave the tripwire to the caller, which publishes it once the calls before this chunk are published. */
+    holdTripwire?: boolean;
   },
 ): Promise<ChunkType<OUTPUT> | null> {
   if (!runner || !processorStates) {
@@ -51,20 +55,18 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
   } = await runner.processPart(chunk, states, observabilityContext, requestContext, messageList, 0, streamWriter);
 
   const enqueueTripwire = (r?: string, opts?: { retry?: boolean; metadata?: unknown }, pid?: string) => {
-    safeEnqueue(controller, {
-      type: 'tripwire',
-      payload: {
-        reason: r || 'Output processor blocked content',
-        retry: opts?.retry,
-        metadata: opts?.metadata,
-        processorId: pid,
-      },
-    } as ChunkType<OUTPUT>);
+    const tripwire: TripwirePayload = {
+      reason: r || 'Output processor blocked content',
+      retry: opts?.retry,
+      metadata: opts?.metadata,
+      processorId: pid,
+    };
+    onBlocked?.(tripwire);
+    if (!holdTripwire) safeEnqueue(controller, { type: 'tripwire', payload: tripwire } as ChunkType<OUTPUT>);
   };
 
   if (blocked) {
     // Emit a tripwire chunk so downstream knows about the abort
-    onBlocked?.();
     enqueueTripwire(reason, tripwireOptions, processorId);
     return null;
   }
@@ -86,7 +88,6 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
   );
   for (const r of reprocessed) {
     if (r.blocked) {
-      onBlocked?.();
       enqueueTripwire(r.reason, r.tripwireOptions, r.processorId);
       return processed ? (processed as ChunkType<OUTPUT>) : null;
     }

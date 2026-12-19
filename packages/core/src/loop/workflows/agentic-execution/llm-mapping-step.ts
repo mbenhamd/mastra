@@ -96,6 +96,8 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
   const streamWriter = rest.outputWriter
     ? { custom: async (data: { type: string }) => rest.outputWriter(data as ChunkType<OUTPUT>) }
     : undefined;
+  // Set when this step publishes a tripwire, which ends the run's stream (see endAtBlockedDecline).
+  let publishedTripwire = false;
   // Helper function to process a chunk through output processors and enqueue it.
   // Returns the processed chunk, or null if the chunk was blocked by a processor.
   async function processAndEnqueueChunk(
@@ -112,6 +114,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       controller: rest.controller,
       onBlocked: () => {
         terminalResolutionState.toolResultBlocked = true;
+        publishedTripwire = true;
       },
     });
   }
@@ -177,6 +180,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
    * step result. Mirrors the tripwire emission in processAndEnqueueChunk.
    */
   function emitTripwireChunk(tripwire: TripWire): void {
+    publishedTripwire = true;
     safeEnqueue(rest.controller, {
       type: 'tripwire',
       payload: {
@@ -951,10 +955,49 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     },
   });
 
+  type MappingStepParams = Parameters<typeof mappingStep.execute>[0];
+  type MappedIteration = z.infer<typeof llmIterationOutputSchema>;
+
+  /**
+   * An output processor blocked a decline of this batch, and the tool-call step stopped the batch
+   * there (see its publishDeclinedApproval): no call after the decline started. The calls before
+   * it are mapped as usual, so one that ran is published, processed and recorded, then the run
+   * ends with the decline's tripwire. A call before it whose own processing already ended the run,
+   * or a request abort, keeps that ending.
+   */
+  async function endAtBlockedDecline(params: MappingStepParams, blockedAt: number) {
+    const tripwire = params.inputData[blockedAt]!.declineBlocked!;
+    publishedTripwire = false;
+    let bailedWith: MappedIteration | undefined;
+    const mapped = await mappingStep.execute({
+      ...params,
+      inputData: params.inputData.slice(0, blockedAt),
+      bail: (result: MappedIteration) => {
+        bailedWith = result;
+        return undefined as unknown as ReturnType<MappingStepParams['bail']>;
+      },
+    });
+    const iteration = (bailedWith ?? mapped) as MappedIteration;
+    const endedBy = iteration.stepResult.reason;
+    if (endedBy === 'tripwire' || endedBy === 'abort') return params.bail(iteration);
+    if (!publishedTripwire) safeEnqueue(rest.controller, { type: 'tripwire', payload: tripwire } as ChunkType<OUTPUT>);
+    const { terminalToolResult: _terminalToolResult, ...ended } = iteration;
+    return params.bail({
+      ...ended,
+      stepResult: { ...iteration.stepResult, reason: 'tripwire', isContinued: false },
+      messages: {
+        all: rest.messageList.get.all.aiV5.model(),
+        user: rest.messageList.get.input.aiV5.model(),
+        nonUser: rest.messageList.get.response.aiV5.model(),
+      },
+    });
+  }
+
   return {
     ...mappingStep,
-    execute: async (params: Parameters<typeof mappingStep.execute>[0]) => {
-      const result = await mappingStep.execute(params);
+    execute: async (params: MappingStepParams) => {
+      const blockedAt = params.inputData?.findIndex(toolCall => toolCall.declineBlocked !== undefined) ?? -1;
+      const result = blockedAt < 0 ? await mappingStep.execute(params) : await endAtBlockedDecline(params, blockedAt);
       // The iteration has written its tool results; what follows belongs to the next one.
       const located = readScoped(scopeCtx, STEP_CONTENT_KEY, 'stepContent');
       if (located) rest.messageList.closeStepContent(located.location);
