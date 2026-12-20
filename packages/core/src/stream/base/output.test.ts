@@ -3544,3 +3544,101 @@ describe('MastraModelOutput', () => {
     });
   });
 });
+
+describe('MastraModelOutput stream transforms and the tool results the run keeps', () => {
+  it("gives a stream transform its own copy of a tool result's values, and keeps a provider's preliminary result", async () => {
+    const runId = 'transform-copy-run';
+    class Note {
+      name = 'source';
+    }
+    const kept = {
+      data: Buffer.from('abc'),
+      at: new Date(100),
+      note: new Note(),
+      reason: new Error('original'),
+      more: { msg: 'original' },
+    };
+    const thrown = new Error('source');
+    const provider = (result: string, preliminary?: boolean) =>
+      ({
+        type: 'tool-result',
+        from: ChunkFrom.AGENT,
+        runId,
+        payload: {
+          toolCallId: 'search-call',
+          toolName: 'webSearch',
+          result,
+          providerExecuted: true,
+          ...(preliminary ? { preliminary } : {}),
+        },
+      }) as ChunkType;
+    const output = new MastraModelOutput({
+      model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+      stream: createChunkStream([
+        {
+          type: 'tool-result',
+          from: ChunkFrom.AGENT,
+          runId,
+          payload: { toolCallId: 'copy-call', toolName: 'copyFile', args: {}, result: kept },
+        } as ChunkType,
+        provider('partial', true),
+        provider('final'),
+        {
+          type: 'tool-error',
+          from: ChunkFrom.AGENT,
+          runId,
+          payload: { toolCallId: 'bad-call', toolName: 'badTool', args: {}, error: thrown },
+        } as ChunkType,
+        createStepFinishChunk(runId),
+        createFinishChunk(runId),
+      ]),
+      messageList: new MessageList({ threadId: 'test-thread' }),
+      messageId: 'msg-1',
+      options: {
+        runId,
+        experimentalTransform: () =>
+          new TransformStream<ChunkType, ChunkType>({
+            transform(chunk, controller) {
+              if (chunk.type === 'tool-result' && chunk.payload.toolCallId === 'copy-call') {
+                const value = chunk.payload.result as typeof kept;
+                value.data.fill(0);
+                value.at.setTime(1);
+                value.note.name = 'edited';
+                value.reason.message = 'edited';
+                value.more.msg = 'edited';
+              }
+              if (chunk.type === 'tool-error') (chunk.payload.error as Error).message = 'edited';
+              controller.enqueue({ ...chunk } as ChunkType);
+            },
+          }),
+      },
+    });
+
+    const providerResults: unknown[] = [];
+    for await (const chunk of output.fullStream) {
+      if (chunk.type === 'tool-result' && chunk.payload.providerExecuted) providerResults.push(chunk.payload.result);
+    }
+    const full = await output.getFullOutput();
+
+    expect(providerResults).toEqual(['partial', 'final']);
+    const keptResults = [full.toolResults, full.steps[0]!.toolResults].map(results =>
+      results.map(result => [result.payload.toolCallId, result.payload.result]),
+    );
+    for (const results of keptResults) {
+      expect(results).toEqual([
+        ['copy-call', kept],
+        ['search-call', 'final'],
+      ]);
+    }
+    // Nothing the transform changed in its copy reached what the run kept.
+    expect([kept.data.toString('hex'), kept.at.getTime(), kept.note.name, kept.reason.message, kept.more.msg]).toEqual([
+      '616263',
+      100,
+      'source',
+      'original',
+      'original',
+    ]);
+    expect(kept.note).toBeInstanceOf(Note);
+    expect(thrown.message).toBe('source');
+  });
+});

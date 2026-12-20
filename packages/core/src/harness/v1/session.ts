@@ -1023,9 +1023,10 @@ export interface QueueBackpressureDrop {
 
 /**
  * The run's output without the tool results, in `toolResults` and in each step's, that something changed after the
- * run recorded them into another call's, another tool's or another outcome's terminal than the one they came from (see
- * `misattributesToolTerminal`). Those records are read as evidence of what the run's tools did when no receipt names
- * the call, before the output is stored, after which nothing can tell where they came from.
+ * run recorded them into another call's, another tool's or another outcome's terminal than the one they came from, or
+ * that name another call or tool at their top level than in their payload (see `misattributesToolTerminal`). Those
+ * records are read as evidence of what the run's tools did when no receipt names the call, before the output is
+ * stored, after which nothing can tell where they came from.
  */
 function withoutMisattributedToolResults(full: FullOutput<unknown>): FullOutput<unknown> {
   const tainted = (results: unknown): boolean => Array.isArray(results) && results.some(misattributesToolTerminal);
@@ -13243,6 +13244,23 @@ export class Session {
           drainFailure = error;
         });
       }
+      // A segment whose registration failed was not delivered here, or only
+      // in part: its calls end with the terminals its stream carried, as for a
+      // segment that completed (see `_emitUndeliveredResumedToolEnds`). Only
+      // what the stream carried: the run failed, so a parked call it carried no
+      // terminal for gets no placeholder, and nothing the processors withheld
+      // is recovered.
+      const undeliveredTerminals =
+        drainFailure instanceof AgentThreadOutputDrainError &&
+        drainFailure.reason === 'registration-publish-failed' &&
+        resumedToolTerminals
+          ? await Promise.race([resumedToolTerminals, activeTurnWaiter.promise]).catch(() => undefined)
+          : undefined;
+      // The answered call's own terminal, carried and not delivered, shows the
+      // run used the answer as a delivered one does: its call ends with it now.
+      if (undeliveredTerminals?.has(pending.toolCallId)) {
+        this._emitUndeliveredResumedToolEnds(pending, undeliveredTerminals, { endParkedCall: false });
+      }
       // The same terminal applies when the resumed run itself failed: the run
       // consumed the suspension and deleted its snapshots, so a second answer
       // could only fail (no suspended run is left to resume) and a retryable
@@ -13253,22 +13271,14 @@ export class Session {
       const consumption = this._answeredResumeCallExecuted(pending)
         ? 'consumed'
         : await this._resumedRunConsumedSuspension(pending, resumedRunOutput, err, activeTurnWaiter.promise);
+      // The other calls of the batch the failed run settled end with what its
+      // stream carried before the interaction closes, or stays open to an
+      // answer that finds its run consumed (`'unknown'`), which ends nothing.
+      if (undeliveredTerminals !== undefined && consumption !== 'answerable') {
+        this._emitUndeliveredResumedToolEnds(pending, undeliveredTerminals, { endParkedCall: false });
+        this._forgetResumedCallExecuted(pending);
+      }
       if (consumption === 'consumed') {
-        // A segment whose registration failed was not delivered here, or only
-        // in part: its calls end with the terminals its stream carried, as for
-        // a segment that completed (see `_emitUndeliveredResumedToolEnds`),
-        // before the interaction closes. Only what the stream carried: the run
-        // failed, so a parked call it carried no terminal for gets no
-        // placeholder, and nothing the processors withheld is recovered.
-        if (
-          drainFailure instanceof AgentThreadOutputDrainError &&
-          drainFailure.reason === 'registration-publish-failed' &&
-          resumedToolTerminals
-        ) {
-          const terminals = await Promise.race([resumedToolTerminals, activeTurnWaiter.promise]).catch(() => undefined);
-          this._emitUndeliveredResumedToolEnds(pending, terminals, { endParkedCall: false });
-          this._forgetResumedCallExecuted(pending);
-        }
         let thrown: unknown = err;
         let terminalized = false;
         try {

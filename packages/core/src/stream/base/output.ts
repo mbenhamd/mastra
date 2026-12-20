@@ -70,6 +70,7 @@ import {
   bindToolTerminalTransforms,
   carryToolTerminalSource,
   misattributesToolTerminal,
+  processorOutputSettlesNothing,
   toolTerminalIdentity,
 } from './tool-terminal-source';
 
@@ -1117,7 +1118,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
           if (activeProcessorRunner.hasOutputStreamProcessors) {
             if (streamFailed || options.abortSignal?.aborted) {
               for (const part of await activeProcessorRunner.discardHeldParts(activeProcessorStates)) {
-                controller.enqueue(part as ChunkType<OUTPUT>);
+                if (!processorOutputSettlesNothing(part)) controller.enqueue(part as ChunkType<OUTPUT>);
               }
             } else {
               const released = await activeProcessorRunner.flushHeldParts(
@@ -1145,7 +1146,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                   });
                   return true;
                 }
-                if (r.part != null) {
+                if (r.part != null && !processorOutputSettlesNothing(r.part)) {
                   controller.enqueue(r.part as ChunkType<OUTPUT>);
                 }
               }
@@ -1241,8 +1242,9 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
               const writer = getStreamWriter(controller);
 
               // A tool terminal the model streamed (a provider-executed result or error) is bound to its call, and
-              // so is the part a processor returns for it: a part naming another call, tool or outcome is withheld
-              // before the run records it (see `tool-terminal-source`).
+              // so is the part a processor returns or reprocesses for it: a part naming another call, tool or outcome
+              // is withheld before the run records it, and so is a tool terminal no part the processors were given
+              // accounts for (see `tool-terminal-source`).
               const identity = toolTerminalIdentity(chunk);
               if (identity) bindToolTerminalSource(chunk, identity);
               const {
@@ -1279,7 +1281,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                 return;
               }
               carryToolTerminalSource(chunk, processed);
-              if (processed) {
+              if (processed && !processorOutputSettlesNothing(processed)) {
                 controller.enqueue(processed as ChunkType<OUTPUT>);
               }
 
@@ -1301,7 +1303,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                   enqueueTripwire(r.reason, r.tripwireOptions, r.processorId);
                   return;
                 }
-                if (r.part != null) {
+                if (r.part != null && !processorOutputSettlesNothing(r.part)) {
                   controller.enqueue(r.part as ChunkType<OUTPUT>);
                 }
               }
@@ -1316,7 +1318,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
             // them, and an abort must not emit content after cancellation.
             if (streamFailed || options.abortSignal?.aborted) {
               for (const part of await activeProcessorRunner.discardHeldParts(activeProcessorStates)) {
-                controller.enqueue(part as ChunkType<OUTPUT>);
+                if (!processorOutputSettlesNothing(part)) controller.enqueue(part as ChunkType<OUTPUT>);
               }
               activeProcessorRunner.endStreamProcessorSpans(activeProcessorStates, { keepStepScopedSpans: true });
               return;
@@ -1352,7 +1354,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                 } as ChunkType<OUTPUT>);
                 break;
               }
-              if (r.part != null) {
+              if (r.part != null && !processorOutputSettlesNothing(r.part)) {
                 controller.enqueue(r.part as ChunkType<OUTPUT>);
               }
             }

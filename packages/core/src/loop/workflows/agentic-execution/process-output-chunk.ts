@@ -7,7 +7,7 @@ import { safeEnqueue } from '../../../stream/base';
 import {
   bindToolTerminalSource,
   carryToolTerminalSource,
-  misattributesToolTerminal,
+  processorOutputSettlesNothing,
   toolTerminalIdentity,
 } from '../../../stream/base/tool-terminal-source';
 import type { ChunkType, TripwirePayload } from '../../../stream/types';
@@ -26,7 +26,7 @@ import type { ChunkType, TripwirePayload } from '../../../stream/types';
  * it. A processor may change what such a part says (its result, error or reason) or drop it, but not
  * whose terminal it is: a part that names another call, another tool or another outcome than the
  * terminal it came from is withheld, as if the processor had dropped it, so it neither ends a call
- * nor reaches the run's records.
+ * nor reaches the run's records. So is a tool terminal a processor made from no part it was given.
  */
 export async function processAndEnqueueOutputChunk<OUTPUT>(
   chunk: ChunkType<OUTPUT>,
@@ -87,7 +87,7 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
   }
 
   carryToolTerminalSource(chunk, returned);
-  const processed = misattributesToolTerminal(returned) ? null : returned;
+  const processed = processorOutputSettlesNothing(returned) ? null : returned;
   if (processed) {
     safeEnqueue(controller, processed as ChunkType<OUTPUT>);
   }
@@ -108,7 +108,7 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
       enqueueTripwire(r.reason, r.tripwireOptions, r.processorId);
       return processed ? (processed as ChunkType<OUTPUT>) : null;
     }
-    if (r.part != null && !misattributesToolTerminal(r.part)) {
+    if (r.part != null && !processorOutputSettlesNothing(r.part)) {
       safeEnqueue(controller, r.part as ChunkType<OUTPUT>);
     }
   }

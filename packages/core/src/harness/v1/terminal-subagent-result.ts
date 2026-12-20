@@ -5,6 +5,7 @@ import {
   tryFormatTerminalToolResultForModel,
 } from '../../agent/message-list/terminal-tool-result';
 import type { HarnessRunToolReceipt } from '../../storage/domains/harness';
+import { misattributesToolTerminal } from '../../stream/base/tool-terminal-source';
 
 export const HARNESS_SUBAGENT_DIRECT_ANSWER_KIND = 'subagent-direct-answer' as const;
 export const HARNESS_SUBAGENT_OUTCOME_REPORT_KIND = 'subagent-outcome-report' as const;
@@ -353,9 +354,26 @@ function itemArray(value: unknown): unknown[] {
   return [];
 }
 
+const TOOL_TERMINAL_CHUNK_TYPES: ReadonlySet<unknown> = new Set(['tool-result', 'tool-error', 'tool-output-denied']);
+
 function normalizeToolReceipt(value: unknown): HarnessSubagentToolReceipt | undefined {
   if (!isRecord(value)) return undefined;
-  const payload = isRecord(value.payload) ? value.payload : undefined;
+  if (isRecord(value.payload) && TOOL_TERMINAL_CHUNK_TYPES.has(value.type)) {
+    // A tool terminal chunk settles the call its payload names. One that also names another call or tool at its top
+    // level, or that the run bound to another occurrence, settles nothing (see `misattributesToolTerminal`); a tool
+    // error or decline is no success.
+    if (misattributesToolTerminal(value)) return undefined;
+    return receiptOf(value.payload, undefined, value.type === 'tool-result' ? undefined : 'error');
+  }
+  return receiptOf(value, isRecord(value.payload) ? value.payload : undefined);
+}
+
+/** The receipt `value` records, with what it does not say read from `payload`. */
+function receiptOf(
+  value: Record<string, unknown>,
+  payload: Record<string, unknown> | undefined,
+  status?: 'error',
+): HarnessSubagentToolReceipt | undefined {
   const toolCallId =
     typeof value.toolCallId === 'string'
       ? value.toolCallId
@@ -369,7 +387,7 @@ function normalizeToolReceipt(value: unknown): HarnessSubagentToolReceipt | unde
         ? payload.toolName
         : undefined;
   if (!toolCallId || !toolName || toolName === HARNESS_SUBAGENT_OUTCOME_REPORT_TOOL_ID) return undefined;
-  const explicitStatus = value.status === 'success' || value.status === 'error' ? value.status : undefined;
+  const explicitStatus = status ?? (value.status === 'success' || value.status === 'error' ? value.status : undefined);
   const isError =
     typeof value.isError === 'boolean'
       ? value.isError

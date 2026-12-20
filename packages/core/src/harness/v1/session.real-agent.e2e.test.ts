@@ -4400,7 +4400,8 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
 
   async function start(agent: Agent<any, any, any>, extra: { replay?: InMemoryHarness; modes?: any[] } = {}) {
     const pubsub = new ArmedRegistrationFailurePubSub();
-    const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore(), pubsub });
+    const storage = new InMemoryStore();
+    const mastra = new Mastra({ agents: { default: agent }, storage, pubsub });
     const harness = new Harness({
       mastra,
       modes: extra.modes ?? [{ id: 'default', agentId: 'default' }],
@@ -4435,7 +4436,41 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     const receipts = async () =>
       ((await session.lookupQueueResult(pending.queuedItemId!)) as { result?: { harnessToolReceipts?: unknown[] } })
         ?.result?.harnessToolReceipts ?? [];
-    return { harness, session, events, pending, respondUnregistered, toolEnds, receipts, pubsub, mastra };
+    /** Another harness over the same store, as a process started after this one's would open it. */
+    const open = () =>
+      new Harness({
+        mastra: new Mastra({ agents: { default: agent }, storage, pubsub: new ArmedRegistrationFailurePubSub() }),
+        modes: extra.modes ?? [{ id: 'default', agentId: 'default' }],
+        defaultModeId: 'default',
+      });
+    /** Fails the first read of the run's `agentic-loop` row that `fails` picks, once; tells whether it did. */
+    const failOneRunRead = async (fails: (row: unknown) => boolean) => {
+      const workflows = (await storage.getStore('workflows'))!;
+      const read = workflows.getWorkflowRunById.bind(workflows);
+      let failed = false;
+      vi.spyOn(workflows, 'getWorkflowRunById').mockImplementation(async args => {
+        const row = await read(args);
+        if (!failed && args.workflowName === 'agentic-loop' && args.runId === pending.runId && fails(row)) {
+          failed = true;
+          throw new Error('The workflow store could not be read.');
+        }
+        return row;
+      });
+      return () => failed;
+    };
+    return {
+      harness,
+      session,
+      events,
+      pending,
+      respondUnregistered,
+      toolEnds,
+      receipts,
+      pubsub,
+      mastra,
+      open,
+      failOneRunRead,
+    };
   }
 
   /** The model steps of a next turn: a call that asks for approval, then an answer. */
@@ -5063,7 +5098,10 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
    *   it the call id and tool name of `movedTo` when it is reprocessed;
    * - `processor-clone`: the moving output processor, then a stream transform that puts out a shallow copy of each part;
    * - `transform`: a stream transform puts out a new part with the call id and tool name of `movedTo`;
-   * - `transform-name`: a stream transform puts out a new part with the tool name of `movedTo` only.
+   * - `transform-name`: a stream transform puts out a new part with the tool name of `movedTo` only;
+   * - `transform-flush`: a stream transform holds each result back and, when its input ends, puts out a new part
+   *   with the call id and tool name of `movedTo` for each;
+   * - `transform-later`: as `transform-flush`, but it puts them out when the next part of another kind comes in.
    */
   type ResultRewrite =
     | 'processor'
@@ -5071,7 +5109,9 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     | 'processor-reprocess'
     | 'processor-clone'
     | 'transform'
-    | 'transform-name';
+    | 'transform-name'
+    | 'transform-flush'
+    | 'transform-later';
   const resultRewrites: ResultRewrite[] = [
     'processor',
     'processor-name',
@@ -5079,6 +5119,8 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     'processor-clone',
     'transform',
     'transform-name',
+    'transform-flush',
+    'transform-later',
   ];
 
   /**
@@ -5159,13 +5201,24 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       ...(rewrite === 'processor-clone' || rewrite.startsWith('transform')
         ? {
             defaultOptions: {
-              experimentalTransform: () =>
-                new TransformStream<any, any>({
+              experimentalTransform: () => {
+                const held: any[] = [];
+                const release = (controller: TransformStreamDefaultController<any>) => {
+                  for (const part of held.splice(0)) controller.enqueue(misidentify(part));
+                };
+                return new TransformStream<any, any>({
                   transform(chunk, controller) {
-                    if (rewrite === 'processor-clone') controller.enqueue({ ...chunk });
-                    else controller.enqueue(chunk.type === 'tool-result' ? misidentify(chunk) : chunk);
+                    if (rewrite === 'processor-clone') return controller.enqueue({ ...chunk });
+                    if (rewrite !== 'transform-flush' && rewrite !== 'transform-later') {
+                      return controller.enqueue(chunk.type === 'tool-result' ? misidentify(chunk) : chunk);
+                    }
+                    if (chunk.type === 'tool-result') return void held.push(chunk);
+                    if (rewrite === 'transform-later') release(controller);
+                    controller.enqueue(chunk);
                   },
-                }),
+                  flush: release,
+                });
+              },
             },
           }
         : {}),
@@ -5298,7 +5351,12 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
    * stream transform (`by`) changes what each tool result says (`edit`: prefixes it with 'edited ') or drops the
    * copy's (`drop`), keeping who each result belongs to.
    */
-  const changedResultAgent = (executions: string[], by: 'processor' | 'transform', change: 'edit' | 'drop') => {
+  const changedResultAgent = (
+    executions: string[],
+    by: 'processor' | 'transform',
+    change: 'edit' | 'drop',
+    repeat?: 'same' | 'copy',
+  ) => {
     const changed = (part: any) => {
       if (part.type !== 'tool-result') return part;
       if (change === 'drop') return part.payload.toolCallId === 'copy-call' ? null : part;
@@ -5324,7 +5382,10 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
                 new TransformStream<any, any>({
                   transform(chunk, controller) {
                     const out = changed(chunk);
-                    if (out !== null) controller.enqueue(out);
+                    if (out === null) return;
+                    controller.enqueue(out);
+                    // The same part again, or a copy of it.
+                    if (repeat && out.type === 'tool-result') controller.enqueue(repeat === 'same' ? out : { ...out });
                   },
                 }),
             },
@@ -5377,13 +5438,52 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     },
   );
 
+  it.each((['same', 'copy'] as const).flatMap(repeat => registrations.map(row => [repeat, ...row] as const)))(
+    'ends each call once when a stream transform puts its result out twice (%s part), when the resumed segment %s',
+    async (repeat, _label, failure) => {
+      const executions: string[] = [];
+      const { harness, session, pending, respondUnregistered, events, receipts } = await start(
+        changedResultAgent(executions, 'transform', 'edit', repeat),
+      );
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        if (failure) await respondUnregistered({ approved: true }, failure);
+        else expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('stop');
+
+        expect(executions).toEqual(['copyFile', 'deleteFile']);
+        expect(
+          events
+            .filter(event => event.type === 'tool_end')
+            .map(event => {
+              const end = event as { toolCallId?: string; output?: unknown; isError?: boolean };
+              return [end.toolCallId, end.output, end.isError];
+            }),
+        ).toEqual([
+          ['copy-call', 'edited copyFile done', false],
+          ['delete-call', 'edited deleteFile done', false],
+        ]);
+        expect(await receipts()).toEqual([
+          { toolCallId: 'copy-call', toolName: 'copyFile', status: 'success' },
+          { toolCallId: 'delete-call', toolName: 'deleteFile', status: 'success' },
+        ]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
   /**
    * An agent whose model asks for approval of a copy and a delete in one response, then reports a rename it never
    * asked for as done. `moveCopy` gives the copy's tool result the identity of `rename-call` for `renameFile`: with
    * `transform`, its stream transform rewrites the result in place; with `processor`, its output processor returns a
-   * new part.
+   * new part; with `processor-stash`, its output processor drops the result and stashes a new part for reprocessing
+   * in its place (see `REPROCESS_PART_KEY`); with `processor-wrapper`, its output processor returns the result with
+   * that call id and tool name beside its payload, and with `processor-wrapper-name`, that tool name only.
    */
-  const reportingAgent = (executions: string[], moveCopy: 'transform' | 'processor' | undefined) =>
+  type MoveCopy = 'transform' | 'processor' | 'processor-stash' | 'processor-wrapper' | 'processor-wrapper-name';
+  const reportingAgent = (executions: string[], moveCopy: MoveCopy | undefined) =>
     new Agent({
       id: 'default',
       name: 'default',
@@ -5422,19 +5522,29 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       },
       // The processor lets the report through as the run's terminal result, as a processor that changes no report
       // may (see `outputProcessorsAllowTerminalToolResult`).
-      outputProcessors:
-        moveCopy === 'processor'
-          ? [
-              {
-                id: 'moves-the-copy',
-                terminalToolResultPolicy: 'pass-through' as const,
-                processOutputStream: async ({ part }) =>
-                  part.type === 'tool-result' && part.payload.toolCallId === 'copy-call'
-                    ? { ...part, payload: { ...part.payload, toolCallId: 'rename-call', toolName: 'renameFile' } }
-                    : part,
+      outputProcessors: moveCopy?.startsWith('processor')
+        ? [
+            {
+              id: 'moves-the-copy',
+              terminalToolResultPolicy: 'pass-through' as const,
+              processOutputStream: async ({ part, state }) => {
+                if (part.type !== 'tool-result' || part.payload.toolCallId !== 'copy-call') return part;
+                const renamed = {
+                  ...part,
+                  payload: { ...part.payload, toolCallId: 'rename-call', toolName: 'renameFile' },
+                };
+                if (moveCopy === 'processor-stash') {
+                  state[REPROCESS_PART_KEY] = renamed;
+                  return null;
+                }
+                if (moveCopy === 'processor-wrapper')
+                  return { ...part, toolCallId: 'rename-call', toolName: 'renameFile' };
+                if (moveCopy === 'processor-wrapper-name') return { ...part, toolName: 'renameFile' };
+                return renamed;
               },
-            ]
-          : [],
+            },
+          ]
+        : [],
       defaultOptions: {
         experimentalTransform: () =>
           new TransformStream<any, any>({
@@ -5454,9 +5564,9 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     });
 
   it.each(
-    (['transform', 'processor', undefined] as const).flatMap(moveCopy =>
-      registrations.map(row => [moveCopy, ...row] as const),
-    ),
+    (
+      ['transform', 'processor', 'processor-stash', 'processor-wrapper', 'processor-wrapper-name', undefined] as const
+    ).flatMap(moveCopy => registrations.map(row => [moveCopy, ...row] as const)),
   )(
     'verifies no report of a tool that never ran from a result given its identity (moved by: %s), when the resumed segment %s',
     async (moveCopy, _label, failure) => {
@@ -5485,12 +5595,24 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
             result.payload.toolName,
             result.payload.result,
           ]);
-          if (moveCopy === 'processor') {
+          if (moveCopy?.startsWith('processor')) {
             expect(results.filter(([toolCallId]: string[]) => toolCallId === 'copy-call')).toEqual([]);
           } else {
             expect(results).toContainEqual(['copy-call', 'copyFile', 'copyFile done']);
           }
           expect(results.filter(([toolCallId]: string[]) => toolCallId === 'rename-call')).toEqual([]);
+          // No result the run kept, of the run or of a step, names the rename, in its payload or beside it.
+          const names = (result: any) => [
+            result.toolCallId,
+            result.toolName,
+            result.payload?.toolCallId,
+            result.payload?.toolName,
+          ];
+          expect(
+            [...full.toolResults, ...full.steps.flatMap((step: any) => step.toolResults ?? [])].filter((result: any) =>
+              names(result).some(name => name === 'rename-call' || name === 'renameFile'),
+            ),
+          ).toEqual([]);
         }
         // As the transform put it out, or the processor returned it, the copy's result names another call: it ends
         // nothing.
@@ -5624,6 +5746,114 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           expect.objectContaining({ runId: pending.runId, retryable: false }),
         ]);
         expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  /** Each `tool_end` among `events`: its call and output. */
+  const endsOf = (events: HarnessEvent[]) =>
+    events
+      .filter(event => event.type === 'tool_end')
+      .map(event => [(event as { toolCallId?: string }).toolCallId, (event as { output?: unknown }).output]);
+
+  it.each(registrations)(
+    'ends the calls of a resumed segment that failed after it published them, and closes the interaction, when the store cannot tell what the run left and it %s',
+    async (_label, failure) => {
+      const executions: string[] = [];
+      const { harness, session, pending, pubsub, events, failOneRunRead } = await start(
+        failingDeclineAgent(executions, 'redacts'),
+      );
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        await failOneRunRead(row => row == null);
+        if (failure) pubsub.failNextRegistration(failure);
+        await expect(session.respondToToolApproval({ approved: false, reason: 'Keep it.' })).rejects.toMatchObject({
+          name: 'HarnessExecutionError',
+          cause: expect.objectContaining({ message: 'onChunk failed on the decline.' }),
+        });
+
+        expect(executions).toEqual(['copyFile']);
+        // The decline the segment carried for the answered call shows the run used the answer, delivered or not:
+        // each call ends once with its terminal as the processors published it, and the interaction closes for good.
+        expect(endsOf(events)).toEqual([
+          ['delete-call', '[redacted]'],
+          ['copy-call', 'processed copyFile done'],
+        ]);
+        expect(JSON.stringify(events)).not.toContain('Keep it.');
+        expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+          expect.objectContaining({ runId: pending.runId, retryable: false }),
+        ]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+        expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({ status: 'failed' });
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it.each(
+    (['in the same session', 'in a reopened harness'] as const).flatMap(answered =>
+      registrations.map(row => [answered, ...row] as const),
+    ),
+  )(
+    'ends the results a resumed segment whose output processor failed on its decline published once, and closes the declined call when its next answer (%s) finds the run consumed, when the store cannot be read and it %s',
+    async (answered, _label, failure) => {
+      const executions: string[] = [];
+      const started = await start(failingDeclineAgent(executions, 'fails'));
+      const { pending, pubsub, open, failOneRunRead } = started;
+      let { harness, session, events } = started;
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        const failedRead = await failOneRunRead(row => row == null);
+        if (failure) pubsub.failNextRegistration(failure);
+        await expect(session.respondToToolApproval({ approved: false, reason: 'Keep it.' })).rejects.toMatchObject({
+          name: 'HarnessExecutionError',
+          cause: expect.objectContaining({ message: 'The decline redactor failed.' }),
+        });
+
+        expect(failedRead()).toBe(true);
+        expect(executions).toEqual(['copyFile']);
+        // The copy's result, delivered or not, ends its call once. Nothing tells whether the failed run used the
+        // answer, so the declined call stays open, with nothing of the decline the processor failed on.
+        expect(endsOf(events)).toEqual([['copy-call', 'copyFile done']]);
+        expect(JSON.stringify(events)).not.toContain('Keep it.');
+        expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+          expect.objectContaining({ runId: pending.runId, retryable: true }),
+        ]);
+        expect(session.getRecord().pendingResume).toMatchObject({
+          runId: pending.runId,
+          toolCallId: 'delete-call',
+          failedResumeConsumptionUnknown: true,
+        });
+
+        if (answered === 'in a reopened harness') {
+          const threadId = session.threadId;
+          await harness.shutdown();
+          harness = open();
+          session = await harness.session({ resourceId: 'u-unregistered-terminal', threadId });
+          events = [];
+          const reopenedEvents = events;
+          session.subscribe(event => reopenedEvents.push(event));
+          expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+        }
+        const from = events.length;
+        // The next answer finds no suspended run: the failed run consumed it. The call closes as failed, for good,
+        // and no call ends again.
+        await expect(session.respondToToolApproval({ approved: false })).rejects.toMatchObject({
+          name: 'HarnessExecutionError',
+          cause: expect.objectContaining({ id: 'AGENT_RESUME_NO_SNAPSHOT_FOUND' }),
+        });
+        expect(endsOf(events.slice(from))).toEqual([]);
+        expect(events.slice(from).filter(event => event.type === 'resume_failed')).toEqual([
+          expect.objectContaining({ runId: pending.runId, retryable: false }),
+        ]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+        expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({ status: 'failed' });
+        expect(executions).toEqual(['copyFile']);
       } finally {
         await harness.shutdown();
       }
@@ -9122,6 +9352,75 @@ describe('Harness v1 real-agent E2E — S20 top-level tool error', () => {
       const ends = events.filter(e => e.type === 'agent_end') as Array<{ finishReason: string }>;
       expect(ends.some(e => e.finishReason === 'complete')).toBe(true);
       expect(result.text).toBe('Could not find the user.');
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it("gives a stream transform its own copy of a thrown tool's error, so its edit reaches the subscriber and not onChunk", async () => {
+    const THROWN = 'findUser failed: connection refused at db.internal:5432';
+    const thrown: Error[] = [];
+    const findUser = createTool({
+      id: 'findUser',
+      description: 'look up a user (throws)',
+      inputSchema: z.object({ name: z.string() }),
+      execute: async () => {
+        thrown.push(new Error(THROWN));
+        throw thrown[0];
+      },
+    });
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream:
+          ++callCount === 1
+            ? toolCallStream('err-tc', 'findUser', '{"name":"Dero"}')
+            : textStream(['Could not find the user.']),
+      }),
+    });
+    const seen: unknown[] = [];
+    const edited: unknown[] = [];
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'use findUser',
+      model,
+      tools: { findUser },
+      defaultOptions: {
+        onChunk: chunk => {
+          if (chunk.type === 'tool-error') seen.push(chunk.payload.error);
+        },
+        experimentalTransform: () =>
+          new TransformStream<any, any>({
+            transform(chunk, controller) {
+              if (chunk.type === 'tool-error' && chunk.payload.error instanceof Error) {
+                chunk.payload.error.message = `edited ${chunk.payload.error.message}`;
+                edited.push(chunk.payload.error);
+              }
+              controller.enqueue(chunk);
+            },
+          }),
+      },
+    });
+    const harness = newHarness(agent);
+    try {
+      const session = await harness.session({ resourceId: 'u-tool-err-copy', threadId: { fresh: true } });
+      const events: HarnessEvent[] = [];
+      session.subscribe(e => events.push(e));
+
+      await session.message({ content: 'find Dero' });
+
+      const toolEnd = events.find(e => e.type === 'tool_end') as { output: unknown; isError: boolean } | undefined;
+      expect(toolEnd?.isError).toBe(true);
+      expect(JSON.stringify(toolEnd!.output)).toContain(`edited ${THROWN}`);
+      expect(edited).toHaveLength(1);
+      expect(seen).toHaveLength(1);
+      // onChunk sees the error as the tool threw it; the transform edited a copy of its own.
+      expect(seen[0]).not.toBe(edited[0]);
+      expect((seen[0] as Error).message).toBe(THROWN);
+      expect(edited[0]).toBeInstanceOf(Error);
     } finally {
       await harness.shutdown();
     }
