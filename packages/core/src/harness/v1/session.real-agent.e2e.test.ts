@@ -3979,12 +3979,16 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
   /**
    * Rejects the first `run-registered` published after `failNextRegistration()`: before delivery, or
    * after delivering it to this process's subscribers. With `opening`, the first `stream-part` published
-   * after that rejects too, or stalls until `releaseStalledPublications()`.
+   * after that rejects too, stalls until `releaseStalledPublications()`, or is held until then and published.
+   * `holdNextStreamPart()` holds the next `stream-part`; `delayStreamParts()` slows every later one.
    */
   class ArmedRegistrationFailurePubSub extends DelayedDeliveryPubSub {
     private armed: 'before-delivery' | 'after-delivery' | undefined;
-    private armedOpening: 'rejects' | 'stalls' | undefined;
+    private armedOpening: 'rejects' | 'stalls' | 'holds' | undefined;
+    private streamPartDelayMs = 0;
     private readonly stalled = new Set<() => void>();
+    /** Per run id, the `stream-part` publications started. */
+    readonly streamParts = new Map<string, number>();
 
     constructor() {
       super(0);
@@ -3992,13 +3996,26 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
 
     failNextRegistration(
       when: 'before-delivery' | 'after-delivery' = 'before-delivery',
-      opening?: 'rejects' | 'stalls',
+      opening?: 'rejects' | 'stalls' | 'holds',
     ): void {
       this.armed = when;
       this.armedOpening = opening;
     }
 
-    /** Rejects the stalled publications, so the broker comes back as failed. */
+    holdNextStreamPart(): void {
+      this.armedOpening = 'holds';
+    }
+
+    delayStreamParts(ms: number): void {
+      this.streamPartDelayMs = ms;
+    }
+
+    /** The publications stalled or held now. */
+    get waiting(): number {
+      return this.stalled.size;
+    }
+
+    /** Ends the stalls: a stalled publication rejects, so the broker comes back as failed; a held one goes out. */
     releaseStalledPublications(): void {
       for (const release of this.stalled) release();
       this.stalled.clear();
@@ -4012,11 +4029,15 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         if (armed === 'after-delivery') await super.publish(topic, event);
         throw new Error('injected run-registered publication failure');
       }
+      if (type === 'stream-part') this.streamParts.set(event.runId, (this.streamParts.get(event.runId) ?? 0) + 1);
       const opening = this.armedOpening;
       if (!armed && opening && type === 'stream-part') {
         this.armedOpening = undefined;
-        if (opening === 'stalls') await new Promise<void>(release => this.stalled.add(release));
-        throw new Error('injected stream-part publication failure');
+        if (opening !== 'rejects') await new Promise<void>(release => this.stalled.add(release));
+        if (opening !== 'holds') throw new Error('injected stream-part publication failure');
+      }
+      if (type === 'stream-part' && this.streamPartDelayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, this.streamPartDelayMs));
       }
       return super.publish(topic, event);
     }
@@ -4057,7 +4078,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     const respondUnregistered = async (
       response: { approved: boolean; reason?: string },
       failure: 'before-delivery' | 'after-delivery' = 'before-delivery',
-      opening?: 'rejects' | 'stalls',
+      opening?: 'rejects' | 'stalls' | 'holds',
     ) => {
       pubsub.failNextRegistration(failure, opening);
       const rejection = await session.respondToToolApproval(response).then(
@@ -4196,15 +4217,20 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
   );
 
   it.each([
-    ['an approved call', 'rejects'],
-    ['an approved call', 'stalls'],
-    ['a declined call', 'rejects'],
-    ['a declined call', 'stalls'],
+    ['an approved call', 'before', 'rejects'],
+    ['an approved call', 'before', 'stalls'],
+    ['an approved call', 'after', 'rejects'],
+    ['an approved call', 'after', 'stalls'],
+    ['a declined call', 'before', 'rejects'],
+    ['a declined call', 'before', 'stalls'],
+    ['a declined call', 'after', 'rejects'],
+    ['a declined call', 'after', 'stalls'],
   ] as const)(
-    'ends %s once with what the output processors made of it when the first part of its unregistered segment %s on publication',
-    async (answer, opening) => {
+    'ends %s once with what the output processors made of it when its segment fails to register %s delivering it, and its first part %s on publication',
+    async (answer, delivery, opening) => {
       const approved = answer === 'an approved call';
       const executions: string[] = [];
+      let transforms = 0;
       const agent = new Agent({
         id: 'default',
         name: 'default',
@@ -4239,12 +4265,19 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
             },
           },
         ],
+        defaultOptions: {
+          experimentalTransform: () => {
+            transforms++;
+            return new TransformStream();
+          },
+        },
       });
       const { harness, session, pending, respondUnregistered, toolEnds, receipts, pubsub } = await start(agent);
       try {
+        transforms = 0;
         const responded = respondUnregistered(
           approved ? { approved: true } : { approved: false, reason: 'PF_RAW_DECLINE_REASON' },
-          'before-delivery',
+          `${delivery}-delivery`,
           opening,
         ).then(() => 'settled' as const);
         // The resume settles, whether the broker rejected the segment's first part or never answers.
@@ -4265,12 +4298,171 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         // The approved call ran once, and the answered interaction is not offered again.
         expect(executions).toEqual(approved ? ['deleteFile'] : []);
         expect(session.getRecord().pendingResume).toBeUndefined();
+        expect(transforms).toBe(1);
+
+        // A publication the broker answers late adds nothing.
+        pubsub.releaseStalledPublications();
+        await new Promise(resolve => setTimeout(resolve, 50));
+        expect(toolEnds('delete-call')).toHaveLength(1);
+        expect(await receipts()).toHaveLength(1);
       } finally {
         pubsub.releaseStalledPublications();
         await harness.shutdown();
       }
     },
   );
+
+  it.each(['an approved call', 'a declined call'] as const)(
+    'publishes nothing more of a segment that failed to register once it failed, when the broker sends its held first part late (%s)',
+    async answer => {
+      const approved = answer === 'an approved call';
+      const executions: string[] = [];
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'use deleteFile',
+        model: scripted([() => toolCallStream('delete-call', 'deleteFile', '{}'), () => textStream(['Done.'])]),
+        tools: {
+          deleteFile: createTool({
+            id: 'deleteFile',
+            description: 'deletes a file',
+            inputSchema: z.object({}),
+            requireApproval: true,
+            execute: async () => {
+              executions.push('deleteFile');
+              return 'deleted';
+            },
+          }),
+        },
+      });
+      const { harness, session, pending, respondUnregistered, toolEnds, receipts, pubsub } = await start(agent);
+      try {
+        const responded = respondUnregistered(
+          approved ? { approved: true } : { approved: false, reason: 'Keep it.' },
+          'after-delivery',
+          'holds',
+        ).then(() => 'settled' as const);
+        const bound = new Promise<'still open'>(resolve => setTimeout(() => resolve('still open'), 5_000));
+        expect(await Promise.race([responded, bound])).toBe('settled');
+        expect(toolEnds('delete-call')).toEqual([
+          expect.objectContaining({ output: approved ? 'deleted' : 'Keep it.', isError: false }),
+        ]);
+        const published = pubsub.streamParts.get(pending.runId);
+
+        // The held part goes out now; nothing after it does.
+        pubsub.releaseStalledPublications();
+        await new Promise(resolve => setTimeout(resolve, 100));
+        expect(pubsub.streamParts.get(pending.runId)).toBe(published);
+        expect(toolEnds('delete-call')).toHaveLength(1);
+        expect(await receipts()).toEqual([
+          { toolCallId: 'delete-call', toolName: 'deleteFile', status: approved ? 'success' : 'error' },
+        ]);
+        expect(executions).toEqual(approved ? ['deleteFile'] : []);
+      } finally {
+        pubsub.releaseStalledPublications();
+        await harness.shutdown();
+      }
+    },
+  );
+
+  describe('a long resumed segment and a slow broker', () => {
+    const deltas = Array.from({ length: 2_000 }, (_, index) => `${index} `);
+    const longAnswerAgent = (executions: string[], counts: { read: number; transforms: number }) =>
+      new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'use deleteFile',
+        // The queue keeps a result this long truncated, without its receipts: the tool ends tell the outcome.
+        model: scripted([() => toolCallStream('delete-call', 'deleteFile', '{}'), () => textStream(deltas)]),
+        tools: {
+          deleteFile: createTool({
+            id: 'deleteFile',
+            description: 'deletes a file',
+            inputSchema: z.object({}),
+            requireApproval: true,
+            execute: async () => {
+              executions.push('deleteFile');
+              return 'deleted';
+            },
+          }),
+        },
+        defaultOptions: {
+          experimentalTransform: () => {
+            counts.transforms++;
+            return new TransformStream({
+              transform(chunk: any, controller) {
+                if (chunk?.type === 'text-delta') counts.read++;
+                controller.enqueue(chunk);
+              },
+            });
+          },
+        },
+      });
+    const deliveredText = (events: HarnessEvent[], runId: string) =>
+      (events.filter(event => event.type === 'text_delta' && event.runId === runId) as Array<{ delta: string }>)
+        .map(event => event.delta)
+        .join('');
+
+    it('reads a segment that registered no further than the broker has published it', async () => {
+      const executions: string[] = [];
+      const counts = { read: 0, transforms: 0 };
+      const { harness, session, events, pending, toolEnds, pubsub } = await start(longAnswerAgent(executions, counts));
+      try {
+        counts.transforms = 0;
+        pubsub.holdNextStreamPart();
+        const responded = session.respondToToolApproval({ approved: true });
+        await waitFor(() => pubsub.waiting === 1, 'the broker to hold the segment');
+        await new Promise(resolve => setTimeout(resolve, 200));
+        // Held at its first part, the segment's stream is not read on.
+        expect(counts.read).toBe(0);
+
+        pubsub.releaseStalledPublications();
+        await responded;
+        expect(counts.read).toBe(deltas.length);
+        expect(counts.transforms).toBe(1);
+        expect(deliveredText(events, pending.runId)).toBe(deltas.join(''));
+        expect(toolEnds('delete-call')).toEqual([expect.objectContaining({ output: 'deleted', isError: false })]);
+        expect(executions).toEqual(['deleteFile']);
+      } finally {
+        pubsub.releaseStalledPublications();
+        await harness.shutdown();
+      }
+    });
+
+    it('cuts a segment that cannot register once its parts outrun the broker, and still ends its call once', async () => {
+      const executions: string[] = [];
+      const counts = { read: 0, transforms: 0 };
+      const { harness, session, events, pending, respondUnregistered, toolEnds, pubsub } = await start(
+        longAnswerAgent(executions, counts),
+      );
+      try {
+        counts.transforms = 0;
+        // Every part is published, slowly: the segment is cut by its backlog, not by a stalled publication.
+        pubsub.delayStreamParts(5);
+        const responded = respondUnregistered({ approved: true }, 'after-delivery').then(() => 'settled' as const);
+        const bound = new Promise<'still open'>(resolve => setTimeout(() => resolve('still open'), 5_000));
+        expect(await Promise.race([responded, bound])).toBe('settled');
+
+        // The stream was read to its end, through one transform, and subscribers received its start, in order.
+        expect(counts.read).toBe(deltas.length);
+        expect(counts.transforms).toBe(1);
+        const text = deliveredText(events, pending.runId);
+        expect(text.length).toBeLessThan(deltas.join('').length);
+        expect(deltas.join('').startsWith(text)).toBe(true);
+        expect(toolEnds('delete-call')).toEqual([expect.objectContaining({ output: 'deleted', isError: false })]);
+        expect(executions).toEqual(['deleteFile']);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+        await waitFor(() => !session.isRunning(), 'the session to settle');
+
+        // Nothing more of the segment arrives later.
+        await new Promise(resolve => setTimeout(resolve, 100));
+        expect(deliveredText(events, pending.runId)).toBe(text);
+        expect(toolEnds('delete-call')).toHaveLength(1);
+      } finally {
+        await harness.shutdown();
+      }
+    });
+  });
 
   it.each(['ran before the batch parked', 'was declined before an upgrade'] as const)(
     'also ends a call of the batch that %s, with the terminal the unregistered segment carried for it',

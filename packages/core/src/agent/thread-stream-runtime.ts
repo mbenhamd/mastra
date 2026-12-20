@@ -174,6 +174,11 @@ const TERMINAL_DELIVERY_TIMEOUT_MS = 30_000;
 // synthetic abort. The bound preserves prompt teardown for abort-ignoring
 // streams while keeping real tool errors observable.
 const ABORT_OUTPUT_DRAIN_GRACE_MS = 250;
+// A segment whose registration failed publishes its parts through a broker that just failed, to followers that do
+// not know the segment. Each publication gets this long, and at most this many parts wait behind one, before the
+// segment fails (see `captureToolTerminals` in `#withBroadcastStream`).
+const UNREGISTERED_SEGMENT_PUBLICATION_TIMEOUT_MS = 1_000;
+const MAX_UNREGISTERED_SEGMENT_BACKLOG = 256;
 
 /** @internal Bounded LRU retention for suspended/resumed stream identities. */
 export function rememberBoundedResumableTerminalStream(
@@ -5900,6 +5905,12 @@ export class AgentThreadStreamRuntime {
     let toolTerminalCapture: { terminals: Map<string, unknown>; settle: () => void } | undefined;
     // Set while the drain reads the source; the reader settles the capture when it stops.
     let readingSource = false;
+    // Set once the run's registration failed (`recover`): the reader no longer waits for publication.
+    let recovering = false;
+    let onRecover: (() => void) | undefined;
+    // Set once the segment failed on a publication that did not settle in time, or on a backlog past its bound: no
+    // part goes out after that, not even one whose publication was already in flight.
+    let segmentFenced = false;
     // Calls this stream started before an abort was requested, as the pump tracks them (`visibleToolCallIds`).
     const capturedVisibleToolCallIds = new Set<string>();
     const captureToolTerminalPart = (rawPart: unknown) => {
@@ -5924,7 +5935,7 @@ export class AgentThreadStreamRuntime {
 
     let needsStart = resumed;
     const emitPart = async (rawPart: unknown): Promise<void> => {
-      if (forceStopped) return;
+      if (forceStopped || segmentFenced) return;
       // A stream whose registration failed is unknown to followers, and the run it would have resumed is still parked:
       // none of its parts go out, nor to sessions in this process that attached while the registration was pending.
       // Only the end of the broadcast is kept, so the stream's end can still be announced.
@@ -5951,6 +5962,7 @@ export class AgentThreadStreamRuntime {
             from: ChunkFrom.AGENT,
             payload: { messageId: output.messageId },
           });
+          if (segmentFenced) return;
         }
       }
       let isSuspensionBoundary = false;
@@ -6018,6 +6030,7 @@ export class AgentThreadStreamRuntime {
       const deliveredSignalId = userMessageSignalId(part);
       if (deliveredSignalId && !produced) {
         await runtime.#publishAndWait(pubsub, key, { type: 'user-message-delivered', signalId: deliveredSignalId });
+        if (segmentFenced) return;
       }
       // Shutdown already announced this run's end; a later part would make observers track the stream again.
       if (!produced && runtime.#getState(pubsub).shutdownStreams.get(streamId) !== 'ended') {
@@ -6039,6 +6052,8 @@ export class AgentThreadStreamRuntime {
             : {}),
         });
       }
+      // A publication that settles after its segment failed changes nothing.
+      if (segmentFenced) return;
       const typedPart = part as { type?: string; finishReason?: string; payload?: { finishReason?: string } };
       const finishReason = typedPart.finishReason ?? typedPart.payload?.finishReason;
       if (
@@ -6173,31 +6188,83 @@ export class AgentThreadStreamRuntime {
             release = closeIterator;
           }
 
-          // With a capture open (`captureToolTerminals`), the source is read ahead of publication, so a publication
-          // that fails or stalls cannot keep the capture from a later part of the stream: the reader queues each
-          // part for the pump below, which emits them in order, one publication at a time. Once the pump stops on
-          // a failure, the reader keeps reading only for a capture still open, and queues nothing.
+          // With a capture open (`captureToolTerminals`), a reader and the pump below split the drain. While the
+          // run's registration is pending, or once it registered, the reader reads a part only after the pump has
+          // published the one before, as above. Once the registration failed (`recover`), the reader no longer waits,
+          // so a publication that fails or stalls cannot keep the capture from a later part of the stream: it queues
+          // each part for the pump, which emits them in order, one publication at a time. A publication that does not
+          // settle in time, or a backlog past its bound, fails the segment: the pump stops, its views end, and a
+          // publication still in flight changes nothing when it settles. Once the pump stops, the reader keeps reading
+          // only for a capture still open, and queues nothing.
           const queued: unknown[] = [];
           let sourceEnded = false;
           let sourceFailure: { error: unknown } | undefined;
+          let segmentFailure: AgentThreadOutputDrainError | undefined;
           let pumpStopped = false;
+          let publishing = false;
           let wakePump: (() => void) | undefined;
+          let wakeReader: (() => void) | undefined;
           const nudgePump = () => {
             const resume = wakePump;
             wakePump = undefined;
             resume?.();
           };
+          const nudgeReader = () => {
+            const resume = wakeReader;
+            wakeReader = undefined;
+            resume?.();
+          };
+          let resolveFenced!: () => void;
+          const fenced = new Promise<void>(resolve => {
+            resolveFenced = resolve;
+          });
+          const failSegment = (message: string) => {
+            if (segmentFailure) return;
+            segmentFailure = new AgentThreadOutputDrainError(
+              'terminal-publish-failed',
+              `${message} for agent thread run ${output.runId}`,
+            );
+            broadcastError = segmentFailure;
+            hasBroadcastError = true;
+            segmentFenced = true;
+            pumpStopped = true;
+            queued.length = 0;
+            resolveFenced();
+            nudgePump();
+          };
+          let publicationTimer: ReturnType<typeof setTimeout> | undefined;
+          const boundPublication = () => {
+            if (!recovering || !publishing || publicationTimer !== undefined) return;
+            publicationTimer = setTimeout(
+              () => failSegment('Timed out publishing a stream part'),
+              UNREGISTERED_SEGMENT_PUBLICATION_TIMEOUT_MS,
+            );
+            publicationTimer.unref?.();
+          };
+          onRecover = () => {
+            boundPublication();
+            nudgeReader();
+          };
           readingSource = true;
           void (async () => {
             try {
               while (!cancelled && !forceStopped && !(pumpStopped && !toolTerminalCapture)) {
+                if (!recovering && !pumpStopped && (publishing || queued.length > 0)) {
+                  await new Promise<void>(resolve => {
+                    wakeReader = resolve;
+                  });
+                  continue;
+                }
                 const { value: part, done: streamDone } = await next();
                 if (streamDone) break;
                 captureToolTerminalPart(part);
-                if (!pumpStopped) {
-                  queued.push(part);
-                  nudgePump();
+                if (pumpStopped) continue;
+                if (queued.length >= MAX_UNREGISTERED_SEGMENT_BACKLOG) {
+                  failSegment('Stream parts outran their publication');
+                  continue;
                 }
+                queued.push(part);
+                nudgePump();
               }
             } catch (caught) {
               sourceFailure = { error: caught };
@@ -6210,9 +6277,21 @@ export class AgentThreadStreamRuntime {
             }
           })();
           try {
-            while (!cancelled) {
+            while (!cancelled && !pumpStopped) {
               if (queued.length > 0) {
-                await emitPublishedPart(queued.shift());
+                const publication = emitPublishedPart(queued.shift());
+                // A publication the segment's failure overtook settles unobserved.
+                void publication.catch(() => {});
+                publishing = true;
+                boundPublication();
+                try {
+                  await Promise.race([publication, fenced]);
+                } finally {
+                  publishing = false;
+                  clearTimeout(publicationTimer);
+                  publicationTimer = undefined;
+                  nudgeReader();
+                }
                 continue;
               }
               if (sourceEnded) break;
@@ -6223,10 +6302,13 @@ export class AgentThreadStreamRuntime {
           } finally {
             pumpStopped = true;
             queued.length = 0;
+            onRecover = undefined;
+            nudgeReader();
             // Without a capture to serve, nothing reads further: let go of the source as soon as the pump stops,
             // without waiting for a read in progress.
             if (!toolTerminalCapture) void release().catch(() => {});
           }
+          if (segmentFailure) throw segmentFailure;
           if (sourceFailure) throw sourceFailure.error;
         } catch (caught) {
           // Abort-time source rejection is the provider's cancellation boundary,
@@ -6432,10 +6514,11 @@ export class AgentThreadStreamRuntime {
        * for an id once a `tool-call` under it came first. A part counts only for a call the segment's loop settled
        * with a terminal of the part's type, as the loop recorded it out of band (`_settledToolCall`): a processor
        * or transform that gives a part another call's id or type cannot end a call the batch did not settle so,
-       * whatever content it puts in the part. Taken as the source is read, ahead of publication, so a
-       * segment whose registration or publication fails, or stalls, still has them. Settles when the source ends
-       * or the stream stops, or through `endUnlessReading` when no read is in progress (a broadcast that never
-       * started). Call before the broadcast starts.
+       * whatever content it puts in the part. Taken as the source is read. Once the registration failed
+       * (`recover`), the source is read ahead of publication, so a segment whose publication fails, or stalls,
+       * still has them; until then it is read part by part as it is published, and a registered segment
+       * (`discard`) keeps none. Settles when the source ends or the stream stops, or through `endUnlessReading`
+       * when no read is in progress (a broadcast that never started). Call before the broadcast starts.
        */
       captureToolTerminals: () => {
         let resolveTerminals!: (terminals: ReadonlyMap<string, unknown>) => void;
@@ -6461,6 +6544,16 @@ export class AgentThreadStreamRuntime {
           terminals,
           endUnlessReading: () => {
             if (!readingSource) capture.settle();
+          },
+          /** The run registered: its subscribers receive its terminals, and its stream is read only as published. */
+          discard: () => {
+            if (toolTerminalCapture === capture) toolTerminalCapture = undefined;
+            resolveTerminals(new Map());
+          },
+          /** The run's registration failed: read the stream to its end, ahead of publication, which is bounded. */
+          recover: () => {
+            recovering = true;
+            onRecover?.();
           },
         };
       },
@@ -10262,10 +10355,17 @@ export class AgentThreadStreamRuntime {
       // Upstream (#25764): a segment parked across suspension publishes run-suspended at the boundary.
       setSuspensionBoundaryHandler(() => this.#publishRunSuspended(pubsub, key, record));
     }
-    const broadcast = registrationPublish.then(startBroadcast, error => {
-      if (error instanceof AgentThreadLeaseOwnershipLostError) throw error;
-      return startBroadcast();
-    });
+    const broadcast = registrationPublish.then(
+      () => {
+        resumedToolTerminals?.discard();
+        return startBroadcast();
+      },
+      error => {
+        if (error instanceof AgentThreadLeaseOwnershipLostError) throw error;
+        resumedToolTerminals?.recover();
+        return startBroadcast();
+      },
+    );
     state.broadcastsByStreamId.set(streamId, broadcast);
     void broadcast.catch(() => {});
     // A broadcast that never read its source (its registration lost the lease, or it stopped first) settles the
