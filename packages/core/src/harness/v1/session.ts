@@ -1645,6 +1645,9 @@ export class Session {
   private _threadSubscriptionAgent?: Agent;
   /** Handle to the running drain loop, awaited by `close()`. */
   private _threadSubscriptionDrain?: Promise<void>;
+  /** True once the current subscription's stream ended without the session closing it (a resumed segment that
+   *  failed to publish ends it): the next turn or answer subscribes again. */
+  private _threadSubscriptionEnded = false;
   /** True once the subscription has been torn down (by close or eviction).
    *  Guards re-opens and re-entrant teardown. */
   private _threadSubscriptionClosed = false;
@@ -5770,12 +5773,13 @@ export class Session {
         'Session is closed; cannot re-open thread subscription.',
       );
     }
-    if (this._threadSubscription && this._threadSubscriptionAgent?.id === agent.id) {
+    if (this._threadSubscription && this._threadSubscriptionAgent?.id === agent.id && !this._threadSubscriptionEnded) {
       return this._threadSubscription;
     }
     if (this._threadSubscription) {
       // Cross-agent mode switch: tear down the old subscription so we don't
-      // mix chunks from two agents on the same thread.
+      // mix chunks from two agents on the same thread. A subscription whose
+      // stream ended delivers nothing more: replace it the same way.
       this._threadSubscription.unsubscribe();
       if (this._threadSubscriptionDrain) {
         await this._threadSubscriptionDrain.catch(() => {});
@@ -5783,6 +5787,7 @@ export class Session {
       this._threadSubscription = undefined;
       this._threadSubscriptionAgent = undefined;
       this._threadSubscriptionDrain = undefined;
+      this._threadSubscriptionEnded = false;
     }
     const sub = await agent.subscribeToThread({ resourceId: this.resourceId, threadId: this.threadId });
     if (this._threadSubscriptionClosed) {
@@ -5804,6 +5809,7 @@ export class Session {
     }
     this._threadSubscription = sub;
     this._threadSubscriptionAgent = agent;
+    this._threadSubscriptionEnded = false;
     this._threadSubscriptionDrain = this._drainSubscriptionStream(sub);
     // Surface drain rejections to outstanding awaiters; the drain loop itself
     // swallows them in its `finally` block.
@@ -5867,6 +5873,8 @@ export class Session {
   private async _watchRunCompletion(runId: string): Promise<void> {
     const agent = this._threadSubscriptionAgent;
     if (!agent) return;
+    // The subscription that carries the run: a later turn may have replaced it by the time the run ends.
+    const threadSubscription = this._threadSubscription;
     let out: MastraModelOutput<unknown> & { _waitUntilFinished?: () => Promise<void> };
     try {
       out = (await agent.waitForRunOutput(runId)) as MastraModelOutput<unknown> & {
@@ -5903,7 +5911,7 @@ export class Session {
     }
     this._modelTerminalRunsPendingEventDrain.add(runId);
     try {
-      const outputDrain = this._threadSubscription?._waitForOutputDrain?.(out);
+      const outputDrain = threadSubscription?._waitForOutputDrain?.(out);
       if (outputDrain) {
         try {
           await outputDrain;
@@ -6004,6 +6012,9 @@ export class Session {
     } catch (err) {
       this._rejectNonTerminalRunCompletions(err);
     } finally {
+      // This subscription delivers nothing more. While it is still the session's, the runs it carried keep
+      // reading it (their drain barriers, restored declines); the next turn or answer opens a new one.
+      if (this._threadSubscription === sub) this._threadSubscriptionEnded = true;
       // Stream ended normally — any caller still waiting for a runId whose
       // completion we never observed would hang forever otherwise.
       this._rejectNonTerminalRunCompletions(

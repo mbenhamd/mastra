@@ -4248,6 +4248,33 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     return { harness, session, events, pending, respondUnregistered, toolEnds, receipts, pubsub, mastra };
   }
 
+  /** The model steps of a next turn: a call that asks for approval, then an answer. */
+  const nextTurnSteps = [() => toolCallStream('again-call', 'deleteFile', '{}'), () => textStream(['Next turn.'])];
+
+  /**
+   * Takes a next turn on the session, which parks on `again-call`, and approves it: the call starts and ends once
+   * (with `output`) and has its receipt. The caller checks that it ran once.
+   */
+  const expectNextTurnAnswered = async (
+    session: Awaited<ReturnType<typeof start>>['session'],
+    events: HarnessEvent[],
+    output: unknown,
+  ) => {
+    const from = events.length;
+    expect(((await session.message({ content: 'next message' })) as any).finishReason).toBe('suspended');
+    expect(session.getRecord().pendingResume).toMatchObject({ toolCallId: 'again-call', toolName: 'deleteFile' });
+    const answered = (await session.respondToToolApproval({ approved: true })) as any;
+    expect(answered.finishReason).toBe('stop');
+    const next = events.slice(from);
+    expect(next.filter(event => event.type === 'tool_start' && event.toolCallId === 'again-call')).toHaveLength(1);
+    expect(next.filter(event => event.type === 'tool_end' && event.toolCallId === 'again-call')).toEqual([
+      expect.objectContaining({ toolName: 'deleteFile', output, isError: false }),
+    ]);
+    expect(answered.harnessToolReceipts).toEqual([
+      { toolCallId: 'again-call', toolName: 'deleteFile', status: 'success' },
+    ]);
+  };
+
   const approvalAgent = (processor?: Processor, extra: Partial<AgentConfig> = {}) =>
     new Agent({
       id: 'default',
@@ -4388,7 +4415,11 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         id: 'default',
         name: 'default',
         instructions: 'use deleteFile',
-        model: scripted([() => toolCallStream('delete-call', 'deleteFile', '{}'), () => textStream(['Done.'])]),
+        model: scripted([
+          () => toolCallStream('delete-call', 'deleteFile', '{}'),
+          () => textStream(['Done.']),
+          ...nextTurnSteps,
+        ]),
         tools: {
           deleteFile: createTool({
             id: 'deleteFile',
@@ -4425,7 +4456,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           },
         },
       });
-      const { harness, session, pending, respondUnregistered, toolEnds, receipts, pubsub } = await start(agent);
+      const { harness, session, events, pending, respondUnregistered, toolEnds, receipts, pubsub } = await start(agent);
       try {
         transforms = 0;
         const responded = respondUnregistered(
@@ -4458,6 +4489,10 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         await new Promise(resolve => setTimeout(resolve, 50));
         expect(toolEnds('delete-call')).toHaveLength(1);
         expect(await receipts()).toHaveLength(1);
+
+        // The session goes on: its next turn parks, and the call it approves runs once.
+        await expectNextTurnAnswered(session, events, 'processed deleted');
+        expect(executions).toEqual(approved ? ['deleteFile', 'deleteFile'] : ['deleteFile']);
       } finally {
         pubsub.releaseStalledPublications();
         await harness.shutdown();
@@ -4580,7 +4615,11 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         name: 'default',
         instructions: 'use deleteFile',
         // The queue keeps a result this long truncated, without its receipts: the tool ends tell the outcome.
-        model: scripted([() => toolCallStream('delete-call', 'deleteFile', '{}'), () => textStream(deltas)]),
+        model: scripted([
+          () => toolCallStream('delete-call', 'deleteFile', '{}'),
+          () => textStream(deltas),
+          ...nextTurnSteps,
+        ]),
         tools: {
           deleteFile: createTool({
             id: 'deleteFile',
@@ -4700,6 +4739,10 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         await new Promise(resolve => setTimeout(resolve, 100));
         expect(deliveredText(events, pending.runId)).toBe(text);
         expect(toolEnds('delete-call')).toHaveLength(1);
+
+        // The session goes on: its next turn parks, and the call it approves runs once.
+        await expectNextTurnAnswered(session, events, 'deleted');
+        expect(executions).toEqual(['deleteFile', 'deleteFile']);
       } finally {
         await harness.shutdown();
       }
