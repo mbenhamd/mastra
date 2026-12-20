@@ -104,6 +104,7 @@ export type SessionDisplayPending = Omit<
   | 'toolReceipts'
   | 'toolReceiptsOverflow'
   | 'subagentBudgetSpent'
+  | 'failedResumeConsumptionUnknown'
   | 'expiresAt'
 > & { expiresAt: number };
 
@@ -120,6 +121,7 @@ export function pendingResumeForDisplay(pending: SessionRecord['pendingResume'])
     toolReceipts: _toolReceipts,
     toolReceiptsOverflow: _toolReceiptsOverflow,
     subagentBudgetSpent: _subagentBudgetSpent,
+    failedResumeConsumptionUnknown: _failedResumeConsumptionUnknown,
     ...displayPending
   } = pending;
   return {

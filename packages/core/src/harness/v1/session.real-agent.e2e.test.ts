@@ -3734,7 +3734,8 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
 
   /**
    * A harness whose agent asks for approval of one `deleteFile` call, then answers 'Next turn.', and whose output
-   * processor fails on the first decline; and a session whose queued turn parks on that approval.
+   * processor fails on the first decline; and a session whose queued turn parks on that approval. `open` makes another
+   * harness over the same store.
    */
   const startFailingSingleDecline = async (resourceId: string) => {
     const execute = vi.fn(async () => 'must not run');
@@ -3773,7 +3774,15 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
         },
       ],
     });
-    const harness = newHarness(agent);
+    const storage = new InMemoryStore();
+    const open = () =>
+      new Harness({
+        agents: { default: agent } as any,
+        storage,
+        modes: [{ id: 'default', agentId: 'default' }],
+        defaultModeId: 'default',
+      });
+    const harness = open();
     const session = await harness.session({ resourceId, threadId: { fresh: true } });
     const events: HarnessEvent[] = [];
     session.subscribe(event => events.push(event));
@@ -3814,7 +3823,7 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
         hidden = false;
       };
     };
-    return { harness, session, events, pending, execute, declines, failOneRunRead, hideRun };
+    return { open, harness, session, events, pending, execute, declines, failOneRunRead, hideRun };
   };
 
   it('closes a single declined call whose decline an output processor fails on, and lets the queue move on', async () => {
@@ -3883,6 +3892,53 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
       expect(execute).not.toHaveBeenCalled();
       expect(declines.count).toBe(1);
       expect(events.filter(event => event.type === 'tool_end')).toEqual([]);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('closes a declined call whose failed run could not be read once an answer in a harness reopened over the same store finds no suspended run left', async () => {
+    const resourceId = 'u-failed-decline-unread-reopened';
+    const started = await startFailingSingleDecline(resourceId);
+    const { open, pending, execute, declines, failOneRunRead } = started;
+    let harness = started.harness;
+    try {
+      const failedRead = await failOneRunRead(row => declines.count === 1 && row == null);
+      await expect(
+        started.session.respondToToolApproval({ approved: false, reason: 'Keep it.' }),
+      ).rejects.toMatchObject({ name: 'HarnessExecutionError' });
+      expect(failedRead()).toBe(true);
+      expect(started.events.filter(event => event.type === 'resume_failed')).toEqual([
+        expect.objectContaining({ runId: pending.runId, retryable: true }),
+      ]);
+      const threadId = started.session.threadId;
+      await harness.shutdown();
+
+      // Another harness over the same store opens the session: the call is still waiting for an answer.
+      harness = open();
+      const session = await harness.session({ resourceId, threadId });
+      const events: HarnessEvent[] = [];
+      session.subscribe(event => events.push(event));
+      expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+      const next = session.queue({ content: 'carry on' });
+
+      // Its answer finds no suspended run: the run that failed unread consumed it. The call closes as failed, for
+      // good, and the queue moves on.
+      await expect(session.respondToToolApproval({ approved: true })).rejects.toMatchObject({
+        name: 'HarnessExecutionError',
+        cause: expect.objectContaining({ id: 'AGENT_RESUME_NO_SNAPSHOT_FOUND' }),
+      });
+      expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+        expect.objectContaining({ runId: pending.runId, retryable: false }),
+      ]);
+      expect(session.getRecord().pendingResume).toBeUndefined();
+      expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({ status: 'failed' });
+      expect(((await next) as any).text).toBe('Next turn.');
+      await expect(session.respondToToolApproval({ approved: false })).rejects.toMatchObject({
+        name: 'HarnessValidationError',
+      });
+      expect(execute).not.toHaveBeenCalled();
+      expect(declines.count).toBe(1);
     } finally {
       await harness.shutdown();
     }

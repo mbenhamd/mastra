@@ -1512,12 +1512,6 @@ export class Session {
    * that path (see `_answeredResumeCallExecuted`).
    */
   private readonly _executedResumedCalls = new Set<string>();
-  /**
-   * Generations (`pendingInteractionGenerationKey`) of pending interactions whose resumed run failed while whether it
-   * consumed the suspension could not be read (see `_resumedRunConsumedSuspension`). Such a generation stays
-   * answerable, and a later answer to it that finds no suspended run left settles it as consumed.
-   */
-  private readonly _resumesOfUnknownConsumption = new Set<string>();
   private readonly _runToolReceipts = new Map<
     string,
     {
@@ -6478,30 +6472,26 @@ export class Session {
    * that still holds a suspension stays answerable.
    *
    * A row that cannot be read, or a read the turn's interruption cuts short,
-   * keeps the answerable default, and the generation is noted as of unknown
-   * consumption. A later answer to that generation whose resume finds no
-   * suspended run for it in the store (`AGENT_RESUME_NO_SNAPSHOT_FOUND`, before
-   * any run starts) settles it: the failed run consumed the suspension.
+   * keeps the answerable default, as of unknown consumption (`'unknown'`): the
+   * interaction is marked so on its record, with its retryable transition (see
+   * `PendingResume.failedResumeConsumptionUnknown`). A later answer to it, in
+   * this session or another over the same store, whose resume finds no
+   * suspended run for it (`AGENT_RESUME_NO_SNAPSHOT_FOUND`, before any run
+   * starts) settles it: the failed run consumed the suspension. A resume of
+   * a marked interaction that fails otherwise before its run starts leaves
+   * the mark.
    */
   private async _resumedRunConsumedSuspension(
     pending: PendingResume,
     output: { status?: unknown } | undefined,
     error: unknown,
     interrupted: Promise<unknown>,
-  ): Promise<boolean> {
-    const generation = pendingInteractionGenerationKey({
-      kind: pending.kind,
-      itemId: pending.itemId,
-      runId: pending.runId,
-      toolCallId: pending.toolCallId,
-      requestedAt: pending.requestedAt,
-    });
+  ): Promise<'consumed' | 'answerable' | 'unknown'> {
     if (output === undefined) {
-      const consumed = this._resumesOfUnknownConsumption.has(generation) && findsNoSuspendedRun(error, pending.runId);
-      if (consumed) this._resumesOfUnknownConsumption.delete(generation);
-      return consumed;
+      if (pending.failedResumeConsumptionUnknown !== true) return 'answerable';
+      return findsNoSuspendedRun(error, pending.runId) ? 'consumed' : 'unknown';
     }
-    if (output.status !== 'failed') return false;
+    if (output.status !== 'failed') return 'answerable';
     const cutShort = Symbol('interrupted');
     const interruptedRead = interrupted.then((): typeof cutShort => cutShort);
     let consumed: boolean | undefined;
@@ -6523,9 +6513,7 @@ export class Session {
     } catch {
       consumed = undefined;
     }
-    if (consumed === undefined) this._resumesOfUnknownConsumption.add(generation);
-    else this._resumesOfUnknownConsumption.delete(generation);
-    return consumed === true;
+    return consumed === undefined ? 'unknown' : consumed ? 'consumed' : 'answerable';
   }
 
   /** Drop the mark of a resume that settled without the failure path. */
@@ -13258,10 +13246,10 @@ export class Session {
       // answered call produced a terminal (a decline an output processor failed
       // on produces none). The calls of the batch that did settle keep their
       // `tool_end` and receipts.
-      if (
-        this._answeredResumeCallExecuted(pending) ||
-        (await this._resumedRunConsumedSuspension(pending, resumedRunOutput, err, activeTurnWaiter.promise))
-      ) {
+      const consumption = this._answeredResumeCallExecuted(pending)
+        ? 'consumed'
+        : await this._resumedRunConsumedSuspension(pending, resumedRunOutput, err, activeTurnWaiter.promise);
+      if (consumption === 'consumed') {
         let thrown: unknown = err;
         let terminalized = false;
         try {
@@ -13296,7 +13284,7 @@ export class Session {
       let retryableAdmissionRestored = false;
       try {
         retryableAdmissionRestored = await Promise.race([
-          this._revertFailedResumeAdmission(pending, resumedAt, responseId, err),
+          this._revertFailedResumeAdmission(pending, resumedAt, responseId, err, consumption === 'unknown'),
           activeTurnWaiter.promise,
         ]);
       } catch (responseErr) {
@@ -14103,6 +14091,7 @@ export class Session {
     resumedAt: number,
     responseId: string | undefined,
     error: unknown,
+    consumptionUnknown: boolean,
   ): Promise<boolean> {
     let reverted = false;
     const failedAt = Date.now();
@@ -14133,6 +14122,10 @@ export class Session {
       delete restored.resumedAt;
       delete restored.resumeRecoveryAt;
       delete restored.resumeRecoveryStartedAt;
+      // Whether the failed resume's run may have consumed the suspension goes
+      // with the interaction it answered (see `_resumedRunConsumedSuspension`).
+      if (consumptionUnknown) restored.failedResumeConsumptionUnknown = true;
+      else delete restored.failedResumeConsumptionUnknown;
       const next: SessionRecord = { ...prev, pendingResume: restored };
       if (receipt !== undefined) {
         next.inboxResponseReceipts = {

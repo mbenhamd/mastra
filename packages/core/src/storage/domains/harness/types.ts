@@ -280,6 +280,14 @@ export interface PendingResume {
    */
   resumeRecoveryStartedAt?: number;
   /**
+   * Set when a resume of this interaction started a run that failed, and
+   * whether that run consumed the suspension could not be read. The
+   * interaction stays answerable; a later answer to it whose resume finds no
+   * suspended run for it closes it, in any session over this store. Written
+   * with the retryable transition, gone with this record.
+   */
+  failedResumeConsumptionUnknown?: boolean;
+  /**
    * Kind-specific UX surface — opaque to the harness, rendered by the UI.
    * Populated at suspend-capture time from the agent's `suspendPayload`.
    */

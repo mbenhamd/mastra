@@ -149,6 +149,7 @@ export type PendingInteraction = Omit<
   | 'toolSurfaceFence'
   | 'toolSurfaceCallToolNames'
   | 'subagentBudgetSpent'
+  | 'failedResumeConsumptionUnknown'
   | 'resumedAt'
   | 'approvedTransitionModeId'
   | 'modeTransitionAppliedAt'
