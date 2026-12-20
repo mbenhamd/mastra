@@ -702,6 +702,54 @@ describe('Harness server routes', () => {
     expect(body.displayState.assistantDrafts['run-1']).not.toHaveProperty('reasoningText');
   });
 
+  it('keeps the storage-only consumption mark of a pending answer out of the create and read snapshots', async () => {
+    const pendingResume = {
+      itemId: 'tool-approval:call-1',
+      kind: 'tool-approval',
+      runId: 'run-1',
+      toolCallId: 'call-1',
+      toolName: 'approvedTool',
+      requestedAt: 250,
+      failedResumeConsumptionUnknown: true,
+    } as SessionRecord['pendingResume'];
+    const record = makeRecord({ pendingResume });
+    const session = {
+      getRecord: () => record,
+      // A display state whose pending was projected from the stored record.
+      getDisplayState: (): SessionDisplayState => ({
+        ...makeDisplayState(record),
+        pending: { ...pendingResume, expiresAt: 900 } as SessionDisplayState['pending'],
+      }),
+      getState: vi.fn(async () => record.state),
+      listMessages: vi.fn(async () => []),
+    };
+    const harness = { loadSession: vi.fn(async () => record), session: vi.fn(async () => session) };
+    const mastra = { getHarness: vi.fn(() => harness) };
+
+    const created = await CREATE_HARNESS_SESSION_ROUTE.handler(
+      makeParams({ mastra, name: 'code', requestPathParams: { name: 'code' }, requestBody: { threadId: 'thread-1' } }),
+    );
+    const read = await (
+      await GET_HARNESS_SESSION_ROUTE.handler(
+        makeParams({
+          mastra,
+          name: 'code',
+          sessionId: 'session-1',
+          requestPathParams: { name: 'code', sessionId: 'session-1' },
+        }),
+      )
+    ).json();
+
+    for (const snapshot of [created.session, read]) {
+      expect(snapshot.pendingInbox).toEqual([
+        expect.objectContaining({ itemId: 'tool-approval:call-1', toolCallId: 'call-1' }),
+      ]);
+      expect(snapshot.pendingInbox[0]).not.toHaveProperty('failedResumeConsumptionUnknown');
+      expect(snapshot.displayState.pending).toMatchObject({ itemId: 'tool-approval:call-1', toolCallId: 'call-1' });
+      expect(snapshot.displayState.pending).not.toHaveProperty('failedResumeConsumptionUnknown');
+    }
+  });
+
   it('returns read-only channel diagnostics for the authenticated resource', async () => {
     const diagnostics = {
       harnessName: 'code',
