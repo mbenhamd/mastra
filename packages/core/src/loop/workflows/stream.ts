@@ -477,9 +477,10 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
           }
           runScope!.set(STEP_TOOLS_KEY, stepTools);
         }
-        // A batch that parked carries the outputs of its calls that ran eagerly and settled before their
-        // iterations adopted them. A process that does not hold the coordinator that ran them (a resume
-        // on another host) hands those outputs to the iterations, so the calls do not run again.
+        // A batch that parked carries how its calls that ran eagerly settled before their iterations
+        // adopted them: an output, or the suspension a body asked for. A process that does not hold the
+        // coordinator that ran them (a resume on another host) hands these to the iterations, so the
+        // calls do not run again.
         if (resumeContext && runScope && runScope.get(EAGER_TOOL_EXECUTION_KEY) === undefined) {
           const settled = findSuspendedEagerCalls(resumeContext.snapshot);
           if (settled.length > 0) {

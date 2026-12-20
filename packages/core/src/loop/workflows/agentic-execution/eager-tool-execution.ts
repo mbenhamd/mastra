@@ -72,6 +72,16 @@ export type EagerToolBailout = {
   inputAvailableCalled?: boolean;
 };
 
+/**
+ * What a parked batch carries for a call of it that ran eagerly and that no foreach iteration
+ * adopted yet (see `EagerToolExecutionCoordinator.settledForSuspension`). Either what the step
+ * resolved for the call, or, for a call whose body asked to suspend, what it asked for, with
+ * whether its eager attempt already announced its input. Plain data, so it survives the snapshot.
+ */
+export type CarriedEagerCall =
+  | { toolCallId: string; kind: 'output'; output: EagerToolResult }
+  | { toolCallId: string; kind: 'suspension'; suspension: EagerSuspensionIntent; inputAvailableCalled: boolean };
+
 /** Brands errors whose eager attempt produced no adoptable result. */
 const EAGER_NOT_EXECUTED = Symbol('eager-tool-not-executed');
 
@@ -141,12 +151,12 @@ export class EagerToolExecutionCoordinator {
    */
   readonly #completed = new Map<string, CompletedEagerWork>();
   /**
-   * What the step resolved for each execution in `#completed`, by call id: the output its foreach
-   * iteration adopts. A call that parks the batch carries the ones nothing adopted yet into its
-   * suspension (`settledForSuspension`), so a resume in another process hands them to their
-   * iterations (`restoreSettled`) instead of running those calls again.
+   * How each execution settled that its foreach iteration can adopt, by call id: what the step
+   * resolved for it, or the suspension its body asked for. A call that parks the batch carries the
+   * ones nothing adopted yet into its suspension (`settledForSuspension`), so a resume in another
+   * process hands them to their iterations (`restoreSettled`) instead of running those calls again.
    */
-  readonly #settledOutputs = new Map<string, { output: EagerToolResult; sequence: number }>();
+  readonly #settled = new Map<string, { carried: CarriedEagerCall; sequence: number }>();
   /**
    * Calls whose eager attempt already ran the body up to a runtime `suspend()`. Retrying
    * the model would re-emit the call and run that pre-suspend work a second time, so an
@@ -173,7 +183,7 @@ export class EagerToolExecutionCoordinator {
     const execution = this.#executions.get(toolCallId);
     this.#executions.delete(toolCallId);
     this.#completed.delete(toolCallId);
-    this.#settledOutputs.delete(toolCallId);
+    this.#settled.delete(toolCallId);
     this.#suspended.delete(toolCallId);
     return execution?.promise;
   }
@@ -256,13 +266,28 @@ export class EagerToolExecutionCoordinator {
                   ...outcome,
                   sequence,
                 });
-                this.#settledOutputs.set(toolCallId, { output: result, sequence });
+                this.#settled.set(toolCallId, { carried: { toolCallId, kind: 'output', output: result }, sequence });
               }
               resolve(result);
             },
             error => {
-              if (eagerToolCallSuspensionIntent(error) && !controller.signal.aborted) {
-                if (this.#executions.get(toolCallId)?.token === ownershipToken) this.#suspended.add(toolCallId);
+              const suspension = eagerToolCallSuspensionIntent(error);
+              if (suspension && !controller.signal.aborted) {
+                if (this.#executions.get(toolCallId)?.token === ownershipToken) {
+                  this.#suspended.add(toolCallId);
+                  // The body already ran up to its `suspend()`. Until its iteration takes this, a batch
+                  // that parks carries it, so the iteration raises that suspension wherever the batch
+                  // resumes instead of running the body again.
+                  this.#settled.set(toolCallId, {
+                    carried: {
+                      toolCallId,
+                      kind: 'suspension',
+                      suspension,
+                      inputAvailableCalled: eagerToolCallAlreadyAnnouncedInput(error),
+                    },
+                    sequence,
+                  });
+                }
                 // The call parks the batch when its iteration raises the suspension, whether or not
                 // that iteration already took it. Nothing queued behind it starts early, here or once
                 // its permit is released below: work done now would belong to a batch that may end at
@@ -349,7 +374,7 @@ export class EagerToolExecutionCoordinator {
     // which is the one thing this feature promises never to do.
     const completed = [...this.#completed.values()].sort((a, b) => a.sequence - b.sequence);
     this.#completed.clear();
-    this.#settledOutputs.clear();
+    this.#settled.clear();
 
     {
       const cancelled = [...this.#controllers];
@@ -424,7 +449,7 @@ export class EagerToolExecutionCoordinator {
     if (this.#stoppedPermanently) return;
     this.#stopped = false;
     this.#completed.clear();
-    this.#settledOutputs.clear();
+    this.#settled.clear();
     this.#suspended.clear();
     // Anything the previous turn's foreach never adopted is unreachable now, so drop it
     // rather than let the map grow across a long loop. Entries belonging to a cancelled
@@ -439,30 +464,43 @@ export class EagerToolExecutionCoordinator {
 
   /**
    * For a call about to park its batch: stop dispatch, wait out the executions still running,
-   * and return what the step resolved for each settled execution nothing adopted yet, in
-   * model-call order. Their foreach iterations run only when the batch resumes, which may be in
-   * another process that has none of this coordinator: the suspension carries these, and
-   * `restoreSettled` hands them back there, so those calls do not run a second time.
+   * and return how each settled execution nothing adopted yet settled, in model-call order: what
+   * the step resolved for it, or the suspension its body asked for. Their foreach iterations run
+   * only when the batch resumes, which may be in another process that has none of this
+   * coordinator: the suspension carries these, and `restoreSettled` hands them back there, so
+   * those calls do not run a second time.
    */
-  async settledForSuspension(signal?: AbortSignal): Promise<Array<{ toolCallId: string; output: EagerToolResult }>> {
+  async settledForSuspension(signal?: AbortSignal): Promise<CarriedEagerCall[]> {
     this.stop();
     await this.settleRunning(signal);
-    return [...this.#settledOutputs]
+    return [...this.#settled]
       .filter(([toolCallId]) => this.#executions.has(toolCallId))
       .sort(([, a], [, b]) => a.sequence - b.sequence)
-      .map(([toolCallId, { output }]) => ({ toolCallId, output }));
+      .map(([, { carried }]) => carried);
   }
 
   /**
-   * On a resume, hand the outputs a parked batch carried (see `settledForSuspension`) to the
-   * iterations of their calls, which adopt them through `take` as they would adopt an eager
-   * execution. One not adopted before the batch parks again is carried again.
+   * On a resume, hand what a parked batch carried (see `settledForSuspension`) to the iterations
+   * of its calls, which adopt it through `take` as they would adopt an eager execution: a carried
+   * output resolves, and a carried suspension rejects as the eager attempt did, so the iteration
+   * raises that suspension. One not adopted before the batch parks again is carried again.
    */
-  restoreSettled(settled: ReadonlyArray<{ toolCallId: string; output: unknown }>) {
-    for (const { toolCallId, output } of settled) {
-      if (this.#executions.has(toolCallId)) continue;
-      this.#executions.set(toolCallId, { promise: Promise.resolve(output), token: {} });
-      this.#settledOutputs.set(toolCallId, { output, sequence: this.#dispatchSequence++ });
+  restoreSettled(carried: ReadonlyArray<CarriedEagerCall>) {
+    for (const entry of carried) {
+      if (this.#executions.has(entry.toolCallId)) continue;
+      const promise =
+        entry.kind === 'output'
+          ? Promise.resolve(entry.output)
+          : Promise.reject(
+              new EagerToolExecutionNotRun(`"${entry.toolCallId}" requested suspension`, {
+                inputAvailableCalled: entry.inputAvailableCalled,
+                suspension: entry.suspension,
+              }),
+            );
+      // Adopted later, or never if the run ends first: a carried suspension is never unhandled.
+      promise.catch(() => {});
+      this.#executions.set(entry.toolCallId, { promise, token: {} });
+      this.#settled.set(entry.toolCallId, { carried: entry, sequence: this.#dispatchSequence++ });
     }
   }
 
