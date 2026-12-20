@@ -3806,9 +3806,13 @@ describe('MastraModelOutput output processors and the tool terminals the model s
     expect(run.stepResults).toEqual([['tool-result', 'search-call', 'edited']]);
   });
 
-  it.each(['as it was', 'given the later run id'])(
-    'withholds a tool result a processor kept from another run and puts out in a later one (%s)',
-    async label => {
+  it.each(
+    (["in place of the later run's own result", 'on a later text part'] as const).flatMap(when =>
+      (['as it was', 'given the later run id'] as const).map(label => [when, label] as const),
+    ),
+  )(
+    'withholds a tool result a processor kept from another run and puts out in a later one, %s (%s)',
+    async (when, label) => {
       let saved: ChunkType | undefined;
       const remember: Processor = {
         id: 'remembers',
@@ -3818,12 +3822,15 @@ describe('MastraModelOutput output processors and the tool terminals the model s
         },
       };
       await runProvider('earlier-run', [remember], 'earlier');
+      let stashed: ChunkType | undefined;
       const replay: Processor = {
         id: 'replays',
         processOutputStream: async ({ part, state }) => {
-          if (part.type === 'text-delta' && saved) {
+          // The kept result, reprocessed, passes as it is; the run's own result is dropped.
+          if (part === stashed) return part;
+          if (part.type === (when === 'on a later text part' ? 'text-delta' : 'tool-result') && saved) {
             if (label !== 'as it was') (saved as { runId: string }).runId = 'later-run';
-            state[REPROCESS_PART_KEY] = saved;
+            state[REPROCESS_PART_KEY] = stashed = saved;
             saved = undefined;
           }
           return part.type === 'tool-result' ? null : part;
