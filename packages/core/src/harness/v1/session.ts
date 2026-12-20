@@ -1461,6 +1461,12 @@ export class Session {
    */
   private readonly _usedRestoredDeclines = new Set<string>();
   /**
+   * `_toolTerminalKey`s whose call had ended when, in the segment the current resume runs, a later call reused its
+   * id (which clears the key from `_emittedToolTerminals` for the new call). Should the segment's delivery fail, the
+   * terminals it carried for those calls end nothing again. Cleared as each resumed segment starts.
+   */
+  private readonly _toolTerminalsEndedBeforeReuseInResume = new Set<string>();
+  /**
    * `${runId}:${toolCallId}` of tools for which a SYNTHETIC `tool_end` was
    * emitted (§10.2). A late real `tool-result`/`tool-error` chunk for the same
    * key (turn teardown or registration failure can race the buffered result) is
@@ -2501,6 +2507,17 @@ export class Session {
     return this._emittedToolTerminals.has(this._toolTerminalKey(runId, toolCallId));
   }
 
+  /**
+   * Whether the call a resumed segment carried a terminal for has ended: under its key, or before a later call of
+   * the segment reused its id (see `_toolTerminalsEndedBeforeReuseInResume`).
+   */
+  private _hasEndedResumedToolCall(runId: string, toolCallId: string): boolean {
+    return (
+      this._hasEmittedToolTerminal(runId, toolCallId) ||
+      this._toolTerminalsEndedBeforeReuseInResume.has(this._toolTerminalKey(runId, toolCallId))
+    );
+  }
+
   private _rememberSyntheticToolTerminalTombstone(runId: string, toolCallId: string): void {
     // A synthetic terminal can race one already-buffered real result. Suppress
     // that late result once, while retaining the existing behavior for any
@@ -3292,7 +3309,7 @@ export class Session {
    */
   private _emitUndeliveredSettledToolEnd(runId: string, terminal: ToolTerminalChunk): void {
     const toolCallId = (terminal.payload as { toolCallId: string }).toolCallId;
-    if (this._hasEmittedToolTerminal(runId, toolCallId)) return;
+    if (this._hasEndedResumedToolCall(runId, toolCallId)) return;
     this._emitForChunk({ ...terminal, runId });
     // A delivered copy that races this one is suppressed once, as for the parked call.
     if (this._hasEmittedToolTerminal(runId, toolCallId)) {
@@ -3314,7 +3331,7 @@ export class Session {
     // session before a later subscriber throws. In that partial-publication
     // case the subscription already emitted the real terminal even though the
     // registration promise rejects. Never synthesize a second one.
-    if (this._hasEmittedToolTerminal(pending.runId, pending.toolCallId)) return;
+    if (this._hasEndedResumedToolCall(pending.runId, pending.toolCallId)) return;
     if (terminal !== undefined) {
       const toolName = (terminal.payload as { toolName?: string }).toolName || pending.toolName;
       if (toolName === undefined) return;
@@ -6820,7 +6837,16 @@ export class Session {
         if (runId !== undefined) {
           // A call reusing an earlier call's id is a new occurrence that has not settled. A restored
           // decline the segment published for the earlier occurrence no longer ends anything.
-          this._emittedToolTerminals.delete(this._toolTerminalKey(runId, payload.toolCallId));
+          const terminalKey = this._toolTerminalKey(runId, payload.toolCallId);
+          const pendingResume = this._record.pendingResume;
+          if (
+            pendingResume?.resumedAt !== undefined &&
+            pendingResume.runId === runId &&
+            this._emittedToolTerminals.has(terminalKey)
+          ) {
+            this._toolTerminalsEndedBeforeReuseInResume.add(terminalKey);
+          }
+          this._emittedToolTerminals.delete(terminalKey);
           if (this._isRestoredDecline(runId, payload.toolCallId)) this._useRestoredDecline(runId, payload.toolCallId);
           // §10.2: project `input` to its JSON-safe replay shape AT EMIT so the
           // live subscriber and the durable/replayed row carry the identical
@@ -13015,6 +13041,7 @@ export class Session {
     let resumedRunOutput: { status?: unknown } | undefined;
     try {
       assertResumedTurnNotDeleted();
+      this._toolTerminalsEndedBeforeReuseInResume.clear();
       const threadSubscription = await Promise.race([this._ensureThreadSubscription(agent), activeTurnWaiter.promise]);
       // §4.2e / §6.1 — rebuild + pass the harness RequestContext on RESUME too, so
       // the resumed turn carries the 'harness' slot AND the per-tool permission gate

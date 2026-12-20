@@ -5046,6 +5046,88 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     }
   });
 
+  it.each(['registers', 'cannot register', 'cannot register after delivering its registration'] as const)(
+    'ends a declined call once, and a call of its segment that reuses its id once, when the segment %s',
+    async mode => {
+      const executions: string[] = [];
+      const approvalTool = (id: string) =>
+        createTool({
+          id,
+          description: `${id} a file`,
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: async () => {
+            executions.push(id);
+            return `${id} done`;
+          },
+        });
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'call the tools',
+        model: scripted([
+          () => toolCallStream('delete-call', 'deleteFile', '{}'),
+          // The segment that answers the decline asks for another approval, under the same id.
+          () => toolCallStream('delete-call', 'renameFile', '{}'),
+          () => textStream(['Renamed.']),
+        ]),
+        tools: { deleteFile: approvalTool('deleteFile'), renameFile: approvalTool('renameFile') },
+      });
+      const { harness, session, events, respondUnregistered } = await start(agent);
+      const toolEvents = (type: 'tool_start' | 'tool_end') =>
+        events
+          .filter(event => event.type === type && event.toolCallId === 'delete-call')
+          .map(event =>
+            type === 'tool_start'
+              ? (event as any).toolName
+              : [(event as any).toolName, (event as any).output, (event as any).isError],
+          );
+      try {
+        if (mode === 'registers') {
+          const parked = (await session.respondToToolApproval({ approved: false, reason: 'Keep it.' })) as any;
+          expect(parked.finishReason).toBe('suspended');
+          expect(session.getRecord().pendingResume).toMatchObject({
+            toolCallId: 'delete-call',
+            toolName: 'renameFile',
+          });
+          expect(toolEvents('tool_end')).toEqual([['deleteFile', 'Keep it.', false]]);
+
+          const ended = (await session.respondToToolApproval({ approved: true })) as any;
+          expect(ended.finishReason).toBe('stop');
+          expect(toolEvents('tool_start')).toEqual(['deleteFile', 'renameFile']);
+          expect(toolEvents('tool_end')).toEqual([
+            ['deleteFile', 'Keep it.', false],
+            ['renameFile', 'renameFile done', false],
+          ]);
+          expect(executions).toEqual(['renameFile']);
+          return;
+        }
+
+        await respondUnregistered(
+          { approved: false, reason: 'Keep it.' },
+          mode === 'cannot register' ? 'before-delivery' : 'after-delivery',
+        );
+        await waitFor(() => !session.isRunning(), 'the session to settle');
+
+        expect(executions).toEqual([]);
+        if (mode === 'cannot register') {
+          expect(toolEvents('tool_start')).toEqual(['deleteFile']);
+          expect(toolEvents('tool_end')).toEqual([['deleteFile', 'Keep it.', false]]);
+          return;
+        }
+        // Delivered here before its registration failed, the segment started the rename, which then could not
+        // be answered: each call ends once, the decline with its reason and the rename without it.
+        expect(toolEvents('tool_start')).toEqual(['deleteFile', 'renameFile']);
+        const ends = toolEvents('tool_end');
+        expect(ends.map(end => end[0])).toEqual(['deleteFile', 'renameFile']);
+        expect(ends[0]).toEqual(['deleteFile', 'Keep it.', false]);
+        expect(ends[1]![1]).not.toBe('Keep it.');
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
   it.each([
     ['another tool', 'succeeds'],
     ['another tool', 'fails'],
