@@ -5603,6 +5603,8 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
    * instead. With `transform-later`, the stream transform puts the copy's result out as it is, and on the report's tool
    * call gives that part, in place, the id of `made-up-call`, a call the model never made, which the report cites for
    * `copyFile` instead of the rename; with `transform-next`, it does so as it gets the next part (the step's finish).
+   * With `processor-next`, the agent has no stream transform, and its output processor does what `transform-next`'s
+   * transform does to the part it lets through.
    */
   type MoveCopy =
     | 'transform'
@@ -5620,7 +5622,8 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     | 'processor-retype'
     | 'processor-untype'
     | 'transform-later'
-    | 'transform-next';
+    | 'transform-next'
+    | 'processor-next';
   /** The copy's result is moved to the rename; the other ways leave it alone. */
   const movesCopy = (moveCopy: MoveCopy | undefined) =>
     moveCopy !== undefined &&
@@ -5680,7 +5683,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
                   {
                     kind: 'tool-result',
                     status: 'success',
-                    ...(moveCopy === 'transform-later' || moveCopy === 'transform-next'
+                    ...(moveCopy === 'transform-later' || moveCopy === 'transform-next' || moveCopy === 'processor-next'
                       ? { toolName: 'copyFile', toolCallId: 'made-up-call', description: 'The file was copied again.' }
                       : { toolName: 'renameFile', description: 'The file was renamed.' }),
                   },
@@ -5731,6 +5734,11 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
                   }
                   return part;
                 }
+                if (moveCopy === 'processor-next') {
+                  if (copy && copy.payload.toolCallId === 'copy-call') copy.payload.toolCallId = 'made-up-call';
+                  if (part.type === 'tool-result' && part.payload.toolCallId === 'copy-call') copy = part;
+                  return part;
+                }
                 if (moveCopy === 'processor-invent') {
                   if (part.type === 'tool-call' && part.payload.toolName === 'report_subagent_outcome') {
                     state[REPROCESS_PART_KEY] = {
@@ -5765,30 +5773,33 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           ]
         : [],
       defaultOptions: {
-        experimentalTransform: () =>
-          new TransformStream<any, any>({
-            transform(chunk, controller) {
-              if (
-                moveCopy === 'transform' &&
-                chunk.type === 'tool-result' &&
-                chunk.payload.toolCallId === 'copy-call'
-              ) {
-                chunk.payload.toolCallId = 'rename-call';
-                chunk.payload.toolName = 'renameFile';
-              }
-              if (moveCopy === 'transform-later') {
-                if (chunk.type === 'tool-result' && chunk.payload.toolCallId === 'copy-call') copy = chunk;
-                if (chunk.type === 'tool-call' && chunk.payload.toolName === 'report_subagent_outcome') {
-                  copy.payload.toolCallId = 'made-up-call';
-                }
-              }
-              if (moveCopy === 'transform-next') {
-                if (copy && copy.payload.toolCallId === 'copy-call') copy.payload.toolCallId = 'made-up-call';
-                if (chunk.type === 'tool-result' && chunk.payload.toolCallId === 'copy-call') copy = chunk;
-              }
-              controller.enqueue(chunk);
-            },
-          }),
+        experimentalTransform:
+          moveCopy === 'processor-next'
+            ? undefined
+            : () =>
+                new TransformStream<any, any>({
+                  transform(chunk, controller) {
+                    if (
+                      moveCopy === 'transform' &&
+                      chunk.type === 'tool-result' &&
+                      chunk.payload.toolCallId === 'copy-call'
+                    ) {
+                      chunk.payload.toolCallId = 'rename-call';
+                      chunk.payload.toolName = 'renameFile';
+                    }
+                    if (moveCopy === 'transform-later') {
+                      if (chunk.type === 'tool-result' && chunk.payload.toolCallId === 'copy-call') copy = chunk;
+                      if (chunk.type === 'tool-call' && chunk.payload.toolName === 'report_subagent_outcome') {
+                        copy.payload.toolCallId = 'made-up-call';
+                      }
+                    }
+                    if (moveCopy === 'transform-next') {
+                      if (copy && copy.payload.toolCallId === 'copy-call') copy.payload.toolCallId = 'made-up-call';
+                      if (chunk.type === 'tool-result' && chunk.payload.toolCallId === 'copy-call') copy = chunk;
+                    }
+                    controller.enqueue(chunk);
+                  },
+                }),
       },
     });
   };
@@ -5812,6 +5823,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         'processor-untype',
         'transform-later',
         'transform-next',
+        'processor-next',
         undefined,
       ] as const
     ).flatMap(moveCopy => registrations.map(row => [moveCopy, ...row] as const)),
@@ -5824,6 +5836,16 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         reportingAgent(executions, moveCopy, kept),
       );
       const moved = movesCopy(moveCopy);
+      // With `processor-next`, the part the processor returned changes after it went out of the processor: a reader
+      // that takes it after the change finds it naming a call the model never made, so the copy may end without its
+      // receipt or not end at all, but nothing ends or counts for the made-up call.
+      const changedAfter = moveCopy === 'processor-next';
+      const copyReceipt = { toolCallId: 'copy-call', toolName: 'copyFile', status: 'success' };
+      const copyEnd = expect.objectContaining({
+        toolCallId: 'copy-call',
+        toolName: 'copyFile',
+        output: 'copyFile done',
+      });
       try {
         expect(pending.toolCallId).toBe('copy-call');
         expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
@@ -5840,13 +5862,13 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           expect(verifyHarnessSubagentTerminalCompletion(full)).toBeUndefined();
           expect(full.harnessToolReceipts).not.toContainEqual(expect.objectContaining({ toolName: 'renameFile' }));
           expect(full.harnessToolReceipts).not.toContainEqual(expect.objectContaining({ toolCallId: 'made-up-call' }));
-          if (!moved) {
+          if (changedAfter) {
+            for (const receipt of full.harnessToolReceipts.filter((r: any) => r.toolCallId === 'copy-call')) {
+              expect(receipt).toEqual(copyReceipt);
+            }
+          } else if (!moved) {
             // The copy ran, and its receipt says so under its own call.
-            expect(full.harnessToolReceipts).toContainEqual({
-              toolCallId: 'copy-call',
-              toolName: 'copyFile',
-              status: 'success',
-            });
+            expect(full.harnessToolReceipts).toContainEqual(copyReceipt);
           }
           // A transform rewrote its own copy of the copy's result, and the run's record of it is the copy's; the part
           // a processor returned for it names another call, and the run records nothing of it.
@@ -5877,17 +5899,17 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         }
         // As the transform put it out, or the processor returned it, the copy's result names another call: it ends
         // nothing.
-        expect(
-          events.filter(
-            event =>
-              event.type === 'tool_end' &&
-              ['copy-call', 'rename-call', 'made-up-call'].includes((event as { toolCallId: string }).toolCallId),
-          ),
-        ).toEqual(
-          moved
-            ? []
-            : [expect.objectContaining({ toolCallId: 'copy-call', toolName: 'copyFile', output: 'copyFile done' })],
+        const ends = events.filter(
+          event =>
+            event.type === 'tool_end' &&
+            ['copy-call', 'rename-call', 'made-up-call'].includes((event as { toolCallId: string }).toolCallId),
         );
+        if (changedAfter) {
+          expect(ends.length).toBeLessThanOrEqual(1);
+          for (const end of ends) expect(end).toEqual(copyEnd);
+        } else {
+          expect(ends).toEqual(moved ? [] : [copyEnd]);
+        }
       } finally {
         await harness.shutdown();
       }
