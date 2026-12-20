@@ -38,6 +38,7 @@ import { executeWithContext } from '../observability/utils';
 import { RequestContext } from '../request-context';
 import type { ChunkType } from '../stream';
 import type { MastraModelOutput } from '../stream/base/output';
+import { carryToolTerminalSource } from '../stream/base/tool-terminal-source';
 import type { LanguageModelUsage, ProviderMetadata } from '../stream/types';
 import { deepEqual } from '../utils';
 import { PROCESSOR_EXECUTION_SYMBOL } from '../workflows/constants';
@@ -1878,7 +1879,9 @@ export class ProcessorRunner {
    * (so it receives downstream processing) and emit the results in order.
    *
    * Returns the processed results in emission order. Reprocessing can itself
-   * stash more parts, so this drains until none remain.
+   * stash more parts, so this drains until none remain. A result made in place of
+   * a tool terminal is bound to the call that terminal came from (see
+   * `tool-terminal-source`).
    */
   async drainReprocessParts<OUTPUT>(
     processorStates: Map<string, ProcessorState<OUTPUT>>,
@@ -1943,6 +1946,7 @@ export class ProcessorRunner {
           abortSignal,
           next[1],
         );
+        carryToolTerminalSource(next[0], result.part);
         results.push(result);
         if (result.blocked) break;
         next = takeFrom();
@@ -1969,6 +1973,7 @@ export class ProcessorRunner {
         writer,
         abortSignal,
       );
+      carryToolTerminalSource(next, result.part);
       results.push(result);
       if (result.blocked) {
         break;
@@ -2072,6 +2077,7 @@ export class ProcessorRunner {
           abortSignal,
           index + 1,
         );
+        carryToolTerminalSource(part, result.part);
         results.push(result);
         if (result.blocked) return results;
         const reprocessed = await this.drainReprocessParts(
@@ -2907,7 +2913,11 @@ export class ProcessorRunner {
     const resourceId = args.resourceId ?? memoryContext?.resourceId;
     if (!args.memory || !threadId || !resourceId) return undefined;
     // The batch flush cannot forward an observational memory source write guard.
-    if (memoryContext?.observationalMemorySourceWriteGuard ?? args.messageList.serialize().memoryInfo?.observationalMemorySourceWriteGuard) return undefined;
+    if (
+      memoryContext?.observationalMemorySourceWriteGuard ??
+      args.messageList.serialize().memoryInfo?.observationalMemorySourceWriteGuard
+    )
+      return undefined;
 
     return new StateSignalStepBatch({
       memory: args.memory,

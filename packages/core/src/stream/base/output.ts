@@ -65,6 +65,13 @@ import { getTransformedSchema } from './schema';
 import { packStepMessageMirrors, unpackStepMessageMirrors } from './step-message-mirrors';
 import { dedupeStepRequests, rehydrateStepRequests } from './step-request-dedupe';
 import { ToolCallRepeats } from './tool-call-repeats';
+import {
+  bindToolTerminalSource,
+  bindToolTerminalTransforms,
+  carryToolTerminalSource,
+  misattributesToolTerminal,
+  toolTerminalIdentity,
+} from './tool-terminal-source';
 
 const primaryUsageCountKeys = ['inputTokens', 'outputTokens', 'totalTokens'] as const satisfies ReadonlyArray<
   keyof LanguageModelUsage
@@ -169,6 +176,9 @@ export function persistProcessorDataChunk(
 
 /** The type of the terminal a call settled with (see `MastraModelOutput._recordSettledToolCall`). */
 export type SettledToolCallTerminal = 'tool-result' | 'tool-error' | 'tool-output-denied';
+
+/** A call a segment's loop settled: the tool the call is for and the type of the terminal it settled with. */
+export type SettledToolCall = { toolName: string; type: SettledToolCallTerminal };
 
 type ToolCallStreamingMeta = {
   toolName: string;
@@ -855,10 +865,10 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
    */
   readonly #restoredDeclines = new Set<string>();
   /**
-   * Calls this segment's loop settled, by id, with the type of the terminal it published for each (see
-   * `_recordSettledToolCall`).
+   * Calls this segment's loop settled, by id, with the tool each is for and the type of the terminal it published for
+   * each (see `_recordSettledToolCall`).
    */
-  readonly #settledToolCalls = new Map<string, SettledToolCallTerminal>();
+  readonly #settledToolCalls = new Map<string, SettledToolCall>();
   /**
    * How many loop StepResults the `step-finish` chunks seen so far carried. The loop adds one per
    * step it completes; an attempt retried after an API error adds none, so its `step-finish`
@@ -1230,6 +1240,11 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
               // Create a ProcessorStreamWriter from the controller so processOutputStream can emit custom chunks
               const writer = getStreamWriter(controller);
 
+              // A tool terminal the model streamed (a provider-executed result or error) is bound to its call, and
+              // so is the part a processor returns for it: a part naming another call, tool or outcome is withheld
+              // before the run records it (see `tool-terminal-source`).
+              const identity = toolTerminalIdentity(chunk);
+              if (identity) bindToolTerminalSource(chunk, identity);
               const {
                 part: processed,
                 blocked,
@@ -1263,6 +1278,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                 enqueueTripwire(reason, tripwireOptions, processorId);
                 return;
               }
+              carryToolTerminalSource(chunk, processed);
               if (processed) {
                 controller.enqueue(processed as ChunkType<OUTPUT>);
               }
@@ -1439,6 +1455,10 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
     this.#baseStream = processedStream.pipeThrough(
       new TransformStream<ChunkType<OUTPUT>, ChunkType<OUTPUT>>({
         transform: async (chunk, controller) => {
+          // A tool terminal an output processor gave another call's id, another tool's name or another outcome
+          // than the terminal it came from settles nothing: it is neither recorded nor emitted (see
+          // `tool-terminal-source`).
+          if (misattributesToolTerminal(chunk)) return;
           let outboundChunk = chunk;
           let suppressChunkEmission = false;
           // A stream that fails after a tool input finished but before its final tool-call
@@ -3269,7 +3289,11 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
     );
   }
 
-  /** @internal Shared fanout must retain signal chunks, with the existing transforms applied. */
+  /**
+   * @internal Shared fanout must retain signal chunks, with the existing transforms applied. The transforms get their
+   * own copy of each tool terminal, so what they do to it never reaches the run's records, and each terminal they put
+   * out stays bound to the call it came from (see `bindToolTerminalTransforms`).
+   */
   __getUnfilteredFullStream() {
     const configuredTransforms = this.#options.experimentalTransform;
     if (!configuredTransforms) {
@@ -3277,11 +3301,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
     }
 
     const transforms = typeof configuredTransforms === 'function' ? [configuredTransforms] : configuredTransforms;
-    let stream = this.#createEventedStream();
-    for (const transform of transforms) {
-      stream = stream.pipeThrough(transform());
-    }
-    return stream;
+    return bindToolTerminalTransforms(this.#createEventedStream(), transforms);
   }
 
   /**
@@ -3860,18 +3880,21 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
   }
 
   /**
-   * @internal Record, from the loop, a call this segment settles and the type of the terminal it is
-   * about to publish for it: a tool result or error the batch produced, or a decline. The loop records
-   * it before the run's output processors and stream transform see the chunk, so nothing they do to
-   * the chunk (another id, another type) reaches it. The first record for an id wins, as the first
-   * terminal does for a consumer.
+   * @internal Record, from the loop, a call this segment settles, the tool the call is for and the type
+   * of the terminal it is about to publish for it: a tool result or error the batch produced, or a
+   * decline. The loop records it before the run's output processors and stream transform see the chunk,
+   * so nothing they do to the chunk (another id, another tool name, another type) reaches it. The first
+   * record for an id wins, as the first terminal does for a consumer.
    */
-  _recordSettledToolCall(toolCallId: string, type: SettledToolCallTerminal): void {
-    if (!this.#settledToolCalls.has(toolCallId)) this.#settledToolCalls.set(toolCallId, type);
+  _recordSettledToolCall(toolCallId: string, toolName: string, type: SettledToolCallTerminal): void {
+    if (!this.#settledToolCalls.has(toolCallId)) this.#settledToolCalls.set(toolCallId, { toolName, type });
   }
 
-  /** @internal The terminal type this segment's loop settled the call with, if it settled it (see `_recordSettledToolCall`). */
-  _settledToolCall(toolCallId: string): SettledToolCallTerminal | undefined {
+  /**
+   * @internal The tool and terminal type this segment's loop settled the call with, if it settled it (see
+   * `_recordSettledToolCall`).
+   */
+  _settledToolCall(toolCallId: string): SettledToolCall | undefined {
     return this.#settledToolCalls.get(toolCallId);
   }
 

@@ -4,7 +4,12 @@ import type { ProcessorState, ProcessorStreamWriter } from '../../../processors'
 import type { ProcessorRunner } from '../../../processors/runner';
 import type { RequestContext } from '../../../request-context';
 import { safeEnqueue } from '../../../stream/base';
-import { bindToolTerminalSource, getToolTerminalSource } from '../../../stream/base/tool-terminal-source';
+import {
+  bindToolTerminalSource,
+  carryToolTerminalSource,
+  misattributesToolTerminal,
+  toolTerminalIdentity,
+} from '../../../stream/base/tool-terminal-source';
 import type { ChunkType, TripwirePayload } from '../../../stream/types';
 
 /**
@@ -17,8 +22,11 @@ import type { ChunkType, TripwirePayload } from '../../../stream/types';
  * never published in its place.
  *
  * A tool result, tool error or decline is bound to the call it came from first (see
- * `tool-terminal-source`), and so is the part a processor returns in its place: a part that names
- * another call, or another outcome, then ends no call for the run's thread subscribers.
+ * `tool-terminal-source`), and so is the part a processor returns in its place, or reprocesses for
+ * it. A processor may change what such a part says (its result, error or reason) or drop it, but not
+ * whose terminal it is: a part that names another call, another tool or another outcome than the
+ * terminal it came from is withheld, as if the processor had dropped it, so it neither ends a call
+ * nor reaches the run's records.
  */
 export async function processAndEnqueueOutputChunk<OUTPUT>(
   chunk: ChunkType<OUTPUT>,
@@ -46,16 +54,15 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
     holdTripwire?: boolean;
   },
 ): Promise<ChunkType<OUTPUT> | null> {
-  if (chunk.type === 'tool-result' || chunk.type === 'tool-error' || chunk.type === 'tool-output-denied') {
-    bindToolTerminalSource(chunk, { toolCallId: chunk.payload.toolCallId, type: chunk.type });
-  }
+  const identity = toolTerminalIdentity(chunk);
+  if (identity) bindToolTerminalSource(chunk, identity);
   if (!runner || !processorStates) {
     safeEnqueue(controller, chunk);
     return chunk;
   }
   const states = processorStates as Map<string, ProcessorState<OUTPUT>>;
   const {
-    part: processed,
+    part: returned,
     blocked,
     reason,
     tripwireOptions,
@@ -79,9 +86,9 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
     return null;
   }
 
+  carryToolTerminalSource(chunk, returned);
+  const processed = misattributesToolTerminal(returned) ? null : returned;
   if (processed) {
-    const source = getToolTerminalSource(chunk);
-    if (source && processed !== chunk && typeof processed === 'object') bindToolTerminalSource(processed, source);
     safeEnqueue(controller, processed as ChunkType<OUTPUT>);
   }
 
@@ -101,7 +108,7 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
       enqueueTripwire(r.reason, r.tripwireOptions, r.processorId);
       return processed ? (processed as ChunkType<OUTPUT>) : null;
     }
-    if (r.part != null) {
+    if (r.part != null && !misattributesToolTerminal(r.part)) {
       safeEnqueue(controller, r.part as ChunkType<OUTPUT>);
     }
   }

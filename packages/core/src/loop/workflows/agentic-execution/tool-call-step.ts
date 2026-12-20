@@ -718,7 +718,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         let processed: ChunkType<OUTPUT> | null;
         // The call settles with this decline, whatever the processors make of the chunk: the run's output
         // records it first, out of band (see `MastraModelOutput._recordSettledToolCall`).
-        streamState.recordSettledToolCall?.(declined.toolCallId, 'tool-output-denied');
+        streamState.recordSettledToolCall?.(declined.toolCallId, declined.toolName, 'tool-output-denied');
         try {
           processed = await processAndEnqueueOutputChunk(deniedChunk, {
             runner: declineProcessorRunner,

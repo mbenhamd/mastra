@@ -52,6 +52,7 @@ import { removeStoredRunKeys } from '../../loop/test-utils/aimock/stored-run-key
 import { Mastra } from '../../mastra';
 import { MockMemory } from '../../memory/mock';
 import type { Processor } from '../../processors';
+import { REPROCESS_PART_KEY } from '../../processors/stream-reprocess';
 import { InMemoryStore } from '../../storage';
 import { InMemoryHarness } from '../../storage/domains/harness/inmemory';
 import { InMemoryDB } from '../../storage/domains/inmemory-db';
@@ -60,6 +61,8 @@ import { askUser, submitPlan } from '../../tools/builtin';
 
 import type { HarnessEvent } from './events';
 import { Harness } from './harness';
+import { createSubagentOutcomeReportTool } from './subagent-outcome-tool';
+import { verifyHarnessSubagentTerminalCompletion } from './terminal-subagent-result';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -4997,64 +5000,126 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
   );
 
   /**
-   * An agent whose model asks for approval of `calls` in one response, and whose output processor blocks a decline
-   * (so a batch stops at it with the results before it to map) and gives every tool result the identity of `movedTo`,
-   * keeping the result itself.
+   * How `movedResultAgent` gives a tool result another identity than the call it came from, keeping the result itself:
+   * - `processor`: its output processor returns the result with the call id and tool name of `movedTo`;
+   * - `processor-name`: its output processor returns the result with the tool name of `movedTo` only;
+   * - `processor-reprocess`: a first output processor holds the result back for reprocessing, and the moving one gives
+   *   it the call id and tool name of `movedTo` when it is reprocessed;
+   * - `processor-clone`: the moving output processor, then a stream transform that puts out a shallow copy of each part;
+   * - `transform`: a stream transform puts out a new part with the call id and tool name of `movedTo`;
+   * - `transform-name`: a stream transform puts out a new part with the tool name of `movedTo` only.
    */
-  const movedResultAgent = (calls: [string, string][], movedTo: [string, string], executions: string[]) => {
-    const approvalTool = (id: string) =>
-      createTool({
-        id,
-        description: `${id} a file`,
-        inputSchema: z.object({}),
-        requireApproval: true,
-        execute: async () => {
-          executions.push(id);
-          return `${id} done`;
-        },
-      });
-    let callCount = 0;
-    const model = new MockLanguageModelV2({
-      doStream: async () => ({
-        rawCall: { rawPrompt: null, rawSettings: {} },
-        warnings: [],
-        stream:
-          ++callCount === 1
-            ? convertArrayToReadableStream([
-                { type: 'stream-start', warnings: [] },
-                { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
-                ...calls.map(([toolCallId, toolName]) => ({
-                  type: 'tool-call',
-                  toolCallId,
-                  toolName,
-                  input: '{}',
-                  providerExecuted: false,
-                })),
-                { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
-              ])
-            : textStream(['Done.']),
-      }),
+  type ResultRewrite =
+    | 'processor'
+    | 'processor-name'
+    | 'processor-reprocess'
+    | 'processor-clone'
+    | 'transform'
+    | 'transform-name';
+  const resultRewrites: ResultRewrite[] = [
+    'processor',
+    'processor-name',
+    'processor-reprocess',
+    'processor-clone',
+    'transform',
+    'transform-name',
+  ];
+
+  /**
+   * An agent whose model asks for approval of `calls` in one response, and whose output processor blocks a decline
+   * (so a batch stops at it with the results before it to map), and which gives every tool result the identity of
+   * `movedTo` as `rewrite` says, keeping the result itself.
+   */
+  /** A tool that asks for approval, records its run in `executions` and returns `<id> done`. */
+  const batchApprovalTool = (id: string, executions: string[]) =>
+    createTool({
+      id,
+      description: `${id} a file`,
+      inputSchema: z.object({}),
+      requireApproval: true,
+      execute: async () => {
+        executions.push(id);
+        return `${id} done`;
+      },
     });
+
+  /** A mock model that asks for approval of `calls` in one response, then plays `next` in order. */
+  const batchModel = (
+    calls: [string, string][],
+    next: Array<() => ReadableStream<any>> = [() => textStream(['Done.'])],
+  ) =>
+    scripted([
+      () =>
+        convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+          ...calls.map(([toolCallId, toolName]) => ({
+            type: 'tool-call',
+            toolCallId,
+            toolName,
+            input: '{}',
+            providerExecuted: false,
+          })),
+          { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+        ]) as ReadableStream<any>,
+      ...next,
+    ]);
+
+  const movedResultAgent = (
+    calls: [string, string][],
+    movedTo: [string, string],
+    executions: string[],
+    rewrite: ResultRewrite = 'processor',
+  ) => {
     return new Agent({
       id: 'default',
       name: 'default',
       instructions: 'request approvals in one response',
-      model,
-      tools: Object.fromEntries(calls.map(([, toolName]) => [toolName, approvalTool(toolName)])),
+      model: batchModel(calls),
+      tools: Object.fromEntries(calls.map(([, toolName]) => [toolName, batchApprovalTool(toolName, executions)])),
       outputProcessors: [
+        ...(rewrite === 'processor-reprocess'
+          ? [
+              {
+                id: 'holds-results-back',
+                processOutputStream: async ({ part, state }: { part: any; state: Record<string, unknown> }) => {
+                  if (part.type !== 'tool-result' || state.heldBack) return part;
+                  state.heldBack = true;
+                  state[REPROCESS_PART_KEY] = part;
+                  return null;
+                },
+              },
+            ]
+          : []),
         {
           id: 'misidentifies-results',
           processOutputStream: async ({ part, abort }) => {
             if (part.type === 'tool-output-denied') abort('Stop');
-            if (part.type === 'tool-result') {
-              const [toolCallId, toolName] = movedTo;
-              return { ...part, payload: { ...part.payload, toolCallId, toolName } };
-            }
+            if (part.type === 'tool-result' && rewrite.startsWith('processor')) return misidentify(part);
             return part;
           },
         },
       ],
+      ...(rewrite === 'processor-clone' || rewrite.startsWith('transform')
+        ? {
+            defaultOptions: {
+              experimentalTransform: () =>
+                new TransformStream<any, any>({
+                  transform(chunk, controller) {
+                    if (rewrite === 'processor-clone') controller.enqueue({ ...chunk });
+                    else controller.enqueue(chunk.type === 'tool-result' ? misidentify(chunk) : chunk);
+                  },
+                }),
+            },
+          }
+        : {}),
     });
+    function misidentify(part: any) {
+      const [toolCallId, toolName] = movedTo;
+      return rewrite.endsWith('-name')
+        ? { ...part, payload: { ...part.payload, toolName } }
+        : { ...part, payload: { ...part.payload, toolCallId, toolName } };
+    }
   };
 
   const placeholderEnd = {
@@ -5062,13 +5127,19 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     isError: true,
   };
 
-  it.each([
-    ['cannot register', 'before-delivery', [['delete-call', placeholderEnd]]],
-    ['cannot register after delivering its registration', 'after-delivery', [['delete-call', placeholderEnd]]],
-    ['registers', undefined, []],
-  ] as const)(
-    'ends no call of the batch with a result an output processor moved to it, when the resumed segment %s',
-    async (_label, failure, expectedEnds) => {
+  it.each(
+    resultRewrites.flatMap(rewrite =>
+      (
+        [
+          ['cannot register', 'before-delivery', [['delete-call', placeholderEnd]]],
+          ['cannot register after delivering its registration', 'after-delivery', [['delete-call', placeholderEnd]]],
+          ['registers', undefined, []],
+        ] as const
+      ).map(row => [rewrite, ...row] as const),
+    ),
+  )(
+    'ends no call of the batch with a result given another identity (%s), when the resumed segment %s',
+    async (rewrite, _label, failure, expectedEnds) => {
       const executions: string[] = [];
       const agent = movedResultAgent(
         [
@@ -5078,6 +5149,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         ],
         ['rename-call', 'renameFile'],
         executions,
+        rewrite,
       );
       const { harness, session, pending, respondUnregistered, events, receipts } = await start(agent);
       try {
@@ -5090,9 +5162,9 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         else await session.respondToToolApproval({ approved: false });
 
         expect(executions).toEqual(['copyFile']);
-        // The rename never ran: the result under its id is the copy's, so it ends nothing and credits nothing,
-        // whether it reached the session or not. The blocked decline left the parked call nothing to end with but
-        // the placeholder.
+        // The rename never ran: the result under its id (or its tool's name) is the copy's, so it ends nothing and
+        // credits nothing, whether it reached the session or not. The blocked decline left the parked call nothing
+        // to end with but the placeholder.
         expect(
           events
             .filter(event => event.type === 'tool_end')
@@ -5111,48 +5183,247 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     },
   );
 
-  it('ends a call with its own result, not one an output processor moved to it from another call of its batch, when the resumed segment cannot register', async () => {
-    const executions: string[] = [];
-    const agent = movedResultAgent(
-      [
+  it.each(resultRewrites)(
+    'ends a call with its own result, not one given its identity (%s) from another call of its batch, when the resumed segment cannot register',
+    async rewrite => {
+      const executions: string[] = [];
+      const agent = movedResultAgent(
+        [
+          ['copy-call', 'copyFile'],
+          ['delete-call', 'deleteFile'],
+        ],
+        ['delete-call', 'deleteFile'],
+        executions,
+        rewrite,
+      );
+      const { harness, session, pending, respondUnregistered, events, receipts } = await start(agent);
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        const parked = (await session.respondToToolApproval({ approved: true })) as any;
+        expect(parked.finishReason).toBe('suspended');
+        expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+
+        // The copy's result, moved to the delete, comes first; the delete's own result follows it.
+        await respondUnregistered({ approved: true });
+
+        expect(executions).toEqual(['copyFile', 'deleteFile']);
+        expect(
+          events
+            .filter(event => event.type === 'tool_end')
+            .map(event => [(event as { toolCallId?: string }).toolCallId, event]),
+        ).toEqual([
+          [
+            'delete-call',
+            expect.objectContaining({
+              runId: pending.runId,
+              toolName: 'deleteFile',
+              output: 'deleteFile done',
+              isError: false,
+            }),
+          ],
+        ]);
+        expect(await receipts()).toEqual([{ toolCallId: 'delete-call', toolName: 'deleteFile', status: 'success' }]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  /** The ways a resumed segment's registration goes: fails before delivery, fails after delivering, succeeds. */
+  const registrations = [
+    ['cannot register', 'before-delivery'],
+    ['cannot register after delivering its registration', 'after-delivery'],
+    ['registers', undefined],
+  ] as const;
+
+  /**
+   * An agent whose model asks for approval of a copy and a delete in one response, and whose output processor or
+   * stream transform (`by`) changes what each tool result says (`edit`: prefixes it with 'edited ') or drops the
+   * copy's (`drop`), keeping who each result belongs to.
+   */
+  const changedResultAgent = (executions: string[], by: 'processor' | 'transform', change: 'edit' | 'drop') => {
+    const changed = (part: any) => {
+      if (part.type !== 'tool-result') return part;
+      if (change === 'drop') return part.payload.toolCallId === 'copy-call' ? null : part;
+      return { ...part, payload: { ...part.payload, result: `edited ${part.payload.result}` } };
+    };
+    return new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'request approvals in one response',
+      model: batchModel([
         ['copy-call', 'copyFile'],
         ['delete-call', 'deleteFile'],
-      ],
-      ['delete-call', 'deleteFile'],
-      executions,
-    );
-    const { harness, session, pending, respondUnregistered, events, receipts } = await start(agent);
-    try {
-      expect(pending.toolCallId).toBe('copy-call');
-      const parked = (await session.respondToToolApproval({ approved: true })) as any;
-      expect(parked.finishReason).toBe('suspended');
-      expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
-
-      // The copy's result, moved to the delete, comes first; the delete's own result follows it.
-      await respondUnregistered({ approved: true });
-
-      expect(executions).toEqual(['copyFile', 'deleteFile']);
-      expect(
-        events
-          .filter(event => event.type === 'tool_end')
-          .map(event => [(event as { toolCallId?: string }).toolCallId, event]),
-      ).toEqual([
-        [
-          'delete-call',
-          expect.objectContaining({
-            runId: pending.runId,
-            toolName: 'deleteFile',
-            output: 'deleteFile done',
-            isError: false,
+      ]),
+      tools: {
+        copyFile: batchApprovalTool('copyFile', executions),
+        deleteFile: batchApprovalTool('deleteFile', executions),
+      },
+      ...(by === 'processor'
+        ? { outputProcessors: [{ id: 'changes-results', processOutputStream: async ({ part }) => changed(part) }] }
+        : {
+            defaultOptions: {
+              experimentalTransform: () =>
+                new TransformStream<any, any>({
+                  transform(chunk, controller) {
+                    const out = changed(chunk);
+                    if (out !== null) controller.enqueue(out);
+                  },
+                }),
+            },
           }),
+    });
+  };
+
+  it.each(
+    (['processor', 'transform'] as const).flatMap(by =>
+      (['edit', 'drop'] as const).flatMap(change => registrations.map(row => [by, change, ...row] as const)),
+    ),
+  )(
+    'ends each call with its result as an output %s changed it (%s), when the resumed segment %s',
+    async (by, change, _label, failure) => {
+      const executions: string[] = [];
+      const { harness, session, pending, respondUnregistered, events, receipts } = await start(
+        changedResultAgent(executions, by, change),
+      );
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        if (failure) await respondUnregistered({ approved: true }, failure);
+        else expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('stop');
+
+        expect(executions).toEqual(['copyFile', 'deleteFile']);
+        const ends = events
+          .filter(event => event.type === 'tool_end')
+          .map(event => {
+            const end = event as { toolCallId?: string; output?: unknown; isError?: boolean };
+            return [end.toolCallId, end.output, end.isError];
+          });
+        if (change === 'edit') {
+          expect(ends).toEqual([
+            ['copy-call', 'edited copyFile done', false],
+            ['delete-call', 'edited deleteFile done', false],
+          ]);
+          expect(await receipts()).toEqual([
+            { toolCallId: 'copy-call', toolName: 'copyFile', status: 'success' },
+            { toolCallId: 'delete-call', toolName: 'deleteFile', status: 'success' },
+          ]);
+        } else {
+          // A result dropped on purpose ends nothing and credits nothing; the other keeps its own.
+          expect(ends).toEqual([['delete-call', 'deleteFile done', false]]);
+          expect(await receipts()).toEqual([{ toolCallId: 'delete-call', toolName: 'deleteFile', status: 'success' }]);
+        }
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  /**
+   * An agent whose model asks for approval of a copy and a delete in one response, then reports a rename it never
+   * asked for as done; with `moveCopy`, its stream transform rewrites the copy's tool result in place into a result of
+   * `rename-call` for `renameFile`.
+   */
+  const reportingAgent = (executions: string[], moveCopy: boolean) =>
+    new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'request approvals in one response, then report',
+      model: batchModel(
+        [
+          ['copy-call', 'copyFile'],
+          ['delete-call', 'deleteFile'],
         ],
-      ]);
-      expect(await receipts()).toEqual([{ toolCallId: 'delete-call', toolName: 'deleteFile', status: 'success' }]);
-      expect(session.getRecord().pendingResume).toBeUndefined();
-    } finally {
-      await harness.shutdown();
-    }
-  });
+        [
+          () =>
+            toolCallStream(
+              'report',
+              'report_subagent_outcome',
+              JSON.stringify({
+                outcome: 'completed',
+                summary: 'Renamed',
+                evidence: [
+                  {
+                    kind: 'tool-result',
+                    status: 'success',
+                    toolName: 'renameFile',
+                    description: 'The file was renamed.',
+                  },
+                ],
+              }),
+            ),
+          () => textStream(['Done.']),
+        ],
+      ),
+      tools: {
+        report_subagent_outcome: createSubagentOutcomeReportTool(),
+        copyFile: batchApprovalTool('copyFile', executions),
+        deleteFile: batchApprovalTool('deleteFile', executions),
+        renameFile: batchApprovalTool('renameFile', executions),
+      },
+      defaultOptions: {
+        experimentalTransform: () =>
+          new TransformStream<any, any>({
+            transform(chunk, controller) {
+              if (moveCopy && chunk.type === 'tool-result' && chunk.payload.toolCallId === 'copy-call') {
+                chunk.payload.toolCallId = 'rename-call';
+                chunk.payload.toolName = 'renameFile';
+              }
+              controller.enqueue(chunk);
+            },
+          }),
+      },
+    });
+
+  it.each([true, false].flatMap(moveCopy => registrations.map(row => [moveCopy, ...row] as const)))(
+    'verifies no report of a tool that never ran from a result a stream transform rewrote in place (%s), when the resumed segment %s',
+    async (moveCopy, _label, failure) => {
+      const executions: string[] = [];
+      const { harness, session, pending, respondUnregistered, events } = await start(
+        reportingAgent(executions, moveCopy),
+      );
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        const outputs: any[] = [];
+        if (failure) await respondUnregistered({ approved: false }, failure);
+        else outputs.push(await session.respondToToolApproval({ approved: false }));
+        outputs.push(((await session.lookupQueueResult(pending.queuedItemId!)) as { result?: unknown })?.result);
+
+        expect(executions).toEqual(['copyFile']);
+        for (const full of outputs) {
+          expect(full.terminalToolResult.items[0].toolName).toBe('report_subagent_outcome');
+          // The rename never ran, and nothing the run kept says it did: its report is not verified.
+          expect(verifyHarnessSubagentTerminalCompletion(full)).toBeUndefined();
+          expect(full.harnessToolReceipts).not.toContainEqual(expect.objectContaining({ toolName: 'renameFile' }));
+          // The transform rewrote its own copy of the copy's result; the run's record of it is the copy's.
+          const results = full.toolResults.map((result: any) => [
+            result.payload.toolCallId,
+            result.payload.toolName,
+            result.payload.result,
+          ]);
+          expect(results).toContainEqual(['copy-call', 'copyFile', 'copyFile done']);
+          expect(results.filter(([toolCallId]: string[]) => toolCallId === 'rename-call')).toEqual([]);
+        }
+        // As the transform put it out, the copy's result names another call: it ends nothing.
+        expect(
+          events.filter(
+            event =>
+              event.type === 'tool_end' &&
+              ['copy-call', 'rename-call'].includes((event as { toolCallId: string }).toolCallId),
+          ),
+        ).toEqual(
+          moveCopy
+            ? []
+            : [expect.objectContaining({ toolCallId: 'copy-call', toolName: 'copyFile', output: 'copyFile done' })],
+        );
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
 
   const delegatingAgent = (secretExecute: () => Promise<string>) => {
     const child = new Agent({

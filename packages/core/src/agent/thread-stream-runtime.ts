@@ -6527,9 +6527,9 @@ export class AgentThreadStreamRuntime {
        * The tool results, tool errors and declined approvals this stream carries in its own run, by call id: the
        * first for each id, as subscribers receive it (after the run's output processors and transform), and none
        * for an id once a `tool-call` under it came first. A part counts only for a call the segment's loop settled
-       * with a terminal of the part's type, as the loop recorded it out of band (`_settledToolCall`): a processor
-       * or transform that gives a part another call's id or type cannot end a call the batch did not settle so,
-       * whatever content it puts in the part. Taken as the source is read. Once the registration failed
+       * for the part's tool with a terminal of the part's type, as the loop recorded it out of band
+       * (`_settledToolCall`): a processor or transform that gives a part another call's id, another tool's name or
+       * another type cannot end a call the batch did not settle so, whatever content it puts in the part. Taken as the source is read. Once the registration failed
        * (`recover`), the source is read ahead of publication, so a segment whose publication fails, or stalls,
        * still has them; until then it is read part by part as it is published, and a registered segment
        * (`discard`) keeps none. Settles when the source ends or the stream stops, or through `endUnlessReading`
@@ -6546,10 +6546,12 @@ export class AgentThreadStreamRuntime {
             if (toolTerminalCapture === capture) toolTerminalCapture = undefined;
             resolveTerminals(
               new Map(
-                [...capture.terminals].filter(
-                  ([toolCallId, part]) =>
-                    part !== null && output._settledToolCall?.(toolCallId) === (part as { type?: unknown }).type,
-                ),
+                [...capture.terminals].filter(([toolCallId, part]) => {
+                  if (part === null) return false;
+                  const settled = output._settledToolCall?.(toolCallId);
+                  const { type, payload } = part as { type?: unknown; payload?: { toolName?: unknown } };
+                  return settled !== undefined && settled.type === type && settled.toolName === payload?.toolName;
+                }),
               ),
             );
           },

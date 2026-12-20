@@ -133,6 +133,7 @@ import type {
 import type { ObservationalMemorySourceWriteGuard } from '../../storage/types';
 import { ProviderResultCancelledError } from '../../stream/base/output';
 import type { MastraModelOutput, FullOutput } from '../../stream/base/output';
+import { misattributesToolTerminal } from '../../stream/base/tool-terminal-source';
 
 import {
   normalizeToolPayloadTransformPolicy,
@@ -1018,6 +1019,24 @@ export interface QueueBackpressureDrop {
   maxQueueDepth: number;
   source: 'queue' | 'goal';
   goalId?: string;
+}
+
+/**
+ * The run's output without the tool results, in `toolResults` and in each step's, that something changed after the
+ * run recorded them into another call's, another tool's or another outcome's terminal than the one they came from (see
+ * `misattributesToolTerminal`). Those records are read as evidence of what the run's tools did when no receipt names
+ * the call, before the output is stored, after which nothing can tell where they came from.
+ */
+function withoutMisattributedToolResults(full: FullOutput<unknown>): FullOutput<unknown> {
+  const tainted = (results: unknown): boolean => Array.isArray(results) && results.some(misattributesToolTerminal);
+  const clean = <T>(results: T[]): T[] => results.filter(result => !misattributesToolTerminal(result));
+  const steps = Array.isArray(full.steps) ? full.steps : [];
+  if (!tainted(full.toolResults) && !steps.some(step => tainted(step?.toolResults))) return full;
+  return {
+    ...full,
+    toolResults: tainted(full.toolResults) ? clean(full.toolResults) : full.toolResults,
+    steps: steps.map(step => (tainted(step?.toolResults) ? { ...step, toolResults: clean(step.toolResults) } : step)),
+  };
 }
 
 /**
@@ -6392,7 +6411,11 @@ export class Session {
     const receiptState = this._runToolReceipts.get(runId);
     const full = materializeHarnessTerminalText(
       withHarnessSubagentBudgetExhausted(
-        withHarnessSubagentToolReceipts(rawFull, receiptState?.receipts ?? [], receiptState?.overflow ?? false),
+        withHarnessSubagentToolReceipts(
+          withoutMisattributedToolResults(rawFull),
+          receiptState?.receipts ?? [],
+          receiptState?.overflow ?? false,
+        ),
         this._subagentBudget?.exhausted,
       ),
     );
@@ -6604,6 +6627,22 @@ export class Session {
     if (candidate === undefined || this._activeToolRunIds.get(candidate) !== runId) return undefined;
     this._activeTools.delete(toolCallId);
     return candidate;
+  }
+
+  /**
+   * Whether a terminal chunk names another tool than the call this run started
+   * under its id: an output processor or stream transform gave it another
+   * tool's name, so it is no outcome of that call. It ends nothing, and the
+   * call stays active. (A parked call has no active entry; the run's output
+   * checks its terminal against the tool the loop settled it for, see
+   * `MastraModelOutput._settledToolCall`.)
+   */
+  private _terminalNamesAnotherTool(runId: string | undefined, toolCallId: string, toolName: unknown): boolean {
+    if (typeof toolName !== 'string' || toolName === '') return false;
+    const candidate = this._activeTools.get(toolCallId);
+    return (
+      candidate !== undefined && this._activeToolRunIds.get(candidate) === runId && candidate.toolName !== toolName
+    );
   }
 
   /**
@@ -6910,6 +6949,7 @@ export class Session {
         // A declined approval ends its call with this chunk instead of a
         // `tool-result` (see `_emitToolEnd`).
         const payload = chunk.payload as { toolCallId: string; toolName?: string };
+        if (this._terminalNamesAnotherTool(runId, payload.toolCallId, payload.toolName)) return;
         // A stale decline from another run must leave that run's call active.
         const activeTool = this._takeActiveToolOfRun(payload.toolCallId, runId);
         const toolName = payload.toolName || activeTool?.toolName || '';
@@ -6957,7 +6997,9 @@ export class Session {
         // The chunk payload itself carries the required `toolName` (ToolResultPayload,
         // stream/types.ts) on BOTH the initial and resume paths, so prefer it; fall
         // back to the `_activeTools` entry for any chunk shape that omits it. A
-        // late result from another run must leave that run's call active.
+        // late result from another run must leave that run's call active, and a
+        // result naming another tool than its call ends nothing.
+        if (this._terminalNamesAnotherTool(runId, payload.toolCallId, payload.toolName)) return;
         const activeTool = this._takeActiveToolOfRun(payload.toolCallId, runId);
         const toolName = payload.toolName || activeTool?.toolName || '';
         // Suppress a real terminal that arrives AFTER a synthetic aborted tool_end
@@ -6974,7 +7016,8 @@ export class Session {
         // (ToolErrorPayload, stream/types.ts) so a resumed/replayed `tool-error`
         // carries the real name; fall back to `_activeTools` for chunk shapes
         // that omit it. A late error from another run must leave that run's call
-        // active.
+        // active, and an error naming another tool than its call ends nothing.
+        if (this._terminalNamesAnotherTool(runId, payload.toolCallId, payload.toolName)) return;
         const activeTool = this._takeActiveToolOfRun(payload.toolCallId, runId);
         const toolName = payload.toolName || activeTool?.toolName || '';
         // One-shot suppression of a late real terminal after a synthetic abort (S1).

@@ -443,10 +443,10 @@ export type LoopRun<Tools extends ToolSet = ToolSet, OUTPUT = undefined> = LoopO
      */
     recordRestoredDecline?: (toolCallId: string) => void;
     /**
-     * @internal Record a call this segment settles, with the type of the terminal the loop is about to
-     * publish for it (see `MastraModelOutput._recordSettledToolCall`).
+     * @internal Record a call this segment settles, with the tool it is for and the type of the terminal
+     * the loop is about to publish for it (see `MastraModelOutput._recordSettledToolCall`).
      */
-    recordSettledToolCall?: (toolCallId: string, type: SettledToolCallTerminal) => void;
+    recordSettledToolCall?: (toolCallId: string, toolName: string, type: SettledToolCallTerminal) => void;
     deserialize: (state: any) => void;
   };
   methodType: ModelMethodType;

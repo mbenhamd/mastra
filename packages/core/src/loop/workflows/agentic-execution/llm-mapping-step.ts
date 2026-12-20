@@ -117,7 +117,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     // The call settles with this terminal, whatever the processors make of the chunk: the run's output
     // records it first, out of band (see `MastraModelOutput._recordSettledToolCall`).
     if (chunk.type === 'tool-result' || chunk.type === 'tool-error' || chunk.type === 'tool-output-denied') {
-      rest.streamState?.recordSettledToolCall?.(chunk.payload.toolCallId, chunk.type);
+      rest.streamState?.recordSettledToolCall?.(chunk.payload.toolCallId, chunk.payload.toolName, chunk.type);
     }
     return processAndEnqueueOutputChunk(chunk, {
       runner: processorsSupportStream ? processorRunner : undefined,
