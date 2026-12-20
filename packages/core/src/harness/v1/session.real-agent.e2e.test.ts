@@ -3483,6 +3483,147 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
     },
   );
 
+  it.each(['all calls settled', 'another call failed'] as const)(
+    'ends an approved call that runs after a decline an earlier version left unpublished once, then ends the run when a processor blocks that decline (%s)',
+    async branch => {
+      const deleteExecute = vi.fn(async () => 'must not run');
+      const renameExecute = vi.fn(async () => 'renamed');
+      const otherExecute = vi.fn(async (): Promise<string> => {
+        throw new Error('other failed');
+      });
+      const laterExecute = vi.fn(async () => 'must not run');
+      const approvalTool = (id: string, execute: () => Promise<string>) =>
+        createTool({ id, description: `${id} a file`, inputSchema: z.object({}), requireApproval: true, execute });
+      let callCount = 0;
+      const model = new MockLanguageModelV2({
+        doStream: async () => ({
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream:
+            ++callCount === 1
+              ? convertArrayToReadableStream([
+                  { type: 'stream-start', warnings: [] },
+                  { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                  ...[
+                    ['delete-call', 'deleteFile'],
+                    ['rename-call', 'renameFile'],
+                    // A failed call turns the mapping step to its branch for errors and pending calls.
+                    ...(branch === 'another call failed' ? [['other-call', 'otherFile']] : []),
+                  ].map(([toolCallId, toolName]) => ({
+                    type: 'tool-call',
+                    toolCallId,
+                    toolName,
+                    input: '{}',
+                    providerExecuted: false,
+                  })),
+                  { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+                ])
+              : // A later model step asks for another tool, which must never run.
+                callCount === 2
+                ? toolCallStream('later-call', 'laterFile', '{}')
+                : textStream(['Next turn.']),
+        }),
+      });
+      // As in the tests above, an earlier version left the decline unpublished: the processor withholds it until
+      // the upgrade, and the mark is removed. After the upgrade the processor blocks it.
+      let upgraded = false;
+      let declineInvocations = 0;
+      const delivered: Array<[string, string | undefined]> = [];
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'request both approvals in one response',
+        model,
+        tools: {
+          deleteFile: approvalTool('deleteFile', deleteExecute),
+          renameFile: approvalTool('renameFile', renameExecute),
+          otherFile: createTool({
+            id: 'otherFile',
+            description: 'a call that fails',
+            inputSchema: z.object({}),
+            execute: otherExecute,
+          }),
+          laterFile: createTool({
+            id: 'laterFile',
+            description: 'a later call',
+            inputSchema: z.object({}),
+            execute: laterExecute,
+          }),
+        },
+        defaultOptions: {
+          onChunk: async chunk => {
+            if (upgraded) delivered.push([chunk.type, (chunk.payload as { toolCallId?: string })?.toolCallId]);
+          },
+        },
+        outputProcessors: [
+          {
+            id: 'earlier-version',
+            processOutputStream: async ({ part, abort }) => {
+              if (part.type === 'tool-result') {
+                return { ...part, payload: { ...part.payload, result: `processed ${part.payload.result}` } };
+              }
+              if (part.type !== 'tool-output-denied') return part;
+              if (!upgraded) return null;
+              declineInvocations++;
+              abort('The old decline stays private.');
+            },
+          },
+        ],
+      });
+      const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore() });
+      const harness = new Harness({ mastra, modes: [{ id: 'default', agentId: 'default' }], defaultModeId: 'default' });
+      try {
+        const session = await harness.session({
+          resourceId: 'u-pre-upgrade-decline-blocked',
+          threadId: { fresh: true },
+        });
+        const events: HarnessEvent[] = [];
+        session.subscribe(event => events.push(event));
+        expect(((await session.message({ content: 'delete and rename' })) as any).finishReason).toBe('suspended');
+        const runId = session.getRecord().pendingResume!.runId;
+        expect(
+          ((await session.respondToToolApproval({ approved: false, reason: 'Keep it.' })) as any).finishReason,
+        ).toBe('suspended');
+        expect(session.getRecord().pendingResume).toMatchObject({ runId, toolCallId: 'rename-call' });
+        expect((await removeStoredRunKeys(mastra, ['declinePublished'])).declinePublished).toBeGreaterThan(0);
+        upgraded = true;
+        const modelCallsBefore = callCount;
+
+        const ended = (await session.respondToToolApproval({ approved: true })) as any;
+
+        // The rename ran once and ends once, with its processed result and its success receipt.
+        expect(deleteExecute).not.toHaveBeenCalled();
+        expect(renameExecute).toHaveBeenCalledOnce();
+        expect(declineInvocations).toBe(1);
+        expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'rename-call')).toEqual([
+          expect.objectContaining({ runId, toolName: 'renameFile', output: 'processed renamed', isError: false }),
+        ]);
+        expect(
+          (ended.harnessToolReceipts as Array<{ toolCallId: string }>).filter(
+            receipt => receipt.toolCallId === 'rename-call',
+          ),
+        ).toEqual([{ toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' }]);
+        // The blocked decline stays private: nothing delivers it, and nothing ends it.
+        expect(delivered.filter(([type]) => type === 'tool-output-denied')).toEqual([]);
+        expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'delete-call')).toEqual([]);
+        expect(JSON.stringify(events)).not.toContain('Keep it.');
+        // The block ends the run with its tripwire: no later model step, and no later tool runs.
+        expect(ended.tripwire).toMatchObject({ reason: 'The old decline stays private.' });
+        expect(callCount).toBe(modelCallsBefore);
+        expect(laterExecute).not.toHaveBeenCalled();
+        if (branch === 'another call failed') {
+          expect(otherExecute).toHaveBeenCalledOnce();
+          expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'other-call')).toEqual([
+            expect.objectContaining({ runId, toolName: 'otherFile', isError: true }),
+          ]);
+        }
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
   it.each(['blocks', 'throws', 'lets through'] as const)(
     'keeps a later call behind a declined one whose permission turned to allow while it waited (decline processor %s)',
     async outcome => {

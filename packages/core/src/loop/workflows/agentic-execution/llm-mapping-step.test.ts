@@ -697,6 +697,71 @@ describe('createLLMMappingStep HITL behavior', () => {
       ]);
       expect(onChunk.mock.calls.map(([chunk]) => chunk.type)).toEqual(['tool-output-denied', 'tool-result']);
     });
+
+    it.each([
+      {
+        branch: 'all calls settled',
+        batch: [restoredDecline, approvedResult],
+        expected: [['tool-result', 'call-b']],
+        recorded: [
+          ['call-a', 'output-denied'],
+          ['call-b', 'result'],
+        ],
+      },
+      {
+        branch: 'a call failed',
+        batch: [restoredDecline, approvedResult, failedCall],
+        expected: [
+          ['tool-error', 'call-c'],
+          ['tool-result', 'call-b'],
+        ],
+        recorded: [
+          ['call-c', 'output-error'],
+          ['call-a', 'output-denied'],
+          ['call-b', 'result'],
+        ],
+      },
+    ])(
+      'keeps a decline a processor blocks private, maps the calls that ran, then ends the run with its tripwire ($branch)',
+      async ({ batch, expected, recorded }) => {
+        const onChunk = vi.fn(async (_chunk: { type: string }) => {});
+        const step = mapper(
+          ({ part, abort }) => (part.type === 'tool-output-denied' ? abort('decline blocked') : part),
+          onChunk,
+        );
+
+        await step.execute(createExecuteParams(batch));
+
+        // B is published once, ahead of the tripwire that ends the stream; the decline never is.
+        expect(enqueued()).toEqual([...expected, ['tripwire', undefined]]);
+        expect(controller.enqueue.mock.calls.at(-1)![0].payload).toMatchObject({ reason: 'decline blocked' });
+        expect(onChunk.mock.calls.map(([chunk]) => chunk.type)).toEqual(expected.map(([type]) => type));
+        expect(recordedCallIds()).toEqual(recorded);
+        // The iteration ends the run: no later model step or tool runs.
+        expect(bail).toHaveBeenCalledTimes(1);
+        const [ended] = bail.mock.calls[0]!;
+        expect(ended.stepResult).toMatchObject({ reason: 'tripwire', isContinued: false });
+        expect(ended).not.toHaveProperty('terminalToolResult');
+      },
+    );
+
+    it('publishes one tripwire when a call that ran had already ended the run, and still ends it', async () => {
+      const step = mapper(({ part, abort }) =>
+        part.type === 'tool-output-denied'
+          ? abort('decline blocked')
+          : part.type === 'tool-result'
+            ? abort('result blocked')
+            : part,
+      );
+
+      await step.execute(createExecuteParams([restoredDecline, approvedResult]));
+
+      expect(controller.enqueue.mock.calls.map(([chunk]) => [chunk.type, chunk.payload?.reason])).toEqual([
+        ['tripwire', 'result blocked'],
+      ]);
+      expect(bail).toHaveBeenCalledTimes(1);
+      expect(bail.mock.calls[0]![0].stepResult).toMatchObject({ reason: 'tripwire', isContinued: false });
+    });
   });
 
   it('should emit tool-error for tools with errors and continue the loop for self-recovery', async () => {

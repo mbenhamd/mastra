@@ -10,7 +10,7 @@ import {
 } from '../../../processors/runner';
 import { DefaultStepResult } from '../../../stream/aisdk/v5/output-helpers';
 import { safeEnqueue } from '../../../stream/base';
-import type { ChunkType, ProviderMetadata } from '../../../stream/types';
+import type { ChunkType, ProviderMetadata, TripwirePayload } from '../../../stream/types';
 import { ChunkFrom } from '../../../stream/types';
 import {
   toolPayloadTransformAllowsTerminalToolResult,
@@ -102,11 +102,17 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
   // processor or `onChunk` failed on it; see processDeniedApproval). The step maps the batch's other
   // settled calls first, then fails the run with it. An envelope, so a reasonless rejection counts.
   let restoredDeclineFailure: { error: unknown } | undefined;
+  // The tripwire of the first decline restored from an earlier version's snapshot that an output
+  // processor blocked (see processDeniedApproval). Held, not published, while the batch's other settled
+  // calls are mapped; then the run ends with it (see endAtHeldRestoredDeclineTripwire).
+  let heldRestoredDeclineTripwire: TripwirePayload | undefined;
   // Helper function to process a chunk through output processors and enqueue it.
   // Returns the processed chunk, or null if the chunk was blocked by a processor.
+  // With `holdTripwire`, a block hands its tripwire to that callback instead of publishing it.
   async function processAndEnqueueChunk(
     chunk: ChunkType<OUTPUT>,
     terminalResolutionState: { toolResultBlocked: boolean },
+    holdTripwire?: (tripwire: TripwirePayload) => void,
   ): Promise<ChunkType<OUTPUT> | null> {
     // The call settles with this terminal, whatever the processors make of the chunk: the run's output
     // records it first, out of band (see `MastraModelOutput._recordSettledToolCall`).
@@ -121,10 +127,12 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       messageList: rest.messageList,
       streamWriter,
       controller: rest.controller,
-      onBlocked: () => {
+      onBlocked: tripwire => {
         terminalResolutionState.toolResultBlocked = true;
-        publishedTripwire = true;
+        if (holdTripwire) holdTripwire(tripwire);
+        else publishedTripwire = true;
       },
+      holdTripwire: holdTripwire !== undefined,
     });
   }
 
@@ -477,7 +485,10 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         // fresh decline (see the tool-call step's publishDeclinedApproval). The batch's other settled
         // calls are still mapped, published and recorded once; then the run fails with the error
         // (`restoredDeclineFailure`). An `onChunk` that fails on the published decline fails the run
-        // the same way, after the decline is recorded.
+        // the same way, after the decline is recorded. One that blocks the decline keeps it private and
+        // holds its tripwire, as the tool-call step does for a fresh decline: the other settled calls are
+        // mapped, then the run ends with that tripwire (`heldRestoredDeclineTripwire`), so no later
+        // model step or tool runs.
         const chunk = await transformToolChunk(
           {
             type: 'tool-output-denied',
@@ -500,7 +511,9 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         rest.streamState?.recordRestoredDecline?.(toolCall.toolCallId);
         let processed: ChunkType<OUTPUT> | null;
         try {
-          processed = await processAndEnqueueChunk(chunk, terminalResolutionState);
+          processed = await processAndEnqueueChunk(chunk, terminalResolutionState, tripwire => {
+            heldRestoredDeclineTripwire ??= tripwire;
+          });
         } catch (error) {
           restoredDeclineFailure ??= { error };
           return;
@@ -560,6 +573,28 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
             },
           });
         }
+      };
+
+      // A restored decline an output processor blocked ends the run once the batch's other settled calls are
+      // mapped, as a fresh decline that was blocked does (see endAtStoppedBatch): with its held tripwire,
+      // unless a settled call's own processing already ended the stream with one. The iteration stops there,
+      // so no later model step or tool runs.
+      const endAtHeldRestoredDeclineTripwire = (tripwire: TripwirePayload) => {
+        if (!publishedTripwire) {
+          publishedTripwire = true;
+          safeEnqueue(rest.controller, { type: 'tripwire', payload: tripwire } as ChunkType<OUTPUT>);
+        }
+        initialResult.stepResult.reason = 'tripwire';
+        initialResult.stepResult.isContinued = false;
+        refreshLatestStepResult();
+        return bail({
+          ...initialResult,
+          messages: {
+            all: rest.messageList.get.all.aiV5.model(),
+            user: rest.messageList.get.input.aiV5.model(),
+            nonUser: rest.messageList.get.response.aiV5.model(),
+          },
+        });
       };
 
       if (
@@ -773,6 +808,10 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
 
         const hasAbortedRequestTool =
           Boolean(rest.options?.abortSignal?.aborted) && inputData.some(toolCall => toolCall.aborted);
+        // A request abort keeps its own ending below.
+        if (heldRestoredDeclineTripwire && !hasAbortedRequestTool) {
+          return endAtHeldRestoredDeclineTripwire(heldRestoredDeclineTripwire);
+        }
         const recoversFromToolErrors = errorResults?.length > 0 && !hasPendingHITL && !hasAbortedRequestTool;
 
         // A delegation hook may bail on a failed delegation (e.g. the sub-agent threw). Consume
@@ -941,6 +980,8 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           if (cause) rest.tracingScope?.set(DELEGATION_FAILURE_KEY, cause);
         }
 
+        if (heldRestoredDeclineTripwire) return endAtHeldRestoredDeclineTripwire(heldRestoredDeclineTripwire);
+
         if (toolEndedRun) initialResult.stepResult.isContinued = false;
 
         const stepTools = readScoped(scopeCtx, STEP_TOOLS_KEY, 'stepTools') as ToolSet | undefined;
@@ -1060,6 +1101,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     execute: async (params: MappingStepParams) => {
       publishedTripwire = false;
       restoredDeclineFailure = undefined;
+      heldRestoredDeclineTripwire = undefined;
       const stoppedAt =
         params.inputData?.findIndex(
           toolCall => toolCall.declineBlocked !== undefined || toolCall.declineFailure !== undefined,
