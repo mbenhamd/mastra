@@ -3605,25 +3605,45 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
 describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its call with the terminal it produced', () => {
   /**
    * Rejects the first `run-registered` published after `failNextRegistration()`: before delivery, or
-   * after delivering it to this process's subscribers.
+   * after delivering it to this process's subscribers. With `opening`, the first `stream-part` published
+   * after that rejects too, or stalls until `releaseStalledPublications()`.
    */
   class ArmedRegistrationFailurePubSub extends DelayedDeliveryPubSub {
     private armed: 'before-delivery' | 'after-delivery' | undefined;
+    private armedOpening: 'rejects' | 'stalls' | undefined;
+    private readonly stalled = new Set<() => void>();
 
     constructor() {
       super(0);
     }
 
-    failNextRegistration(when: 'before-delivery' | 'after-delivery' = 'before-delivery'): void {
+    failNextRegistration(
+      when: 'before-delivery' | 'after-delivery' = 'before-delivery',
+      opening?: 'rejects' | 'stalls',
+    ): void {
       this.armed = when;
+      this.armedOpening = opening;
+    }
+
+    /** Rejects the stalled publications, so the broker comes back as failed. */
+    releaseStalledPublications(): void {
+      for (const release of this.stalled) release();
+      this.stalled.clear();
     }
 
     override async publish(topic: string, event: Omit<Event, 'id' | 'createdAt'>): Promise<void> {
       const armed = this.armed;
-      if (armed && (event.data as { type?: string } | undefined)?.type === 'run-registered') {
+      const type = (event.data as { type?: string } | undefined)?.type;
+      if (armed && type === 'run-registered') {
         this.armed = undefined;
         if (armed === 'after-delivery') await super.publish(topic, event);
         throw new Error('injected run-registered publication failure');
+      }
+      const opening = this.armedOpening;
+      if (!armed && opening && type === 'stream-part') {
+        this.armedOpening = undefined;
+        if (opening === 'stalls') await new Promise<void>(release => this.stalled.add(release));
+        throw new Error('injected stream-part publication failure');
       }
       return super.publish(topic, event);
     }
@@ -3664,8 +3684,9 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     const respondUnregistered = async (
       response: { approved: boolean; reason?: string },
       failure: 'before-delivery' | 'after-delivery' = 'before-delivery',
+      opening?: 'rejects' | 'stalls',
     ) => {
-      pubsub.failNextRegistration(failure);
+      pubsub.failNextRegistration(failure, opening);
       const rejection = await session.respondToToolApproval(response).then(
         () => undefined,
         error => error,
@@ -3677,7 +3698,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     const receipts = async () =>
       ((await session.lookupQueueResult(pending.queuedItemId!)) as { result?: { harnessToolReceipts?: unknown[] } })
         ?.result?.harnessToolReceipts ?? [];
-    return { harness, session, events, pending, respondUnregistered, toolEnds, receipts };
+    return { harness, session, events, pending, respondUnregistered, toolEnds, receipts, pubsub, mastra };
   }
 
   const approvalAgent = (processor?: Processor, extra: Partial<AgentConfig> = {}) =>
@@ -3795,6 +3816,199 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           }),
         ]);
         expect(await receipts()).toEqual([{ toolCallId: 'delete-call', toolName: 'deleteFile', status: 'error' }]);
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it.each([
+    ['an approved call', 'rejects'],
+    ['an approved call', 'stalls'],
+    ['a declined call', 'rejects'],
+    ['a declined call', 'stalls'],
+  ] as const)(
+    'ends %s once with what the output processors made of it when the first part of its unregistered segment %s on publication',
+    async (answer, opening) => {
+      const approved = answer === 'an approved call';
+      const executions: string[] = [];
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'use deleteFile',
+        model: scripted([() => toolCallStream('delete-call', 'deleteFile', '{}'), () => textStream(['Done.'])]),
+        tools: {
+          deleteFile: createTool({
+            id: 'deleteFile',
+            description: 'deletes a file',
+            inputSchema: z.object({}),
+            requireApproval: true,
+            execute: async () => {
+              executions.push('deleteFile');
+              return 'deleted';
+            },
+          }),
+        },
+        outputProcessors: [
+          {
+            id: 'redactor',
+            processOutputStream: async ({ part }) => {
+              if (part.type === 'tool-output-denied') {
+                return {
+                  ...part,
+                  payload: { ...part.payload, approval: { ...part.payload.approval, reason: '[hidden]' } },
+                };
+              }
+              if (part.type === 'tool-result') {
+                return { ...part, payload: { ...part.payload, result: `processed ${part.payload.result}` } };
+              }
+              return part;
+            },
+          },
+        ],
+      });
+      const { harness, session, pending, respondUnregistered, toolEnds, receipts, pubsub } = await start(agent);
+      try {
+        const responded = respondUnregistered(
+          approved ? { approved: true } : { approved: false, reason: 'PF_RAW_DECLINE_REASON' },
+          'before-delivery',
+          opening,
+        ).then(() => 'settled' as const);
+        // The resume settles, whether the broker rejected the segment's first part or never answers.
+        const bound = new Promise<'still open'>(resolve => setTimeout(() => resolve('still open'), 5_000));
+        expect(await Promise.race([responded, bound])).toBe('settled');
+
+        expect(toolEnds('delete-call')).toEqual([
+          expect.objectContaining({
+            runId: pending.runId,
+            toolName: 'deleteFile',
+            output: approved ? 'processed deleted' : '[hidden]',
+            isError: false,
+          }),
+        ]);
+        expect(await receipts()).toEqual([
+          { toolCallId: 'delete-call', toolName: 'deleteFile', status: approved ? 'success' : 'error' },
+        ]);
+        // The approved call ran once, and the answered interaction is not offered again.
+        expect(executions).toEqual(approved ? ['deleteFile'] : []);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        pubsub.releaseStalledPublications();
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it.each(['ran before the batch parked', 'was declined before an upgrade'] as const)(
+    'also ends a call of the batch that %s, with the terminal the unregistered segment carried for it',
+    async variant => {
+      const executions: string[] = [];
+      const approvalTool = (id: string) =>
+        createTool({
+          id,
+          description: `${id} a file`,
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: async () => {
+            executions.push(id);
+            return `${id} done`;
+          },
+        });
+      let callCount = 0;
+      const model = new MockLanguageModelV2({
+        doStream: async () => ({
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream:
+            ++callCount === 1
+              ? convertArrayToReadableStream([
+                  { type: 'stream-start', warnings: [] },
+                  { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                  ...[
+                    ['copy-call', 'copyFile'],
+                    ['delete-call', 'deleteFile'],
+                  ].map(([toolCallId, toolName]) => ({
+                    type: 'tool-call',
+                    toolCallId,
+                    toolName,
+                    input: '{}',
+                    providerExecuted: false,
+                  })),
+                  { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+                ])
+              : textStream(['Done.']),
+        }),
+      });
+      // An earlier version published a decline only when its whole batch ended, and saved no mark
+      // that it had: the processor withholds declines until the upgrade, and the mark is removed.
+      let upgraded = variant === 'ran before the batch parked';
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'request both approvals in one response',
+        model,
+        tools: { copyFile: approvalTool('copyFile'), deleteFile: approvalTool('deleteFile') },
+        outputProcessors: [
+          {
+            id: 'processed-results',
+            processOutputStream: async ({ part }) => {
+              if (part.type === 'tool-output-denied') return upgraded ? part : null;
+              if (part.type === 'tool-result') {
+                return { ...part, payload: { ...part.payload, result: `processed ${part.payload.result}` } };
+              }
+              return part;
+            },
+          },
+        ],
+      });
+      const { harness, session, pending, respondUnregistered, events, receipts, mastra } = await start(agent);
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        const parked = (await session.respondToToolApproval(
+          variant === 'ran before the batch parked' ? { approved: true } : { approved: false, reason: 'Keep it.' },
+        )) as any;
+        expect(parked.finishReason).toBe('suspended');
+        expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+        // The copy's terminal waits for the end of the batch: nothing has ended it yet.
+        expect(events.filter(event => event.type === 'tool_end')).toEqual([]);
+        if (!upgraded) {
+          expect((await removeStoredRunKeys(mastra, ['declinePublished'])).declinePublished).toBeGreaterThan(0);
+          upgraded = true;
+        }
+
+        await respondUnregistered({ approved: true });
+
+        const copyRan = variant === 'ran before the batch parked';
+        expect(executions).toEqual(copyRan ? ['copyFile', 'deleteFile'] : ['deleteFile']);
+        expect(
+          events
+            .filter(event => event.type === 'tool_end')
+            .map(event => [(event as { toolCallId?: string }).toolCallId, event]),
+        ).toEqual([
+          [
+            'copy-call',
+            expect.objectContaining({
+              runId: pending.runId,
+              toolName: 'copyFile',
+              output: copyRan ? 'processed copyFile done' : 'Keep it.',
+              isError: false,
+            }),
+          ],
+          [
+            'delete-call',
+            expect.objectContaining({
+              runId: pending.runId,
+              toolName: 'deleteFile',
+              output: 'processed deleteFile done',
+              isError: false,
+            }),
+          ],
+        ]);
+        expect(await receipts()).toEqual([
+          { toolCallId: 'copy-call', toolName: 'copyFile', status: copyRan ? 'success' : 'error' },
+          { toolCallId: 'delete-call', toolName: 'deleteFile', status: 'success' },
+        ]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
       } finally {
         await harness.shutdown();
       }

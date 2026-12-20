@@ -3246,20 +3246,63 @@ export class Session {
    * A resumed segment is broadcast only after its `run-registered` publication
    * succeeds. If that registration rejects, the provider can still finish and
    * return a concrete FullOutput, but subscribers never see the segment's
-   * terminal for the parked call. Project the terminal the segment's broadcast
-   * carried for it (the thread subscription's `_resumedToolTerminal`: the
-   * first one for the call's run and id, after the run's output processors,
-   * none once a later `tool-call` reuses the id) with the same `_emitToolEnd`
-   * the subscription's chunk handler uses, so the `tool_start` emitted before
-   * suspension still has exactly one terminal with the same display and
-   * receipt as a delivered one. When the
-   * output processors withheld that terminal, end the call with a placeholder
-   * that carries nothing of the call's outcome. The resume calls this before
-   * it materializes the run output, so the receipt is part of it.
+   * terminals: the parked call's, and those of the batch's other calls that
+   * settled in it (a call that ran before the batch parked, whose result the
+   * segment carried, or a decline an earlier version left unpublished, which
+   * the segment restored). End each call with the terminal the segment's
+   * stream carried for it (the thread subscription's `_resumedToolTerminals`:
+   * per id the first one in the run, after the run's output processors, none
+   * once a later `tool-call` reuses the id, read whether or not the segment's
+   * publications went out), in the order the segment carried them. A call the
+   * segment carried no terminal for is not ended here, except the parked call
+   * (see `_emitUndeliveredResumedToolEnd`). The resume calls this before it
+   * materializes the run output, so the receipts are part of it.
    *
    * Other drain failures happen after registration and may already have
-   * delivered the result, so they must continue through the normal stream path
+   * delivered the results, so they must continue through the normal stream path
    * to avoid duplicate `tool_end` events.
+   */
+  private _emitUndeliveredResumedToolEnds(
+    pending: PendingResume,
+    terminals: ReadonlyMap<string, ToolTerminalChunk> | undefined,
+  ): void {
+    let parkedCallEnded = false;
+    for (const [toolCallId, terminal] of terminals ?? []) {
+      if (toolCallId === pending.toolCallId) {
+        this._emitUndeliveredResumedToolEnd(pending, terminal);
+        parkedCallEnded = true;
+      } else {
+        this._emitUndeliveredSettledToolEnd(pending.runId, terminal);
+      }
+    }
+    if (!parkedCallEnded) this._emitUndeliveredResumedToolEnd(pending, undefined);
+  }
+
+  /**
+   * Another call of the parked batch, ended with the terminal the unregistered
+   * segment carried for it as a delivered chunk would end it: the chunk
+   * handler's own rules accept it (a decline ends a call only as a restored
+   * decline of this run, once), and it ends nothing a delivered copy already
+   * ended.
+   */
+  private _emitUndeliveredSettledToolEnd(runId: string, terminal: ToolTerminalChunk): void {
+    const toolCallId = (terminal.payload as { toolCallId: string }).toolCallId;
+    if (this._hasEmittedToolTerminal(runId, toolCallId)) return;
+    this._emitForChunk({ ...terminal, runId });
+    // A delivered copy that races this one is suppressed once, as for the parked call.
+    if (this._hasEmittedToolTerminal(runId, toolCallId)) {
+      this._rememberSyntheticToolTerminalTombstone(runId, toolCallId);
+    }
+  }
+
+  /**
+   * The parked call of an unregistered resumed segment (see
+   * `_emitUndeliveredResumedToolEnds`), ended with the same `_emitToolEnd` the
+   * subscription's chunk handler uses, so the `tool_start` emitted before
+   * suspension still has exactly one terminal with the same display and
+   * receipt as a delivered one. When the output processors withheld its
+   * terminal, the call ends with a placeholder that carries nothing of its
+   * outcome.
    */
   private _emitUndeliveredResumedToolEnd(pending: PendingResume, terminal: ToolTerminalChunk | undefined): void {
     // EventEmitter-style PubSub delivery is synchronous and can reach this
@@ -12910,9 +12953,10 @@ export class Session {
     }
     let full: FullOutput<unknown>;
     let outputDrainError: AgentThreadOutputDrainError | undefined;
-    // The terminal this resumed segment broadcast for the parked call, for the
-    // case that its subscription delivery fails.
-    let resumedToolTerminal: Promise<ToolTerminalChunk | undefined> | undefined;
+    // The tool terminals this resumed segment carried (the parked call's and
+    // those of the calls that settled with it), for the case that its
+    // subscription delivery fails.
+    let resumedToolTerminals: Promise<ReadonlyMap<string, ToolTerminalChunk>> | undefined;
     // The subscription drain of this resumed segment, kept for the failure
     // path: FullOutput can reject before the drain has turned earlier chunks
     // (the answered call's own result) into events.
@@ -12975,8 +13019,8 @@ export class Session {
       // every resumed tool/text chunk twice.
       const outputDrain = threadSubscription._waitForOutputDrain?.(out);
       resumedOutputDrain = outputDrain;
-      resumedToolTerminal = threadSubscription._resumedToolTerminal?.(out) as
-        | Promise<ToolTerminalChunk | undefined>
+      resumedToolTerminals = threadSubscription._resumedToolTerminals?.(out) as
+        | Promise<ReadonlyMap<string, ToolTerminalChunk>>
         | undefined;
       // Registration can fail before the provider finishes producing FullOutput.
       // Observe the barrier immediately, then await it after FullOutput so the
@@ -13004,9 +13048,10 @@ export class Session {
       }
       // Before materializing: the undelivered terminal's receipt belongs in the output.
       if (outputDrainError?.reason === 'registration-publish-failed') {
-        // The broadcast still reads the finished output, even though the registration failed.
-        const terminal = await Promise.race([resumedToolTerminal, activeTurnWaiter.promise]);
-        this._emitUndeliveredResumedToolEnd(pending, terminal);
+        // The segment's stream is still read to its end, even though the registration (or a later
+        // publication) failed or stalls.
+        const terminals = await Promise.race([resumedToolTerminals, activeTurnWaiter.promise]);
+        this._emitUndeliveredResumedToolEnds(pending, terminals);
       }
       // Mirror ordinary-run finalization: a resumed segment can start a new
       // tool before it is aborted or otherwise terminates without a result.

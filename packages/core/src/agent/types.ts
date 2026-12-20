@@ -510,11 +510,12 @@ export interface AgentThreadSubscription<
   /** @internal Resolves after this subscription has consumed the exact output segment. */
   _waitForOutputDrain?: (output: MastraModelOutput<any>) => Promise<void> | undefined;
   /**
-   * @internal The terminal a resumed segment broadcast for the call it resumed, as subscribers receive it, even when
-   * the segment's registration failed and none did. Resolves undefined when the segment carried none; undefined for
-   * an output that resumed no call.
+   * @internal The tool terminals a segment that resumed a call carried in its run, by call id, as subscribers
+   * receive them, even when the segment's registration or publication failed and none did: the first for each id,
+   * and none for an id a later `tool-call` reused first. Settles when the segment's stream has been read to its end
+   * or stopped, however its publications went; undefined for an output that resumed no call.
    */
-  _resumedToolTerminal?: (output: MastraModelOutput<any>) => Promise<unknown> | undefined;
+  _resumedToolTerminals?: (output: MastraModelOutput<any>) => Promise<ReadonlyMap<string, unknown>> | undefined;
   /**
    * @internal Whether the latest segment this process registered for `runId` published a decline for
    * `toolCallId` that an earlier version answered and left unpublished in the batch it restored (see

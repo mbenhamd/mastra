@@ -1828,10 +1828,10 @@ export class AgentThreadStreamRuntime {
   #threadOutputRegistrations = new WeakMap<object, Promise<void>>();
   #threadOutputTerminals = new WeakMap<object, Promise<void>>();
   /**
-   * Per resumed segment's output, the terminal its broadcast carried for the call it resumed (see
-   * `captureToolTerminal` in `#withBroadcastStream`).
+   * Per resumed segment's output, the tool terminals its stream carried (see `captureToolTerminals` in
+   * `#withBroadcastStream`).
    */
-  #resumedToolTerminals = new WeakMap<object, Promise<unknown>>();
+  #resumedToolTerminals = new WeakMap<object, Promise<ReadonlyMap<string, unknown>>>();
   /**
    * The restored declines of the latest segment registered per run id (the output's live set), so a
    * subscriber can read them (`_hasRestoredDecline`) for the parts it reads, however far behind the
@@ -5894,16 +5894,32 @@ export class AgentThreadStreamRuntime {
     const ownFullStream = Object.prototype.hasOwnProperty.call(output, 'fullStream');
     const capturedSource = ownFullStream ? (output.fullStream as any) : undefined;
 
-    // The terminal of one tool call, taken from the parts as they are broadcast (see `captureToolTerminal`).
-    let toolTerminalCapture: { toolCallId: string; settle: (part: unknown) => void } | undefined;
-    const captureToolTerminalPart = (part: unknown) => {
-      const capture = toolTerminalCapture!;
-      const typed = part as { type?: string; runId?: string; payload?: { toolCallId?: unknown } } | null;
-      if (typed?.payload?.toolCallId !== capture.toolCallId || (typed.runId ?? output.runId) !== output.runId) return;
-      if (typed.type === 'tool-call') capture.settle(undefined);
-      else if (typed.type === 'tool-result' || typed.type === 'tool-error' || typed.type === 'tool-output-denied') {
-        capture.settle(part);
+    // The tool terminals of this stream's run, taken from the parts as the source is read, ahead of their
+    // publication (see `captureToolTerminals`). Per call id, the first terminal, or null once a `tool-call` under
+    // that id came first: what follows it belongs to a call no earlier segment started.
+    let toolTerminalCapture: { terminals: Map<string, unknown>; settle: () => void } | undefined;
+    // Set while the drain reads the source; the reader settles the capture when it stops.
+    let readingSource = false;
+    // Calls this stream started before an abort was requested, as the pump tracks them (`visibleToolCallIds`).
+    const capturedVisibleToolCallIds = new Set<string>();
+    const captureToolTerminalPart = (rawPart: unknown) => {
+      const capture = toolTerminalCapture;
+      if (!capture || runtime.#getState(pubsub).unregisteredStreamIds.has(streamId)) return;
+      const typed = rawPart as { type?: string; runId?: string; payload?: { toolCallId?: unknown } } | null;
+      const toolCallId = typed?.payload?.toolCallId;
+      if (typeof toolCallId !== 'string' || (typed!.runId ?? output.runId) !== output.runId) return;
+      const settlesTool = typed!.type === 'tool-result' || typed!.type === 'tool-error';
+      // The pump drops the same parts once an abort is requested.
+      if (abortRequested && !(settlesTool && capturedVisibleToolCallIds.has(toolCallId))) return;
+      if (typed!.type === 'tool-call') {
+        capturedVisibleToolCallIds.add(toolCallId);
+        if (!capture.terminals.has(toolCallId)) capture.terminals.set(toolCallId, null);
+        return;
       }
+      if (!settlesTool && typed!.type !== 'tool-output-denied') return;
+      if (settlesTool) capturedVisibleToolCallIds.delete(toolCallId);
+      // As subscribers receive it: after the run's output processors and transform, sanitized like a broadcast part.
+      if (!capture.terminals.has(toolCallId)) capture.terminals.set(toolCallId, sanitizeBroadcastPart(rawPart));
     };
 
     let needsStart = resumed;
@@ -5988,7 +6004,6 @@ export class AgentThreadStreamRuntime {
       }
       stampPartProducedAt(part, producedAt);
       parts.push(part);
-      if (toolTerminalCapture) captureToolTerminalPart(part);
       if ((part as { type?: string } | null | undefined)?.type === 'start') startPart = part;
       const partType = (part as { type?: string } | null | undefined)?.type;
       // Wake same-runtime replay subscribers before awaiting distributed
@@ -6097,20 +6112,29 @@ export class AgentThreadStreamRuntime {
             : ((output.__getUnfilteredFullStream?.() ?? output.fullStream) as ReadableStream<unknown> | undefined);
           if (!source) return;
 
+          // Without a capture open, each branch below reads a part, publishes it, then reads the next one, so the
+          // source is never read ahead of publication.
+          let next: () => Promise<IteratorResult<unknown>>;
+          let release: () => Promise<void>;
           if (typeof source.getReader === 'function') {
             const reader = source.getReader();
             cancelSource = async () => {
               await reader.cancel().catch(() => {});
             };
-            try {
-              while (!cancelled) {
-                const { value: part, done: streamDone } = await reader.read();
-                if (streamDone) break;
-                await emitPublishedPart(part);
+            if (!toolTerminalCapture) {
+              try {
+                while (!cancelled) {
+                  const { value: part, done: streamDone } = await reader.read();
+                  if (streamDone) break;
+                  await emitPublishedPart(part);
+                }
+              } finally {
+                reader.releaseLock();
               }
-            } finally {
-              reader.releaseLock();
+              return;
             }
+            next = () => reader.read() as Promise<IteratorResult<unknown>>;
+            release = async () => reader.releaseLock();
           } else {
             const iterable = source as AsyncIterable<unknown> | Iterable<unknown>;
             const iterator =
@@ -6126,19 +6150,84 @@ export class AgentThreadStreamRuntime {
             cancelSource = async () => {
               await closeIterator().catch(() => {});
             };
-            try {
-              while (!cancelled) {
-                const { value: part, done: streamDone } = await iterator.next();
-                if (streamDone) {
-                  iteratorClosed = true;
-                  break;
+            if (!toolTerminalCapture) {
+              try {
+                while (!cancelled) {
+                  const { value: part, done: streamDone } = await iterator.next();
+                  if (streamDone) {
+                    iteratorClosed = true;
+                    break;
+                  }
+                  await emitPublishedPart(part);
                 }
-                await emitPublishedPart(part);
+              } finally {
+                if (!iteratorClosed) await closeIterator();
               }
-            } finally {
-              if (!iteratorClosed) await closeIterator();
+              return;
             }
+            next = async () => {
+              const result = await iterator.next();
+              if (result.done) iteratorClosed = true;
+              return result;
+            };
+            release = closeIterator;
           }
+
+          // With a capture open (`captureToolTerminals`), the source is read ahead of publication, so a publication
+          // that fails or stalls cannot keep the capture from a later part of the stream: the reader queues each
+          // part for the pump below, which emits them in order, one publication at a time. Once the pump stops on
+          // a failure, the reader keeps reading only for a capture still open, and queues nothing.
+          const queued: unknown[] = [];
+          let sourceEnded = false;
+          let sourceFailure: { error: unknown } | undefined;
+          let pumpStopped = false;
+          let wakePump: (() => void) | undefined;
+          const nudgePump = () => {
+            const resume = wakePump;
+            wakePump = undefined;
+            resume?.();
+          };
+          readingSource = true;
+          void (async () => {
+            try {
+              while (!cancelled && !forceStopped && !(pumpStopped && !toolTerminalCapture)) {
+                const { value: part, done: streamDone } = await next();
+                if (streamDone) break;
+                captureToolTerminalPart(part);
+                if (!pumpStopped) {
+                  queued.push(part);
+                  nudgePump();
+                }
+              }
+            } catch (caught) {
+              sourceFailure = { error: caught };
+            } finally {
+              await release().catch(() => {});
+              readingSource = false;
+              toolTerminalCapture?.settle();
+              sourceEnded = true;
+              nudgePump();
+            }
+          })();
+          try {
+            while (!cancelled) {
+              if (queued.length > 0) {
+                await emitPublishedPart(queued.shift());
+                continue;
+              }
+              if (sourceEnded) break;
+              await new Promise<void>(resolve => {
+                wakePump = resolve;
+              });
+            }
+          } finally {
+            pumpStopped = true;
+            queued.length = 0;
+            // Without a capture to serve, nothing reads further: let go of the source as soon as the pump stops,
+            // without waiting for a read in progress.
+            if (!toolTerminalCapture) void release().catch(() => {});
+          }
+          if (sourceFailure) throw sourceFailure.error;
         } catch (caught) {
           // Abort-time source rejection is the provider's cancellation boundary,
           // not a competing subscriber error. Preserve buffered tool terminals
@@ -6173,6 +6262,7 @@ export class AgentThreadStreamRuntime {
           abortTimer = undefined;
           forceStopped = true;
           done = true;
+          toolTerminalCapture?.settle();
           wake();
           // The producer may ignore cancellation; its detached source must not
           // keep the thread terminal/output-drain barriers pending.
@@ -6337,21 +6427,32 @@ export class AgentThreadStreamRuntime {
       broadcastFinished,
       failurePart: () => failurePart,
       /**
-       * The first tool result, tool error or declined approval this stream broadcasts for `toolCallId` in its own run,
-       * as subscribers receive it: after the run's output processors and transform, before publication, so a
-       * segment whose publication fails still has it. Undefined when a `tool-call` under that id starts another
-       * call first, or when `end` runs first. Call before the broadcast starts.
+       * The tool results, tool errors and declined approvals this stream carries in its own run, by call id: the
+       * first for each id, as subscribers receive it (after the run's output processors and transform), and none
+       * for an id once a `tool-call` under it came first. Taken as the source is read, ahead of publication, so a
+       * segment whose registration or publication fails, or stalls, still has them. Settles when the source ends
+       * or the stream stops, or through `endUnlessReading` when no read is in progress (a broadcast that never
+       * started). Call before the broadcast starts.
        */
-      captureToolTerminal: (toolCallId: string) => {
-        let settle!: (part: unknown) => void;
-        const terminal = new Promise<unknown>(resolve => {
-          settle = part => {
-            toolTerminalCapture = undefined;
-            resolve(part);
-          };
+      captureToolTerminals: () => {
+        let resolveTerminals!: (terminals: ReadonlyMap<string, unknown>) => void;
+        const terminals = new Promise<ReadonlyMap<string, unknown>>(resolve => {
+          resolveTerminals = resolve;
         });
-        toolTerminalCapture = { toolCallId, settle };
-        return { terminal, end: () => settle(undefined) };
+        const capture: { terminals: Map<string, unknown>; settle: () => void } = {
+          terminals: new Map<string, unknown>(),
+          settle: () => {
+            if (toolTerminalCapture === capture) toolTerminalCapture = undefined;
+            resolveTerminals(new Map([...capture.terminals].filter(([, part]) => part !== null)));
+          },
+        };
+        toolTerminalCapture = capture;
+        return {
+          terminals,
+          endUnlessReading: () => {
+            if (!readingSource) capture.settle();
+          },
+        };
       },
     };
   }
@@ -10015,7 +10116,7 @@ export class AgentThreadStreamRuntime {
       setSuspensionBoundaryHandler,
       didPublishTerminal,
       broadcastFinished,
-      captureToolTerminal,
+      captureToolTerminals,
     } = this.#withBroadcastStream(output, pubsub, key, streamId, streamSeq > 1, () => record.generation);
     this.#latestSegmentRestoredDeclines.delete(output.runId);
     const restoredDeclines = output._restoredDeclines?.();
@@ -10024,10 +10125,11 @@ export class AgentThreadStreamRuntime {
       this.#latestSegmentRestoredDeclines.delete(this.#latestSegmentRestoredDeclines.keys().next().value!);
     }
     const resumedToolCallId = (streamOptions as AgentExecutionOptions<OUTPUT> & { toolCallId?: string }).toolCallId;
-    // The resumed call's terminal, for a caller that must end the call when this segment's registration fails
-    // and no subscriber receives it.
-    const resumedToolTerminal = resumedToolCallId ? captureToolTerminal(resumedToolCallId) : undefined;
-    if (resumedToolTerminal) this.#resumedToolTerminals.set(output, resumedToolTerminal.terminal);
+    // The tool terminals of a segment that resumed a call, for a caller that must end the calls when this
+    // segment's registration fails and no subscriber receives them: the resumed call, and the calls of its batch
+    // that settled with it.
+    const resumedToolTerminals = resumedToolCallId ? captureToolTerminals() : undefined;
+    if (resumedToolTerminals) this.#resumedToolTerminals.set(output, resumedToolTerminals.terminals);
     if (resumedToolCallId) {
       this.#clearSuspendedToolCall(state, output.runId, resumedToolCallId);
     } else {
@@ -10156,7 +10258,11 @@ export class AgentThreadStreamRuntime {
     });
     state.broadcastsByStreamId.set(streamId, broadcast);
     void broadcast.catch(() => {});
-    if (resumedToolTerminal) void broadcast.then(resumedToolTerminal.end, resumedToolTerminal.end);
+    // A broadcast that never read its source (its registration lost the lease, or it stopped first) settles the
+    // capture here; one that reads it settles the capture when the read ends, however its publications went.
+    if (resumedToolTerminals) {
+      void broadcast.then(resumedToolTerminals.endUnlessReading, resumedToolTerminals.endUnlessReading);
+    }
     return this.#watchThreadRunCompletion(state, pubsub, key, record);
   }
 
@@ -16005,7 +16111,7 @@ export class AgentThreadStreamRuntime {
       },
       unsubscribe,
       _waitForOutputDrain: waitForOutputDrain,
-      _resumedToolTerminal: output => this.#resumedToolTerminals.get(output),
+      _resumedToolTerminals: output => this.#resumedToolTerminals.get(output),
       _hasRestoredDecline: (runId, toolCallId) =>
         this.#latestSegmentRestoredDeclines.get(runId)?.has(toolCallId) === true,
       stream: (async function* () {
