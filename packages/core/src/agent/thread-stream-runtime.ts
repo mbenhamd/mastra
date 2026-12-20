@@ -23,6 +23,7 @@ import { ObservationalMemorySourceWriteConflictError } from '../storage';
 import type { ObservationalMemorySourceWriteGuard } from '../storage';
 import type { MastraModelOutput } from '../stream/base/output';
 import { getChunkProducedAt } from '../stream/base/produced-at';
+import { misattributesToolTerminal } from '../stream/base/tool-terminal-source';
 import { isSignalChunkExcluded } from '../stream/signal-exclusions';
 import { stripModelSnapshots } from '../stream/strip-model-snapshots';
 import { ChunkFrom } from '../stream/types';
@@ -5932,6 +5933,9 @@ export class AgentThreadStreamRuntime {
         return;
       }
       if (!settlesTool && typed!.type !== 'tool-output-denied') return;
+      // A terminal an output processor moved to another call, or turned into another outcome, ends no call: it
+      // leaves the slot of the call it names to that call's own terminal.
+      if (misattributesToolTerminal(rawPart)) return;
       if (settlesTool) capturedVisibleToolCallIds.delete(toolCallId);
       // As subscribers receive it: after the run's output processors and transform, sanitized like a broadcast part.
       if (!capture.terminals.has(toolCallId)) capture.terminals.set(toolCallId, sanitizeBroadcastPart(rawPart));
@@ -5953,6 +5957,9 @@ export class AgentThreadStreamRuntime {
         }
         return;
       }
+      // Nor does a terminal an output processor moved to another call or outcome go out: it would end a call it
+      // did not come from (see `misattributesToolTerminal`). For the run's subscribers, the processors withheld it.
+      if (misattributesToolTerminal(rawPart)) return;
       startSaveListener();
       if (needsStart) {
         needsStart = false;

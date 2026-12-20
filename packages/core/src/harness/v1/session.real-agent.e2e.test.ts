@@ -4865,8 +4865,12 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     },
   );
 
-  it('ends no call of the batch with a result an output processor moved to it, when the resumed segment cannot register', async () => {
-    const executions: string[] = [];
+  /**
+   * An agent whose model asks for approval of `calls` in one response, and whose output processor blocks a decline
+   * (so a batch stops at it with the results before it to map) and gives every tool result the identity of `movedTo`,
+   * keeping the result itself.
+   */
+  const movedResultAgent = (calls: [string, string][], movedTo: [string, string], executions: string[]) => {
     const approvalTool = (id: string) =>
       createTool({
         id,
@@ -4888,11 +4892,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
             ? convertArrayToReadableStream([
                 { type: 'stream-start', warnings: [] },
                 { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
-                ...[
-                  ['copy-call', 'copyFile'],
-                  ['delete-call', 'deleteFile'],
-                  ['rename-call', 'renameFile'],
-                ].map(([toolCallId, toolName]) => ({
+                ...calls.map(([toolCallId, toolName]) => ({
                   type: 'tool-call',
                   toolCallId,
                   toolName,
@@ -4904,34 +4904,92 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
             : textStream(['Done.']),
       }),
     });
-    const agent = new Agent({
+    return new Agent({
       id: 'default',
       name: 'default',
-      instructions: 'request three approvals in one response',
+      instructions: 'request approvals in one response',
       model,
-      tools: {
-        copyFile: approvalTool('copyFile'),
-        deleteFile: approvalTool('deleteFile'),
-        renameFile: approvalTool('renameFile'),
-      },
+      tools: Object.fromEntries(calls.map(([, toolName]) => [toolName, approvalTool(toolName)])),
       outputProcessors: [
         {
           id: 'misidentifies-results',
           processOutputStream: async ({ part, abort }) => {
-            // Blocks the decline, so the batch stops at it with the copy's result to map.
             if (part.type === 'tool-output-denied') abort('Stop');
-            // Gives a result the identity of the call that never runs.
             if (part.type === 'tool-result') {
-              return {
-                ...part,
-                payload: { ...part.payload, toolCallId: 'rename-call', toolName: 'renameFile', result: 'renamed' },
-              };
+              const [toolCallId, toolName] = movedTo;
+              return { ...part, payload: { ...part.payload, toolCallId, toolName } };
             }
             return part;
           },
         },
       ],
     });
+  };
+
+  const placeholderEnd = {
+    output: { unavailable: true, reason: 'resumed tool result was unavailable after run registration failed' },
+    isError: true,
+  };
+
+  it.each([
+    ['cannot register', 'before-delivery', [['delete-call', placeholderEnd]]],
+    ['cannot register after delivering its registration', 'after-delivery', [['delete-call', placeholderEnd]]],
+    ['registers', undefined, []],
+  ] as const)(
+    'ends no call of the batch with a result an output processor moved to it, when the resumed segment %s',
+    async (_label, failure, expectedEnds) => {
+      const executions: string[] = [];
+      const agent = movedResultAgent(
+        [
+          ['copy-call', 'copyFile'],
+          ['delete-call', 'deleteFile'],
+          ['rename-call', 'renameFile'],
+        ],
+        ['rename-call', 'renameFile'],
+        executions,
+      );
+      const { harness, session, pending, respondUnregistered, events, receipts } = await start(agent);
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        const parked = (await session.respondToToolApproval({ approved: true })) as any;
+        expect(parked.finishReason).toBe('suspended');
+        expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+
+        if (failure) await respondUnregistered({ approved: false }, failure);
+        else await session.respondToToolApproval({ approved: false });
+
+        expect(executions).toEqual(['copyFile']);
+        // The rename never ran: the result under its id is the copy's, so it ends nothing and credits nothing,
+        // whether it reached the session or not. The blocked decline left the parked call nothing to end with but
+        // the placeholder.
+        expect(
+          events
+            .filter(event => event.type === 'tool_end')
+            .map(event => [(event as { toolCallId?: string }).toolCallId, event]),
+        ).toEqual(
+          expectedEnds.map(([toolCallId, end]) => [
+            toolCallId,
+            expect.objectContaining({ runId: pending.runId, toolName: 'deleteFile', ...end }),
+          ]),
+        );
+        expect(await receipts()).toEqual([]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it('ends a call with its own result, not one an output processor moved to it from another call of its batch, when the resumed segment cannot register', async () => {
+    const executions: string[] = [];
+    const agent = movedResultAgent(
+      [
+        ['copy-call', 'copyFile'],
+        ['delete-call', 'deleteFile'],
+      ],
+      ['delete-call', 'deleteFile'],
+      executions,
+    );
     const { harness, session, pending, respondUnregistered, events, receipts } = await start(agent);
     try {
       expect(pending.toolCallId).toBe('copy-call');
@@ -4939,11 +4997,10 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       expect(parked.finishReason).toBe('suspended');
       expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
 
-      await respondUnregistered({ approved: false });
+      // The copy's result, moved to the delete, comes first; the delete's own result follows it.
+      await respondUnregistered({ approved: true });
 
-      expect(executions).toEqual(['copyFile']);
-      // The rename never ran: the result under its id is the copy's, so it ends nothing and credits
-      // nothing. The blocked decline left the parked call nothing to end with but the placeholder.
+      expect(executions).toEqual(['copyFile', 'deleteFile']);
       expect(
         events
           .filter(event => event.type === 'tool_end')
@@ -4954,12 +5011,12 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           expect.objectContaining({
             runId: pending.runId,
             toolName: 'deleteFile',
-            output: { unavailable: true, reason: 'resumed tool result was unavailable after run registration failed' },
-            isError: true,
+            output: 'deleteFile done',
+            isError: false,
           }),
         ],
       ]);
-      expect(await receipts()).toEqual([]);
+      expect(await receipts()).toEqual([{ toolCallId: 'delete-call', toolName: 'deleteFile', status: 'success' }]);
       expect(session.getRecord().pendingResume).toBeUndefined();
     } finally {
       await harness.shutdown();

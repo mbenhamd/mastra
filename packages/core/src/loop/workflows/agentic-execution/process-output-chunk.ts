@@ -4,6 +4,7 @@ import type { ProcessorState, ProcessorStreamWriter } from '../../../processors'
 import type { ProcessorRunner } from '../../../processors/runner';
 import type { RequestContext } from '../../../request-context';
 import { safeEnqueue } from '../../../stream/base';
+import { bindToolTerminalSource, getToolTerminalSource } from '../../../stream/base/tool-terminal-source';
 import type { ChunkType, TripwirePayload } from '../../../stream/types';
 
 /**
@@ -14,6 +15,10 @@ import type { ChunkType, TripwirePayload } from '../../../stream/types';
  * a block publishes a tripwire chunk instead and calls `onBlocked` with it. With `holdTripwire`
  * the caller publishes that tripwire itself. A processor error propagates: the unprocessed part is
  * never published in its place.
+ *
+ * A tool result, tool error or decline is bound to the call it came from first (see
+ * `tool-terminal-source`), and so is the part a processor returns in its place: a part that names
+ * another call, or another outcome, then ends no call for the run's thread subscribers.
  */
 export async function processAndEnqueueOutputChunk<OUTPUT>(
   chunk: ChunkType<OUTPUT>,
@@ -41,6 +46,9 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
     holdTripwire?: boolean;
   },
 ): Promise<ChunkType<OUTPUT> | null> {
+  if (chunk.type === 'tool-result' || chunk.type === 'tool-error' || chunk.type === 'tool-output-denied') {
+    bindToolTerminalSource(chunk, { toolCallId: chunk.payload.toolCallId, type: chunk.type });
+  }
   if (!runner || !processorStates) {
     safeEnqueue(controller, chunk);
     return chunk;
@@ -72,6 +80,8 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
   }
 
   if (processed) {
+    const source = getToolTerminalSource(chunk);
+    if (source && processed !== chunk && typeof processed === 'object') bindToolTerminalSource(processed, source);
     safeEnqueue(controller, processed as ChunkType<OUTPUT>);
   }
 
