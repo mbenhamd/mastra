@@ -1826,6 +1826,11 @@ export class AgentThreadStreamRuntime {
   #threadOutputRegistrations = new WeakMap<object, Promise<void>>();
   #threadOutputTerminals = new WeakMap<object, Promise<void>>();
   /**
+   * Per resumed segment's output, the terminal its broadcast carried for the call it resumed (see
+   * `captureToolTerminal` in `#withBroadcastStream`).
+   */
+  #resumedToolTerminals = new WeakMap<object, Promise<unknown>>();
+  /**
    * Parked-abort delivery receipts keyed by the exact retired output object.
    * `#finalizeParkedRunRelease` installs the retired attempt's authenticated
    * `run-aborted` publication here: a same-run successor replaces the run-id
@@ -5881,6 +5886,18 @@ export class AgentThreadStreamRuntime {
     const ownFullStream = Object.prototype.hasOwnProperty.call(output, 'fullStream');
     const capturedSource = ownFullStream ? (output.fullStream as any) : undefined;
 
+    // The terminal of one tool call, taken from the parts as they are broadcast (see `captureToolTerminal`).
+    let toolTerminalCapture: { toolCallId: string; settle: (part: unknown) => void } | undefined;
+    const captureToolTerminalPart = (part: unknown) => {
+      const capture = toolTerminalCapture!;
+      const typed = part as { type?: string; runId?: string; payload?: { toolCallId?: unknown } } | null;
+      if (typed?.payload?.toolCallId !== capture.toolCallId || (typed.runId ?? output.runId) !== output.runId) return;
+      if (typed.type === 'tool-call') capture.settle(undefined);
+      else if (typed.type === 'tool-result' || typed.type === 'tool-error' || typed.type === 'tool-output-denied') {
+        capture.settle(part);
+      }
+    };
+
     let needsStart = resumed;
     const emitPart = async (rawPart: unknown): Promise<void> => {
       if (forceStopped) return;
@@ -5963,6 +5980,7 @@ export class AgentThreadStreamRuntime {
       }
       stampPartProducedAt(part, producedAt);
       parts.push(part);
+      if (toolTerminalCapture) captureToolTerminalPart(part);
       if ((part as { type?: string } | null | undefined)?.type === 'start') startPart = part;
       const partType = (part as { type?: string } | null | undefined)?.type;
       // Wake same-runtime replay subscribers before awaiting distributed
@@ -6310,6 +6328,23 @@ export class AgentThreadStreamRuntime {
       didPublishTerminal: () => publishedTerminal,
       broadcastFinished,
       failurePart: () => failurePart,
+      /**
+       * The first tool result, tool error or declined approval this stream broadcasts for `toolCallId` in its own run,
+       * as subscribers receive it: after the run's output processors and transform, before publication, so a
+       * segment whose publication fails still has it. Undefined when a `tool-call` under that id starts another
+       * call first, or when `end` runs first. Call before the broadcast starts.
+       */
+      captureToolTerminal: (toolCallId: string) => {
+        let settle!: (part: unknown) => void;
+        const terminal = new Promise<unknown>(resolve => {
+          settle = part => {
+            toolTerminalCapture = undefined;
+            resolve(part);
+          };
+        });
+        toolTerminalCapture = { toolCallId, settle };
+        return { terminal, end: () => settle(undefined) };
+      },
     };
   }
 
@@ -9972,8 +10007,13 @@ export class AgentThreadStreamRuntime {
       setSuspensionBoundaryHandler,
       didPublishTerminal,
       broadcastFinished,
+      captureToolTerminal,
     } = this.#withBroadcastStream(output, pubsub, key, streamId, streamSeq > 1, () => record.generation);
     const resumedToolCallId = (streamOptions as AgentExecutionOptions<OUTPUT> & { toolCallId?: string }).toolCallId;
+    // The resumed call's terminal, for a caller that must end the call when this segment's registration fails
+    // and no subscriber receives it.
+    const resumedToolTerminal = resumedToolCallId ? captureToolTerminal(resumedToolCallId) : undefined;
+    if (resumedToolTerminal) this.#resumedToolTerminals.set(output, resumedToolTerminal.terminal);
     if (resumedToolCallId) {
       this.#clearSuspendedToolCall(state, output.runId, resumedToolCallId);
     } else {
@@ -10102,6 +10142,7 @@ export class AgentThreadStreamRuntime {
     });
     state.broadcastsByStreamId.set(streamId, broadcast);
     void broadcast.catch(() => {});
+    if (resumedToolTerminal) void broadcast.then(resumedToolTerminal.end, resumedToolTerminal.end);
     return this.#watchThreadRunCompletion(state, pubsub, key, record);
   }
 
@@ -15950,6 +15991,7 @@ export class AgentThreadStreamRuntime {
       },
       unsubscribe,
       _waitForOutputDrain: waitForOutputDrain,
+      _resumedToolTerminal: output => this.#resumedToolTerminals.get(output),
       stream: (async function* () {
         try {
           if (historyChunk) yield historyChunk;

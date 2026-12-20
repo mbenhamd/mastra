@@ -509,6 +509,12 @@ export interface AgentThreadSubscription<
   unsubscribe: () => void;
   /** @internal Resolves after this subscription has consumed the exact output segment. */
   _waitForOutputDrain?: (output: MastraModelOutput<any>) => Promise<void> | undefined;
+  /**
+   * @internal The terminal a resumed segment broadcast for the call it resumed, as subscribers receive it, even when
+   * the segment's registration failed and none did. Resolves undefined when the segment carried none; undefined for
+   * an output that resumed no call.
+   */
+  _resumedToolTerminal?: (output: MastraModelOutput<any>) => Promise<unknown> | undefined;
 }
 
 export type ToolsetsInput = Record<string, ToolsInput>;

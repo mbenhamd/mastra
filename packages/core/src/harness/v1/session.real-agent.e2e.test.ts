@@ -44,6 +44,7 @@ import { z } from 'zod';
 import { Agent } from '../../agent';
 import { convertArrayToReadableStream, MockLanguageModelV2 } from '../../agent/__tests__/mock-model';
 import { AgentThreadOutputDrainError } from '../../agent/thread-stream-runtime';
+import type { AgentConfig } from '../../agent/types';
 import { PubSub } from '../../events/pubsub';
 import type { Event, EventCallback, SubscribeOptions } from '../../events/types';
 import { removeStoredRunKeys } from '../../loop/test-utils/aimock/stored-run-keys';
@@ -3426,21 +3427,26 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
 });
 
 describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its call with the terminal it produced', () => {
-  /** Rejects, before delivery, the first `run-registered` published after `failNextRegistration()`. */
+  /**
+   * Rejects the first `run-registered` published after `failNextRegistration()`: before delivery, or
+   * after delivering it to this process's subscribers.
+   */
   class ArmedRegistrationFailurePubSub extends DelayedDeliveryPubSub {
-    private armed = false;
+    private armed: 'before-delivery' | 'after-delivery' | undefined;
 
     constructor() {
       super(0);
     }
 
-    failNextRegistration(): void {
-      this.armed = true;
+    failNextRegistration(when: 'before-delivery' | 'after-delivery' = 'before-delivery'): void {
+      this.armed = when;
     }
 
     override async publish(topic: string, event: Omit<Event, 'id' | 'createdAt'>): Promise<void> {
-      if (this.armed && (event.data as { type?: string } | undefined)?.type === 'run-registered') {
-        this.armed = false;
+      const armed = this.armed;
+      if (armed && (event.data as { type?: string } | undefined)?.type === 'run-registered') {
+        this.armed = undefined;
+        if (armed === 'after-delivery') await super.publish(topic, event);
         throw new Error('injected run-registered publication failure');
       }
       return super.publish(topic, event);
@@ -3479,8 +3485,11 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     );
     const pending = session.getRecord().pendingResume!;
     /** Answers the parked call in a resumed segment whose registration fails. */
-    const respondUnregistered = async (response: { approved: boolean; reason?: string }) => {
-      pubsub.failNextRegistration();
+    const respondUnregistered = async (
+      response: { approved: boolean; reason?: string },
+      failure: 'before-delivery' | 'after-delivery' = 'before-delivery',
+    ) => {
+      pubsub.failNextRegistration(failure);
       const rejection = await session.respondToToolApproval(response).then(
         () => undefined,
         error => error,
@@ -3495,7 +3504,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     return { harness, session, events, pending, respondUnregistered, toolEnds, receipts };
   }
 
-  const approvalAgent = (processor?: Processor) =>
+  const approvalAgent = (processor?: Processor, extra: Partial<AgentConfig> = {}) =>
     new Agent({
       id: 'default',
       name: 'default',
@@ -3511,6 +3520,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         }),
       },
       ...(processor ? { outputProcessors: [processor] } : {}),
+      ...extra,
     });
 
   it.each([
@@ -3565,6 +3575,50 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         expect(replayed).toEqual(live);
         expect(JSON.stringify({ live, replayed })).not.toContain('PF_RAW_DECLINE_REASON');
         expect(await receipts()).toEqual(expectedReceipts);
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it.each([
+    ['registers', undefined],
+    ['cannot register', 'before-delivery'],
+    ['cannot register after delivering its registration', 'after-delivery'],
+  ] as const)(
+    'runs the stream transform once and ends a declined call with what it made when its resumed segment %s',
+    async (_label, failure) => {
+      let transforms = 0;
+      const agent = approvalAgent(undefined, {
+        defaultOptions: {
+          experimentalTransform: () => {
+            transforms++;
+            return new TransformStream({
+              transform(chunk: any, controller) {
+                // Edits the part in place, as a transform may.
+                if (chunk?.type === 'tool-output-denied') chunk.payload.approval.reason += '!';
+                controller.enqueue(chunk);
+              },
+            });
+          },
+        },
+      });
+      const { harness, session, pending, respondUnregistered, toolEnds, receipts } = await start(agent);
+      try {
+        transforms = 0;
+        if (failure === undefined) await session.respondToToolApproval({ approved: false, reason: 'Keep it.' });
+        else await respondUnregistered({ approved: false, reason: 'Keep it.' }, failure);
+
+        expect(transforms).toBe(1);
+        expect(toolEnds('delete-call')).toEqual([
+          expect.objectContaining({
+            runId: pending.runId,
+            toolName: 'deleteFile',
+            output: 'Keep it.!',
+            isError: false,
+          }),
+        ]);
+        expect(await receipts()).toEqual([{ toolCallId: 'delete-call', toolName: 'deleteFile', status: 'error' }]);
       } finally {
         await harness.shutdown();
       }

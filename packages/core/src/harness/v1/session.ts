@@ -3235,52 +3235,13 @@ export class Session {
   }
 
   /**
-   * Read the terminal a resumed segment produced for its parked call from the
-   * run output itself, independently of the thread subscription, which drops
-   * the whole segment when the segment's registration cannot be published. The
-   * output carries chunks after the run's output processors, so this is the
-   * terminal a subscriber would have received: a rewritten terminal is the
-   * rewrite, and a withheld one is absent.
-   *
-   * Only the parked occurrence counts. Its terminal is the first one in the
-   * segment for the call's run and id: a chunk of another run (a delegated
-   * agent's own run) is not it, and a `tool-call` under the same id starts a
-   * later call, so a terminal after it is not the parked call's either.
-   */
-  private async _captureResumedToolTerminal<OUTPUT>(
-    out: MastraModelOutput<OUTPUT>,
-    pending: PendingResume,
-  ): Promise<ToolTerminalChunk | undefined> {
-    let reader: { read(): Promise<{ done: boolean; value?: unknown }>; cancel(): Promise<void> } | undefined;
-    try {
-      reader = out.__getUnfilteredFullStream().getReader();
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) return undefined;
-        const chunk = value as ToolTerminalChunk | null | undefined;
-        const toolCallId = (chunk?.payload as { toolCallId?: unknown } | null | undefined)?.toolCallId;
-        if (chunk == null || toolCallId !== pending.toolCallId || (chunk.runId ?? pending.runId) !== pending.runId) {
-          continue;
-        }
-        if (chunk.type === 'tool-call') return undefined;
-        if (chunk.type === 'tool-result' || chunk.type === 'tool-error' || chunk.type === 'tool-output-denied') {
-          return chunk;
-        }
-      }
-    } catch {
-      // A failed segment produced no terminal this capture can vouch for.
-      return undefined;
-    } finally {
-      void reader?.cancel().catch(() => {});
-    }
-  }
-
-  /**
    * A resumed segment is broadcast only after its `run-registered` publication
    * succeeds. If that registration rejects, the provider can still finish and
    * return a concrete FullOutput, but subscribers never see the segment's
-   * terminal for the parked call. Project the terminal the segment produced
-   * for it (see `_captureResumedToolTerminal`) with the same `_emitToolEnd`
+   * terminal for the parked call. Project the terminal the segment's broadcast
+   * carried for it (the thread subscription's `_resumedToolTerminal`: the
+   * first one for the call's run and id, after the run's output processors,
+   * none once a later `tool-call` reuses the id) with the same `_emitToolEnd`
    * the subscription's chunk handler uses, so the `tool_start` emitted before
    * suspension still has exactly one terminal with the same display and
    * receipt as a delivered one. When the
@@ -12917,8 +12878,8 @@ export class Session {
     }
     let full: FullOutput<unknown>;
     let outputDrainError: AgentThreadOutputDrainError | undefined;
-    // The terminal this resumed segment produced for the parked call, read from
-    // the run output for the case that its subscription delivery fails.
+    // The terminal this resumed segment broadcast for the parked call, for the
+    // case that its subscription delivery fails.
     let resumedToolTerminal: Promise<ToolTerminalChunk | undefined> | undefined;
     // The subscription drain of this resumed segment, kept for the failure
     // path: FullOutput can reject before the drain has turned earlier chunks
@@ -12982,7 +12943,9 @@ export class Session {
       // every resumed tool/text chunk twice.
       const outputDrain = threadSubscription._waitForOutputDrain?.(out);
       resumedOutputDrain = outputDrain;
-      resumedToolTerminal = this._captureResumedToolTerminal(out, pending);
+      resumedToolTerminal = threadSubscription._resumedToolTerminal?.(out) as
+        | Promise<ToolTerminalChunk | undefined>
+        | undefined;
       // Registration can fail before the provider finishes producing FullOutput.
       // Observe the barrier immediately, then await it after FullOutput so the
       // durable completion-vs-retry decision still has the concrete model result.
@@ -13009,7 +12972,7 @@ export class Session {
       }
       // Before materializing: the undelivered terminal's receipt belongs in the output.
       if (outputDrainError?.reason === 'registration-publish-failed') {
-        // FullOutput resolved, so the output finished and the capture has every chunk.
+        // The broadcast still reads the finished output, even though the registration failed.
         const terminal = await Promise.race([resumedToolTerminal, activeTurnWaiter.promise]);
         this._emitUndeliveredResumedToolEnd(pending, terminal);
       }
