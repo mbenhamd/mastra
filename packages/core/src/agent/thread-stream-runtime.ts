@@ -5847,6 +5847,10 @@ export class AgentThreadStreamRuntime {
       resolveBroadcast = resolve;
       rejectBroadcast = reject;
     });
+    // A local view can start the broadcast before anyone waits on it (its registration still pending), and the
+    // broadcast can fail before then: observed from the start, so that failure is no unhandled rejection. Callers that
+    // await it still receive the rejection.
+    void broadcastCompletion.catch(() => {});
     // Never-rejecting twin of `broadcastCompletion`, settled at exactly the same
     // points. Terminal publishes and rollbacks gate on this so a fail-closed
     // publish error cannot turn a `void`-ed gate into an unhandled rejection;
@@ -6214,10 +6218,9 @@ export class AgentThreadStreamRuntime {
             wakeReader = undefined;
             resume?.();
           };
-          let resolveFenced!: () => void;
-          const fenced = new Promise<void>(resolve => {
-            resolveFenced = resolve;
-          });
+          // Ends the wait for the publication in flight, set for that publication only: a failed segment stops
+          // waiting for it at once.
+          let endPublicationWait: (() => void) | undefined;
           const failSegment = (message: string) => {
             if (segmentFailure) return;
             segmentFailure = new AgentThreadOutputDrainError(
@@ -6229,7 +6232,7 @@ export class AgentThreadStreamRuntime {
             segmentFenced = true;
             pumpStopped = true;
             queued.length = 0;
-            resolveFenced();
+            endPublicationWait?.();
             nudgePump();
           };
           let publicationTimer: ReturnType<typeof setTimeout> | undefined;
@@ -6285,8 +6288,13 @@ export class AgentThreadStreamRuntime {
                 publishing = true;
                 boundPublication();
                 try {
-                  await Promise.race([publication, fenced]);
+                  await new Promise<void>((resolve, reject) => {
+                    if (segmentFailure) return resolve();
+                    endPublicationWait = resolve;
+                    publication.then(resolve, reject);
+                  });
                 } finally {
+                  endPublicationWait = undefined;
                   publishing = false;
                   clearTimeout(publicationTimer);
                   publicationTimer = undefined;
@@ -10593,7 +10601,7 @@ export class AgentThreadStreamRuntime {
     if (record.continuation) {
       setSuspensionBoundaryHandler(() => this.#publishRunSuspended(pubsub, key, record));
     }
-    void registered.then(startBroadcast, startBroadcast);
+    void registered.then(startBroadcast, startBroadcast).catch(() => {});
     this.#watchStoredRunCompletion(state, pubsub, key, record, registered);
     this.#threadOutputRegistrations.set(
       output,

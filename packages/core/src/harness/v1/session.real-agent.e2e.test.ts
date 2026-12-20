@@ -38,6 +38,7 @@
  * `Agent` class; only the LANGUAGE MODEL is mocked (deterministic, no network).
  */
 
+import { promiseHooks } from 'node:v8';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -4122,11 +4123,13 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
    * after delivering it to this process's subscribers. With `opening`, the first `stream-part` published
    * after that rejects too, stalls until `releaseStalledPublications()`, or is held until then and published.
    * `holdNextStreamPart()` holds the next `stream-part`; `delayStreamParts()` slows every later one.
+   * `delayRegistrationFailure()` reports the next failure of a registration delivered first that much later.
    */
   class ArmedRegistrationFailurePubSub extends DelayedDeliveryPubSub {
     private armed: 'before-delivery' | 'after-delivery' | undefined;
     private armedOpening: 'rejects' | 'stalls' | 'holds' | undefined;
     private streamPartDelayMs = 0;
+    private registrationFailureDelayMs = 0;
     private readonly stalled = new Set<() => void>();
     /** Per run id, the `stream-part` publications started. */
     readonly streamParts = new Map<string, number>();
@@ -4151,6 +4154,10 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       this.streamPartDelayMs = ms;
     }
 
+    delayRegistrationFailure(ms: number): void {
+      this.registrationFailureDelayMs = ms;
+    }
+
     /** The publications stalled or held now. */
     get waiting(): number {
       return this.stalled.size;
@@ -4167,7 +4174,12 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       const type = (event.data as { type?: string } | undefined)?.type;
       if (armed && type === 'run-registered') {
         this.armed = undefined;
-        if (armed === 'after-delivery') await super.publish(topic, event);
+        if (armed === 'after-delivery') {
+          await super.publish(topic, event);
+          const delay = this.registrationFailureDelayMs;
+          this.registrationFailureDelayMs = 0;
+          if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+        }
         throw new Error('injected run-registered publication failure');
       }
       if (type === 'stream-part') this.streamParts.set(event.runId, (this.streamParts.get(event.runId) ?? 0) + 1);
@@ -4454,6 +4466,60 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
   );
 
   it.each(['an approved call', 'a declined call'] as const)(
+    'ends %s once, and leaves no rejection unhandled, when the segment fails on its first part before the broker reports its registration failed',
+    async answer => {
+      const approved = answer === 'an approved call';
+      const unhandled: unknown[] = [];
+      const recordUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', recordUnhandled);
+      const executions: string[] = [];
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'use deleteFile',
+        model: scripted([() => toolCallStream('delete-call', 'deleteFile', '{}'), () => textStream(['Done.'])]),
+        tools: {
+          deleteFile: createTool({
+            id: 'deleteFile',
+            description: 'deletes a file',
+            inputSchema: z.object({}),
+            requireApproval: true,
+            execute: async () => {
+              executions.push('deleteFile');
+              return 'deleted';
+            },
+          }),
+        },
+      });
+      const { harness, session, respondUnregistered, toolEnds, receipts, pubsub } = await start(agent);
+      try {
+        // Delivered here first, the registration lets this process read the segment, whose first part fails at once;
+        // the registration's own failure comes later.
+        pubsub.delayRegistrationFailure(200);
+        await respondUnregistered(
+          approved ? { approved: true } : { approved: false, reason: 'Keep it.' },
+          'after-delivery',
+          'rejects',
+        );
+        await new Promise(resolve => setTimeout(resolve, 100));
+
+        expect(unhandled).toEqual([]);
+        expect(toolEnds('delete-call')).toEqual([
+          expect.objectContaining({ output: approved ? 'deleted' : 'Keep it.', isError: false }),
+        ]);
+        expect(await receipts()).toEqual([
+          { toolCallId: 'delete-call', toolName: 'deleteFile', status: approved ? 'success' : 'error' },
+        ]);
+        expect(executions).toEqual(approved ? ['deleteFile'] : []);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        process.off('unhandledRejection', recordUnhandled);
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it.each(['an approved call', 'a declined call'] as const)(
     'publishes nothing more of a segment that failed to register once it failed, when the broker sends its held first part late (%s)',
     async answer => {
       const approved = answer === 'an approved call';
@@ -4543,6 +4609,33 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       (events.filter(event => event.type === 'text_delta' && event.runId === runId) as Array<{ delta: string }>)
         .map(event => event.delta)
         .join('');
+    /**
+     * Counts the reactions attached to each promise created from now on while it is pending, through `then` (and so
+     * `catch`, `finally` and `Promise.race`); `await` is not counted. The returned stop gives the most any one had.
+     */
+    const watchPendingReactions = () => {
+      const pending = new WeakSet<Promise<unknown>>();
+      const reactions = new WeakMap<Promise<unknown>, number>();
+      let most = 0;
+      const then = Promise.prototype.then;
+      Promise.prototype.then = function (this: Promise<unknown>, ...args: Parameters<typeof then>) {
+        if (pending.has(this)) {
+          const count = (reactions.get(this) ?? 0) + 1;
+          reactions.set(this, count);
+          most = Math.max(most, count);
+        }
+        return then.apply(this, args);
+      } as typeof then;
+      const stops = [
+        promiseHooks.onInit(promise => pending.add(promise)),
+        promiseHooks.onSettled(promise => pending.delete(promise)),
+      ];
+      return () => {
+        Promise.prototype.then = then;
+        for (const stop of stops) stop();
+        return most;
+      };
+    };
 
     it('reads a segment that registered no further than the broker has published it', async () => {
       const executions: string[] = [];
@@ -4551,14 +4644,22 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       try {
         counts.transforms = 0;
         pubsub.holdNextStreamPart();
-        const responded = session.respondToToolApproval({ approved: true });
-        await waitFor(() => pubsub.waiting === 1, 'the broker to hold the segment');
-        await new Promise(resolve => setTimeout(resolve, 200));
-        // Held at its first part, the segment's stream is not read on.
-        expect(counts.read).toBe(0);
+        const stopWatchingReactions = watchPendingReactions();
+        let mostReactions: number;
+        try {
+          const responded = session.respondToToolApproval({ approved: true });
+          await waitFor(() => pubsub.waiting === 1, 'the broker to hold the segment');
+          await new Promise(resolve => setTimeout(resolve, 200));
+          // Held at its first part, the segment's stream is not read on.
+          expect(counts.read).toBe(0);
 
-        pubsub.releaseStalledPublications();
-        await responded;
+          pubsub.releaseStalledPublications();
+          await responded;
+        } finally {
+          mostReactions = stopWatchingReactions();
+        }
+        // Publishing its parts one by one, the segment leaves no promise waiting with a reaction for each of them.
+        expect(mostReactions).toBeLessThan(deltas.length / 10);
         expect(counts.read).toBe(deltas.length);
         expect(counts.transforms).toBe(1);
         expect(deliveredText(events, pending.runId)).toBe(deltas.join(''));
