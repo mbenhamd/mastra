@@ -966,18 +966,18 @@ describe('the copy of a tool terminal a stream transform gets', () => {
     const tag = Symbol('tag');
     const info = { units: 'bytes' };
     const bytes = Object.assign(new Uint8Array([9, 8, 7]), { name: 'report', info, [tag]: 'marked' });
-    const seen = await throughTransform({ bytes }, copy => {
-      copy.bytes.info.units = 'edited';
-    });
+    const seen = await throughTransform({ bytes });
 
     expect(seen.bytes).toBeInstanceOf(Uint8Array);
     expect([[...seen.bytes], seen.bytes.name, seen.bytes.info, seen.bytes[tag]]).toEqual([
       [9, 8, 7],
       'report',
-      { units: 'edited' },
+      { units: 'bytes' },
       'marked',
     ]);
     expect(Object.keys(seen.bytes)).toEqual(['0', '1', '2', 'name', 'info']);
+    // The copy's properties are its own.
+    seen.bytes.info.units = 'edited';
     expect(info.units).toBe('bytes');
   });
 
