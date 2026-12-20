@@ -5481,6 +5481,125 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     },
   );
 
+  /**
+   * An agent whose model asks for approval of a copy, a delete and a rename in one response. With `redacts`, its
+   * output processor redacts a decline's reason and marks each tool result as processed, and its `onChunk` fails on
+   * the decline it receives; with `fails`, its output processor fails on a decline.
+   */
+  const failingDeclineAgent = (executions: string[], how: 'redacts' | 'fails') =>
+    new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'request approvals in one response',
+      model: batchModel([
+        ['copy-call', 'copyFile'],
+        ['delete-call', 'deleteFile'],
+        ['rename-call', 'renameFile'],
+      ]),
+      tools: {
+        copyFile: batchApprovalTool('copyFile', executions),
+        deleteFile: batchApprovalTool('deleteFile', executions),
+        renameFile: batchApprovalTool('renameFile', executions),
+      },
+      outputProcessors: [
+        {
+          id: 'decline-redactor',
+          processOutputStream: async ({ part }) => {
+            if (part.type === 'tool-output-denied') {
+              if (how === 'fails') throw new Error('The decline redactor failed.');
+              return {
+                ...part,
+                payload: { ...part.payload, approval: { ...part.payload.approval, reason: '[redacted]' } },
+              };
+            }
+            if (part.type === 'tool-result' && how === 'redacts') {
+              return { ...part, payload: { ...part.payload, result: `processed ${part.payload.result}` } };
+            }
+            return part;
+          },
+        },
+      ],
+      ...(how === 'redacts'
+        ? {
+            defaultOptions: {
+              onChunk: (chunk: { type: string }) => {
+                if (chunk.type === 'tool-output-denied') throw new Error('onChunk failed on the decline.');
+              },
+            },
+          }
+        : {}),
+    });
+
+  it.each(registrations)(
+    'ends the calls of a resumed segment that failed after it published them with the terminals it published, when it %s',
+    async (_label, failure) => {
+      const executions: string[] = [];
+      const { harness, session, pending, pubsub, events } = await start(failingDeclineAgent(executions, 'redacts'));
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        if (failure) pubsub.failNextRegistration(failure);
+        await expect(session.respondToToolApproval({ approved: false, reason: 'Keep it.' })).rejects.toMatchObject({
+          name: 'HarnessExecutionError',
+          cause: expect.objectContaining({ message: 'onChunk failed on the decline.' }),
+        });
+
+        expect(executions).toEqual(['copyFile']);
+        // Each call ends once, with its terminal as the processors published it, whether or not it was delivered.
+        expect(
+          events
+            .filter(event => event.type === 'tool_end')
+            .map(event => [(event as { toolCallId?: string }).toolCallId, (event as { output?: unknown }).output]),
+        ).toEqual([
+          ['delete-call', '[redacted]'],
+          ['copy-call', 'processed copyFile done'],
+        ]);
+        expect(JSON.stringify(events)).not.toContain('Keep it.');
+        // The answer was used: the interaction closes for good, and the queue moves on.
+        expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+          expect.objectContaining({ runId: pending.runId, retryable: false }),
+        ]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+        expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({ status: 'failed' });
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it.each(registrations)(
+    'ends the calls of a resumed segment whose output processor failed on its decline with the results it published, and the declined call with nothing, when it %s',
+    async (_label, failure) => {
+      const executions: string[] = [];
+      const { harness, session, pending, pubsub, events } = await start(failingDeclineAgent(executions, 'fails'));
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        if (failure) pubsub.failNextRegistration(failure);
+        await expect(session.respondToToolApproval({ approved: false, reason: 'Keep it.' })).rejects.toMatchObject({
+          name: 'HarnessExecutionError',
+          cause: expect.objectContaining({ message: 'The decline redactor failed.' }),
+        });
+
+        expect(executions).toEqual(['copyFile']);
+        // The copy's result was published and ends its call once; the decline the processor failed on was not, so
+        // the delete ends with nothing of it.
+        expect(
+          events
+            .filter(event => event.type === 'tool_end')
+            .map(event => [(event as { toolCallId?: string }).toolCallId, (event as { output?: unknown }).output]),
+        ).toEqual([['copy-call', 'copyFile done']]);
+        expect(JSON.stringify(events)).not.toContain('Keep it.');
+        expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+          expect.objectContaining({ runId: pending.runId, retryable: false }),
+        ]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
   const delegatingAgent = (secretExecute: () => Promise<string>) => {
     const child = new Agent({
       id: 'child',

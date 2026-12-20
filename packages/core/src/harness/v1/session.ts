@@ -3317,6 +3317,7 @@ export class Session {
   private _emitUndeliveredResumedToolEnds(
     pending: PendingResume,
     terminals: ReadonlyMap<string, ToolTerminalChunk> | undefined,
+    { endParkedCall = true }: { endParkedCall?: boolean } = {},
   ): void {
     let parkedCallEnded = false;
     for (const [toolCallId, terminal] of terminals ?? []) {
@@ -3327,7 +3328,7 @@ export class Session {
         this._emitUndeliveredSettledToolEnd(pending.runId, terminal);
       }
     }
-    if (!parkedCallEnded) this._emitUndeliveredResumedToolEnd(pending, undefined);
+    if (!parkedCallEnded && endParkedCall) this._emitUndeliveredResumedToolEnd(pending, undefined);
   }
 
   /**
@@ -13236,8 +13237,11 @@ export class Session {
       // Let the drain deliver the segment's chunks first (it settles, either
       // way, once the failed stream ends), so the answered call's own result
       // is observed before deciding.
+      let drainFailure: unknown;
       if (resumedOutputDrain) {
-        await Promise.race([resumedOutputDrain, activeTurnWaiter.promise]).catch(() => undefined);
+        await Promise.race([resumedOutputDrain, activeTurnWaiter.promise]).catch(error => {
+          drainFailure = error;
+        });
       }
       // The same terminal applies when the resumed run itself failed: the run
       // consumed the suspension and deleted its snapshots, so a second answer
@@ -13250,6 +13254,21 @@ export class Session {
         ? 'consumed'
         : await this._resumedRunConsumedSuspension(pending, resumedRunOutput, err, activeTurnWaiter.promise);
       if (consumption === 'consumed') {
+        // A segment whose registration failed was not delivered here, or only
+        // in part: its calls end with the terminals its stream carried, as for
+        // a segment that completed (see `_emitUndeliveredResumedToolEnds`),
+        // before the interaction closes. Only what the stream carried: the run
+        // failed, so a parked call it carried no terminal for gets no
+        // placeholder, and nothing the processors withheld is recovered.
+        if (
+          drainFailure instanceof AgentThreadOutputDrainError &&
+          drainFailure.reason === 'registration-publish-failed' &&
+          resumedToolTerminals
+        ) {
+          const terminals = await Promise.race([resumedToolTerminals, activeTurnWaiter.promise]).catch(() => undefined);
+          this._emitUndeliveredResumedToolEnds(pending, terminals, { endParkedCall: false });
+          this._forgetResumedCallExecuted(pending);
+        }
         let thrown: unknown = err;
         let terminalized = false;
         try {
