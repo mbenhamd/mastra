@@ -21,6 +21,7 @@ import { isStandardSchemaWithJSON, toStandardSchema, standardSchemaToJSONSchema 
 import { ChunkFrom } from '../../stream';
 import type { ChunkType, DataChunkType } from '../../stream';
 import { escapeUnescapedControlCharsInJsonStrings } from '../../stream/base/output-format-handlers';
+import { misattributesToolTerminal } from '../../stream/base/tool-terminal-source';
 import { MastraAgentNetworkStream } from '../../stream/MastraAgentNetworkStream';
 import { resolveToolRequiresApproval } from '../../tools/approval';
 import type { IdGeneratorContext } from '../../types';
@@ -995,6 +996,9 @@ export async function createNetworkLoop({
       let declinedByThisVersion = carriedDecline?.decidedByThisVersion === true;
 
       for await (const chunk of result.fullStream) {
+        // A tool terminal that settles another call, tool or outcome than the one it came from settles nothing: it
+        // is not the subagent's event, and its decline reason is no reason (see `misattributesToolTerminal`).
+        if (misattributesToolTerminal(chunk)) continue;
         await writer.write({
           type: `agent-execution-event-${chunk.type}`,
           payload: {

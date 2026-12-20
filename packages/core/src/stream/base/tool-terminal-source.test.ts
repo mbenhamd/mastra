@@ -49,12 +49,19 @@ const transformOf =
 describe('bindToolTerminalTransforms', () => {
   it('gives a transform its own copy of a tool terminal, so what it does in place reaches none of the parts the run kept', async () => {
     const parts = published(result('copy-call', 'copyFile', { files: ['a'] }));
-    const [out] = await readAll(
+    const edited = await readAll(
+      bindToolTerminalTransforms(streamOf(parts), [
+        transformOf((part, controller) => {
+          (part.payload.result as { files: string[] }).files.push('b');
+          controller.enqueue(part);
+        }),
+      ]),
+    );
+    const moved = await readAll(
       bindToolTerminalTransforms(streamOf(parts), [
         transformOf((part, controller) => {
           part.payload.toolCallId = 'rename-call';
           part.payload.toolName = 'renameFile';
-          (part.payload.result as { files: string[] }).files.push('b');
           controller.enqueue(part);
         }),
       ]),
@@ -62,8 +69,10 @@ describe('bindToolTerminalTransforms', () => {
 
     expect(parts[0]).toEqual(result('copy-call', 'copyFile', { files: ['a'] }));
     expect(misattributesToolTerminal(parts[0])).toBe(false);
-    expect(out).toEqual(result('rename-call', 'renameFile', { files: ['a', 'b'] }));
-    expect(misattributesToolTerminal(out)).toBe(true);
+    expect(edited).toEqual([result('copy-call', 'copyFile', { files: ['a', 'b'] })]);
+    expect(edited.map(misattributesToolTerminal)).toEqual([false]);
+    // Moved in place to another call, the copy does not come out.
+    expect(moved).toEqual([]);
   });
 
   it('keeps a terminal whose content a transform changed bound to its occurrence, in a new part or a shallow copy', async () => {
@@ -91,41 +100,38 @@ describe('bindToolTerminalTransforms', () => {
   it.each([
     ['another call', { toolCallId: 'rename-call' }],
     ['another tool', { toolName: 'renameFile' }],
-  ])(
-    'marks a terminal a transform gave %s as misattributed, in a new part or a shallow copy',
-    async (_label, moved) => {
-      const out = await readAll(
-        bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
-          transformOf((part, controller) => controller.enqueue({ ...part, payload: { ...part.payload, ...moved } })),
-        ]),
-      );
-      const shallow = await readAll(
-        bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
-          transformOf((part, controller) => {
-            const copy = { ...part };
-            Object.assign(copy.payload, moved);
-            controller.enqueue(copy);
-          }),
-        ]),
-      );
+  ])('withholds a terminal a transform gave %s, in a new part or a shallow copy', async (_label, moved) => {
+    const out = await readAll(
+      bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
+        transformOf((part, controller) => controller.enqueue({ ...part, payload: { ...part.payload, ...moved } })),
+      ]),
+    );
+    const shallow = await readAll(
+      bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
+        transformOf((part, controller) => {
+          const copy = { ...part };
+          Object.assign(copy.payload, moved);
+          controller.enqueue(copy);
+        }),
+      ]),
+    );
 
-      expect(out.map(misattributesToolTerminal)).toEqual([true]);
-      expect(shallow.map(misattributesToolTerminal)).toEqual([true]);
-    },
-  );
+    expect(out).toEqual([]);
+    expect(shallow).toEqual([]);
+  });
 
-  it('marks a terminal a transform gave another type as misattributed', async () => {
-    const [out] = await readAll(
+  it('withholds a terminal a transform gave another type', async () => {
+    const out = await readAll(
       bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
         transformOf((part, controller) =>
           controller.enqueue({ type: 'tool-error', payload: { ...part.payload, error: 'failed' } }),
         ),
       ]),
     );
-    expect(misattributesToolTerminal(out)).toBe(true);
+    expect(out).toEqual([]);
   });
 
-  it('binds terminals a transform holds back and puts out later, and marks one it moves to another held call', async () => {
+  it('binds terminals a transform holds back and puts out later, and withholds one it moves to another tool', async () => {
     const parts = published(result('copy-call', 'copyFile', 'copied'), result('delete-call', 'deleteFile', 'deleted'));
     const held: Part[] = [];
     const out = await readAll(
@@ -145,12 +151,11 @@ describe('bindToolTerminalTransforms', () => {
 
     expect(out.map(part => [part.payload.toolCallId, part.payload.toolName, part.payload.result])).toEqual([
       ['copy-call', 'copyFile', 'copied later'],
-      ['delete-call', 'copyFile', 'deleted'],
     ]);
-    expect(out.map(misattributesToolTerminal)).toEqual([false, true]);
+    expect(out.map(misattributesToolTerminal)).toEqual([false]);
   });
 
-  it('marks a terminal for a call no terminal entering the transform settles, and a second one for a call it settled', async () => {
+  it('withholds a terminal for a call no terminal entering the transform settles, and a second one for a call it settled', async () => {
     const out = await readAll(
       bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
         transformOf((part, controller) => {
@@ -160,11 +165,12 @@ describe('bindToolTerminalTransforms', () => {
         }),
       ]),
     );
-    expect(out.map(misattributesToolTerminal)).toEqual([false, true, true]);
+    expect(out.map(part => part.payload.result)).toEqual(['done']);
+    expect(out.map(misattributesToolTerminal)).toEqual([false]);
   });
 
-  it('keeps a part a first transform marked misattributed so through a later one', async () => {
-    const [out] = await readAll(
+  it('withholds a part a first transform moved to another call, so no later transform moves it back', async () => {
+    const out = await readAll(
       bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
         transformOf((part, controller) =>
           controller.enqueue({ ...part, payload: { ...part.payload, toolCallId: 'x' } }),
@@ -174,8 +180,7 @@ describe('bindToolTerminalTransforms', () => {
         ),
       ]),
     );
-    expect(out!.payload.toolCallId).toBe('copy-call');
-    expect(misattributesToolTerminal(out)).toBe(true);
+    expect(out).toEqual([]);
   });
 
   it('passes other parts through as a transform puts them out, in order', async () => {
@@ -217,7 +222,7 @@ describe('bindToolTerminalTransforms', () => {
     await vi.waitFor(() => expect(cancelled).toBe(failure));
   });
 
-  it('binds no terminal a transform makes up while it holds more than one, and keeps each held terminal its own', async () => {
+  it('withholds a terminal a transform makes up while it holds more than one, and keeps each held terminal its own', async () => {
     const released = async (release: 'flush' | 'later part') => {
       const parts = published(
         result('copy-call', 'copyFile', 'copied'),
@@ -246,16 +251,15 @@ describe('bindToolTerminalTransforms', () => {
 
     for (const out of [await released('flush'), await released('later part')]) {
       expect(out.map(part => [part.payload.toolCallId, part.payload.result])).toEqual([
-        ['delete-call', 'made up'],
         ['copy-call', 'copied'],
         ['delete-call', 'deleted'],
       ]);
-      expect(out.map(misattributesToolTerminal)).toEqual([true, false, false]);
-      expect(out.map(getChunkProducedAt)).toEqual([undefined, 1_000, 1_001]);
+      expect(out.map(misattributesToolTerminal)).toEqual([false, false]);
+      expect(out.map(getChunkProducedAt)).toEqual([1_000, 1_001]);
     }
   });
 
-  it('binds results a transform holds and moves to another held call at its flush to none, and each kept one to its own', async () => {
+  it('withholds results a transform holds and moves to another held call at its flush, and binds each kept one to its own', async () => {
     const parts = published(result('copy-call', 'copyFile', 'copied'), result('delete-call', 'deleteFile', 'deleted'));
     const held: Part[] = [];
     const out = await readAll(
@@ -277,11 +281,8 @@ describe('bindToolTerminalTransforms', () => {
       ]),
     );
 
-    expect(out.map(part => [part.payload.toolCallId, part.payload.result])).toEqual([
-      ['delete-call', 'copied'],
-      ['delete-call', 'deleted'],
-    ]);
-    expect(out.map(misattributesToolTerminal)).toEqual([true, false]);
+    expect(out.map(part => [part.payload.toolCallId, part.payload.result])).toEqual([['delete-call', 'deleted']]);
+    expect(out.map(misattributesToolTerminal)).toEqual([false]);
   });
 
   it('binds a new terminal a transform makes for the one terminal it holds, as a content edit', async () => {
@@ -295,7 +296,7 @@ describe('bindToolTerminalTransforms', () => {
     expect(out.map(getChunkProducedAt)).toEqual([1_000]);
   });
 
-  it('puts out a terminal a transform puts out twice once, and binds a copy of one it put out to none', async () => {
+  it('puts out a terminal a transform puts out twice, or a copy of one it put out, once', async () => {
     const twice = (again: (part: Part) => Part) =>
       readAll(
         bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
@@ -310,8 +311,8 @@ describe('bindToolTerminalTransforms', () => {
     expect(same.map(part => part.payload.toolCallId)).toEqual(['copy-call']);
     expect(same.map(misattributesToolTerminal)).toEqual([false]);
     const copied = await twice(part => ({ ...part }));
-    expect(copied.map(part => part.payload.toolCallId)).toEqual(['copy-call', 'copy-call']);
-    expect(copied.map(misattributesToolTerminal)).toEqual([false, true]);
+    expect(copied.map(part => part.payload.toolCallId)).toEqual(['copy-call']);
+    expect(copied.map(misattributesToolTerminal)).toEqual([false]);
   });
 
   it('puts out each terminal for a call that comes in more than once: a preliminary result, or a new call reusing the id', async () => {
@@ -573,5 +574,227 @@ describe('bindToolTerminalTransforms', () => {
     await reader.read();
     await reader.cancel('done reading');
     await vi.waitFor(() => expect(cancelled).toBe('done reading'));
+  });
+
+  it('puts out a terminal a transform puts out after a part made from it for another tool, and never that part', async () => {
+    const out = await readAll(
+      bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', 'done'))), [
+        transformOf((part, controller) => {
+          controller.enqueue({ ...part, payload: { ...part.payload, toolName: 'unrelated' } });
+          controller.enqueue(part);
+        }),
+      ]),
+    );
+    expect(out.map(part => [part.payload.toolCallId, part.payload.toolName])).toEqual([['copy-call', 'copyFile']]);
+    expect(out.map(misattributesToolTerminal)).toEqual([false]);
+    expect(out.map(getChunkProducedAt)).toEqual([1_000]);
+  });
+
+  it('puts out a decline once when a transform puts out a new part for it after it, with another reason', async () => {
+    const denied: Part = {
+      type: 'tool-output-denied',
+      payload: {
+        toolCallId: 'query-call',
+        toolName: 'query',
+        approval: { approved: false, reason: 'The first query is off limits.' },
+      },
+    };
+    const out = await readAll(
+      bindToolTerminalTransforms(streamOf(published(denied)), [
+        transformOf((part, controller) => {
+          controller.enqueue(part);
+          const approval = part.payload.approval as Record<string, unknown>;
+          controller.enqueue({ ...part, payload: { ...part.payload, approval: { ...approval, reason: 'stale' } } });
+        }),
+      ]),
+    );
+    expect(out.map(part => (part.payload.approval as { reason: string }).reason)).toEqual([
+      'The first query is off limits.',
+    ]);
+  });
+
+  it.each([
+    ['puts nothing more out', false, true, 0],
+    ['puts a result it put out again, then a part', true, true, 0],
+    ['puts a result it put out again, then ends', true, false, 0],
+    ['puts a result it put out again a moment later, then a part', true, true, 2],
+  ] as const)(
+    'serves a reader that reads one part at a time when a transform at its flush %s',
+    async (_label, again, tail, delay) => {
+      let held: Part | undefined;
+      const reader = bindToolTerminalTransforms(
+        streamOf([...published(result('copy-call', 'copyFile', 'first')), text('later')]),
+        [
+          transformOf(
+            (part, controller) => {
+              if (part.type === 'tool-result') held = part;
+              controller.enqueue(part);
+            },
+            async controller => {
+              if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+              if (again) controller.enqueue(held!);
+              if (tail) controller.enqueue(text('tail'));
+            },
+          ),
+        ],
+      ).getReader();
+      const read: unknown[] = [];
+      for (;;) {
+        const waiting = new Promise<'waiting'>(resolve => setTimeout(() => resolve('waiting'), 250));
+        const next = await Promise.race([reader.read(), waiting]);
+        expect(next).not.toBe('waiting');
+        if (next === 'waiting' || next.done) break;
+        read.push(next.value.payload.text ?? next.value.payload.result);
+      }
+      expect(read).toEqual(['first', 'later', ...(tail ? ['tail'] : [])]);
+    },
+  );
+});
+
+describe('misattributesToolTerminal', () => {
+  it('tells a terminal the run bound that was changed in place into a part of another type, or of no type', () => {
+    const [retyped, stripped, kept] = published(
+      result('copy-call', 'copyFile', 'done'),
+      result('copy-call', 'copyFile', 'done'),
+      result('copy-call', 'copyFile', 'done'),
+    );
+    retyped!.type = 'data-processed';
+    retyped!.payload = { ...retyped!.payload, toolCallId: 'rename-call', toolName: 'renameFile' };
+    delete (stripped as Partial<Part>).type;
+
+    expect([retyped, stripped, kept].map(misattributesToolTerminal)).toEqual([true, true, false]);
+    // A part no one bound as a terminal is none.
+    expect(
+      misattributesToolTerminal({
+        type: 'data-processed',
+        payload: { toolCallId: 'rename-call', toolName: 'renameFile' },
+      }),
+    ).toBe(false);
+  });
+});
+
+describe('the copy of a tool terminal a stream transform gets', () => {
+  /** What a transform sees of a tool result with `value`, as it changes it in place with `edit`. */
+  const throughTransform = async (value: unknown, edit: (seen: any) => void = () => {}) => {
+    let seen: any;
+    const out = await readAll(
+      bindToolTerminalTransforms(streamOf(published(result('copy-call', 'copyFile', value))), [
+        transformOf((part, controller) => {
+          seen = part.payload.result;
+          edit(seen);
+          controller.enqueue(part);
+        }),
+      ]),
+    );
+    expect(out.map(misattributesToolTerminal)).toEqual([false]);
+    return seen;
+  };
+
+  it("holds a getter's value as its own, and a getter that throws throws the same error", async () => {
+    const nested = { value: 1 };
+    const failure = new Error('unreadable');
+    const value = {
+      get data() {
+        return nested;
+      },
+      get broken(): unknown {
+        throw failure;
+      },
+    };
+    const seen = await throughTransform(value, copy => {
+      copy.data.value = 2;
+    });
+
+    expect(nested.value).toBe(1);
+    expect(Object.getOwnPropertyDescriptor(seen, 'data')).toMatchObject({ value: { value: 2 }, enumerable: true });
+    let thrown: unknown;
+    try {
+      void seen.broken;
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBe(failure);
+  });
+
+  const viewNames = [
+    'Int8Array',
+    'Uint8Array',
+    'Uint8ClampedArray',
+    'Int16Array',
+    'Uint16Array',
+    'Int32Array',
+    'Uint32Array',
+    'Float16Array',
+    'Float32Array',
+    'Float64Array',
+    'BigInt64Array',
+    'BigUint64Array',
+  ].filter(name => typeof (globalThis as Record<string, unknown>)[name] === 'function');
+
+  it.each(viewNames)('copies a %s the platform has over bytes of its own', async name => {
+    const View = (globalThis as unknown as Record<string, new (values: unknown[]) => Record<number, unknown>>)[name]!;
+    const big = name.startsWith('Big');
+    const source = new View(big ? [5n, 6n] : [5, 6]);
+    const seen = await throughTransform({ values: source }, copy => {
+      copy.values[1] = big ? 0n : 0;
+    });
+
+    expect(seen.values).toBeInstanceOf(View);
+    expect(seen.values[1]).toBe(big ? 0n : 0);
+    expect(source[1]).toBe(big ? 6n : 6);
+  });
+
+  it('keeps views of one buffer over one copied buffer, at their own offsets, when the value holds the buffer', async () => {
+    const bytes = new Uint8Array([5, 6, 7, 8]);
+    const value = { bytes, alias: bytes.subarray(1), view: new DataView(bytes.buffer, 1, 2), buffer: bytes.buffer };
+    const seen = await throughTransform(value, copy => {
+      copy.bytes[1] = 123;
+    });
+
+    expect([
+      seen.alias[0],
+      seen.view.getUint8(0),
+      seen.view.byteOffset,
+      seen.alias.byteOffset,
+      new Uint8Array(seen.buffer)[1],
+      seen.alias.buffer === seen.buffer,
+    ]).toEqual([123, 123, 1, 1, 123, true]);
+    expect(seen.buffer).not.toBe(bytes.buffer);
+    expect([...bytes]).toEqual([5, 6, 7, 8]);
+  });
+
+  it('copies only the bytes views of a buffer cover, still shared, when the value holds the views alone', async () => {
+    const pool = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const head = Buffer.from(pool.buffer, 2, 3);
+    const value = { head, tail: head.subarray(1), pooled: Buffer.from('abc') };
+    const seen = await throughTransform(value, copy => {
+      copy.head[1] = 123;
+    });
+
+    expect(Buffer.isBuffer(seen.head)).toBe(true);
+    expect([...seen.head]).toEqual([3, 123, 5]);
+    expect(seen.tail[0]).toBe(123);
+    expect(seen.tail.buffer).toBe(seen.head.buffer);
+    expect(seen.tail.byteOffset - seen.head.byteOffset).toBe(1);
+    // None of the bytes beside them.
+    expect([...new Uint8Array(seen.head.buffer)]).toEqual([3, 123, 5]);
+    expect([seen.pooled.toString(), seen.pooled.buffer.byteLength]).toEqual(['abc', 3]);
+    expect([...pool]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+
+  it('shares a platform object it cannot copy, a namespaced one included, and copies a URL with its search params', async () => {
+    const format = new Intl.NumberFormat('en-US');
+    const url = new URL('https://example.com/source?q=1');
+    const seen = await throughTransform({ format, url, params: url.searchParams }, copy => {
+      copy.url.pathname = '/edited';
+      copy.params.set('q', '2');
+    });
+
+    expect(seen.format).toBe(format);
+    expect(seen.format.format(4321)).toBe('4,321');
+    expect(seen.url).toBeInstanceOf(URL);
+    expect(seen.url.href).toBe('https://example.com/edited?q=2');
+    expect(seen.params).toBe(seen.url.searchParams);
+    expect(url.href).toBe('https://example.com/source?q=1');
   });
 });

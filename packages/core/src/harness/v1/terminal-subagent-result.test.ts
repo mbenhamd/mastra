@@ -658,7 +658,7 @@ describe('Harness subagent outcome terminal contract', () => {
     ]);
   });
 
-  it('credits a run tool result to the call and tool its payload names, and none that names others beside it', () => {
+  it('credits a run tool result to the call and tool its payload names, and no record that names others or is no tool result', () => {
     const claims = [
       { kind: 'tool-result', toolName: 'renameFile', status: 'success', description: 'The file was renamed.' },
       {
@@ -697,17 +697,33 @@ describe('Harness subagent outcome terminal contract', () => {
     ]) {
       for (const { result } of resultsWith(moved)) expect(verifyHarnessSubagentOutcomeReport(result)).toBeUndefined();
     }
-    // A tool error or a decline for the rename is no success.
+    // A tool error or a decline for the rename is no success, with its payload or without one.
     for (const failed of [
       chunk('rename-call', 'renameFile', 'tool-error'),
       chunk('rename-call', 'renameFile', 'tool-output-denied'),
+      { type: 'tool-error', toolCallId: 'rename-call', toolName: 'renameFile' },
+      { type: 'tool-output-denied', toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
     ]) {
       for (const { result } of resultsWith(failed)) expect(verifyHarnessSubagentOutcomeReport(result)).toBeUndefined();
     }
-    // The rename's own result, and a receipt for it, are.
+    // A record that is no tool result is no evidence: a chunk of another type naming the rename, the rename's result
+    // given another type or with its type removed, or a receipt beside a chunk's fields.
+    const { type: _type, ...untyped } = chunk('rename-call', 'renameFile');
+    for (const other of [
+      chunk('rename-call', 'renameFile', 'data-processed'),
+      chunk('rename-call', 'renameFile', 'tool-call'),
+      untyped,
+      { ...untyped, toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+      { runId: 'run-1', toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+      { from: 'AGENT', toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+    ]) {
+      for (const { result } of resultsWith(other)) expect(verifyHarnessSubagentOutcomeReport(result)).toBeUndefined();
+    }
+    // The rename's own result, with its payload or without one, and a receipt for it, are.
     for (const recorded of [
       chunk('rename-call', 'renameFile'),
       { ...chunk('rename-call', 'renameFile'), toolCallId: 'rename-call', toolName: 'renameFile' },
+      { type: 'tool-result', toolCallId: 'rename-call', toolName: 'renameFile', result: 'done' },
       { toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
     ]) {
       for (const { claim, result } of resultsWith(recorded)) {

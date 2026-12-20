@@ -69,8 +69,9 @@ import {
   bindToolTerminalSource,
   bindToolTerminalTransforms,
   carryToolTerminalSource,
+  claimProcessorOutput,
+  detachToolTerminal,
   misattributesToolTerminal,
-  processorOutputSettlesNothing,
   toolTerminalIdentity,
 } from './tool-terminal-source';
 
@@ -1118,7 +1119,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
           if (activeProcessorRunner.hasOutputStreamProcessors) {
             if (streamFailed || options.abortSignal?.aborted) {
               for (const part of await activeProcessorRunner.discardHeldParts(activeProcessorStates)) {
-                if (!processorOutputSettlesNothing(part)) controller.enqueue(part as ChunkType<OUTPUT>);
+                if (claimProcessorOutput(part, activeProcessorStates)) controller.enqueue(part as ChunkType<OUTPUT>);
               }
             } else {
               const released = await activeProcessorRunner.flushHeldParts(
@@ -1146,7 +1147,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                   });
                   return true;
                 }
-                if (r.part != null && !processorOutputSettlesNothing(r.part)) {
+                if (r.part != null && claimProcessorOutput(r.part, activeProcessorStates)) {
                   controller.enqueue(r.part as ChunkType<OUTPUT>);
                 }
               }
@@ -1241,12 +1242,13 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
               // Create a ProcessorStreamWriter from the controller so processOutputStream can emit custom chunks
               const writer = getStreamWriter(controller);
 
-              // A tool terminal the model streamed (a provider-executed result or error) is bound to its call, and
-              // so is the part a processor returns or reprocesses for it: a part naming another call, tool or outcome
-              // is withheld before the run records it, and so is a tool terminal no part the processors were given
-              // accounts for (see `tool-terminal-source`).
+              // A tool terminal the model streamed (a provider-executed result or error) is bound to its call, as an
+              // occurrence of this pipeline, and so is the part a processor returns or reprocesses for it: a part
+              // naming another call, tool or outcome is withheld before the run records it, and so is a tool terminal
+              // no part the processors were given here accounts for, and a second part for one occurrence (see
+              // `claimProcessorOutput`).
               const identity = toolTerminalIdentity(chunk);
-              if (identity) bindToolTerminalSource(chunk, identity);
+              if (identity) bindToolTerminalSource(chunk, identity, activeProcessorStates);
               const {
                 part: processed,
                 blocked,
@@ -1281,7 +1283,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                 return;
               }
               carryToolTerminalSource(chunk, processed);
-              if (processed && !processorOutputSettlesNothing(processed)) {
+              if (processed && claimProcessorOutput(processed, activeProcessorStates)) {
                 controller.enqueue(processed as ChunkType<OUTPUT>);
               }
 
@@ -1303,7 +1305,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                   enqueueTripwire(r.reason, r.tripwireOptions, r.processorId);
                   return;
                 }
-                if (r.part != null && !processorOutputSettlesNothing(r.part)) {
+                if (r.part != null && claimProcessorOutput(r.part, activeProcessorStates)) {
                   controller.enqueue(r.part as ChunkType<OUTPUT>);
                 }
               }
@@ -1318,7 +1320,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
             // them, and an abort must not emit content after cancellation.
             if (streamFailed || options.abortSignal?.aborted) {
               for (const part of await activeProcessorRunner.discardHeldParts(activeProcessorStates)) {
-                if (!processorOutputSettlesNothing(part)) controller.enqueue(part as ChunkType<OUTPUT>);
+                if (claimProcessorOutput(part, activeProcessorStates)) controller.enqueue(part as ChunkType<OUTPUT>);
               }
               activeProcessorRunner.endStreamProcessorSpans(activeProcessorStates, { keepStepScopedSpans: true });
               return;
@@ -1354,7 +1356,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                 } as ChunkType<OUTPUT>);
                 break;
               }
-              if (r.part != null && !processorOutputSettlesNothing(r.part)) {
+              if (r.part != null && claimProcessorOutput(r.part, activeProcessorStates)) {
                 controller.enqueue(r.part as ChunkType<OUTPUT>);
               }
             }
@@ -1756,12 +1758,16 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
               }
               break;
             }
-            case 'tool-result':
+            case 'tool-result': {
               // Partial provider results are streamed only; the final result follows.
               if (chunk.payload.preliminary) break;
-              self.#toolResults.push(chunk);
-              self.#bufferedByStep.toolResults.push(chunk);
+              // The run keeps a copy of its own: a processor or consumer that holds the streamed part and changes it
+              // later (its content, the call it names or its type) changes nothing the run reports.
+              const evidence = detachToolTerminal(chunk);
+              self.#toolResults.push(evidence);
+              self.#bufferedByStep.toolResults.push(evidence);
               break;
+            }
             case 'step-finish': {
               const stepTerminalValue = (chunk.payload as { terminalToolResult?: unknown }).terminalToolResult;
               const isTerminalStep = stagedTerminalChunk !== undefined || stepTerminalValue !== undefined;

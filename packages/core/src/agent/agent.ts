@@ -175,6 +175,7 @@ import type { ChunkType, MastraAgentNetworkStream, MastraOnFinishCallback } from
 import { ChunkFrom } from '../stream';
 import { structuredOutputSourceDecision, usesOpenAIStrictJsonSchema } from '../stream/aisdk/v5/execute';
 import type { FullOutput, MastraModelOutput } from '../stream/base/output';
+import { carryToolTerminalSource } from '../stream/base/tool-terminal-source';
 import type { ToolCallChunk, DelegatedPauseIdentity, MastraStreamTransformOptions } from '../stream/types';
 import { createTool } from '../tools';
 import {
@@ -3689,11 +3690,20 @@ export class Agent<
         processor => isProcessorWorkflow(processor) || !!processor.processToolResult,
       );
       if (validProcessors.every(processor => !isProcessorWorkflow(processor))) {
+        // What a step returns or stashes for reprocessing in place of the part it was given stays bound to the tool
+        // terminal occurrence that part came from, as a processor's own output does (see `ProcessorRunner.processPart`).
         committedWorkflow.__executeOutputStream = async ({ inputData, ...context }) => {
+          const { processorStates } = inputData as { processorStates?: Map<string, ProcessorState> };
           let result = inputData;
-          for (const step of streamSteps) {
+          for (const [index, step] of streamSteps.entries()) {
             if (result.part == null) break;
+            const part = result.part;
+            const stashOf = () => processorStates?.get(streamProcessorIds[index]!)?.customState?.[REPROCESS_PART_KEY];
+            const stashedBefore = stashOf();
             result = await step.execute({ inputData: result, ...context });
+            carryToolTerminalSource(part, result.part);
+            const stashed = stashOf();
+            if (stashed !== stashedBefore) carryToolTerminalSource(part, stashed);
           }
           return result;
         };
@@ -3707,9 +3717,12 @@ export class Agent<
             let result: ProcessorStepOutput = { ...inputData, part };
             const stashed: Array<[ChunkType, number]> = [];
             for (let index = start; index < streamSteps.length && result.part != null; index++) {
+              const given = result.part;
               result = await streamSteps[index]!.execute({ inputData: result, ...context });
+              carryToolTerminalSource(given, result.part);
               const custom = processorStates?.get(streamProcessorIds[index]!)?.customState;
               if (custom?.[REPROCESS_PART_KEY]) {
+                carryToolTerminalSource(given, custom[REPROCESS_PART_KEY]);
                 stashed.push([custom[REPROCESS_PART_KEY] as ChunkType, index]);
                 delete custom[REPROCESS_PART_KEY];
               }

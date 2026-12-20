@@ -9,6 +9,20 @@ import { getChunkProducedAt, stampChunkProducedAt } from './produced-at';
  */
 export type ToolTerminalSource = { toolCallId: string; toolName: string; type: SettledToolCallTerminal };
 
+/**
+ * One tool terminal occurrence: the terminal the run made, and, per output processor pipeline it entered (keyed by
+ * that pipeline's processor state map), whether a part for it already went out of the pipeline. Shared by the part the
+ * run made and every part a processor or stream transform made from it, so the occurrence goes out once, and only from
+ * a pipeline it entered.
+ */
+type ToolTerminalBinding = { readonly source: ToolTerminalSource; readonly entered: WeakMap<object, boolean> };
+
+/**
+ * A part bound to an occurrence; `terminal` when the part named a tool terminal as it was bound, so a part that no
+ * longer names one was changed in place since (see `misattributesToolTerminal`).
+ */
+type BoundPart = { readonly binding: ToolTerminalBinding; readonly terminal: boolean };
+
 /** A part a stream transform made that no terminal entering the transform accounts for (see `bindToolTerminalTransforms`). */
 const UNACCOUNTED = Symbol('unaccounted tool terminal');
 
@@ -18,7 +32,7 @@ const UNACCOUNTED = Symbol('unaccounted tool terminal');
  * the run's stream transforms, so nothing they do to the part's content reaches it. Kept out of band, as `produced-at`
  * is.
  */
-const toolTerminalSources = new WeakMap<object, ToolTerminalSource | typeof UNACCOUNTED>();
+const toolTerminalSources = new WeakMap<object, BoundPart | typeof UNACCOUNTED>();
 
 const toolTerminalTypes: ReadonlySet<unknown> = new Set<SettledToolCallTerminal>([
   'tool-result',
@@ -46,72 +60,86 @@ export function sameToolTerminal(a: ToolTerminalSource, b: ToolTerminalSource): 
   return a.toolCallId === b.toolCallId && a.toolName === b.toolName && a.type === b.type;
 }
 
-export function bindToolTerminalSource(chunk: object, source: ToolTerminalSource): void {
-  toolTerminalSources.set(chunk, source);
-}
-
-export function getToolTerminalSource(part: unknown): ToolTerminalSource | undefined {
-  const source = part && typeof part === 'object' ? toolTerminalSources.get(part) : undefined;
-  return source === UNACCOUNTED ? undefined : source;
+/**
+ * Bind a chunk the run made (or the model streamed) to the occurrence it is. With `pipeline`, the processor state map
+ * of the output processors the chunk enters next, a part those processors put out for it may go out once (see
+ * `claimProcessorOutput`); a chunk already bound to the same occurrence enters that pipeline as well.
+ */
+export function bindToolTerminalSource(chunk: object, source: ToolTerminalSource, pipeline?: object): void {
+  const bound = toolTerminalSources.get(chunk);
+  const binding =
+    bound !== undefined && bound !== UNACCOUNTED && sameToolTerminal(bound.binding.source, source)
+      ? bound.binding
+      : { source, entered: new WeakMap<object, boolean>() };
+  if (pipeline) binding.entered.set(pipeline, false);
+  toolTerminalSources.set(chunk, { binding, terminal: true });
 }
 
 /** Bind `to`, a part made in place of `from`, to the occurrence `from` came from, if any (and if `to` has none yet). */
 export function carryToolTerminalSource(from: unknown, to: unknown): void {
-  const source = getToolTerminalSource(from);
-  if (source && to !== from && to && typeof to === 'object' && !toolTerminalSources.has(to)) {
-    toolTerminalSources.set(to, source);
+  const bound = from && typeof from === 'object' ? toolTerminalSources.get(from) : undefined;
+  if (bound && bound !== UNACCOUNTED && to !== from && to && typeof to === 'object' && !toolTerminalSources.has(to)) {
+    toolTerminalSources.set(to, { binding: bound.binding, terminal: toolTerminalIdentity(to) !== undefined });
   }
 }
 
 /**
- * Whether a tool terminal settles another call, settles it for another tool, or settles it otherwise, than the
- * occurrence it came from: a processor or stream transform gave one call's terminal another call's id, another tool's
- * name or another terminal type, or put out a terminal no terminal it received accounts for. A terminal that names,
- * besides the call and tool in its payload, another call or tool at its top level misattributes too, whatever it came
- * from: what it says it settles depends on who reads it. Such a part ends no call. A part with no recorded source (not
- * made by the loop, and not put out by a processor or stream transform) claims nothing more this can check, and a part
- * that is no tool terminal settles no call.
+ * Whether a part settles another call, settles it for another tool, or settles it otherwise, than the occurrence it
+ * came from: a processor or stream transform gave one call's terminal another call's id, another tool's name or another
+ * terminal type, changed a terminal in place into a part that names no terminal (another type, or no call id), or put
+ * out a terminal no terminal it received accounts for. A terminal that names, besides the call and tool in its payload,
+ * another call or tool at its top level misattributes too, whatever it came from: what it says it settles depends on
+ * who reads it. Such a part ends no call. A part with no recorded source (not made by the loop, and not put out by a
+ * processor or stream transform) claims nothing more this can check, and a part that is no tool terminal, and was none
+ * when it was bound, settles no call.
  */
 export function misattributesToolTerminal(part: unknown): boolean {
+  if (!part || typeof part !== 'object') return false;
+  const bound = toolTerminalSources.get(part);
+  if (bound === UNACCOUNTED) return true;
   const identity = toolTerminalIdentity(part);
-  if (!identity) return false;
-  const { toolCallId, toolName } = part as { toolCallId?: unknown; toolName?: unknown };
-  if (
-    (toolCallId !== undefined && toolCallId !== identity.toolCallId) ||
-    (toolName !== undefined && toolName !== identity.toolName)
-  ) {
+  if (bound !== undefined && (identity ? !sameToolTerminal(identity, bound.binding.source) : bound.terminal)) {
     return true;
   }
-  const source = toolTerminalSources.get(part as object);
-  if (source === undefined) return false;
-  return source === UNACCOUNTED || !sameToolTerminal(identity, source);
-}
-
-/**
- * Whether a part a run's output processors put out, for a part the run bound to its occurrence, settles nothing: it
- * misattributes (see `misattributesToolTerminal`), or it is a tool terminal bound to no occurrence at all, which a
- * processor made out of nothing the run produced (a part a processor returns or stashes for reprocessing is bound to
- * the part it was given, see `ProcessorRunner.processPart`).
- */
-export function processorOutputSettlesNothing(part: unknown): boolean {
+  if (!identity) return false;
+  const { toolCallId, toolName } = part as { toolCallId?: unknown; toolName?: unknown };
   return (
-    misattributesToolTerminal(part) ||
-    (toolTerminalIdentity(part) !== undefined && !toolTerminalSources.has(part as object))
+    (toolCallId !== undefined && toolCallId !== identity.toolCallId) ||
+    (toolName !== undefined && toolName !== identity.toolName)
   );
 }
 
 /**
+ * Whether a part the output processors of `pipeline` (the run's processor state map) put out goes out, and if so spend
+ * the tool terminal occurrence it is for. A part that is no tool terminal goes out unless it misattributes (see
+ * `misattributesToolTerminal`). A tool terminal goes out only when it is bound to an occurrence that entered this
+ * pipeline (see `bindToolTerminalSource`; a part a processor returns, stashes for reprocessing or holds and releases is
+ * bound to the part it was given, see `ProcessorRunner.processPart`) and no part for that occurrence went out of it yet.
+ * So none goes out that a processor made out of nothing the run produced, kept from another run or pipeline, or put out
+ * a second time for the same occurrence.
+ */
+export function claimProcessorOutput(part: unknown, pipeline: object): boolean {
+  if (misattributesToolTerminal(part)) return false;
+  if (!toolTerminalIdentity(part)) return true;
+  const bound = toolTerminalSources.get(part as object);
+  if (bound === undefined || bound === UNACCOUNTED) return false;
+  if (bound.binding.entered.get(pipeline) !== false) return false;
+  bound.binding.entered.set(pipeline, true);
+  return true;
+}
+
+/**
  * Pipe `stream` through the run's stream transforms so that each tool terminal coming out of them is bound to the
- * occurrence it came from. Every tool terminal that goes in is first copied (see `detachToolEvidence`), so a transform
- * that edits a part in place edits its own copy and never the run's records, and the copy is bound to the terminal's
- * occurrence: the loop's, when the loop made it, else the terminal's own identity.
+ * occurrence it came from. Every tool terminal that goes in is first copied (see `detachToolTerminal`), so a transform
+ * that edits a part in place edits its own copy and never the run's records.
  *
  * The transforms are fed one part at a time: a part goes in only once everything the transform put out for the parts
  * before it has come out. What a transform puts out while it waits for the next part (from a timer, say) comes out at
- * once, and so does its failure. Each terminal that went in is put out once (see `feedOneAtATime`): a terminal that
- * comes out is bound to the terminal that went in that it is, or that it is made from, when it names that terminal's
- * call id, tool name and type; else it is bound to no occurrence, so it misattributes (see
- * `misattributesToolTerminal`). A part of another kind passes unchanged.
+ * once, and so does its failure. Each terminal that went in comes out at most once (see `feedOneAtATime`): a terminal
+ * that comes out is bound to the terminal that went in that it is, or that it is made from, when it names that
+ * terminal's call id, tool name and type. Any other terminal a transform puts out, and a terminal it changed in place
+ * into a part of another kind, does not come out, and settles nothing (see `misattributesToolTerminal`). A part of
+ * another kind passes unchanged.
  */
 export function bindToolTerminalTransforms<T>(
   stream: ReadableStream<T>,
@@ -129,156 +157,363 @@ export function bindToolTerminalTransforms<T>(
 }
 
 /**
- * A copy of a tool terminal (see `detachToolEvidence`), bound to its occurrence and stamped with when it was produced;
- * any other part as it is.
+ * A copy of a tool terminal (see `detachToolEvidence`), bound to the occurrence the terminal is (the loop's, when the
+ * loop made it, else the terminal's own identity) and stamped with when it was produced; any other part as it is. The
+ * copy is evidence of the occurrence, not the occurrence: no output processor pipeline puts it out (see
+ * `claimProcessorOutput`).
  */
-function detachToolTerminal<T>(chunk: T): T {
+export function detachToolTerminal<T>(chunk: T): T {
   const identity = toolTerminalIdentity(chunk);
   if (!identity) return chunk;
   const copy = detachToolEvidence(chunk);
-  toolTerminalSources.set(copy as object, toolTerminalSources.get(chunk as object) ?? identity);
+  const bound = toolTerminalSources.get(chunk as object);
+  toolTerminalSources.set(
+    copy as object,
+    bound === UNACCOUNTED
+      ? UNACCOUNTED
+      : { binding: { source: bound?.binding.source ?? identity, entered: new WeakMap() }, terminal: true },
+  );
   const producedAt = getChunkProducedAt(chunk);
   if (producedAt !== undefined) stampChunkProducedAt(copy, producedAt);
   return copy;
 }
 
-const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag)!
-  .get as (this: unknown) => string | undefined;
-const typedArrayConstructors = new Map<string, new (source: never) => object>([
-  ['Int8Array', Int8Array],
-  ['Uint8Array', Uint8Array],
-  ['Uint8ClampedArray', Uint8ClampedArray],
-  ['Int16Array', Int16Array],
-  ['Uint16Array', Uint16Array],
-  ['Int32Array', Int32Array],
-  ['Uint32Array', Uint32Array],
-  ['Float32Array', Float32Array],
-  ['Float64Array', Float64Array],
-  ['BigInt64Array', BigInt64Array],
-  ['BigUint64Array', BigUint64Array],
-]);
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const intrinsicGetter = (prototype: object, key: PropertyKey) =>
+  Object.getOwnPropertyDescriptor(prototype, key)!.get as (this: unknown) => unknown;
+const typedArrayTag = intrinsicGetter(typedArrayPrototype, Symbol.toStringTag) as (this: unknown) => string | undefined;
+const viewOf = {
+  typed: {
+    buffer: intrinsicGetter(typedArrayPrototype, 'buffer') as (this: unknown) => ArrayBufferLike,
+    byteOffset: intrinsicGetter(typedArrayPrototype, 'byteOffset') as (this: unknown) => number,
+    byteLength: intrinsicGetter(typedArrayPrototype, 'byteLength') as (this: unknown) => number,
+    length: intrinsicGetter(typedArrayPrototype, 'length') as (this: unknown) => number,
+  },
+  data: {
+    buffer: intrinsicGetter(DataView.prototype, 'buffer') as (this: unknown) => ArrayBufferLike,
+    byteOffset: intrinsicGetter(DataView.prototype, 'byteOffset') as (this: unknown) => number,
+    byteLength: intrinsicGetter(DataView.prototype, 'byteLength') as (this: unknown) => number,
+  },
+};
+const urlHref = intrinsicGetter(URL.prototype, 'href') as (this: unknown) => string;
+const urlSearchParams = intrinsicGetter(URL.prototype, 'searchParams') as (this: unknown) => URLSearchParams;
+const nativeSource = /\{\s*\[native code\]\s*\}\s*$/;
+
+/** An own property of an object as it was read: a value (a getter's, when it has one), or the error its getter threw. */
+type OwnRead = { key: PropertyKey; enumerable: boolean; configurable: boolean } & (
+  | { value: unknown; writable: boolean }
+  | { error: unknown }
+);
+
+type ViewConstructor = new (buffer: ArrayBufferLike, byteOffset: number, length: number) => ArrayBufferView;
+
+/** How an object is copied (see `detachToolEvidence`), with everything of it the copy needs, read once. */
+type Shape =
+  | { kind: 'opaque' }
+  | {
+      kind: 'object' | 'array' | 'date' | 'regexp' | 'error' | 'buffer';
+      prototype: object | null;
+      props: OwnRead[];
+    }
+  | { kind: 'map'; prototype: object | null; props: OwnRead[]; entries: Array<[unknown, unknown]> }
+  | { kind: 'set'; prototype: object | null; props: OwnRead[]; values: unknown[] }
+  | {
+      kind: 'view';
+      prototype: object | null;
+      props: OwnRead[];
+      Constructor: ViewConstructor;
+      buffer: ArrayBufferLike;
+      byteOffset: number;
+      length: number;
+    }
+  | { kind: 'url'; prototype: object | null; props: OwnRead[]; href: string; searchParams: URLSearchParams }
+  | { kind: 'params'; prototype: object | null; props: OwnRead[]; query: string };
+
+const OPAQUE: Shape = { kind: 'opaque' };
 
 /**
- * A copy of a part that shares nothing a stream transform can change in place with the part a run keeps as evidence,
+ * The bytes of one buffer the copied views share: the whole buffer when the value holds the buffer itself, else the
+ * span from the first byte a view covers to the last, aligned for the largest element of those views.
+ */
+type Store = { whole: boolean; start: number; end: number; align: number; copy?: ArrayBuffer; base?: number };
+
+/** The values of an object's own properties as `copyOwn` will install them on its copy. */
+function readOwn(value: object): OwnRead[] {
+  const reads: OwnRead[] = [];
+  for (const key of Reflect.ownKeys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor) continue;
+    const { enumerable = false, configurable = false } = descriptor;
+    if ('value' in descriptor) {
+      reads.push({ key, enumerable, configurable, value: descriptor.value, writable: descriptor.writable === true });
+      continue;
+    }
+    // A getter's value, read now: a getter closing over a value keeps reaching it, so the copy holds the value itself.
+    try {
+      const read = descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined;
+      reads.push({ key, enumerable, configurable, value: read, writable: descriptor.set !== undefined });
+    } catch (error) {
+      reads.push({ key, enumerable, configurable, error });
+    }
+  }
+  return reads;
+}
+
+/** Whether an object's class, or a class it extends, is one of the platform's (`Intl.NumberFormat`, `EventTarget`). */
+function platformInstance(prototype: object | null): boolean {
+  for (let current = prototype; current !== null && current !== Object.prototype;) {
+    const constructor = Object.getOwnPropertyDescriptor(current, 'constructor')?.value as unknown;
+    if (
+      typeof constructor === 'function' &&
+      (nativeSource.test(Function.prototype.toString.call(constructor)) ||
+        (constructor.name !== '' && (globalThis as Record<string, unknown>)[constructor.name] === constructor))
+    ) {
+      return true;
+    }
+    current = Object.getPrototypeOf(current) as object | null;
+  }
+  return false;
+}
+
+/**
+ * A copy of a value that shares nothing a stream transform can change in place with the value a run keeps as evidence,
  * with the same prototypes, cycles and shared references:
- * - arrays, plain objects and class instances: their own properties, copied;
- * - `Date`, `RegExp`, `Map`, `Set` (keys and values copied), `ArrayBuffer`, `DataView` and typed arrays (a `Buffer`
- *   included), over a copy of their bytes;
+ * - arrays, plain objects and class instances: their own properties, copied; a getter's value is read once and the
+ *   copy holds it as a value (a getter that throws throws the same error on the copy);
+ * - `Date`, `RegExp`, `Map`, `Set` (keys and values copied), `URL` and `URLSearchParams`;
+ * - `ArrayBuffer`, `DataView` and every typed array the platform has (a `Buffer` included), over a copy of their bytes:
+ *   views of one buffer stay views of one buffer, at the same offsets when the value holds the buffer itself, else over
+ *   a copy of just the bytes they cover;
  * - errors: an error of the same class, with its message, stack, cause and other own properties copied.
  *
  * Functions and symbols are shared, as are instances of the platform's other classes (a `Promise`, a `WeakMap`, a
- * stream, a `SharedArrayBuffer`), whose state cannot be copied, and an object whose copy fails (a getter that
- * throws). A class instance's copy has no private fields (`#field`) of its own.
+ * stream, an `Intl.NumberFormat`, a `SharedArrayBuffer`), whose state cannot be copied, and an object whose properties
+ * cannot be read (a proxy whose traps throw). A class instance's copy has no private fields (`#field`) of its own.
  */
-export function detachToolEvidence<T>(value: T, seen = new WeakMap<object, unknown>()): T {
-  if (!value || typeof value !== 'object') return value;
-  const existing = seen.get(value);
-  if (existing !== undefined) return existing as T;
-  try {
-    return detachObject(value, seen) as T;
-  } catch {
-    seen.set(value, value);
-    return value;
-  }
-}
+export function detachToolEvidence<T>(value: T): T {
+  const shapes = new Map<object, Shape>();
+  const stores = new Map<ArrayBufferLike, Store>();
+  // A `URLSearchParams` that is a `URL`'s own: its copy is the copied URL's.
+  const owners = new Map<object, object>();
+  const copies = new Map<object, unknown>();
 
-/** A copy of an object (see `detachToolEvidence`); the object itself when it is opaque. */
-function detachObject(value: object, seen: WeakMap<object, unknown>): object {
-  if (Array.isArray(value)) {
-    const copy: unknown[] = [];
-    seen.set(value, copy);
-    for (const item of value) copy.push(detachToolEvidence(item, seen));
-    return copy;
-  }
-  const prototype = Object.getPrototypeOf(value) as object | null;
-  if (prototype === Object.prototype || prototype === null) {
-    return copyOwnProperties(value, Object.create(prototype) as object, seen);
-  }
-  if (value instanceof Date) {
-    return copyOwnProperties(value, adopt(new Date(value.getTime()), prototype, value, seen), seen);
-  }
-  if (value instanceof RegExp) {
-    return copyOwnProperties(value, adopt(new RegExp(value), prototype, value, seen), seen);
-  }
-  if (value instanceof ArrayBuffer) {
-    return copyOwnProperties(value, adopt(ArrayBuffer.prototype.slice.call(value, 0), prototype, value, seen), seen);
-  }
-  if (value instanceof DataView) {
-    const bytes = new Uint8Array(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
-    return copyOwnProperties(value, adopt(new DataView(bytes.buffer), prototype, value, seen), seen);
-  }
-  if (ArrayBuffer.isView(value)) {
-    const Constructor = typedArrayConstructors.get(typedArrayTag.call(value) ?? '');
-    if (!Constructor) return value;
-    // A copy of the elements, over a buffer of its own (a `Buffer` keeps its prototype; its `slice` would share).
-    return adopt(new Constructor(value as never), prototype, value, seen);
-  }
-  if (value instanceof Map) {
-    const copy = adopt(new Map(), prototype, value, seen);
-    for (const [key, item] of Map.prototype.entries.call(value)) {
-      Map.prototype.set.call(copy, detachToolEvidence(key, seen), detachToolEvidence(item, seen));
+  const shapeOf = (object: object): Shape => {
+    const prototype = Object.getPrototypeOf(object) as object | null;
+    if (Array.isArray(object)) return { kind: 'array', prototype, props: readOwn(object) };
+    if (prototype === Object.prototype || prototype === null)
+      return { kind: 'object', prototype, props: readOwn(object) };
+    if (ArrayBuffer.isView(object)) {
+      const tag = typedArrayTag.call(object);
+      const of = tag === undefined ? viewOf.data : viewOf.typed;
+      const Constructor = (
+        tag === undefined ? DataView : (globalThis as Record<string, unknown>)[tag]
+      ) as ViewConstructor;
+      if (typeof Constructor !== 'function') return OPAQUE;
+      const buffer = of.buffer.call(object);
+      const byteOffset = of.byteOffset.call(object);
+      const end = byteOffset + of.byteLength.call(object);
+      const align = (Constructor as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
+      const store = stores.get(buffer);
+      if (store) {
+        store.start = Math.min(store.start, byteOffset);
+        store.end = Math.max(store.end, end);
+        store.align = Math.max(store.align, align);
+      } else {
+        stores.set(buffer, { whole: false, start: byteOffset, end, align });
+      }
+      return {
+        kind: 'view',
+        prototype,
+        // A typed array's own keys are its elements, which its bytes carry.
+        props: tag === undefined ? readOwn(object) : [],
+        Constructor,
+        buffer,
+        byteOffset,
+        length: tag === undefined ? end - byteOffset : viewOf.typed.length.call(object),
+      };
     }
-    return copyOwnProperties(value, copy, seen);
-  }
-  if (value instanceof Set) {
-    const copy = adopt(new Set(), prototype, value, seen);
-    for (const item of Set.prototype.values.call(value)) Set.prototype.add.call(copy, detachToolEvidence(item, seen));
-    return copyOwnProperties(value, copy, seen);
-  }
-  if (Object.prototype.toString.call(value) === '[object Error]') {
-    const copy = adopt(new Error(), prototype, value, seen);
-    const stack = Object.prototype.hasOwnProperty.call(value, 'stack') ? (value as Error).stack : undefined;
-    for (const key of Reflect.ownKeys(copy)) {
-      if (!Object.prototype.hasOwnProperty.call(value, key)) Reflect.deleteProperty(copy, key);
+    if (object instanceof ArrayBuffer) {
+      const store = stores.get(object);
+      if (store) store.whole = true;
+      else stores.set(object, { whole: true, start: 0, end: 0, align: 1 });
+      return { kind: 'buffer', prototype, props: readOwn(object) };
     }
-    copyOwnProperties(value, copy, seen, ['stack']);
-    if (Object.prototype.hasOwnProperty.call(value, 'stack')) {
-      // The stack is the original's, not the copy's (V8 reads it through an accessor for the error it is called on).
-      Object.defineProperty(copy, 'stack', { value: stack, writable: true, enumerable: false, configurable: true });
+    if (object instanceof Date) return { kind: 'date', prototype, props: readOwn(object) };
+    if (object instanceof RegExp) return { kind: 'regexp', prototype, props: readOwn(object) };
+    if (object instanceof Map) {
+      const entries = [...Map.prototype.entries.call(object)] as Array<[unknown, unknown]>;
+      return { kind: 'map', prototype, props: readOwn(object), entries };
     }
-    return copy;
-  }
-  const constructor = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value as unknown;
-  if (
-    typeof constructor === 'function' &&
-    constructor.name !== '' &&
-    (globalThis as Record<string, unknown>)[constructor.name] === constructor
-  ) {
+    if (object instanceof Set) {
+      return { kind: 'set', prototype, props: readOwn(object), values: [...Set.prototype.values.call(object)] };
+    }
+    if (Object.prototype.toString.call(object) === '[object Error]') {
+      return { kind: 'error', prototype, props: readOwn(object) };
+    }
+    if (object instanceof URL) {
+      const searchParams = urlSearchParams.call(object);
+      owners.set(searchParams, object);
+      return { kind: 'url', prototype, props: readOwn(object), href: urlHref.call(object), searchParams };
+    }
+    if (object instanceof URLSearchParams) {
+      return {
+        kind: 'params',
+        prototype,
+        props: readOwn(object),
+        query: URLSearchParams.prototype.toString.call(object),
+      };
+    }
     // The platform's own classes keep their state where no copy reaches it.
-    return value;
-  }
-  return copyOwnProperties(value, adopt(Object.create(prototype) as object, prototype, value, seen), seen);
-}
+    if (platformInstance(prototype)) return OPAQUE;
+    return { kind: 'object', prototype, props: readOwn(object) };
+  };
 
-/** `copy`, with `prototype`, recorded as the copy of `value` (before its contents are copied, for cycles). */
-function adopt<C extends object>(copy: C, prototype: object, value: object, seen: WeakMap<object, unknown>): C {
-  if (Object.getPrototypeOf(copy) !== prototype) Object.setPrototypeOf(copy, prototype);
-  seen.set(value, copy);
-  return copy;
-}
+  // Everything the copy needs is read first, once: which buffers the value holds, and the spans its views cover.
+  const scan = (item: unknown): void => {
+    if (!item || typeof item !== 'object' || shapes.has(item)) return;
+    shapes.set(item, OPAQUE);
+    let shape: Shape;
+    try {
+      shape = shapeOf(item);
+    } catch {
+      return;
+    }
+    shapes.set(item, shape);
+    if (shape.kind === 'opaque') return;
+    for (const read of shape.props) if ('value' in read) scan(read.value);
+    if (shape.kind === 'map') {
+      for (const [key, entry] of shape.entries) {
+        scan(key);
+        scan(entry);
+      }
+    }
+    if (shape.kind === 'set') for (const entry of shape.values) scan(entry);
+  };
 
-/** `copy` with `value`'s own properties (but `skip`), their values copied (see `detachToolEvidence`). */
-function copyOwnProperties<C extends object>(
-  value: object,
-  copy: C,
-  seen: WeakMap<object, unknown>,
-  skip: ReadonlyArray<PropertyKey> = [],
-): C {
-  seen.set(value, copy);
-  for (const key of Reflect.ownKeys(value)) {
-    if (skip.includes(key)) continue;
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
-    if ('value' in descriptor) descriptor.value = detachToolEvidence(descriptor.value, seen);
-    Object.defineProperty(copy, key, descriptor);
-  }
-  return copy;
+  const storeOf = (buffer: ArrayBufferLike): { copy: ArrayBuffer; base: number } => {
+    const store = stores.get(buffer)!;
+    if (store.copy === undefined || store.base === undefined) {
+      if (store.whole) {
+        store.copy = ArrayBuffer.prototype.slice.call(buffer, 0) as ArrayBuffer;
+        store.base = 0;
+      } else {
+        // Only the bytes the views cover (a pooled `Buffer`'s neighbours stay behind), at offsets each view's element
+        // size still divides.
+        store.base = store.start - (store.start % store.align);
+        store.copy = new ArrayBuffer(store.end - store.base);
+        new Uint8Array(store.copy, store.start - store.base).set(
+          new Uint8Array(buffer, store.start, store.end - store.start),
+        );
+      }
+    }
+    return { copy: store.copy, base: store.base };
+  };
+
+  const adopt = <C extends object>(object: object, copy: C, prototype: object | null): C => {
+    if (Object.getPrototypeOf(copy) !== prototype) Object.setPrototypeOf(copy, prototype);
+    copies.set(object, copy);
+    return copy;
+  };
+
+  const copyOwn = <C extends object>(copy: C, props: OwnRead[]): C => {
+    for (const read of props) {
+      const { key, enumerable, configurable } = read;
+      if ('value' in read) {
+        Object.defineProperty(copy, key, {
+          value: copyOf(read.value),
+          writable: read.writable,
+          enumerable,
+          configurable,
+        });
+      } else {
+        const { error } = read;
+        Object.defineProperty(copy, key, {
+          get() {
+            throw error;
+          },
+          enumerable,
+          configurable,
+        });
+      }
+    }
+    return copy;
+  };
+
+  const build = (object: object, shape: Exclude<Shape, { kind: 'opaque' }>): unknown => {
+    const { prototype, props } = shape;
+    switch (shape.kind) {
+      case 'array':
+        return copyOwn(adopt(object, [] as unknown[], prototype), props);
+      case 'object':
+        return copyOwn(adopt(object, Object.create(prototype) as object, prototype), props);
+      case 'date':
+        return copyOwn(adopt(object, new Date(Date.prototype.getTime.call(object)), prototype), props);
+      case 'regexp':
+        return copyOwn(adopt(object, new RegExp(object as RegExp), prototype), props);
+      case 'buffer':
+        return copyOwn(adopt(object, storeOf(object as ArrayBufferLike).copy, prototype), props);
+      case 'view': {
+        const { copy, base } = storeOf(shape.buffer);
+        return copyOwn(
+          adopt(object, new shape.Constructor(copy, shape.byteOffset - base, shape.length), prototype),
+          props,
+        );
+      }
+      case 'map': {
+        const copy = adopt(object, new Map<unknown, unknown>(), prototype);
+        for (const [key, entry] of shape.entries) Map.prototype.set.call(copy, copyOf(key), copyOf(entry));
+        return copyOwn(copy, props);
+      }
+      case 'set': {
+        const copy = adopt(object, new Set<unknown>(), prototype);
+        for (const entry of shape.values) Set.prototype.add.call(copy, copyOf(entry));
+        return copyOwn(copy, props);
+      }
+      case 'error': {
+        // Its own properties only (its stack is the original's: V8 reads it through an accessor, read above).
+        const copy = adopt(object, new Error(), prototype);
+        const keys = new Set(props.map(read => read.key));
+        for (const key of Reflect.ownKeys(copy)) if (!keys.has(key)) Reflect.deleteProperty(copy, key);
+        return copyOwn(copy, props);
+      }
+      case 'url': {
+        const copy = adopt(object, new URL(shape.href), prototype);
+        copies.set(shape.searchParams, urlSearchParams.call(copy));
+        return copyOwn(copy, props);
+      }
+      case 'params': {
+        const owner = owners.get(object);
+        if (owner !== undefined && shapes.get(owner)?.kind === 'url') {
+          copyOf(owner);
+          if (copies.has(object)) return copies.get(object);
+        }
+        return copyOwn(adopt(object, new URLSearchParams(shape.query), prototype), props);
+      }
+    }
+  };
+
+  const copyOf = (item: unknown): unknown => {
+    if (!item || typeof item !== 'object') return item;
+    if (copies.has(item)) return copies.get(item);
+    const shape = shapes.get(item);
+    if (shape === undefined || shape.kind === 'opaque') return item;
+    try {
+      return build(item, shape);
+    } catch {
+      copies.set(item, item);
+      return item;
+    }
+  };
+
+  scan(value);
+  return copyOf(value) as T;
 }
 
 /**
  * A terminal that went into a stream transform (see `feedOneAtATime`): the part, and the occurrence it is bound to.
  * `settled` once the transform put it out, or a part made from it, under its own call id, tool name and type.
  */
-type Occurrence = { part: object; source: ToolTerminalSource | typeof UNACCOUNTED; settled: boolean };
+type Written = { part: object; binding: ToolTerminalBinding | typeof UNACCOUNTED; settled: boolean };
 
 /** An object more than one terminal that went into a transform held: it tells none of them. */
 const SHARED = Symbol('shared by more than one tool terminal');
@@ -303,18 +538,20 @@ function track<V>(promise: Promise<V>): Read<V> {
  * `input` through `transform`, one part at a time (see `bindToolTerminalTransforms`): the next part is written only
  * once the transform finished the previous one and everything it put out so far was read. While no part is in the
  * transform, at most one read of `input` waits, beside the transform's output: what the transform puts out, its end
- * and its failure come out as they happen, and the part that read brings goes in next.
+ * and its failure come out as they happen, and the part that read brings goes in next. A part the transform puts out
+ * that does not come out takes no read: the read waits for the next one that does.
  *
- * Each tool terminal that went in is put out once. A terminal that comes out is:
- * - one that went in, or a part made from one (it shares its payload, or an object of its payload, with that terminal
- *   alone), and names that terminal's call id, tool name and type: bound to that terminal's occurrence;
- * - a new part with nothing of a terminal that went in, while one terminal is in the transform, and naming it: a
- *   content edit, bound to that terminal's occurrence;
- * (a new part also keeps when its terminal was produced);
- * - the same part again: not put out a second time;
- * - anything else (a part made from a terminal that names another call, tool or type, a second one for a terminal that
- *   came out, or a new part that more than one terminal in the transform could have been made into): bound to no
- *   occurrence, so it misattributes (see `misattributesToolTerminal`), and the terminals in the transform keep theirs.
+ * Each tool terminal that went in comes out at most once. A terminal the transform puts out comes out, bound to the
+ * occurrence of a terminal that went in and did not come out yet, when it is:
+ * - that terminal, or a part made from it (it shares its payload, or an object of its payload, with that terminal
+ *   alone), and names that terminal's call id, tool name and type, and no other call or tool at its top level;
+ * - a new part with nothing of a terminal that went in, while one terminal is in the transform, and naming it so: a
+ *   content edit;
+ * (a new part also keeps when its terminal was produced). Nothing else comes out: the same part again, a part made from
+ * a terminal that names another call, tool or type, a second one for a terminal that came out, a new part more than one
+ * terminal in the transform could have been made into, or a terminal changed in place into a part of another kind (see
+ * `misattributesToolTerminal`). Such a part leaves the terminals in the transform as they were: the one it was made
+ * from can still come out.
  */
 function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<T, T>): ReadableStream<T> {
   const writer = transform.writable.getWriter();
@@ -323,8 +560,8 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
   let inputDone = false;
   let cancelled = false;
   // The terminals written and not settled yet; per part, payload and object of a payload, the terminal it came with.
-  const inFlight = new Set<Occurrence>();
-  const occurrences = new WeakMap<object, Occurrence | typeof SHARED>();
+  const inFlight = new Set<Written>();
+  const written = new WeakMap<object, Written | typeof SHARED>();
   // The terminals the transform put out.
   const putOut = new WeakSet<object>();
   // At most one read of each side at a time.
@@ -351,86 +588,93 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       return [];
     }
   };
-  const note = (key: unknown, occurrence: Occurrence) => {
+  const note = (key: unknown, entry: Written) => {
     if (!key || typeof key !== 'object') return;
-    const known = occurrences.get(key);
-    occurrences.set(key, known === undefined || known === occurrence ? occurrence : SHARED);
+    const known = written.get(key);
+    written.set(key, known === undefined || known === entry ? entry : SHARED);
   };
   const register = (part: T, identity: ToolTerminalSource) => {
     const object = part as object;
-    const occurrence: Occurrence = {
+    const bound = toolTerminalSources.get(object);
+    const entry: Written = {
       part: object,
-      source: toolTerminalSources.get(object) ?? identity,
+      binding: bound === UNACCOUNTED ? UNACCOUNTED : (bound?.binding ?? { source: identity, entered: new WeakMap() }),
       settled: false,
     };
-    inFlight.add(occurrence);
-    note(object, occurrence);
+    inFlight.add(entry);
+    note(object, entry);
     const payload = (object as { payload?: unknown }).payload;
-    note(payload, occurrence);
-    if (payload && typeof payload === 'object') for (const value of ownValues(payload)) note(value, occurrence);
+    note(payload, entry);
+    if (payload && typeof payload === 'object') for (const value of ownValues(payload)) note(value, entry);
   };
   // The terminal that went in that `object` is, or is made from: undefined when it shares nothing with one, SHARED
   // when it shares with more than one.
-  const madeFrom = (object: object): Occurrence | typeof SHARED | undefined => {
-    const own = occurrences.get(object);
+  const madeFrom = (object: object): Written | typeof SHARED | undefined => {
+    const own = written.get(object);
     if (own !== undefined) return own;
     const payload = (object as { payload?: unknown }).payload;
     if (!payload || typeof payload !== 'object') return undefined;
-    const shared = occurrences.get(payload);
+    const shared = written.get(payload);
     if (shared !== undefined) return shared;
-    let found: Occurrence | undefined;
+    let found: Written | undefined;
     for (const value of ownValues(payload)) {
-      const occurrence = value && typeof value === 'object' ? occurrences.get(value) : undefined;
-      if (occurrence === undefined || occurrence === SHARED || occurrence === found) continue;
+      const entry = value && typeof value === 'object' ? written.get(value) : undefined;
+      if (entry === undefined || entry === SHARED || entry === found) continue;
       if (found !== undefined) return SHARED;
-      found = occurrence;
+      found = entry;
     }
     return found;
   };
-  // Binds a terminal the transform put out; false for one it already put out, which is not put out again.
+  // Whether a part the transform put out comes out; a terminal that does is bound to the occurrence it settles.
   const account = (part: T): boolean => {
     const identity = toolTerminalIdentity(part);
-    if (!identity) return true;
+    if (!identity) return !misattributesToolTerminal(part);
     const object = part as object;
     if (putOut.has(object)) return false;
     putOut.add(object);
     let from = madeFrom(object);
-    if (from === undefined && toolTerminalSources.has(object)) return true;
-    if (from === undefined && inFlight.size === 1) {
-      const [only] = inFlight;
-      if (only!.source !== UNACCOUNTED && sameToolTerminal(only!.source, identity)) from = only;
-    }
-    if (from === undefined || from === SHARED || from.settled) {
+    if (from === undefined && inFlight.size === 1) [from] = inFlight;
+    if (
+      from === undefined ||
+      from === SHARED ||
+      from.settled ||
+      from.binding === UNACCOUNTED ||
+      !sameToolTerminal(from.binding.source, identity) ||
+      wrapperNamesOther(object, identity)
+    ) {
+      // Not put out, and settles nothing wherever else it goes; the terminal it was made from, if any, stays in the
+      // transform.
       toolTerminalSources.set(object, UNACCOUNTED);
-      return true;
+      return false;
     }
     from.settled = true;
     inFlight.delete(from);
-    const names = from.source !== UNACCOUNTED && sameToolTerminal(from.source, identity);
-    toolTerminalSources.set(object, names ? from.source : UNACCOUNTED);
+    toolTerminalSources.set(object, { binding: from.binding, terminal: true });
     const producedAt = getChunkProducedAt(from.part);
     if (producedAt !== undefined && getChunkProducedAt(object) === undefined) stampChunkProducedAt(object, producedAt);
     return true;
   };
-  // Hands on the settled output read: false once the transform's output ended.
-  const forward = (controller: ReadableStreamDefaultController<T>): boolean => {
+  // Hands on the settled output read.
+  const forward = (controller: ReadableStreamDefaultController<T>): 'enqueued' | 'skipped' | 'closed' => {
     const result = output!.result!;
     output = undefined;
     if ('error' in result) throw result.error;
     if (result.value.done) {
       controller.close();
       if (!inputDone) void inputReader.cancel().catch(() => {});
-      return false;
+      return 'closed';
     }
-    if (account(result.value.value)) controller.enqueue(result.value.value);
-    return true;
+    if (!account(result.value.value)) return 'skipped';
+    controller.enqueue(result.value.value);
+    return 'enqueued';
   };
 
   const pull = async (controller: ReadableStreamDefaultController<T>): Promise<void> => {
     for (;;) {
       // What the transform put out and was not read yet.
       if (await outputSettled()) {
-        if (!cancelled) forward(controller);
+        if (cancelled) return;
+        if (forward(controller) === 'skipped') continue;
         return;
       }
       if (inputDone) {
@@ -443,7 +687,8 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       await Promise.race([nextInput.settled, readOutput().settled]);
       if (cancelled) return;
       if (output?.result) {
-        forward(controller);
+        // The read of the next part stays pending for the next pull.
+        if (forward(controller) === 'skipped') continue;
         return;
       }
       pendingInput = undefined;
@@ -457,7 +702,7 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       const identity = toolTerminalIdentity(read.value.value);
       if (identity) register(read.value.value, identity);
       let writeFailure: { error: unknown } | undefined;
-      const written = writer.write(read.value.value).then(
+      const writing = writer.write(read.value.value).then(
         () => undefined,
         error => {
           writeFailure = { error };
@@ -466,15 +711,17 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       // What the transform puts out while it takes the part; once it finished, only what it already put out.
       let enqueued = false;
       for (;;) {
-        await Promise.race([readOutput().settled, written]);
+        await Promise.race([readOutput().settled, writing]);
         if (cancelled) return;
         if (!output?.result) break;
-        if (!forward(controller)) return;
-        enqueued = true;
+        const forwarded = forward(controller);
+        if (forwarded === 'closed') return;
+        if (forwarded === 'enqueued') enqueued = true;
       }
       while (await outputSettled()) {
-        if (!forward(controller)) return;
-        enqueued = true;
+        const forwarded = forward(controller);
+        if (forwarded === 'closed') return;
+        if (forwarded === 'enqueued') enqueued = true;
       }
       if (writeFailure) throw writeFailure.error;
       if (enqueued) return;
@@ -496,4 +743,13 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       await Promise.allSettled([inputReader.cancel(reason), reader.cancel(reason), writer.abort(reason)]);
     },
   });
+}
+
+/** Whether a terminal names, at its top level, another call or tool than its payload does. */
+function wrapperNamesOther(part: object, identity: ToolTerminalSource): boolean {
+  const { toolCallId, toolName } = part as { toolCallId?: unknown; toolName?: unknown };
+  return (
+    (toolCallId !== undefined && toolCallId !== identity.toolCallId) ||
+    (toolName !== undefined && toolName !== identity.toolName)
+  );
 }

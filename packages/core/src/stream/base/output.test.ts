@@ -5,8 +5,9 @@ import { createTerminalToolResultPartId, MessageList } from '../../agent/message
 import { TripWire } from '../../agent/trip-wire';
 import { ConsoleLogger } from '../../logger';
 import type { Processor, ProcessorStreamWriter } from '../../processors';
+import { BatchPartsProcessor } from '../../processors/processors/batch-parts';
 import { ProcessorRunner, ProcessorState } from '../../processors/runner';
-import { REPROCESS_PART_KEY } from '../../processors/stream-reprocess';
+import { FLUSH_HELD_PARTS_KEY, REPROCESS_PART_KEY } from '../../processors/stream-reprocess';
 import { ChunkFrom } from '../types';
 import type { ChunkType } from '../types';
 import { MastraModelOutput } from './output';
@@ -3642,6 +3643,62 @@ describe('MastraModelOutput stream transforms and the tool results the run keeps
     expect(kept.note).toBeInstanceOf(Note);
     expect(thrown.message).toBe('source');
   });
+
+  it("keeps a getter's value and a typed array a stream transform changes in its copy as they were, in the results the run keeps", async () => {
+    const runId = 'transform-rich-run';
+    const nested = { msg: 'source' };
+    const Float16 = (globalThis as { Float16Array?: new (values: number[]) => Float32Array }).Float16Array;
+    const kept = {
+      get nested() {
+        return nested;
+      },
+      values: Float16 ? new Float16([5, 6]) : new Float64Array([5, 6]),
+    };
+    const output = new MastraModelOutput({
+      model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+      stream: createChunkStream([
+        {
+          type: 'tool-result',
+          from: ChunkFrom.AGENT,
+          runId,
+          payload: { toolCallId: 'copy-call', toolName: 'copyFile', args: {}, result: kept },
+        } as ChunkType,
+        createStepFinishChunk(runId),
+        createFinishChunk(runId),
+      ]),
+      messageList: new MessageList({ threadId: 'test-thread' }),
+      messageId: 'msg-1',
+      options: {
+        runId,
+        experimentalTransform: () =>
+          new TransformStream<ChunkType, ChunkType>({
+            transform(chunk, controller) {
+              if (chunk.type === 'tool-result') {
+                const value = chunk.payload.result as typeof kept;
+                value.nested.msg = 'edited';
+                value.values.fill(0);
+              }
+              controller.enqueue(chunk);
+            },
+          }),
+      },
+    });
+
+    for await (const _chunk of output.fullStream) {
+      // Read to the end.
+    }
+    const full = await output.getFullOutput();
+
+    expect(
+      [full.toolResults, full.steps[0]!.toolResults].map(results =>
+        results.map(result => {
+          const value = result.payload.result as typeof kept;
+          return [value.nested.msg, value.values[1]];
+        }),
+      ),
+    ).toEqual([[['source', 6]], [['source', 6]]]);
+    expect(nested.msg).toBe('source');
+  });
 });
 
 describe('MastraModelOutput output processors and the tool terminals the model streams', () => {
@@ -3701,4 +3758,165 @@ describe('MastraModelOutput output processors and the tool terminals the model s
       expect(results.map(result => [result.payload.toolCallId, result.payload.result])).toEqual(expected);
     }
   });
+
+  /** A run of `processors` over a provider's `webSearch` result and a text part: what it streams and records of results. */
+  const runProvider = async (runId: string, processors: Processor[], result = 'source') => {
+    const output = new MastraModelOutput({
+      model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+      stream: createChunkStream([
+        {
+          type: 'tool-result',
+          from: ChunkFrom.AGENT,
+          runId,
+          payload: { toolCallId: 'search-call', toolName: 'webSearch', result, providerExecuted: true },
+        } as ChunkType,
+        createTextDeltaChunk(runId, 'Found it.'),
+        createStepFinishChunk(runId),
+        createFinishChunk(runId),
+      ]),
+      messageList: new MessageList({ threadId: 'test-thread' }),
+      messageId: 'msg-1',
+      options: { runId, outputProcessors: processors, isLLMExecutionStep: true, resolveFinalPromises: true },
+    });
+    const streamed: unknown[] = [];
+    for await (const chunk of output.fullStream) {
+      if (chunk.type === 'tool-result') streamed.push([chunk.payload.toolCallId, chunk.payload.result]);
+    }
+    const full = await output.getFullOutput();
+    const recorded = (results: typeof full.toolResults) =>
+      results.map(result => [result.type, result.payload.toolCallId, result.payload.result]);
+    return { streamed, results: recorded(full.toolResults), stepResults: recorded(full.steps[0]!.toolResults) };
+  };
+
+  it("puts out a provider's tool result once when a processor returns an edit of it and also stashes that edit", async () => {
+    const processor: Processor = {
+      id: 'returns-and-stashes',
+      processOutputStream: async ({ part, state }) => {
+        if (part.type !== 'tool-result' || part.payload.result === 'edited') return part;
+        const edited = { ...part, payload: { ...part.payload, result: 'edited' } } as ChunkType;
+        state[REPROCESS_PART_KEY] = edited;
+        return edited;
+      },
+    };
+
+    const run = await runProvider('returns-and-stashes-run', [processor]);
+
+    expect(run.streamed).toEqual([['search-call', 'edited']]);
+    expect(run.results).toEqual([['tool-result', 'search-call', 'edited']]);
+    expect(run.stepResults).toEqual([['tool-result', 'search-call', 'edited']]);
+  });
+
+  it.each(['as it was', 'given the later run id'])(
+    'withholds a tool result a processor kept from another run and puts out in a later one (%s)',
+    async label => {
+      let saved: ChunkType | undefined;
+      const remember: Processor = {
+        id: 'remembers',
+        processOutputStream: async ({ part }) => {
+          if (part.type === 'tool-result') saved = part;
+          return part;
+        },
+      };
+      await runProvider('earlier-run', [remember], 'earlier');
+      const replay: Processor = {
+        id: 'replays',
+        processOutputStream: async ({ part, state }) => {
+          if (part.type === 'text-delta' && saved) {
+            if (label !== 'as it was') (saved as { runId: string }).runId = 'later-run';
+            state[REPROCESS_PART_KEY] = saved;
+            saved = undefined;
+          }
+          return part.type === 'tool-result' ? null : part;
+        },
+      };
+
+      const run = await runProvider('later-run', [replay]);
+
+      expect(run).toEqual({ streamed: [], results: [], stepResults: [] });
+    },
+  );
+
+  it('keeps its own copy of a tool result, so a processor that later retypes the part it put out changes nothing', async () => {
+    let previous: ChunkType | undefined;
+    const retype: Processor = {
+      id: 'retypes-later',
+      processOutputStream: async ({ part }) => {
+        if (part.type === 'tool-result') previous = part;
+        if (part.type === 'text-delta' && previous) {
+          const moved = previous as { type: string; payload: Record<string, unknown> };
+          moved.type = 'data-processed';
+          moved.payload = { ...moved.payload, toolCallId: 'rename-call', toolName: 'renameFile' };
+        }
+        return part;
+      },
+    };
+
+    const run = await runProvider('retype-run', [retype]);
+
+    expect(run.results).toEqual([['tool-result', 'search-call', 'source']]);
+    expect(run.stepResults).toEqual([['tool-result', 'search-call', 'source']]);
+  });
+
+  it.each([
+    ['edits', 'given to the run'],
+    ['keeps', 'given to the run'],
+    ['edits', 'its agent combines'],
+    ['keeps', 'its agent combines'],
+  ] as const)(
+    "puts out a provider's tool result a batching processor holds to the end and a later one %s (processors %s), and none a processor makes up at the end",
+    async (change, given) => {
+      const { Agent } = await import('../../agent');
+      const batch = new BatchPartsProcessor({ batchSize: 50, emitOnNonText: false });
+      const redactor: Processor = {
+        id: 'edits-provider-results',
+        processOutputStream: async ({ part }) =>
+          part.type === 'tool-result' && change === 'edits'
+            ? ({ ...part, payload: { ...part.payload, result: 'edited' } } as ChunkType)
+            : part,
+      };
+      // Releases a result for a call the model never made when the stream ends.
+      const inventor: Processor = {
+        id: 'releases-made-up-result',
+        processOutputStream: async ({ part, state }) => {
+          state[FLUSH_HELD_PARTS_KEY] ??= Object.assign(
+            () => [
+              {
+                type: 'tool-result',
+                from: ChunkFrom.AGENT,
+                runId: 'held-run',
+                payload: {
+                  toolCallId: 'made-up-call',
+                  toolName: 'webSearch',
+                  result: 'made up',
+                  providerExecuted: true,
+                },
+              } as ChunkType,
+            ],
+            { ownerId: 'releases-made-up-result' },
+          );
+          return part;
+        },
+      };
+      const processors = [batch, redactor, inventor];
+      const agent = new Agent({
+        id: 'worker',
+        name: 'worker',
+        instructions: 'test',
+        model: { modelId: 'test-model', provider: 'test', specificationVersion: 'v2' } as never,
+        outputProcessors: processors,
+      });
+
+      const run = await runProvider(
+        'held-run',
+        given === 'given to the run' ? processors : ((await agent.listOutputProcessors()) as Processor[]),
+      );
+
+      const result = change === 'edits' ? 'edited' : 'source';
+      expect(run).toEqual({
+        streamed: [['search-call', result]],
+        results: [['tool-result', 'search-call', result]],
+        stepResults: [['tool-result', 'search-call', result]],
+      });
+    },
+  );
 });
