@@ -980,17 +980,19 @@ export async function createNetworkLoop({
       // there, and the network suspended again for the rest of its batch: its
       // decision travels in that suspension, so the result still reports it.
       const carriedDecline = resumeData
-        ? (suspendData as { toolCallDeclined?: { reason?: unknown } } | undefined)?.toolCallDeclined
+        ? (suspendData as { toolCallDeclined?: { reason?: unknown; decidedByThisVersion?: unknown } } | undefined)
+            ?.toolCallDeclined
         : undefined;
       let toolCallDeclined = carriedDecline !== undefined;
       let declineReason =
         typeof carriedDecline?.reason === 'string' ? carriedDecline.reason : DEFAULT_TOOL_DECLINE_REASON;
 
       let agentCallAborted = false;
-      // Set when this segment declines a call itself. A decline an earlier version stored and this
-      // segment only restores (see `_hasRestoredDecline`) was decided before it, so its reason
-      // never replaces the reason of a decline made here.
-      let declinedInSegment = false;
+      // Set once this version declines a call of the run, in this segment or in an earlier one whose
+      // suspension carries it. A decline an earlier version stored and a segment only restores (see
+      // `_hasRestoredDecline`) was decided before it, so its reason never replaces the reason of a
+      // decline made by this version, even when the batch suspended again in between.
+      let declinedByThisVersion = carriedDecline?.decidedByThisVersion === true;
 
       for await (const chunk of result.fullStream) {
         await writer.write({
@@ -1041,8 +1043,8 @@ export async function createNetworkLoop({
           toolCallDeclined = true;
           // A subagent stream of another kind carries no record of restored declines: its declines are its own.
           const restored = '_hasRestoredDecline' in result && result._hasRestoredDecline(chunk.payload.toolCallId);
-          if (!restored || !declinedInSegment) declineReason = chunk.payload.approval?.reason ?? declineReason;
-          if (!restored) declinedInSegment = true;
+          if (!restored || !declinedByThisVersion) declineReason = chunk.payload.approval?.reason ?? declineReason;
+          if (!restored) declinedByThisVersion = true;
         }
 
         if (chunk.type === 'tool-result') {
@@ -1161,7 +1163,9 @@ export async function createNetworkLoop({
                 agentId,
               }
             : {}),
-          ...(toolCallDeclined ? { toolCallDeclined: { reason: declineReason } } : {}),
+          ...(toolCallDeclined
+            ? { toolCallDeclined: { reason: declineReason, decidedByThisVersion: declinedByThisVersion } }
+            : {}),
           runId: stepId,
         });
       }

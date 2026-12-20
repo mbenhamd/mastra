@@ -6429,7 +6429,10 @@ export class AgentThreadStreamRuntime {
       /**
        * The tool results, tool errors and declined approvals this stream carries in its own run, by call id: the
        * first for each id, as subscribers receive it (after the run's output processors and transform), and none
-       * for an id once a `tool-call` under it came first. Taken as the source is read, ahead of publication, so a
+       * for an id once a `tool-call` under it came first. A part counts only for a call the segment's loop settled
+       * with a terminal of the part's type, as the loop recorded it out of band (`_settledToolCall`): a processor
+       * or transform that gives a part another call's id or type cannot end a call the batch did not settle so,
+       * whatever content it puts in the part. Taken as the source is read, ahead of publication, so a
        * segment whose registration or publication fails, or stalls, still has them. Settles when the source ends
        * or the stream stops, or through `endUnlessReading` when no read is in progress (a broadcast that never
        * started). Call before the broadcast starts.
@@ -6443,7 +6446,14 @@ export class AgentThreadStreamRuntime {
           terminals: new Map<string, unknown>(),
           settle: () => {
             if (toolTerminalCapture === capture) toolTerminalCapture = undefined;
-            resolveTerminals(new Map([...capture.terminals].filter(([, part]) => part !== null)));
+            resolveTerminals(
+              new Map(
+                [...capture.terminals].filter(
+                  ([toolCallId, part]) =>
+                    part !== null && output._settledToolCall?.(toolCallId) === (part as { type?: unknown }).type,
+                ),
+              ),
+            );
           },
         };
         toolTerminalCapture = capture;

@@ -141,6 +141,13 @@ export class EagerToolExecutionCoordinator {
    */
   readonly #completed = new Map<string, CompletedEagerWork>();
   /**
+   * What the step resolved for each execution in `#completed`, by call id: the output its foreach
+   * iteration adopts. A call that parks the batch carries the ones nothing adopted yet into its
+   * suspension (`settledForSuspension`), so a resume in another process hands them to their
+   * iterations (`restoreSettled`) instead of running those calls again.
+   */
+  readonly #settledOutputs = new Map<string, { output: EagerToolResult; sequence: number }>();
+  /**
    * Calls whose eager attempt already ran the body up to a runtime `suspend()`. Retrying
    * the model would re-emit the call and run that pre-suspend work a second time, so an
    * attempt holding one of these must not be retried.
@@ -166,6 +173,7 @@ export class EagerToolExecutionCoordinator {
     const execution = this.#executions.get(toolCallId);
     this.#executions.delete(toolCallId);
     this.#completed.delete(toolCallId);
+    this.#settledOutputs.delete(toolCallId);
     this.#suspended.delete(toolCallId);
     return execution?.promise;
   }
@@ -248,16 +256,19 @@ export class EagerToolExecutionCoordinator {
                   ...outcome,
                   sequence,
                 });
+                this.#settledOutputs.set(toolCallId, { output: result, sequence });
               }
               resolve(result);
             },
             error => {
-              if (
-                eagerToolCallSuspensionIntent(error) &&
-                !controller.signal.aborted &&
-                this.#executions.get(toolCallId)?.token === ownershipToken
-              ) {
-                this.#suspended.add(toolCallId);
+              if (eagerToolCallSuspensionIntent(error) && !controller.signal.aborted) {
+                if (this.#executions.get(toolCallId)?.token === ownershipToken) this.#suspended.add(toolCallId);
+                // The call parks the batch when its iteration raises the suspension, whether or not
+                // that iteration already took it. Nothing queued behind it starts early, here or once
+                // its permit is released below: work done now would belong to a batch that may end at
+                // this call, and would have no iteration to adopt it until the batch resumes. Calls
+                // already running are waited out when the batch parks (`settledForSuspension`).
+                this.stop();
               }
               reject(error);
             },
@@ -338,6 +349,7 @@ export class EagerToolExecutionCoordinator {
     // which is the one thing this feature promises never to do.
     const completed = [...this.#completed.values()].sort((a, b) => a.sequence - b.sequence);
     this.#completed.clear();
+    this.#settledOutputs.clear();
 
     {
       const cancelled = [...this.#controllers];
@@ -412,6 +424,7 @@ export class EagerToolExecutionCoordinator {
     if (this.#stoppedPermanently) return;
     this.#stopped = false;
     this.#completed.clear();
+    this.#settledOutputs.clear();
     this.#suspended.clear();
     // Anything the previous turn's foreach never adopted is unreachable now, so drop it
     // rather than let the map grow across a long loop. Entries belonging to a cancelled
@@ -422,6 +435,35 @@ export class EagerToolExecutionCoordinator {
   /** Whether a call in this attempt has already run up to a runtime `suspend()`. */
   get hasSuspendedHandback() {
     return this.#suspended.size > 0;
+  }
+
+  /**
+   * For a call about to park its batch: stop dispatch, wait out the executions still running,
+   * and return what the step resolved for each settled execution nothing adopted yet, in
+   * model-call order. Their foreach iterations run only when the batch resumes, which may be in
+   * another process that has none of this coordinator: the suspension carries these, and
+   * `restoreSettled` hands them back there, so those calls do not run a second time.
+   */
+  async settledForSuspension(signal?: AbortSignal): Promise<Array<{ toolCallId: string; output: EagerToolResult }>> {
+    this.stop();
+    await this.settleRunning(signal);
+    return [...this.#settledOutputs]
+      .filter(([toolCallId]) => this.#executions.has(toolCallId))
+      .sort(([, a], [, b]) => a.sequence - b.sequence)
+      .map(([toolCallId, { output }]) => ({ toolCallId, output }));
+  }
+
+  /**
+   * On a resume, hand the outputs a parked batch carried (see `settledForSuspension`) to the
+   * iterations of their calls, which adopt them through `take` as they would adopt an eager
+   * execution. One not adopted before the batch parks again is carried again.
+   */
+  restoreSettled(settled: ReadonlyArray<{ toolCallId: string; output: unknown }>) {
+    for (const { toolCallId, output } of settled) {
+      if (this.#executions.has(toolCallId)) continue;
+      this.#executions.set(toolCallId, { promise: Promise.resolve(output), token: {} });
+      this.#settledOutputs.set(toolCallId, { output, sequence: this.#dispatchSequence++ });
+    }
   }
 
   /** Ids currently held for adoption. Exposed for assertions in tests. */

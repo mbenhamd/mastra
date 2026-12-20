@@ -98,12 +98,21 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     : undefined;
   // Set when this step publishes a tripwire, which ends the run's stream (see endAtStoppedBatch).
   let publishedTripwire = false;
+  // The first failure publishing a decline restored from an earlier version's snapshot (an output
+  // processor or `onChunk` failed on it; see processDeniedApproval). The step maps the batch's other
+  // settled calls first, then fails the run with it. An envelope, so a reasonless rejection counts.
+  let restoredDeclineFailure: { error: unknown } | undefined;
   // Helper function to process a chunk through output processors and enqueue it.
   // Returns the processed chunk, or null if the chunk was blocked by a processor.
   async function processAndEnqueueChunk(
     chunk: ChunkType<OUTPUT>,
     terminalResolutionState: { toolResultBlocked: boolean },
   ): Promise<ChunkType<OUTPUT> | null> {
+    // The call settles with this terminal, whatever the processors make of the chunk: the run's output
+    // records it first, out of band (see `MastraModelOutput._recordSettledToolCall`).
+    if (chunk.type === 'tool-result' || chunk.type === 'tool-error' || chunk.type === 'tool-output-denied') {
+      rest.streamState?.recordSettledToolCall?.(chunk.payload.toolCallId, chunk.type);
+    }
     return processAndEnqueueOutputChunk(chunk, {
       runner: processorsSupportStream ? processorRunner : undefined,
       processorStates: rest.processorStates,
@@ -458,11 +467,17 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         }
         // A decline without the mark comes from a batch that suspended before the tool-call step
         // published declines, and is restored from that snapshot without running the step again.
-        // Nothing published it: transform, persist and publish it here, once. The run's output
+        // Nothing published it: transform, publish and persist it here, once. The run's output
         // records the call first, out of band (`recordRestoredDecline`), so a consumer that tracks the
         // run's calls can end a call that the run's earlier segment answered without publishing. The
         // record is not on the chunk: a processor or stream transform may replace or drop the chunk,
         // and cannot add the record to another call.
+        //
+        // An output processor that fails on the decline leaves it unpublished and unrecorded, like a
+        // fresh decline (see the tool-call step's publishDeclinedApproval). The batch's other settled
+        // calls are still mapped, published and recorded once; then the run fails with the error
+        // (`restoredDeclineFailure`). An `onChunk` that fails on the published decline fails the run
+        // the same way, after the decline is recorded.
         const chunk = await transformToolChunk(
           {
             type: 'tool-output-denied',
@@ -482,10 +497,21 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           toolCall.providerMetadata as ProviderMetadata | undefined,
           structuredClone(chunk.metadata),
         ) as ProviderMetadata | undefined;
-        persistDeniedApproval(rest.messageList, toolCall, providerMetadata, generateMessageId);
         rest.streamState?.recordRestoredDecline?.(toolCall.toolCallId);
-        const processed = await processAndEnqueueChunk(chunk, terminalResolutionState);
-        if (processed) await rest.options?.onChunk?.(processed);
+        let processed: ChunkType<OUTPUT> | null;
+        try {
+          processed = await processAndEnqueueChunk(chunk, terminalResolutionState);
+        } catch (error) {
+          restoredDeclineFailure ??= { error };
+          return;
+        }
+        persistDeniedApproval(rest.messageList, toolCall, providerMetadata, generateMessageId);
+        if (!processed) return;
+        try {
+          await rest.options?.onChunk?.(processed);
+        } catch (error) {
+          restoredDeclineFailure ??= { error };
+        }
       };
       const persistResolvedToolCall = (
         toolCall: z.infer<typeof toolCallOutputSchema>,
@@ -969,21 +995,23 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
    * are mapped as usual, so one that ran is published, processed and recorded once: the calls
    * before the decline, and any after it that had already started (work the LLM step started
    * eagerly, which the tool-call step adopts). A call after it that never started is not mapped.
-   * Then the run ends with the decline's tripwire, or fails with the processor's error. A settled
-   * call whose own processing already ended the run, or a request abort, keeps that ending.
+   * Then the run ends with the decline's tripwire, or fails with the error of its failed publication
+   * (`declineFailure`: a processor's, which left the decline unpublished, or the caller's `onChunk`, on
+   * a decline already published). The decline itself is not mapped again. A settled call whose own
+   * processing already ended the run, or a request abort, keeps that ending.
    */
   async function endAtStoppedBatch(
     params: MappingStepParams,
     stoppedAt: number,
-  ): Promise<{ ended: Awaited<ReturnType<MappingStepParams['bail']>> } | { failed: unknown }> {
+  ): Promise<{ ended: Awaited<ReturnType<MappingStepParams['bail']>> } | { failed: { error: unknown } }> {
     const stoppedBy = params.inputData[stoppedAt]!;
     const settled = params.inputData.filter(
       (toolCall, index) =>
         index < stoppedAt ||
         (index > stoppedAt && ('result' in toolCall || toolCall.error !== undefined || toolCall.aborted === true)),
     );
-    if (stoppedBy.declineFailed !== undefined && settled.length === 0) return { failed: stoppedBy.declineFailed };
-    publishedTripwire = false;
+    const failure = stoppedBy.declineFailure;
+    if (failure !== undefined && settled.length === 0) return { failed: failure };
     let bailedWith: MappedIteration | undefined;
     const mapped = await mappingStep.execute({
       ...params,
@@ -996,15 +1024,11 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     const iteration = (bailedWith ?? mapped) as MappedIteration;
     const endedBy = iteration.stepResult.reason;
     if (endedBy === 'tripwire' || endedBy === 'abort') return { ended: params.bail(iteration) };
-    if (stoppedBy.declineFailed !== undefined) {
-      if (!publishedTripwire) return { failed: stoppedBy.declineFailed };
+    if (failure !== undefined) {
+      if (!publishedTripwire) return { failed: failure };
       // A settled call's own processing already ended the stream with its tripwire; the
       // run keeps that ending, and the decline's failure is logged rather than lost.
-      rest.logger?.error?.('An output processor failed on a declined tool call after the run had ended', {
-        runId: rest.runId,
-        toolCallId: stoppedBy.toolCallId,
-        error: stoppedBy.declineFailed,
-      });
+      logLateDeclineFailure(stoppedBy.toolCallId, failure.error);
     }
     if (!publishedTripwire) {
       safeEnqueue(rest.controller, { type: 'tripwire', payload: stoppedBy.declineBlocked! } as ChunkType<OUTPUT>);
@@ -1023,12 +1047,22 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     };
   }
 
+  function logLateDeclineFailure(toolCallId: string | undefined, error: unknown) {
+    rest.logger?.error?.('Publishing a declined tool call failed after the run had already ended or failed', {
+      runId: rest.runId,
+      toolCallId,
+      error,
+    });
+  }
+
   return {
     ...mappingStep,
     execute: async (params: MappingStepParams) => {
+      publishedTripwire = false;
+      restoredDeclineFailure = undefined;
       const stoppedAt =
         params.inputData?.findIndex(
-          toolCall => toolCall.declineBlocked !== undefined || toolCall.declineFailed !== undefined,
+          toolCall => toolCall.declineBlocked !== undefined || toolCall.declineFailure !== undefined,
         ) ?? -1;
       const stopped = stoppedAt < 0 ? undefined : await endAtStoppedBatch(params, stoppedAt);
       const result =
@@ -1036,7 +1070,17 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       // The iteration has written its tool results; what follows belongs to the next one.
       const located = readScoped(scopeCtx, STEP_CONTENT_KEY, 'stepContent');
       if (located) rest.messageList.closeStepContent(located.location);
-      if (stopped && 'failed' in stopped) throw stopped.failed;
+      // A failed decline publication fails the run once the batch's settled calls are mapped: the
+      // stopped batch's own failure first, else a restored decline's. A tripwire a settled call's
+      // processing published already ended the run; a restored decline's failure is then logged.
+      const failure = stopped && 'failed' in stopped ? stopped.failed : undefined;
+      // Written by the mapping awaited above (processDeniedApproval), not by this function.
+      const restoredFailure = restoredDeclineFailure as { error: unknown } | undefined;
+      if (restoredFailure !== undefined) {
+        if (failure === undefined && !publishedTripwire) throw restoredFailure.error;
+        logLateDeclineFailure(undefined, restoredFailure.error);
+      }
+      if (failure !== undefined) throw failure.error;
       return result;
     },
   };

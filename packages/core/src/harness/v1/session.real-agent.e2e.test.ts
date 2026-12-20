@@ -3012,110 +3012,169 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
     }
   });
 
-  it('ends an approved call that ran before a decline an output processor fails on with its processed result, then fails the run', async () => {
-    const executions: string[] = [];
-    const approvalTool = (id: string) =>
-      createTool({
-        id,
-        description: `${id} a file`,
-        inputSchema: z.object({}),
-        requireApproval: true,
-        execute: async () => {
-          executions.push(id);
-          return `${id} done`;
-        },
+  it.each([
+    // The output processor throws an Error on the decline: the decline is never published.
+    { failure: 'a processor throws', deleteEnd: undefined, cause: 'The decline redactor failed.' },
+    // The processor rejects without a reason (`Promise.reject()`): still a failure, not a legacy decline.
+    { failure: 'a processor rejects without a reason', deleteEnd: undefined, cause: undefined },
+    // The caller's `onChunk` throws on the published decline: the decline was published before.
+    { failure: 'onChunk throws', deleteEnd: 'processed Keep it.', cause: 'onChunk failed on the decline' },
+  ])(
+    'ends an approved call that ran before a decline whose publication fails ($failure) once, fails the run and closes the interaction',
+    async ({ failure: mode, deleteEnd, cause }) => {
+      const executions: string[] = [];
+      const approvalTool = (id: string) =>
+        createTool({
+          id,
+          description: `${id} a file`,
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute: async () => {
+            executions.push(id);
+            return `${id} done`;
+          },
+        });
+      let callCount = 0;
+      const model = new MockLanguageModelV2({
+        doStream: async () => ({
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream:
+            ++callCount === 1
+              ? convertArrayToReadableStream([
+                  { type: 'stream-start', warnings: [] },
+                  { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                  ...[
+                    ['copy-call', 'copyFile'],
+                    ['delete-call', 'deleteFile'],
+                    ['rename-call', 'renameFile'],
+                  ].map(([toolCallId, toolName]) => ({
+                    type: 'tool-call',
+                    toolCallId,
+                    toolName,
+                    input: '{}',
+                    providerExecuted: false,
+                  })),
+                  { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+                ])
+              : textStream(['Next turn.']),
+        }),
       });
-    let callCount = 0;
-    const model = new MockLanguageModelV2({
-      doStream: async () => ({
-        rawCall: { rawPrompt: null, rawSettings: {} },
-        warnings: [],
-        stream:
-          ++callCount === 1
-            ? convertArrayToReadableStream([
-                { type: 'stream-start', warnings: [] },
-                { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
-                ...[
-                  ['copy-call', 'copyFile'],
-                  ['delete-call', 'deleteFile'],
-                  ['rename-call', 'renameFile'],
-                ].map(([toolCallId, toolName]) => ({
-                  type: 'tool-call',
-                  toolCallId,
-                  toolName,
-                  input: '{}',
-                  providerExecuted: false,
-                })),
-                { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
-              ])
-            : textStream(['unexpected continuation']),
-      }),
-    });
-    const agent = new Agent({
-      id: 'default',
-      name: 'default',
-      instructions: 'request all three approvals in one response',
-      model,
-      tools: {
-        copyFile: approvalTool('copyFile'),
-        deleteFile: approvalTool('deleteFile'),
-        renameFile: approvalTool('renameFile'),
-      },
-      outputProcessors: [
-        {
-          id: 'decline-redactor',
-          processOutputStream: async ({ part }) => {
-            if (part.type === 'tool-output-denied') throw new Error('The decline redactor failed.');
-            // Marks the results the output processors handled.
-            if (part.type === 'tool-result') {
-              return { ...part, payload: { ...part.payload, result: `processed ${part.payload.result}` } };
+      let declineInvocations = 0;
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'request all three approvals in one response',
+        model,
+        tools: {
+          copyFile: approvalTool('copyFile'),
+          deleteFile: approvalTool('deleteFile'),
+          renameFile: approvalTool('renameFile'),
+        },
+        defaultOptions: {
+          onChunk: async chunk => {
+            if (mode === 'onChunk throws' && chunk.type === 'tool-output-denied') {
+              throw new Error('onChunk failed on the decline');
             }
-            return part;
           },
         },
-      ],
-    });
-    const harness = newHarness(agent);
-    try {
-      const session = await harness.session({ resourceId: 'u-failed-decline-prefix', threadId: { fresh: true } });
-      const events: HarnessEvent[] = [];
-      session.subscribe(event => events.push(event));
-      expect(((await session.message({ content: 'copy, delete and rename' })) as any).finishReason).toBe('suspended');
-      const runId = session.getRecord().pendingResume!.runId;
-      expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
-      expect(session.getRecord().pendingResume).toMatchObject({ runId, toolCallId: 'delete-call' });
+        outputProcessors: [
+          {
+            id: 'decline-redactor',
+            processOutputStream: async ({ part }) => {
+              if (part.type === 'tool-output-denied') {
+                // Only the first decline fails: a second pass through the processor would publish it.
+                if (++declineInvocations === 1 && mode === 'a processor throws') {
+                  throw new Error('The decline redactor failed.');
+                }
+                if (declineInvocations === 1 && mode === 'a processor rejects without a reason') {
+                  return Promise.reject();
+                }
+                return {
+                  ...part,
+                  payload: {
+                    ...part.payload,
+                    approval: { ...part.payload.approval, reason: `processed ${part.payload.approval.reason}` },
+                  },
+                };
+              }
+              // Marks the results the output processors handled.
+              if (part.type === 'tool-result') {
+                return { ...part, payload: { ...part.payload, result: `processed ${part.payload.result}` } };
+              }
+              return part;
+            },
+          },
+        ],
+      });
+      const harness = newHarness(agent);
+      try {
+        const session = await harness.session({ resourceId: 'u-failed-decline-prefix', threadId: { fresh: true } });
+        const events: HarnessEvent[] = [];
+        session.subscribe(event => events.push(event));
+        void session.queue({ content: 'copy, delete and rename' }).catch(() => undefined);
+        await waitFor(
+          () => session.getRecord().pendingResume?.queuedItemId !== undefined && !session.isRunning(),
+          'queued batch to park on its first approval',
+        );
+        const runId = session.getRecord().pendingResume!.runId;
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        expect(session.getRecord().pendingResume).toMatchObject({ runId, toolCallId: 'delete-call' });
 
-      const failure = (await session.respondToToolApproval({ approved: false, reason: 'Keep it.' }).then(
-        () => undefined,
-        (error: unknown) => error,
-      )) as (Error & { cause?: unknown }) | undefined;
+        const failure = (await session.respondToToolApproval({ approved: false, reason: 'Keep it.' }).then(
+          () => undefined,
+          (error: unknown) => error,
+        )) as (Error & { cause?: unknown }) | undefined;
 
-      // The copy ran once and ends once, with the result the output processors returned.
-      expect(executions).toEqual(['copyFile']);
-      expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'copy-call')).toEqual([
-        expect.objectContaining({ runId, toolName: 'copyFile', output: 'processed copyFile done', isError: false }),
-      ]);
-      // The decline the redactor failed on is never shown, and the rename never asks or runs.
-      expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'delete-call')).toEqual([]);
-      expect(
-        events.filter(event => event.type === 'tool_approval_required' && event.toolCallId === 'rename-call'),
-      ).toEqual([]);
-      // The run fails with the redactor's own error: redacted on the public message, kept
-      // local-only as the cause.
-      expect(failure?.name).toBe('HarnessExecutionError');
-      expect(failure?.message).toBe('An internal harness error occurred');
-      const causes: string[] = [];
-      for (let cause = failure?.cause; cause instanceof Error; cause = (cause as { cause?: unknown }).cause) {
-        causes.push(cause.message);
+        // The copy ran once and ends once, with the result the output processors returned, and keeps
+        // its success receipt; the rename never asks or runs.
+        expect(executions).toEqual(['copyFile']);
+        expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'copy-call')).toEqual([
+          expect.objectContaining({ runId, toolName: 'copyFile', output: 'processed copyFile done', isError: false }),
+        ]);
+        expect(
+          events.filter(event => event.type === 'tool_approval_required' && event.toolCallId === 'rename-call'),
+        ).toEqual([]);
+        // The decline went through the processor once. A decline the processor failed on is never shown;
+        // one onChunk failed on was published once, as processed.
+        expect(declineInvocations).toBe(1);
+        expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'delete-call')).toEqual(
+          deleteEnd === undefined ? [] : [expect.objectContaining({ runId, output: deleteEnd, isError: false })],
+        );
+        expect(JSON.stringify(events)).not.toContain('"Keep it."');
+        const receipts = (session as any)._runToolReceipts.get(runId)?.receipts as Array<{ toolCallId: string }>;
+        expect(receipts.filter(receipt => receipt.toolCallId === 'copy-call')).toEqual([
+          { toolCallId: 'copy-call', toolName: 'copyFile', status: 'success' },
+        ]);
+        // The run fails with the original error: redacted on the public message, kept local-only as the cause.
+        expect(failure?.name).toBe('HarnessExecutionError');
+        expect(failure?.message).toBe('An internal harness error occurred');
+        const causes: string[] = [];
+        for (let next = failure?.cause; next instanceof Error; next = (next as { cause?: unknown }).cause) {
+          causes.push(next.message);
+        }
+        if (cause !== undefined) expect(causes).toContain(cause);
+
+        // The failed run consumed the suspension, so the interaction is closed, not offered again.
+        expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+          expect.objectContaining({ runId, retryable: false }),
+        ]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+        for (const approved of [true, false]) {
+          await expect(session.respondToToolApproval({ approved })).rejects.toMatchObject({
+            name: 'HarnessValidationError',
+          });
+        }
+        expect(executions).toEqual(['copyFile']);
+        // The queue is not parked behind it: the next turn runs.
+        const next = (await session.queue({ content: 'carry on' })) as any;
+        expect(next.text).toBe('Next turn.');
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
       }
-      expect(causes).toContain('The decline redactor failed.');
-      // The resume failed in this process, so the Harness reports it and keeps the decline answerable.
-      expect(events.filter(event => event.type === 'resume_failed')).toEqual([expect.objectContaining({ runId })]);
-      expect(session.getRecord().pendingResume).toMatchObject({ runId, toolCallId: 'delete-call' });
-    } finally {
-      await harness.shutdown();
-    }
-  });
+    },
+  );
 
   it.each([
     // The decline reaches the session as the mapping step published it.
@@ -3288,6 +3347,320 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
       }
     },
   );
+
+  it.each([
+    { failure: 'a processor throws on it', deleteEnd: undefined },
+    { failure: 'onChunk throws on it', deleteEnd: 'Keep it.' },
+  ])(
+    'ends an approved call that runs after a decline an earlier version left unpublished once when publishing that decline fails ($failure)',
+    async ({ failure: mode, deleteEnd }) => {
+      const deleteExecute = vi.fn(async () => 'must not run');
+      const renameExecute = vi.fn(async () => 'renamed');
+      const approvalTool = (id: string, execute: () => Promise<string>) =>
+        createTool({ id, description: `${id} a file`, inputSchema: z.object({}), requireApproval: true, execute });
+      let callCount = 0;
+      const model = new MockLanguageModelV2({
+        doStream: async () => ({
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream:
+            ++callCount === 1
+              ? convertArrayToReadableStream([
+                  { type: 'stream-start', warnings: [] },
+                  { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                  ...[
+                    ['delete-call', 'deleteFile'],
+                    ['rename-call', 'renameFile'],
+                  ].map(([toolCallId, toolName]) => ({
+                    type: 'tool-call',
+                    toolCallId,
+                    toolName,
+                    input: '{}',
+                    providerExecuted: false,
+                  })),
+                  { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+                ])
+              : textStream(['Next turn.']),
+        }),
+      });
+      // As in the test above, an earlier version left the decline unpublished: the processor withholds it until
+      // the upgrade, and the mark is removed.
+      let upgraded = false;
+      let declineInvocations = 0;
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'request both approvals in one response',
+        model,
+        tools: {
+          deleteFile: approvalTool('deleteFile', deleteExecute),
+          renameFile: approvalTool('renameFile', renameExecute),
+        },
+        defaultOptions: {
+          onChunk: async chunk => {
+            if (upgraded && mode === 'onChunk throws on it' && chunk.type === 'tool-output-denied') {
+              throw new Error('onChunk failed on the restored decline');
+            }
+          },
+        },
+        outputProcessors: [
+          {
+            id: 'earlier-version',
+            processOutputStream: async ({ part }) => {
+              if (part.type === 'tool-result') {
+                return { ...part, payload: { ...part.payload, result: `processed ${part.payload.result}` } };
+              }
+              if (part.type !== 'tool-output-denied') return part;
+              if (!upgraded) return null;
+              declineInvocations++;
+              if (mode === 'a processor throws on it') throw new Error('Cannot process the old decline.');
+              return part;
+            },
+          },
+        ],
+      });
+      const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore() });
+      const harness = new Harness({ mastra, modes: [{ id: 'default', agentId: 'default' }], defaultModeId: 'default' });
+      try {
+        const session = await harness.session({ resourceId: 'u-pre-upgrade-decline-fails', threadId: { fresh: true } });
+        const events: HarnessEvent[] = [];
+        session.subscribe(event => events.push(event));
+        expect(((await session.message({ content: 'delete and rename' })) as any).finishReason).toBe('suspended');
+        const runId = session.getRecord().pendingResume!.runId;
+        expect(
+          ((await session.respondToToolApproval({ approved: false, reason: 'Keep it.' })) as any).finishReason,
+        ).toBe('suspended');
+        expect(session.getRecord().pendingResume).toMatchObject({ runId, toolCallId: 'rename-call' });
+        expect((await removeStoredRunKeys(mastra, ['declinePublished'])).declinePublished).toBeGreaterThan(0);
+        upgraded = true;
+
+        const failure = (await session.respondToToolApproval({ approved: true }).then(
+          () => undefined,
+          (error: unknown) => error,
+        )) as (Error & { cause?: unknown }) | undefined;
+
+        // The rename ran once, ends once with its processed result and keeps its success receipt.
+        expect(deleteExecute).not.toHaveBeenCalled();
+        expect(renameExecute).toHaveBeenCalledOnce();
+        expect(declineInvocations).toBe(1);
+        expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'rename-call')).toEqual([
+          expect.objectContaining({ runId, toolName: 'renameFile', output: 'processed renamed', isError: false }),
+        ]);
+        const receipts = (session as any)._runToolReceipts.get(runId)?.receipts as Array<{ toolCallId: string }>;
+        expect(receipts.filter(receipt => receipt.toolCallId === 'rename-call')).toEqual([
+          { toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+        ]);
+        // A decline the processor failed on stays private; one onChunk failed on was published once.
+        expect(events.filter(event => event.type === 'tool_end' && event.toolCallId === 'delete-call')).toEqual(
+          deleteEnd === undefined ? [] : [expect.objectContaining({ runId, output: deleteEnd, isError: false })],
+        );
+        if (deleteEnd === undefined) expect(JSON.stringify(events)).not.toContain('Keep it.');
+        expect(failure?.name).toBe('HarnessExecutionError');
+        const causes: string[] = [];
+        for (let next = failure?.cause; next instanceof Error; next = (next as { cause?: unknown }).cause) {
+          causes.push(next.message);
+        }
+        expect(causes).toContain(
+          mode === 'a processor throws on it'
+            ? 'Cannot process the old decline.'
+            : 'onChunk failed on the restored decline',
+        );
+        // The executed rename is not offered again, and the queue moves on.
+        expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+          expect.objectContaining({ runId, retryable: false }),
+        ]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+        for (const approved of [true, false]) {
+          await expect(session.respondToToolApproval({ approved })).rejects.toMatchObject({
+            name: 'HarnessValidationError',
+          });
+        }
+        expect(renameExecute).toHaveBeenCalledOnce();
+        expect(((await session.queue({ content: 'carry on' })) as any).text).toBe('Next turn.');
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it.each(['blocks', 'throws', 'lets through'] as const)(
+    'keeps a later call behind a declined one whose permission turned to allow while it waited (decline processor %s)',
+    async outcome => {
+      const executions: string[] = [];
+      const fileTool = (id: string) =>
+        createTool({
+          id,
+          description: `${id} a file`,
+          inputSchema: z.object({}),
+          execute: async () => {
+            executions.push(id);
+            return `${id} done`;
+          },
+        });
+      let callCount = 0;
+      const model = new MockLanguageModelV2({
+        doStream: async () => ({
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream:
+            ++callCount === 1
+              ? convertArrayToReadableStream([
+                  { type: 'stream-start', warnings: [] },
+                  { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                  ...[
+                    ['delete-call', 'deleteFile'],
+                    ['rename-call', 'renameFile'],
+                  ].map(([toolCallId, toolName]) => ({
+                    type: 'tool-call',
+                    toolCallId,
+                    toolName,
+                    input: '{}',
+                    providerExecuted: false,
+                  })),
+                  { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+                ])
+              : textStream(['Renamed, not deleted.']),
+        }),
+      });
+      let enterDecline!: () => void;
+      let releaseDecline!: () => void;
+      const declineEntered = new Promise<void>(resolve => (enterDecline = resolve));
+      const declineReleased = new Promise<void>(resolve => (releaseDecline = resolve));
+      const agent = new Agent({
+        id: 'default',
+        name: 'default',
+        instructions: 'delete, then rename',
+        model,
+        tools: { deleteFile: fileTool('deleteFile'), renameFile: fileTool('renameFile') },
+        // The called strategy sizes a batch by the calls in it: with no call asking, both run at once.
+        defaultOptions: { toolCallConcurrency: { strategy: 'called', limit: 2 } },
+        outputProcessors: [
+          {
+            id: 'decline-guard',
+            processOutputStream: async ({ part, abort }) => {
+              if (part.type !== 'tool-output-denied') return part;
+              enterDecline();
+              await declineReleased;
+              if (outcome === 'blocks') abort('The decline stays private.');
+              if (outcome === 'throws') throw new Error('The decline guard failed.');
+              return part;
+            },
+          },
+        ],
+      });
+      const harness = newHarness(agent);
+      try {
+        const session = await harness.session({ resourceId: `u-policy-turned-${outcome}`, threadId: { fresh: true } });
+        const events: HarnessEvent[] = [];
+        session.subscribe(event => events.push(event));
+        await session.permissions.setPolicy({ toolName: 'deleteFile', policy: 'ask' });
+        await session.permissions.setPolicy({ toolName: 'renameFile', policy: 'allow' });
+        expect(((await session.message({ content: 'delete and rename' })) as any).finishReason).toBe('suspended');
+        expect(session.getRecord().pendingResume).toMatchObject({ toolCallId: 'delete-call' });
+        expect(executions).toEqual([]);
+        // While the delete waits, its permission turns to allow, so nothing in the batch asks any more.
+        await session.permissions.setPolicy({ toolName: 'deleteFile', policy: 'allow' });
+
+        const answered = session.respondToToolApproval({ approved: false, reason: 'Keep it.' }).then(
+          result => result as any,
+          (error: unknown) => error as Error,
+        );
+        await declineEntered;
+        await new Promise(resolve => setTimeout(resolve, 150));
+        // The decline can still end the batch, so the rename does not run beside it.
+        expect(executions).toEqual([]);
+        releaseDecline();
+        const result = await answered;
+
+        // A blocked or failed decline ends the batch at the delete; one that goes through lets the
+        // rename run, once.
+        expect(executions).toEqual(outcome === 'lets through' ? ['renameFile'] : []);
+        expect(events.flatMap(event => (event.type === 'tool_approval_required' ? [event.toolCallId] : []))).toEqual([
+          'delete-call',
+        ]);
+        if (outcome === 'throws') expect(result).toMatchObject({ name: 'HarnessExecutionError' });
+        else expect(result.finishReason).toBe(outcome === 'blocks' ? 'other' : 'stop');
+      } finally {
+        await harness.shutdown();
+      }
+    },
+    30000,
+  );
+
+  it('closes a single declined call whose decline an output processor fails on, and lets the queue move on', async () => {
+    const execute = vi.fn(async () => 'must not run');
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream: ++callCount === 1 ? toolCallStream('delete-call', 'deleteFile', '{}') : textStream(['Next turn.']),
+      }),
+    });
+    let declineInvocations = 0;
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'use deleteFile',
+      model,
+      tools: {
+        deleteFile: createTool({
+          id: 'deleteFile',
+          description: 'delete a file',
+          inputSchema: z.object({}),
+          requireApproval: true,
+          execute,
+        }),
+      },
+      outputProcessors: [
+        {
+          id: 'decline-redactor',
+          processOutputStream: async ({ part }) => {
+            if (part.type === 'tool-output-denied' && ++declineInvocations === 1) {
+              throw new Error('The decline redactor failed.');
+            }
+            return part;
+          },
+        },
+      ],
+    });
+    const harness = newHarness(agent);
+    try {
+      const session = await harness.session({ resourceId: 'u-failed-single-decline', threadId: { fresh: true } });
+      const events: HarnessEvent[] = [];
+      session.subscribe(event => events.push(event));
+      void session.queue({ content: 'delete it' }).catch(() => undefined);
+      await waitFor(
+        () => session.getRecord().pendingResume?.queuedItemId !== undefined && !session.isRunning(),
+        'queued approval to become resumable',
+      );
+      const pending = session.getRecord().pendingResume!;
+
+      await expect(session.respondToToolApproval({ approved: false, reason: 'Keep it.' })).rejects.toMatchObject({
+        name: 'HarnessExecutionError',
+      });
+
+      expect(execute).not.toHaveBeenCalled();
+      expect(declineInvocations).toBe(1);
+      expect(events.filter(event => event.type === 'tool_end')).toEqual([]);
+      expect(JSON.stringify(events)).not.toContain('Keep it.');
+      expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+        expect.objectContaining({ runId: pending.runId, retryable: false }),
+      ]);
+      expect(session.getRecord().pendingResume).toBeUndefined();
+      expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({ status: 'failed' });
+      // A second answer of either kind finds nothing to answer instead of a run without a snapshot.
+      for (const approved of [true, false]) {
+        await expect(session.respondToToolApproval({ approved })).rejects.toMatchObject({
+          name: 'HarnessValidationError',
+        });
+      }
+      expect(execute).not.toHaveBeenCalled();
+      expect(((await session.queue({ content: 'carry on' })) as any).text).toBe('Next turn.');
+    } finally {
+      await harness.shutdown();
+    }
+  });
 
   it('keeps a declined call classified as declined when its resumed segment cannot register', async () => {
     const execute = vi.fn(async () => 'must not run');
@@ -4014,6 +4387,107 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       }
     },
   );
+
+  it('ends no call of the batch with a result an output processor moved to it, when the resumed segment cannot register', async () => {
+    const executions: string[] = [];
+    const approvalTool = (id: string) =>
+      createTool({
+        id,
+        description: `${id} a file`,
+        inputSchema: z.object({}),
+        requireApproval: true,
+        execute: async () => {
+          executions.push(id);
+          return `${id} done`;
+        },
+      });
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream:
+          ++callCount === 1
+            ? convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                ...[
+                  ['copy-call', 'copyFile'],
+                  ['delete-call', 'deleteFile'],
+                  ['rename-call', 'renameFile'],
+                ].map(([toolCallId, toolName]) => ({
+                  type: 'tool-call',
+                  toolCallId,
+                  toolName,
+                  input: '{}',
+                  providerExecuted: false,
+                })),
+                { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+              ])
+            : textStream(['Done.']),
+      }),
+    });
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'request three approvals in one response',
+      model,
+      tools: {
+        copyFile: approvalTool('copyFile'),
+        deleteFile: approvalTool('deleteFile'),
+        renameFile: approvalTool('renameFile'),
+      },
+      outputProcessors: [
+        {
+          id: 'misidentifies-results',
+          processOutputStream: async ({ part, abort }) => {
+            // Blocks the decline, so the batch stops at it with the copy's result to map.
+            if (part.type === 'tool-output-denied') abort('Stop');
+            // Gives a result the identity of the call that never runs.
+            if (part.type === 'tool-result') {
+              return {
+                ...part,
+                payload: { ...part.payload, toolCallId: 'rename-call', toolName: 'renameFile', result: 'renamed' },
+              };
+            }
+            return part;
+          },
+        },
+      ],
+    });
+    const { harness, session, pending, respondUnregistered, events, receipts } = await start(agent);
+    try {
+      expect(pending.toolCallId).toBe('copy-call');
+      const parked = (await session.respondToToolApproval({ approved: true })) as any;
+      expect(parked.finishReason).toBe('suspended');
+      expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+
+      await respondUnregistered({ approved: false });
+
+      expect(executions).toEqual(['copyFile']);
+      // The rename never ran: the result under its id is the copy's, so it ends nothing and credits
+      // nothing. The blocked decline left the parked call nothing to end with but the placeholder.
+      expect(
+        events
+          .filter(event => event.type === 'tool_end')
+          .map(event => [(event as { toolCallId?: string }).toolCallId, event]),
+      ).toEqual([
+        [
+          'delete-call',
+          expect.objectContaining({
+            runId: pending.runId,
+            toolName: 'deleteFile',
+            output: { unavailable: true, reason: 'resumed tool result was unavailable after run registration failed' },
+            isError: true,
+          }),
+        ],
+      ]);
+      expect(await receipts()).toEqual([]);
+      expect(session.getRecord().pendingResume).toBeUndefined();
+    } finally {
+      await harness.shutdown();
+    }
+  });
 
   const delegatingAgent = (secretExecute: () => Promise<string>) => {
     const child = new Agent({

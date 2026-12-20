@@ -31,6 +31,8 @@ type ToolCallOutput = {
   approval?: { id: string; approved: boolean; reason?: string };
   declinePublished?: true;
   declineBlocked?: { reason: string; retry?: boolean; metadata?: unknown; processorId?: string };
+  declineFailure?: { error: unknown; published: boolean };
+  error?: unknown;
 };
 
 describe('createLLMMappingStep HITL behavior', () => {
@@ -490,7 +492,7 @@ describe('createLLMMappingStep HITL behavior', () => {
                 toolName: 'sensitive-op',
                 args: { n: 2 },
                 approval: { id: 'call-b', approved: false, reason: 'No' },
-                declineFailed: failure,
+                declineFailure: { error: failure, published: false },
               }
             : toolCall,
         );
@@ -525,6 +527,52 @@ describe('createLLMMappingStep HITL behavior', () => {
         expect(bail).not.toHaveBeenCalled();
       });
 
+      it('fails the run, after mapping the calls that ran, for a processor that rejected without a reason', async () => {
+        const step = withOutputProcessor(({ part }) => part);
+        const batch = failedBatch().map(toolCall =>
+          toolCall.toolCallId === 'call-b'
+            ? { ...toolCall, declineFailure: { error: undefined, published: false } }
+            : toolCall,
+        );
+
+        await expect(step.execute(createExecuteParams(batch))).rejects.toBeUndefined();
+
+        // The decline is not mistaken for one an earlier version left unpublished: it is neither
+        // published nor recorded, and A is still published and recorded once.
+        expect(enqueued()).toEqual([
+          expect.objectContaining({ type: 'tool-result', payload: expect.objectContaining({ toolCallId: 'call-a' }) }),
+        ]);
+        expect(recordedCallIds()).toEqual([['call-a', 'result']]);
+        expect(bail).not.toHaveBeenCalled();
+      });
+
+      it('maps the calls that ran once, without publishing again a decline onChunk failed on, then fails with its error', async () => {
+        const onChunkFailure = new Error('onChunk failed');
+        const step = withOutputProcessor(({ part }) =>
+          part.type === 'tool-result' ? { ...part, payload: { ...part.payload, result: '[redacted]' } } : part,
+        );
+        const batch = failedBatch().map(toolCall =>
+          toolCall.toolCallId === 'call-b'
+            ? {
+                ...toolCall,
+                declinePublished: true as const,
+                declineFailure: { error: onChunkFailure, published: true },
+              }
+            : toolCall,
+        );
+
+        await expect(step.execute(createExecuteParams(batch))).rejects.toBe(onChunkFailure);
+
+        expect(enqueued()).toEqual([
+          expect.objectContaining({
+            type: 'tool-result',
+            payload: expect.objectContaining({ toolCallId: 'call-a', result: '[redacted]' }),
+          }),
+        ]);
+        expect(recordedCallIds()).toEqual([['call-a', 'result']]);
+        expect(bail).not.toHaveBeenCalled();
+      });
+
       it('keeps the ending of a call before the decline whose own processing ended the run', async () => {
         const step = withOutputProcessor(({ part, abort }) =>
           part.type === 'tool-result' ? abort('result blocked') : part,
@@ -538,6 +586,116 @@ describe('createLLMMappingStep HITL behavior', () => {
         expect(bail).toHaveBeenCalledTimes(1);
         expect(bail.mock.calls[0]![0].stepResult).toMatchObject({ reason: 'tripwire', isContinued: false });
       });
+    });
+  });
+
+  describe('a decline an earlier version left unpublished, whose publication fails', () => {
+    // A was declined before an upgrade and restored without the published mark; B ran after its approval.
+    const restoredDecline: ToolCallOutput = {
+      toolCallId: 'call-a',
+      toolName: 'sensitive-op',
+      args: { n: 1 },
+      approval: { id: 'call-a', approved: false, reason: 'No' },
+    };
+    const approvedResult: ToolCallOutput = {
+      toolCallId: 'call-b',
+      toolName: 'approved-op',
+      args: { n: 2 },
+      result: 'b done',
+      approval: { id: 'call-b', approved: true },
+    };
+    // A failed call turns the mapping step to its first branch (errors and pending calls).
+    const failedCall: ToolCallOutput = {
+      toolCallId: 'call-c',
+      toolName: 'broken-op',
+      args: { n: 3 },
+      error: new Error('c failed'),
+    };
+    const mapper = (
+      processOutputStream: (args: { part: any; abort: (reason?: string) => never }) => any,
+      onChunk?: (chunk: any) => Promise<void>,
+    ) =>
+      createLLMMappingStep(
+        {
+          models: {} as any,
+          controller,
+          messageList,
+          runId: 'test-run',
+          logger: noopLogger,
+          processorStates: new Map(),
+          outputProcessors: [{ id: 'result-processor', processOutputStream }],
+          options: onChunk ? { onChunk } : undefined,
+          _internal: { generateId: () => 'test-message-id' },
+        } as any,
+        llmExecutionStep,
+      );
+    const enqueued = () => controller.enqueue.mock.calls.map(([chunk]) => [chunk.type, chunk.payload?.toolCallId]);
+    const recordedCallIds = () =>
+      (messageList.updateToolInvocation as Mock).mock.calls.map(([part]) => [
+        part.toolInvocation.toolCallId,
+        part.toolInvocation.state,
+      ]);
+    const processorFailure = new Error('cannot process the old decline');
+    const throwOnDecline = ({ part }: { part: any }) => {
+      if (part.type === 'tool-output-denied') throw processorFailure;
+      return part;
+    };
+
+    it.each([
+      { branch: 'all calls settled', batch: [restoredDecline, approvedResult], expected: [['tool-result', 'call-b']] },
+      {
+        branch: 'a call failed',
+        batch: [restoredDecline, approvedResult, failedCall],
+        expected: [
+          ['tool-error', 'call-c'],
+          ['tool-result', 'call-b'],
+        ],
+      },
+    ])(
+      'keeps a decline a processor fails on private, maps the calls that ran, then fails the run ($branch)',
+      async ({ batch, expected }) => {
+        await expect(mapper(throwOnDecline).execute(createExecuteParams(batch))).rejects.toBe(processorFailure);
+
+        expect(enqueued()).toEqual(expected);
+        expect(recordedCallIds()).toEqual(
+          expected.map(([type, id]) => [id, type === 'tool-error' ? 'output-error' : 'result']),
+        );
+        expect(bail).not.toHaveBeenCalled();
+      },
+    );
+
+    it('fails the run, processing the decline once, for a processor that rejects without a reason', async () => {
+      let declines = 0;
+      const step = mapper(({ part }) => {
+        if (part.type !== 'tool-output-denied') return part;
+        return ++declines === 1 ? Promise.reject() : part;
+      });
+
+      await expect(step.execute(createExecuteParams([restoredDecline, approvedResult]))).rejects.toBeUndefined();
+
+      expect(declines).toBe(1);
+      expect(enqueued()).toEqual([['tool-result', 'call-b']]);
+      expect(recordedCallIds()).toEqual([['call-b', 'result']]);
+    });
+
+    it('records a decline onChunk fails on once, maps the calls that ran, then fails the run with its error', async () => {
+      const onChunkFailure = new Error('onChunk failed');
+      const onChunk = vi.fn(async (chunk: { type: string }) => {
+        if (chunk.type === 'tool-output-denied') throw onChunkFailure;
+      });
+      const step = mapper(({ part }) => part, onChunk);
+
+      await expect(step.execute(createExecuteParams([restoredDecline, approvedResult]))).rejects.toBe(onChunkFailure);
+
+      expect(enqueued()).toEqual([
+        ['tool-output-denied', 'call-a'],
+        ['tool-result', 'call-b'],
+      ]);
+      expect(recordedCallIds()).toEqual([
+        ['call-a', 'output-denied'],
+        ['call-b', 'result'],
+      ]);
+      expect(onChunk.mock.calls.map(([chunk]) => chunk.type)).toEqual(['tool-output-denied', 'tool-result']);
     });
   });
 

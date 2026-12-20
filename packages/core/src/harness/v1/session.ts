@@ -3252,8 +3252,10 @@ export class Session {
    * the segment restored). End each call with the terminal the segment's
    * stream carried for it (the thread subscription's `_resumedToolTerminals`:
    * per id the first one in the run, after the run's output processors, none
-   * once a later `tool-call` reuses the id, read whether or not the segment's
-   * publications went out), in the order the segment carried them. A call the
+   * once a later `tool-call` reuses the id, and only for a call the segment's
+   * loop settled with a terminal of that type, as it recorded out of band, read
+   * whether or not the segment's publications went out), in the order the
+   * segment carried them. A call the
    * segment carried no terminal for is not ended here, except the parked call
    * (see `_emitUndeliveredResumedToolEnd`). The resume calls this before it
    * materializes the run output, so the receipts are part of it.
@@ -6397,6 +6399,41 @@ export class Session {
    */
   private _answeredResumeCallExecuted(pending: PendingResume): boolean {
     return this._executedResumedCalls.delete(`${pending.runId}:${pending.toolCallId}`);
+  }
+
+  /**
+   * Whether a resume whose run failed left nothing to answer again: the agent
+   * started the resumed run (`output`), the run ended failed, and the run's
+   * `agentic-loop` row no longer holds a suspension. A failed run ends its
+   * workflow and deletes its snapshots (loop/workflows/stream.ts). A resume
+   * that failed before the run started, a run that did not fail, or a row
+   * that still holds a suspension stays answerable. A row that cannot be read,
+   * or a read the turn's interruption cuts short, keeps the answerable default.
+   */
+  private async _resumedRunConsumedSuspension(
+    pending: PendingResume,
+    output: { status?: unknown } | undefined,
+    interrupted: Promise<unknown>,
+  ): Promise<boolean> {
+    if (output?.status !== 'failed') return false;
+    const cutShort = Symbol('interrupted');
+    const interruptedRead = interrupted.then((): typeof cutShort => cutShort);
+    try {
+      const workflows = await Promise.race([this._harness.mastra.getStorage()?.getStore('workflows'), interruptedRead]);
+      if (workflows === cutShort || typeof workflows?.getWorkflowRunById !== 'function') return false;
+      const run = await Promise.race([
+        workflows.getWorkflowRunById({ workflowName: 'agentic-loop', runId: pending.runId }),
+        interruptedRead,
+      ]);
+      if (run === cutShort) return false;
+      const status =
+        run != null && typeof run === 'object' && typeof (run as { snapshot?: unknown }).snapshot === 'object'
+          ? ((run as { snapshot: { status?: unknown } }).snapshot.status as string | undefined)
+          : undefined;
+      return run == null || (status !== undefined && UNSUSPENDED_AGENTIC_LOOP_STATUSES.has(status));
+    } catch {
+      return false;
+    }
   }
 
   /** Drop the mark of a resume that settled without the failure path. */
@@ -12961,6 +12998,10 @@ export class Session {
     // path: FullOutput can reject before the drain has turned earlier chunks
     // (the answered call's own result) into events.
     let resumedOutputDrain: Promise<unknown> | undefined;
+    // The resumed segment's output, once the agent started the resumed run: its
+    // status tells a run that failed after it consumed the suspension (see
+    // `_resumedRunConsumedSuspension`) from a resume that failed before.
+    let resumedRunOutput: { status?: unknown } | undefined;
     try {
       assertResumedTurnNotDeleted();
       const threadSubscription = await Promise.race([this._ensureThreadSubscription(agent), activeTurnWaiter.promise]);
@@ -13012,6 +13053,7 @@ export class Session {
       });
       void resumeStream.catch(() => {});
       const out = await Promise.race([resumeStream, activeTurnWaiter.promise]);
+      resumedRunOutput = out;
       // §10.4 — the thread runtime removes a suspended run from its subscriber's
       // `seenRunIds`, so re-registering the same run id on resume queues the new
       // segment on the existing long-lived subscription. That subscription stays
@@ -13087,7 +13129,17 @@ export class Session {
       if (resumedOutputDrain) {
         await Promise.race([resumedOutputDrain, activeTurnWaiter.promise]).catch(() => undefined);
       }
-      if (this._answeredResumeCallExecuted(pending)) {
+      // The same terminal applies when the resumed run itself failed: the run
+      // consumed the suspension and deleted its snapshots, so a second answer
+      // could only fail (no suspended run is left to resume) and a retryable
+      // pending would park the queue behind it. That happens whether or not the
+      // answered call produced a terminal (a decline an output processor failed
+      // on produces none). The calls of the batch that did settle keep their
+      // `tool_end` and receipts.
+      if (
+        this._answeredResumeCallExecuted(pending) ||
+        (await this._resumedRunConsumedSuspension(pending, resumedRunOutput, activeTurnWaiter.promise))
+      ) {
         let thrown: unknown = err;
         let terminalized = false;
         try {

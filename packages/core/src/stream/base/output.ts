@@ -167,6 +167,9 @@ export function persistProcessorDataChunk(
   addWriterDataPart(messageList, message);
 }
 
+/** The type of the terminal a call settled with (see `MastraModelOutput._recordSettledToolCall`). */
+export type SettledToolCallTerminal = 'tool-result' | 'tool-error' | 'tool-output-denied';
+
 type ToolCallStreamingMeta = {
   toolName: string;
   providerExecuted?: boolean;
@@ -851,6 +854,11 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
    * unpublished in the restored batch (see `_recordRestoredDecline`).
    */
   readonly #restoredDeclines = new Set<string>();
+  /**
+   * Calls this segment's loop settled, by id, with the type of the terminal it published for each (see
+   * `_recordSettledToolCall`).
+   */
+  readonly #settledToolCalls = new Map<string, SettledToolCallTerminal>();
   /**
    * How many loop StepResults the `step-finish` chunks seen so far carried. The loop adds one per
    * step it completes; an attempt retried after an API error adds none, so its `step-finish`
@@ -3849,6 +3857,22 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
   /** @internal The live set behind `_hasRestoredDecline`, for a holder that must not keep the whole output. */
   _restoredDeclines(): ReadonlySet<string> {
     return this.#restoredDeclines;
+  }
+
+  /**
+   * @internal Record, from the loop, a call this segment settles and the type of the terminal it is
+   * about to publish for it: a tool result or error the batch produced, or a decline. The loop records
+   * it before the run's output processors and stream transform see the chunk, so nothing they do to
+   * the chunk (another id, another type) reaches it. The first record for an id wins, as the first
+   * terminal does for a consumer.
+   */
+  _recordSettledToolCall(toolCallId: string, type: SettledToolCallTerminal): void {
+    if (!this.#settledToolCalls.has(toolCallId)) this.#settledToolCalls.set(toolCallId, type);
+  }
+
+  /** @internal The terminal type this segment's loop settled the call with, if it settled it (see `_recordSettledToolCall`). */
+  _settledToolCall(toolCallId: string): SettledToolCallTerminal | undefined {
+    return this.#settledToolCalls.get(toolCallId);
   }
 
   #createAbortedOnFinishPayload(): MastraOnFinishCallbackArgs<OUTPUT> {

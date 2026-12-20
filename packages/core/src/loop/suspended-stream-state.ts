@@ -25,6 +25,20 @@ export function findSuspendedStreamState(snapshot: any): { stepId: string; strea
 }
 
 /**
+ * What the step resolved for calls of the parked batch that ran eagerly and settled before their
+ * iterations adopted them (see `EagerToolExecutionCoordinator.settledForSuspension`), as the
+ * suspension the resumed run restores from carried them.
+ */
+export function findSuspendedEagerCalls(snapshot: any): Array<{ toolCallId: string; output: unknown }> {
+  const suspended = findSuspendedStreamState(snapshot);
+  const settled: unknown = suspended && snapshot.context[suspended.stepId].suspendPayload.__settledEagerCalls;
+  if (!Array.isArray(settled)) return [];
+  return settled.filter(
+    (entry): entry is { toolCallId: string; output: unknown } => typeof entry?.toolCallId === 'string',
+  );
+}
+
+/**
  * A serialized stream state for a suspend payload, with the memory-recalled
  * messages its transcript copies kept as refs to their memory rows (see
  * {@link MemoryMessageRefs}).

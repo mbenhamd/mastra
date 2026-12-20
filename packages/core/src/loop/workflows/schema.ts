@@ -266,10 +266,13 @@ export const toolCallOutputSchema = toolCallInputSchema.extend({
       processorId: z.string().optional(),
     })
     .optional(),
-  // Set on a decline whose published chunk an output processor failed on (an ordinary error, not a
-  // tripwire): the error. The decline is neither published nor recorded, and the calls after it
-  // never start. The mapping step maps the calls of the batch that settled, then throws it.
-  declineFailed: z.any().optional(),
+  // Set on a decline whose publication failed: an output processor failed on its chunk (an
+  // ordinary error, not a tripwire), or the caller's `onChunk` failed on the published chunk. The
+  // envelope, not the error value, marks the failure, so a reasonless rejection (`undefined`) is a
+  // failure too. `published` says whether the chunk reached the stream: a decline a processor
+  // failed on is neither published nor recorded, one `onChunk` failed on was both. The calls after
+  // it never start. The mapping step maps the calls of the batch that settled, then throws `error`.
+  declineFailure: z.object({ error: z.any(), published: z.boolean() }).optional(),
   // Preserve general suspension provenance through workflow serialization so
   // a resumed result can never be mistaken for an uninterrupted terminal tool.
   resumedFromSuspension: z.literal(true).optional(),

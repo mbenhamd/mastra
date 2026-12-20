@@ -20,12 +20,19 @@ import type { CoreTool } from '../../tools/types';
 import { refreshStepToolsForCaller } from '../../utils';
 import { hydrateRunScopeFromInternal } from '../hydrate-run-scope';
 import { readScoped, writeScoped } from '../run-scope-access';
-import { CONTINUATION_STOP_CAUSE_KEY, STEP_TOOLS_KEY, STEP_USAGE_KEY } from '../run-scope-keys';
+import {
+  CONTINUATION_STOP_CAUSE_KEY,
+  EAGER_TOOL_EXECUTION_KEY,
+  STEP_TOOLS_KEY,
+  STEP_USAGE_KEY,
+} from '../run-scope-keys';
 import { createTerminalToolResultPartId, materializeTerminalToolResult } from '../shared/terminal-tool-result';
 import { TOOL_ABORT_GRACE_MS, TOOL_SETTLE_MARGIN_MS } from '../shared/tool-abort-grace';
+import { findSuspendedEagerCalls } from '../suspended-stream-state';
 import { createTimeoutAbortSignal, isMastraTimeoutError, settledOrElapsed } from '../timeout';
 import type { LoopRun } from '../types';
 import { AGENTIC_EXECUTION_WORKFLOW_ID } from './agentic-execution';
+import { EagerToolExecutionCoordinator } from './agentic-execution/eager-tool-execution';
 import { REQUIRE_TOOL_APPROVAL_FALLBACK_KEY } from './agentic-execution/tool-approval-verdict';
 import { createAgenticLoopWorkflow } from './agentic-loop';
 
@@ -469,6 +476,17 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             ) as unknown as (typeof stepTools)[string];
           }
           runScope!.set(STEP_TOOLS_KEY, stepTools);
+        }
+        // A batch that parked carries the outputs of its calls that ran eagerly and settled before their
+        // iterations adopted them. A process that does not hold the coordinator that ran them (a resume
+        // on another host) hands those outputs to the iterations, so the calls do not run again.
+        if (resumeContext && runScope && runScope.get(EAGER_TOOL_EXECUTION_KEY) === undefined) {
+          const settled = findSuspendedEagerCalls(resumeContext.snapshot);
+          if (settled.length > 0) {
+            const restored = new EagerToolExecutionCoordinator(() => 1);
+            restored.restoreSettled(settled);
+            runScope.set(EAGER_TOOL_EXECUTION_KEY, restored);
+          }
         }
       }
 

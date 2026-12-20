@@ -36,6 +36,7 @@ import type {
   ProcessorState,
 } from '../processors';
 import type { RequestContext } from '../request-context';
+import type { SettledToolCallTerminal } from '../stream/base/output';
 import type { PendingStepUsage } from '../stream/pending-step-usage';
 import type {
   ChunkType,
@@ -441,6 +442,11 @@ export type LoopRun<Tools extends ToolSet = ToolSet, OUTPUT = undefined> = LoopO
      * answered it and left it unpublished (see `MastraModelOutput._recordRestoredDecline`).
      */
     recordRestoredDecline?: (toolCallId: string) => void;
+    /**
+     * @internal Record a call this segment settles, with the type of the terminal the loop is about to
+     * publish for it (see `MastraModelOutput._recordSettledToolCall`).
+     */
+    recordSettledToolCall?: (toolCallId: string, type: SettledToolCallTerminal) => void;
     deserialize: (state: any) => void;
   };
   methodType: ModelMethodType;

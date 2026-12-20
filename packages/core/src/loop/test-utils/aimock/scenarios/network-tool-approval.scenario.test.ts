@@ -439,9 +439,14 @@ describeForAllEngines(
       // reason: the result reports the later decline, as when both were declined on one version.
       { stored: 'an earlier version', second: 'declined', reason: 'The second query is off limits.' },
       { stored: 'this version', second: 'declined', reason: 'The second query is off limits.' },
+      // A third call is approved after the second is declined: the network suspends again in
+      // between, and the second call's reason still outranks A's, which only the last segment
+      // publishes when an earlier version stored it.
+      { stored: 'an earlier version', second: 'declined', third: true, reason: 'The second query is off limits.' },
+      { stored: 'this version', second: 'declined', third: true, reason: 'The second query is off limits.' },
     ] as const)(
-      'reports the latest decline reason when the batch resumes from suspensions $stored wrote and the second call is $second',
-      async ({ stored, second, reason }) => {
+      'reports the latest decline reason when the batch resumes from suspensions $stored wrote and the second call is $second (third call: $third)',
+      async ({ stored, second, third = false, reason }) => {
         const executed: unknown[] = [];
         const llm = getMock();
         llm.on({ endpoint: 'chat', predicate: isRoutingRequest }, routeTo('subAgent', 'agent', 'Process both queries'));
@@ -451,6 +456,7 @@ describeForAllEngines(
             toolCalls: [
               { id: 'call-sub-a', name: 'approvalTool', arguments: { query: 'first' } },
               { id: 'call-sub-b', name: 'approvalTool', arguments: { query: 'second' } },
+              ...(third ? [{ id: 'call-sub-c', name: 'approvalTool', arguments: { query: 'third' } }] : []),
             ],
           },
         );
@@ -505,7 +511,7 @@ describeForAllEngines(
           expect(removed.toolCallDeclined).toBeGreaterThan(0);
         }
 
-        const resolved = await drain(
+        const secondResolved = await drain(
           second === 'approved'
             ? await forEngine(agent, engine).approveNetworkToolCall({ runId: stream.runId, memory })
             : await forEngine(agent, engine).declineNetworkToolCall({
@@ -514,9 +520,17 @@ describeForAllEngines(
                 reason: 'The second query is off limits.',
               }),
         );
+        let resolved = secondResolved;
+        if (third) {
+          // The second call's decline is published, and the network suspends again for the third.
+          expect(secondResolved.at(-1)?.type).toBe('agent-execution-approval');
+          resolved = await drain(
+            await forEngine(agent, engine).approveNetworkToolCall({ runId: stream.runId, memory }),
+          );
+        }
 
         expect(resolved.at(-1)?.type).toBe('network-execution-event-finish');
-        expect(executed).toEqual(second === 'approved' ? [{ query: 'second' }] : []);
+        expect(executed).toEqual(third ? [{ query: 'third' }] : second === 'approved' ? [{ query: 'second' }] : []);
         const denialsOf = (toolCallId: string) =>
           resolved.filter(
             chunk =>
@@ -525,7 +539,7 @@ describeForAllEngines(
           );
         // The last segment publishes the decline an earlier version left unpublished, and only it.
         expect(denialsOf('call-sub-a')).toHaveLength(stored === 'an earlier version' ? 1 : 0);
-        expect(denialsOf('call-sub-b')).toHaveLength(second === 'approved' ? 0 : 1);
+        expect(denialsOf('call-sub-b')).toHaveLength(second === 'approved' || third ? 0 : 1);
         const ends = resolved.filter(chunk => chunk.type === 'agent-execution-end');
         expect(ends).toHaveLength(1);
         expect((ends[0]!.payload as { result: string }).result).toBe(`Done\n\n${reason}`);

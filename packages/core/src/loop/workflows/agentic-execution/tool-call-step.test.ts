@@ -3779,7 +3779,7 @@ describe('createToolCallStep tool approval workflow', () => {
       // The step settles, so the calls of the batch that already ran still reach the mapping step,
       // which maps them and then fails the run with this error (see llm-mapping-step).
       const settled = (await execution) as Record<string, unknown>;
-      expect(settled.declineFailed).toBe(failure);
+      expect(settled.declineFailure).toEqual({ error: failure, published: false });
       expect(settled).not.toHaveProperty('declinePublished');
       expect(settled).not.toHaveProperty('declineBlocked');
 
@@ -3793,6 +3793,66 @@ describe('createToolCallStep tool approval workflow', () => {
           .filter(part => part.type === 'tool-invocation'),
       ).toEqual([]);
       expectNoToolExecution();
+
+      // No later call of the batch runs or asks for approval.
+      suspend.mockResolvedValueOnce(undefined);
+      const laterCall = { toolCallId: 'later-call-id', toolName: 'test-tool', args: { param: 'later' } };
+      await expect(
+        declineStep.execute(
+          makeExecuteParams({
+            inputData: laterCall,
+            writer: new ToolStream({
+              prefix: 'tool',
+              callId: 'later-call-id',
+              name: 'test-tool',
+              runId: 'test-run-id',
+            }),
+          }),
+        ),
+      ).resolves.toEqual(laterCall);
+      expect(suspend).not.toHaveBeenCalled();
+      expectNoToolExecution();
+    });
+
+    it('returns a failure envelope for a processor that rejects without a reason, and processes the decline once', async () => {
+      const processOutputStream = vi.fn(() => Promise.reject());
+      const { execution, onChunk } = declineWith(processOutputStream);
+
+      // `Promise.reject()` rejects with undefined: the envelope, not the value, marks the failure.
+      const settled = (await execution) as Record<string, unknown>;
+      expect(settled).toHaveProperty('declineFailure');
+      expect(settled.declineFailure).toEqual({ error: undefined, published: false });
+      expect(settled).not.toHaveProperty('declinePublished');
+      expect(processOutputStream).toHaveBeenCalledOnce();
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(onChunk).not.toHaveBeenCalled();
+      expectNoToolExecution();
+    });
+
+    it('records a published decline onChunk fails on, returns the error for the mapping step and stops the batch', async () => {
+      messageList = new MessageList({ threadId: 'thread', resourceId: 'resource' });
+      const failure = new Error('onChunk failed');
+      const { execution, onChunk, declineStep } = declineWith(({ part }) => part);
+      onChunk.mockImplementation(async (chunk: { type: string }) => {
+        if (chunk.type === 'tool-output-denied') throw failure;
+      });
+
+      // The step settles, so the calls of the batch that already ran still reach the mapping step. The
+      // decline already reached the stream, so the envelope says so and the mapping step does not publish it again.
+      await expect(execution).resolves.toEqual({
+        ...declinedResult,
+        declineFailure: { error: failure, published: true },
+      });
+      expect(published('tool-output-denied')).toEqual([
+        expect.objectContaining({ payload: expect.objectContaining({ toolCallId: 'test-call-id' }) }),
+      ]);
+      expect(onChunk).toHaveBeenCalledOnce();
+      expect(
+        messageList.get.response
+          .db()
+          .flatMap(message => message.content.parts ?? [])
+          .flatMap(part => (part.type === 'tool-invocation' ? [part.toolInvocation] : [])),
+      ).toEqual([expect.objectContaining({ toolCallId: 'test-call-id', state: 'output-denied' })]);
 
       // No later call of the batch runs or asks for approval.
       suspend.mockResolvedValueOnce(undefined);
