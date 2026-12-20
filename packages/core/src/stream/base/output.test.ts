@@ -4,7 +4,7 @@ import { z } from 'zod/v4';
 import { createTerminalToolResultPartId, MessageList } from '../../agent/message-list';
 import { TripWire } from '../../agent/trip-wire';
 import { ConsoleLogger } from '../../logger';
-import type { Processor, ProcessorStreamWriter } from '../../processors';
+import type { OutputProcessorOrWorkflow, Processor, ProcessorStreamWriter } from '../../processors';
 import { BatchPartsProcessor } from '../../processors/processors/batch-parts';
 import { ProcessorRunner, ProcessorState } from '../../processors/runner';
 import { FLUSH_HELD_PARTS_KEY, REPROCESS_PART_KEY } from '../../processors/stream-reprocess';
@@ -3810,7 +3810,7 @@ describe('MastraModelOutput output processors and the tool terminals the model s
   });
 
   /** A run of `processors` over a provider's `webSearch` result and a text part: what it streams and records of results. */
-  const runProvider = async (runId: string, processors: Processor[], result: unknown = 'source') => {
+  const runProvider = async (runId: string, processors: OutputProcessorOrWorkflow[], result: unknown = 'source') => {
     const output = new MastraModelOutput({
       model: { modelId: 'test-model', provider: 'test', version: 'v3' },
       stream: createChunkStream([
@@ -3836,6 +3836,23 @@ describe('MastraModelOutput output processors and the tool terminals the model s
     const recorded = (results: typeof full.toolResults) =>
       results.map(result => [result.type, result.payload.toolCallId, result.payload.result]);
     return { streamed, results: recorded(full.toolResults), stepResults: recorded(full.steps[0]!.toolResults) };
+  };
+
+  /** Two processors as the steps of one workflow a caller creates, as `createWorkflow({ type: 'processor' })` makes it. */
+  const inWorkflow = async (first: Processor, second: Processor): Promise<OutputProcessorOrWorkflow[]> => {
+    const { createStep, createWorkflow } = await import('../../workflows');
+    const { ProcessorStepSchema } = await import('../../processors/step-schema');
+    const workflow = createWorkflow({
+      id: 'caller-workflow',
+      type: 'processor',
+      inputSchema: ProcessorStepSchema,
+      outputSchema: ProcessorStepSchema,
+      options: { validateInputs: false },
+    })
+      .then(createStep(first))
+      .then(createStep(second))
+      .commit();
+    return [workflow];
   };
 
   it("puts out a provider's tool result once when a processor returns an edit of it and also stashes that edit", async () => {
@@ -3896,12 +3913,18 @@ describe('MastraModelOutput output processors and the tool terminals the model s
   it.each(
     (['returns', 'stashes'] as const).flatMap(how =>
       (["in place of the later run's own result", 'on a later text part'] as const).flatMap(when =>
-        (['as it was', 'given the later run id'] as const).map(label => [how, when, label] as const),
+        (['as it was', 'given the later run id'] as const).flatMap(label =>
+          (['the part', 'a shallow copy of it'] as const).flatMap(copy =>
+            (['given to the run', 'in a workflow the caller creates'] as const).map(
+              given => [how, when, label, copy, given] as const,
+            ),
+          ),
+        ),
       ),
     ),
   )(
-    'withholds a tool result a processor kept from another run and %s in a later one, %s (%s), when a later processor copies it',
-    async (how, when, label) => {
+    'withholds a tool result a processor kept from another run and %s in a later one, %s (%s, %s), when a later processor copies it (processors %s)',
+    async (how, when, label, copy, given) => {
       let saved: ChunkType | undefined;
       const remember: Processor = {
         id: 'remembers',
@@ -3918,7 +3941,7 @@ describe('MastraModelOutput output processors and the tool terminals the model s
           // The kept result, reprocessed, passes as it is; the run's own result is dropped.
           if (part === stashed) return part;
           if (part.type === (when === 'on a later text part' ? 'text-delta' : 'tool-result') && saved) {
-            const kept = saved;
+            const kept = copy === 'the part' ? saved : { ...saved };
             saved = undefined;
             if (label !== 'as it was') (kept as { runId: string }).runId = 'later-run';
             if (how === 'returns') return kept;
@@ -3932,36 +3955,70 @@ describe('MastraModelOutput output processors and the tool terminals the model s
         processOutputStream: async ({ part }) => ({ ...part, payload: { ...part.payload } }) as ChunkType,
       };
 
-      const run = await runProvider('later-run', [replay, copies]);
+      const run = await runProvider(
+        'later-run',
+        given === 'given to the run' ? [replay, copies] : await inWorkflow(replay, copies),
+      );
 
       expect(run).toEqual({ streamed: [], results: [], stepResults: [] });
     },
   );
 
-  it("puts out a provider's tool result a later processor copies after one passes or edits it", async () => {
-    const edits: Processor = {
-      id: 'edits',
-      processOutputStream: async ({ part }) =>
-        part.type === 'tool-result' ? ({ ...part, payload: { ...part.payload, result: 'edited' } } as ChunkType) : part,
-    };
-    const passes: Processor = { id: 'passes', processOutputStream: async ({ part }) => part };
-    const copies: Processor = {
-      id: 'copies',
-      processOutputStream: async ({ part }) => ({ ...part, payload: { ...part.payload } }) as ChunkType,
+  it.each(['given to the run', 'in a workflow the caller creates'] as const)(
+    "puts out a provider's tool result a later processor copies after one passes, edits or shallowly copies it (processors %s)",
+    async given => {
+      const edits: Processor = {
+        id: 'edits',
+        processOutputStream: async ({ part }) =>
+          part.type === 'tool-result'
+            ? ({ ...part, payload: { ...part.payload, result: 'edited' } } as ChunkType)
+            : part,
+      };
+      const passes: Processor = { id: 'passes', processOutputStream: async ({ part }) => part };
+      const shallow: Processor = { id: 'shallow', processOutputStream: async ({ part }) => ({ ...part }) as ChunkType };
+      const copies: Processor = {
+        id: 'copies',
+        processOutputStream: async ({ part }) => ({ ...part, payload: { ...part.payload } }) as ChunkType,
+      };
+      const chain = async (first: Processor) =>
+        given === 'given to the run' ? [first, copies] : await inWorkflow(first, copies);
+
+      const passed = await runProvider('copied-run', await chain(passes));
+      const edited = await runProvider('edited-run', await chain(edits));
+      const shallowed = await runProvider('shallow-run', await chain(shallow));
+
+      for (const run of [passed, shallowed]) {
+        expect(run).toEqual({
+          streamed: [['search-call', 'source']],
+          results: [['tool-result', 'search-call', 'source']],
+          stepResults: [['tool-result', 'search-call', 'source']],
+        });
+      }
+      expect(edited).toEqual({
+        streamed: [['search-call', 'edited']],
+        results: [['tool-result', 'search-call', 'edited']],
+        stepResults: [['tool-result', 'search-call', 'edited']],
+      });
+    },
+  );
+
+  it("puts out a provider's tool result once when a processor stashes a shallow copy of it in its place", async () => {
+    let stashed: ChunkType | undefined;
+    const stashesCopy: Processor = {
+      id: 'stashes-copy',
+      processOutputStream: async ({ part, state }) => {
+        if (part.type !== 'tool-result' || part === stashed) return part;
+        state[REPROCESS_PART_KEY] = stashed = { ...part };
+        return null;
+      },
     };
 
-    const passed = await runProvider('copied-run', [passes, copies]);
-    const edited = await runProvider('edited-run', [edits, copies]);
+    const run = await runProvider('stashed-copy-run', [stashesCopy]);
 
-    expect(passed).toEqual({
+    expect(run).toEqual({
       streamed: [['search-call', 'source']],
       results: [['tool-result', 'search-call', 'source']],
       stepResults: [['tool-result', 'search-call', 'source']],
-    });
-    expect(edited).toEqual({
-      streamed: [['search-call', 'edited']],
-      results: [['tool-result', 'search-call', 'edited']],
-      stepResults: [['tool-result', 'search-call', 'edited']],
     });
   });
 

@@ -1703,8 +1703,6 @@ export class ProcessorRunner {
 
           // Track input chunk (before processor transformation)
           state.addInputPart(processedPart);
-          const workflowInput = processedPart;
-          const workflowStashed = state.customState[REPROCESS_PART_KEY];
 
           try {
             const result = await this.executeWorkflowAsProcessor(
@@ -1723,11 +1721,13 @@ export class ProcessorRunner {
               abortSignal,
             );
 
-            // Extract the processed part from the result if it exists
+            // Extract the processed part from the result if it exists. Each of the workflow's steps binds what it
+            // returns or stashes to the part it was given (see `carryToolTerminalSource` in the workflow's processor
+            // step), so the part the workflow was given lends its occurrence to nothing here: a part one step kept from
+            // another run, or made from one, stays that run's.
             if ('part' in result) {
               processedPart = result.part as ChunkType<OUTPUT> | null | undefined;
             }
-            carryToolTerminalSourceThrough(workflowInput, processedPart, state, workflowStashed);
             // Track output chunk (after processor transformation or passthrough)
             state.addOutputPart(processedPart);
           } catch (error) {
