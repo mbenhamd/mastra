@@ -5349,11 +5349,12 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
   /**
    * An agent whose model asks for approval of a copy and a delete in one response, and whose output processor or
    * stream transform (`by`) changes what each tool result says (`edit`: prefixes it with 'edited ') or drops the
-   * copy's (`drop`), keeping who each result belongs to.
+   * copy's (`drop`), keeping who each result belongs to. With `processor-stash`, the output processor drops each result
+   * it edits and stashes its edit for reprocessing in its place (see `REPROCESS_PART_KEY`).
    */
   const changedResultAgent = (
     executions: string[],
-    by: 'processor' | 'transform',
+    by: 'processor' | 'processor-stash' | 'transform',
     change: 'edit' | 'drop',
     repeat?: 'same' | 'copy',
   ) => {
@@ -5376,25 +5377,42 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       },
       ...(by === 'processor'
         ? { outputProcessors: [{ id: 'changes-results', processOutputStream: async ({ part }) => changed(part) }] }
-        : {
-            defaultOptions: {
-              experimentalTransform: () =>
-                new TransformStream<any, any>({
-                  transform(chunk, controller) {
-                    const out = changed(chunk);
-                    if (out === null) return;
-                    controller.enqueue(out);
-                    // The same part again, or a copy of it.
-                    if (repeat && out.type === 'tool-result') controller.enqueue(repeat === 'same' ? out : { ...out });
+        : by === 'processor-stash'
+          ? {
+              outputProcessors: [
+                {
+                  id: 'stashes-changed-results',
+                  processOutputStream: async ({ part, state }: { part: any; state: Record<string, unknown> }) => {
+                    // The stashed edit goes through the processors again: it passes as it is.
+                    if (part.type !== 'tool-result' || String(part.payload.result).startsWith('edited ')) return part;
+                    const out = changed(part);
+                    if (out === null || out === part) return out;
+                    state[REPROCESS_PART_KEY] = out;
+                    return null;
                   },
-                }),
-            },
-          }),
+                },
+              ],
+            }
+          : {
+              defaultOptions: {
+                experimentalTransform: () =>
+                  new TransformStream<any, any>({
+                    transform(chunk, controller) {
+                      const out = changed(chunk);
+                      if (out === null) return;
+                      controller.enqueue(out);
+                      // The same part again, or a copy of it.
+                      if (repeat && out.type === 'tool-result')
+                        controller.enqueue(repeat === 'same' ? out : { ...out });
+                    },
+                  }),
+              },
+            }),
     });
   };
 
   it.each(
-    (['processor', 'transform'] as const).flatMap(by =>
+    (['processor', 'processor-stash', 'transform'] as const).flatMap(by =>
       (['edit', 'drop'] as const).flatMap(change => registrations.map(row => [by, change, ...row] as const)),
     ),
   )(
@@ -5480,9 +5498,17 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
    * `transform`, its stream transform rewrites the result in place; with `processor`, its output processor returns a
    * new part; with `processor-stash`, its output processor drops the result and stashes a new part for reprocessing
    * in its place (see `REPROCESS_PART_KEY`); with `processor-wrapper`, its output processor returns the result with
-   * that call id and tool name beside its payload, and with `processor-wrapper-name`, that tool name only.
+   * that call id and tool name beside its payload, and with `processor-wrapper-name`, that tool name only. With
+   * `processor-invent`, the copy's result is left alone, and its output processor stashes a result for `rename-call`
+   * that it made up from the report's tool call, a part that is no tool terminal.
    */
-  type MoveCopy = 'transform' | 'processor' | 'processor-stash' | 'processor-wrapper' | 'processor-wrapper-name';
+  type MoveCopy =
+    | 'transform'
+    | 'processor'
+    | 'processor-stash'
+    | 'processor-wrapper'
+    | 'processor-wrapper-name'
+    | 'processor-invent';
   const reportingAgent = (executions: string[], moveCopy: MoveCopy | undefined) =>
     new Agent({
       id: 'default',
@@ -5528,6 +5554,22 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
               id: 'moves-the-copy',
               terminalToolResultPolicy: 'pass-through' as const,
               processOutputStream: async ({ part, state }) => {
+                if (moveCopy === 'processor-invent') {
+                  if (part.type === 'tool-call' && part.payload.toolName === 'report_subagent_outcome') {
+                    state[REPROCESS_PART_KEY] = {
+                      type: 'tool-result',
+                      runId: part.runId,
+                      from: part.from,
+                      payload: {
+                        toolCallId: 'rename-call',
+                        toolName: 'renameFile',
+                        args: {},
+                        result: 'renameFile done',
+                      },
+                    };
+                  }
+                  return part;
+                }
                 if (part.type !== 'tool-result' || part.payload.toolCallId !== 'copy-call') return part;
                 const renamed = {
                   ...part,
@@ -5565,7 +5607,15 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
 
   it.each(
     (
-      ['transform', 'processor', 'processor-stash', 'processor-wrapper', 'processor-wrapper-name', undefined] as const
+      [
+        'transform',
+        'processor',
+        'processor-stash',
+        'processor-wrapper',
+        'processor-wrapper-name',
+        'processor-invent',
+        undefined,
+      ] as const
     ).flatMap(moveCopy => registrations.map(row => [moveCopy, ...row] as const)),
   )(
     'verifies no report of a tool that never ran from a result given its identity (moved by: %s), when the resumed segment %s',
@@ -5574,6 +5624,8 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
       const { harness, session, pending, respondUnregistered, events } = await start(
         reportingAgent(executions, moveCopy),
       );
+      // The copy's result is moved to the rename, or left alone (`processor-invent` makes the rename's up).
+      const moved = moveCopy !== undefined && moveCopy !== 'processor-invent';
       try {
         expect(pending.toolCallId).toBe('copy-call');
         expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
@@ -5595,7 +5647,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
             result.payload.toolName,
             result.payload.result,
           ]);
-          if (moveCopy?.startsWith('processor')) {
+          if (moved && moveCopy?.startsWith('processor')) {
             expect(results.filter(([toolCallId]: string[]) => toolCallId === 'copy-call')).toEqual([]);
           } else {
             expect(results).toContainEqual(['copy-call', 'copyFile', 'copyFile done']);
@@ -5623,7 +5675,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
               ['copy-call', 'rename-call'].includes((event as { toolCallId: string }).toolCallId),
           ),
         ).toEqual(
-          moveCopy
+          moved
             ? []
             : [expect.objectContaining({ toolCallId: 'copy-call', toolName: 'copyFile', output: 'copyFile done' })],
         );
