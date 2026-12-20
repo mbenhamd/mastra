@@ -6,6 +6,7 @@ import { TripWire } from '../../agent/trip-wire';
 import { ConsoleLogger } from '../../logger';
 import type { Processor, ProcessorStreamWriter } from '../../processors';
 import { ProcessorRunner, ProcessorState } from '../../processors/runner';
+import { REPROCESS_PART_KEY } from '../../processors/stream-reprocess';
 import { ChunkFrom } from '../types';
 import type { ChunkType } from '../types';
 import { MastraModelOutput } from './output';
@@ -3640,5 +3641,64 @@ describe('MastraModelOutput stream transforms and the tool results the run keeps
     ]);
     expect(kept.note).toBeInstanceOf(Note);
     expect(thrown.message).toBe('source');
+  });
+});
+
+describe('MastraModelOutput output processors and the tool terminals the model streams', () => {
+  it("keeps a provider's tool result an output processor edits or stashes an edit of, and withholds one it makes up", async () => {
+    const runId = 'processor-provider-run';
+    const provider = (toolCallId: string, result: string) =>
+      ({
+        type: 'tool-result',
+        from: ChunkFrom.AGENT,
+        runId,
+        payload: { toolCallId, toolName: 'webSearch', result, providerExecuted: true },
+      }) as ChunkType;
+    const processor: Processor = {
+      id: 'edits-provider-results',
+      processOutputStream: async ({ part, state }) => {
+        // A result for a call the model never made, from a part that is no tool terminal.
+        if (part.type === 'text-delta' && !state.madeUp) {
+          state.madeUp = true;
+          state[REPROCESS_PART_KEY] = provider('made-up-call', 'edited made up');
+          return part;
+        }
+        if (part.type !== 'tool-result' || String(part.payload.result).startsWith('edited ')) return part;
+        const edited = { ...part, payload: { ...part.payload, result: `edited ${part.payload.result}` } } as ChunkType;
+        if (part.payload.toolCallId !== 'stash-call') return edited;
+        // The edit goes through the processors again in place of the result.
+        state[REPROCESS_PART_KEY] = edited;
+        return null;
+      },
+    };
+    const output = new MastraModelOutput({
+      model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+      stream: createChunkStream([
+        provider('edit-call', 'one'),
+        provider('stash-call', 'two'),
+        createTextDeltaChunk(runId, 'Found it.'),
+        createStepFinishChunk(runId),
+        createFinishChunk(runId),
+      ]),
+      messageList: new MessageList({ threadId: 'test-thread' }),
+      messageId: 'msg-1',
+      // One output for the run, as a durable run has: its results resolve when its stream ends.
+      options: { runId, outputProcessors: [processor], isLLMExecutionStep: true, resolveFinalPromises: true },
+    });
+
+    const streamed: unknown[] = [];
+    for await (const chunk of output.fullStream) {
+      if (chunk.type === 'tool-result') streamed.push([chunk.payload.toolCallId, chunk.payload.result]);
+    }
+    const full = await output.getFullOutput();
+
+    const expected = [
+      ['edit-call', 'edited one'],
+      ['stash-call', 'edited two'],
+    ];
+    expect(streamed).toEqual(expected);
+    for (const results of [full.toolResults, full.steps[0]!.toolResults]) {
+      expect(results.map(result => [result.payload.toolCallId, result.payload.result])).toEqual(expected);
+    }
   });
 });
