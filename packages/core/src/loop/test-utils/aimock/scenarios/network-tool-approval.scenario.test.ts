@@ -432,84 +432,105 @@ describeForAllEngines(
       expect((ends[0]!.payload as { result: string }).result).toBe('Done\n\nThe first query is off limits.');
     });
 
-    it('keeps a declined sub-agent call reason in the result when the batch resumes from suspensions an earlier version wrote', async () => {
-      const executed: unknown[] = [];
-      const llm = getMock();
-      llm.on({ endpoint: 'chat', predicate: isRoutingRequest }, routeTo('subAgent', 'agent', 'Process both queries'));
-      llm.on(
-        { endpoint: 'chat', predicate: req => isAgentRequest('SUBAGENT_MARK')(req) && !lastIsToolResult(req) },
-        {
-          toolCalls: [
-            { id: 'call-sub-a', name: 'approvalTool', arguments: { query: 'first' } },
-            { id: 'call-sub-b', name: 'approvalTool', arguments: { query: 'second' } },
-          ],
-        },
-      );
-      llm.on(
-        { endpoint: 'chat', predicate: req => isAgentRequest('SUBAGENT_MARK')(req) && lastIsToolResult(req) },
-        { content: 'Done' },
-      );
-      llm.on({ endpoint: 'chat', predicate: isCompletionRequest }, complete('Task completed successfully'));
-      const subAgent = new Agent({
-        id: 'subAgent',
-        name: 'subAgent',
-        description: 'Processes queries with the approval tool',
-        instructions: 'SUBAGENT_MARK',
-        model: scenarioModel(llm),
-        tools: { approvalTool: approvalTool(executed) },
-      });
-      const mastra = new Mastra({
-        agents: {
-          network: forEngine(
-            new Agent({
-              id: 'decline-then-approve-earlier',
-              name: 'decline-then-approve-earlier',
-              instructions: 'Delegate to subAgent.',
-              model: scenarioModel(llm),
-              agents: { subAgent },
-              memory: new MockMemory(),
-            }),
-            engine,
-          ),
-        },
-        storage: new InMemoryStore(),
-        logger: false,
-      });
-      const agent = mastra.getAgent('network');
-      const memory = { thread: 'dae-t', resource: 'dae-r' };
+    it.each([
+      // A was declined before an upgrade; the second call is approved after it: A's reason stays.
+      { stored: 'an earlier version', second: 'approved', reason: 'The first query is off limits.' },
+      // A was declined before an upgrade, and the second call is declined after it for another
+      // reason: the result reports the later decline, as when both were declined on one version.
+      { stored: 'an earlier version', second: 'declined', reason: 'The second query is off limits.' },
+      { stored: 'this version', second: 'declined', reason: 'The second query is off limits.' },
+    ] as const)(
+      'reports the latest decline reason when the batch resumes from suspensions $stored wrote and the second call is $second',
+      async ({ stored, second, reason }) => {
+        const executed: unknown[] = [];
+        const llm = getMock();
+        llm.on({ endpoint: 'chat', predicate: isRoutingRequest }, routeTo('subAgent', 'agent', 'Process both queries'));
+        llm.on(
+          { endpoint: 'chat', predicate: req => isAgentRequest('SUBAGENT_MARK')(req) && !lastIsToolResult(req) },
+          {
+            toolCalls: [
+              { id: 'call-sub-a', name: 'approvalTool', arguments: { query: 'first' } },
+              { id: 'call-sub-b', name: 'approvalTool', arguments: { query: 'second' } },
+            ],
+          },
+        );
+        llm.on(
+          { endpoint: 'chat', predicate: req => isAgentRequest('SUBAGENT_MARK')(req) && lastIsToolResult(req) },
+          { content: 'Done' },
+        );
+        llm.on({ endpoint: 'chat', predicate: isCompletionRequest }, complete('Task completed successfully'));
+        const subAgent = new Agent({
+          id: 'subAgent',
+          name: 'subAgent',
+          description: 'Processes queries with the approval tool',
+          instructions: 'SUBAGENT_MARK',
+          model: scenarioModel(llm),
+          tools: { approvalTool: approvalTool(executed) },
+        });
+        const mastra = new Mastra({
+          agents: {
+            network: forEngine(
+              new Agent({
+                id: 'decline-then-resolve-earlier',
+                name: 'decline-then-resolve-earlier',
+                instructions: 'Delegate to subAgent.',
+                model: scenarioModel(llm),
+                agents: { subAgent },
+                memory: new MockMemory(),
+              }),
+              engine,
+            ),
+          },
+          storage: new InMemoryStore(),
+          logger: false,
+        });
+        const agent = mastra.getAgent('network');
+        const memory = { thread: 'dre-t', resource: 'dre-r' };
 
-      const stream = await forEngine(agent, engine).network('Process both queries', { memory });
-      expect((await drain(stream)).at(-1)?.type).toBe('agent-execution-approval');
-      const declined = await drain(
-        await forEngine(agent, engine).declineNetworkToolCall({
-          runId: stream.runId,
-          memory,
-          reason: 'The first query is off limits.',
-        }),
-      );
-      expect(declined.at(-1)?.type).toBe('agent-execution-approval');
-      // An earlier version stored the sub-agent's decline without a mark, did not publish it, and
-      // suspended the network without carrying the decision.
-      const removed = await removeStoredRunKeys(mastra, ['declinePublished', 'toolCallDeclined']);
-      expect(removed.declinePublished).toBeGreaterThan(0);
-      expect(removed.toolCallDeclined).toBeGreaterThan(0);
+        const stream = await forEngine(agent, engine).network('Process both queries', { memory });
+        expect((await drain(stream)).at(-1)?.type).toBe('agent-execution-approval');
+        const declined = await drain(
+          await forEngine(agent, engine).declineNetworkToolCall({
+            runId: stream.runId,
+            memory,
+            reason: 'The first query is off limits.',
+          }),
+        );
+        expect(declined.at(-1)?.type).toBe('agent-execution-approval');
+        if (stored === 'an earlier version') {
+          // An earlier version stored the sub-agent's decline without a mark, did not publish it,
+          // and suspended the network without carrying the decision.
+          const removed = await removeStoredRunKeys(mastra, ['declinePublished', 'toolCallDeclined']);
+          expect(removed.declinePublished).toBeGreaterThan(0);
+          expect(removed.toolCallDeclined).toBeGreaterThan(0);
+        }
 
-      const approved = await drain(
-        await forEngine(agent, engine).approveNetworkToolCall({ runId: stream.runId, memory }),
-      );
+        const resolved = await drain(
+          second === 'approved'
+            ? await forEngine(agent, engine).approveNetworkToolCall({ runId: stream.runId, memory })
+            : await forEngine(agent, engine).declineNetworkToolCall({
+                runId: stream.runId,
+                memory,
+                reason: 'The second query is off limits.',
+              }),
+        );
 
-      expect(approved.at(-1)?.type).toBe('network-execution-event-finish');
-      expect(executed).toEqual([{ query: 'second' }]);
-      const denials = approved.filter(
-        chunk =>
-          chunk.type === 'agent-execution-event-tool-output-denied' &&
-          (chunk.payload as { payload?: { toolCallId?: string } }).payload?.toolCallId === 'call-sub-a',
-      );
-      expect(denials).toHaveLength(1);
-      const ends = approved.filter(chunk => chunk.type === 'agent-execution-end');
-      expect(ends).toHaveLength(1);
-      expect((ends[0]!.payload as { result: string }).result).toBe('Done\n\nThe first query is off limits.');
-    });
+        expect(resolved.at(-1)?.type).toBe('network-execution-event-finish');
+        expect(executed).toEqual(second === 'approved' ? [{ query: 'second' }] : []);
+        const denialsOf = (toolCallId: string) =>
+          resolved.filter(
+            chunk =>
+              chunk.type === 'agent-execution-event-tool-output-denied' &&
+              (chunk.payload as { payload?: { toolCallId?: string } }).payload?.toolCallId === toolCallId,
+          );
+        // The last segment publishes the decline an earlier version left unpublished, and only it.
+        expect(denialsOf('call-sub-a')).toHaveLength(stored === 'an earlier version' ? 1 : 0);
+        expect(denialsOf('call-sub-b')).toHaveLength(second === 'approved' ? 0 : 1);
+        const ends = resolved.filter(chunk => chunk.type === 'agent-execution-end');
+        expect(ends).toHaveLength(1);
+        expect((ends[0]!.payload as { result: string }).result).toBe(`Done\n\n${reason}`);
+      },
+    );
   },
   NETWORK_ENGINE_SKIP,
 );

@@ -1216,6 +1216,8 @@ interface RunSpanIdentity {
 const MAX_HARNESS_RUN_TOOL_RECEIPTS = 256;
 const MAX_HARNESS_RUN_TOOL_RECEIPT_BYTES = 64 * 1024;
 const MAX_HARNESS_RUN_TOOL_RECEIPT_SETS = 64;
+/** Restored declines a session remembers having used (see `_usedRestoredDeclines`). */
+const MAX_USED_RESTORED_DECLINES = 1000;
 
 /**
  * Internal handle the Harness uses to construct + tear down a Session
@@ -1452,6 +1454,12 @@ export class Session {
    * settles in a later resume that reuses the same run id.
    */
   private readonly _emittedToolTerminals = new Set<string>();
+  /**
+   * Restored declines (see `_isRestoredDecline`) this session has used or seen expire, keyed by
+   * `_toolTerminalKey`: each ends its call at most once, and never after the run starts a new
+   * occurrence of that call id. Bounded.
+   */
+  private readonly _usedRestoredDeclines = new Set<string>();
   /**
    * `${runId}:${toolCallId}` of tools for which a SYNTHETIC `tool_end` was
    * emitted (§10.2). A late real `tool-result`/`tool-error` chunk for the same
@@ -6558,6 +6566,24 @@ export class Session {
    * Extracted from `_drainStreamToEvents` so the long-lived subscription
    * drain is the single consumer of chunks.
    */
+  /**
+   * Whether the run's latest segment published a decline for this call that an earlier version
+   * answered and left unpublished in the batch the segment restored. The loop records it on the
+   * segment's output, out of band, and the thread runtime keeps it from registration on.
+   */
+  private _isRestoredDecline(runId: string, toolCallId: string): boolean {
+    return this._threadSubscription?._hasRestoredDecline?.(runId, toolCallId) === true;
+  }
+
+  private _useRestoredDecline(runId: string, toolCallId: string): void {
+    const key = this._toolTerminalKey(runId, toolCallId);
+    this._usedRestoredDeclines.delete(key);
+    this._usedRestoredDeclines.add(key);
+    if (this._usedRestoredDeclines.size > MAX_USED_RESTORED_DECLINES) {
+      this._usedRestoredDeclines.delete(this._usedRestoredDeclines.values().next().value!);
+    }
+  }
+
   private _emitForChunk(chunk: {
     type: string;
     id?: string;
@@ -6701,8 +6727,10 @@ export class Session {
         this._toolInputBuffers.delete(payload.toolCallId);
         this._subagentAnswerDecoders.delete(payload.toolCallId);
         if (runId !== undefined) {
-          // A call reusing an earlier call's id is a new occurrence that has not settled.
+          // A call reusing an earlier call's id is a new occurrence that has not settled. A restored
+          // decline the segment published for the earlier occurrence no longer ends anything.
           this._emittedToolTerminals.delete(this._toolTerminalKey(runId, payload.toolCallId));
+          if (this._isRestoredDecline(runId, payload.toolCallId)) this._useRestoredDecline(runId, payload.toolCallId);
           // §10.2: project `input` to its JSON-safe replay shape AT EMIT so the
           // live subscriber and the durable/replayed row carry the identical
           // value (the raw `args` may hold Date/Map/Set/class/bigint/cycles).
@@ -6740,21 +6768,25 @@ export class Session {
           //
           // A run that parked before declines were published (an earlier
           // version) declined an earlier call of its batch without publishing
-          // it; the resumed run publishes that decline once, marked
-          // `restoredDecline` (see the mapping step). It ends that call too, in
-          // the run the admitted resume continues.
+          // it; the resumed run publishes that decline once and records the
+          // call on its output, out of band (see `_isRestoredDecline`). That
+          // record, not anything on the chunk, lets the decline end that call
+          // too, once, in the run the admitted resume continues. A processor
+          // may have replaced the chunk with one that carries no metadata.
           const pending = this._record.pendingResume;
           const continuesAdmittedResume =
             pending !== undefined && pending.resumedAt !== undefined && pending.runId === runId;
           const answersParkedCall = continuesAdmittedResume && pending.toolCallId === payload.toolCallId;
           const restoredDecline =
             continuesAdmittedResume &&
-            (chunk.metadata as { mastra?: { restoredDecline?: unknown } } | undefined)?.mastra?.restoredDecline ===
-              true;
+            !answersParkedCall &&
+            this._isRestoredDecline(runId, payload.toolCallId) &&
+            !this._usedRestoredDeclines.has(this._toolTerminalKey(runId, payload.toolCallId));
           const settles =
             activeTool !== undefined ||
             ((answersParkedCall || restoredDecline) && !this._hasEmittedToolTerminal(runId, payload.toolCallId));
           if (!settles) return;
+          if (restoredDecline && activeTool === undefined) this._useRestoredDecline(runId, payload.toolCallId);
           this._emitToolEnd(runId, chunk, toolName);
         }
         return;

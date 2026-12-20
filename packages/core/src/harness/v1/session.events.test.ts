@@ -1573,7 +1573,9 @@ describe('Session synthetic tool_end on unsettled tools (§10.2)', () => {
       }
     });
 
-    it('ends nothing for a restored decline outside an admitted resume', async () => {
+    it('ends nothing for a decline that only its own metadata calls restored', async () => {
+      // A restored decline is known from the loop's record on the run's output, never from the chunk:
+      // a processor or stream transform can write any metadata.
       const { harness, agent } = setup();
       agent.chunks = [{ ...decline('tc-unknown'), metadata: { mastra: { restoredDecline: true } } }];
       const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });

@@ -159,6 +159,8 @@ function describeThreadKey(key: string): string {
 const AGENT_THREAD_LEASE_OWNER_PREFIX = 'mastra-thread-owner:';
 const REJECTED_RUN_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
 const MAX_REJECTED_RUN_TOMBSTONES = 1000;
+/** Run ids whose latest registered segment's restored declines a subscriber can still read. */
+const MAX_LATEST_SEGMENT_RESTORED_DECLINES = 1000;
 const ABORTED_RUN_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
 const MAX_ABORTED_RUN_TOMBSTONES = 1000;
 const SIGNAL_ADMISSION_TOMBSTONE_TTL_MS = 5 * 60 * 1000;
@@ -1830,6 +1832,12 @@ export class AgentThreadStreamRuntime {
    * `captureToolTerminal` in `#withBroadcastStream`).
    */
   #resumedToolTerminals = new WeakMap<object, Promise<unknown>>();
+  /**
+   * The restored declines of the latest segment registered per run id (the output's live set), so a
+   * subscriber can read them (`_hasRestoredDecline`) for the parts it reads, however far behind the
+   * pump it is. Bounded.
+   */
+  #latestSegmentRestoredDeclines = new Map<string, ReadonlySet<string>>();
   /**
    * Parked-abort delivery receipts keyed by the exact retired output object.
    * `#finalizeParkedRunRelease` installs the retired attempt's authenticated
@@ -10009,6 +10017,12 @@ export class AgentThreadStreamRuntime {
       broadcastFinished,
       captureToolTerminal,
     } = this.#withBroadcastStream(output, pubsub, key, streamId, streamSeq > 1, () => record.generation);
+    this.#latestSegmentRestoredDeclines.delete(output.runId);
+    const restoredDeclines = output._restoredDeclines?.();
+    if (restoredDeclines) this.#latestSegmentRestoredDeclines.set(output.runId, restoredDeclines);
+    if (this.#latestSegmentRestoredDeclines.size > MAX_LATEST_SEGMENT_RESTORED_DECLINES) {
+      this.#latestSegmentRestoredDeclines.delete(this.#latestSegmentRestoredDeclines.keys().next().value!);
+    }
     const resumedToolCallId = (streamOptions as AgentExecutionOptions<OUTPUT> & { toolCallId?: string }).toolCallId;
     // The resumed call's terminal, for a caller that must end the call when this segment's registration fails
     // and no subscriber receives it.
@@ -15992,6 +16006,8 @@ export class AgentThreadStreamRuntime {
       unsubscribe,
       _waitForOutputDrain: waitForOutputDrain,
       _resumedToolTerminal: output => this.#resumedToolTerminals.get(output),
+      _hasRestoredDecline: (runId, toolCallId) =>
+        this.#latestSegmentRestoredDeclines.get(runId)?.has(toolCallId) === true,
       stream: (async function* () {
         try {
           if (historyChunk) yield historyChunk;

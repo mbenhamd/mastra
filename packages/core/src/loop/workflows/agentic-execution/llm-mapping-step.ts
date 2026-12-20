@@ -458,15 +458,16 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         }
         // A decline without the mark comes from a batch that suspended before the tool-call step
         // published declines, and is restored from that snapshot without running the step again.
-        // Nothing published it: transform, persist and publish it here, once. The chunk says so
-        // (`restoredDecline`), so a consumer that tracks the run's calls can end a call that the
-        // run's earlier segment answered without publishing.
+        // Nothing published it: transform, persist and publish it here, once. The run's output
+        // records the call first, out of band (`recordRestoredDecline`), so a consumer that tracks the
+        // run's calls can end a call that the run's earlier segment answered without publishing. The
+        // record is not on the chunk: a processor or stream transform may replace or drop the chunk,
+        // and cannot add the record to another call.
         const chunk = await transformToolChunk(
           {
             type: 'tool-output-denied',
             runId: rest.runId,
             from: ChunkFrom.AGENT,
-            metadata: { mastra: { restoredDecline: true } },
             payload: {
               toolCallId: toolCall.toolCallId,
               toolName: toolCall.toolName,
@@ -482,6 +483,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           structuredClone(chunk.metadata),
         ) as ProviderMetadata | undefined;
         persistDeniedApproval(rest.messageList, toolCall, providerMetadata, generateMessageId);
+        rest.streamState?.recordRestoredDecline?.(toolCall.toolCallId);
         const processed = await processAndEnqueueChunk(chunk, terminalResolutionState);
         if (processed) await rest.options?.onChunk?.(processed);
       };

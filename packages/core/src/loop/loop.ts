@@ -141,6 +141,7 @@ export function loop<Tools extends ToolSet = ToolSet, OUTPUT = undefined>({
       serialize: serializeStreamState,
       deserialize: deserializeStreamState,
       recordPendingStepUsage: usage => modelOutput?._recordPendingSuspendedStepUsage(usage),
+      recordRestoredDecline: toolCallId => modelOutput?._recordRestoredDecline(toolCallId),
     },
     processorStates,
     ...rest,

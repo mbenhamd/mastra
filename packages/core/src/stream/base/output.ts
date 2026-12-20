@@ -847,6 +847,11 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
    */
   #pendingSuspendedStepUsage: PendingStepUsage | undefined = undefined;
   /**
+   * Calls this segment publishes a decline for that an earlier version answered and left
+   * unpublished in the restored batch (see `_recordRestoredDecline`).
+   */
+  readonly #restoredDeclines = new Set<string>();
+  /**
    * How many loop StepResults the `step-finish` chunks seen so far carried. The loop adds one per
    * step it completes; an attempt retried after an API error adds none, so its `step-finish`
    * carries the previous step last (PF-5399). Saved with the stream state, so a restored output
@@ -3822,6 +3827,28 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
    */
   _recordPendingSuspendedStepUsage(usage: PendingStepUsage | undefined): void {
     if (usage !== undefined) this.#pendingSuspendedStepUsage ??= usage;
+  }
+
+  /**
+   * @internal Record, from the loop, a call whose `tool-output-denied` chunk this segment is about
+   * to publish for a decline that an earlier version answered and left unpublished in the batch the
+   * segment restored. The loop records it before it publishes the chunk, and nothing a processor or
+   * stream transform does to the chunk reaches it. A consumer tracking the run's calls reads it
+   * (`_hasRestoredDecline`) to end a call that no earlier segment of this run ended, and keeps its own
+   * account of which of these it has used.
+   */
+  _recordRestoredDecline(toolCallId: string): void {
+    this.#restoredDeclines.add(toolCallId);
+  }
+
+  /** @internal Whether this segment published a restored decline for the call (see `_recordRestoredDecline`). */
+  _hasRestoredDecline(toolCallId: string): boolean {
+    return this.#restoredDeclines.has(toolCallId);
+  }
+
+  /** @internal The live set behind `_hasRestoredDecline`, for a holder that must not keep the whole output. */
+  _restoredDeclines(): ReadonlySet<string> {
+    return this.#restoredDeclines;
   }
 
   #createAbortedOnFinishPayload(): MastraOnFinishCallbackArgs<OUTPUT> {

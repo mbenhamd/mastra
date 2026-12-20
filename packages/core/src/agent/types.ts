@@ -515,6 +515,13 @@ export interface AgentThreadSubscription<
    * an output that resumed no call.
    */
   _resumedToolTerminal?: (output: MastraModelOutput<any>) => Promise<unknown> | undefined;
+  /**
+   * @internal Whether the latest segment this process registered for `runId` published a decline for
+   * `toolCallId` that an earlier version answered and left unpublished in the batch it restored (see
+   * `MastraModelOutput._recordRestoredDecline`). Known from registration on, before the segment's first
+   * part reaches a subscriber, and until the run's next segment registers.
+   */
+  _hasRestoredDecline?: (runId: string, toolCallId: string) => boolean;
 }
 
 export type ToolsetsInput = Record<string, ToolsInput>;

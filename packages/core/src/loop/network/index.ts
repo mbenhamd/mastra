@@ -987,6 +987,10 @@ export async function createNetworkLoop({
         typeof carriedDecline?.reason === 'string' ? carriedDecline.reason : DEFAULT_TOOL_DECLINE_REASON;
 
       let agentCallAborted = false;
+      // Set when this segment declines a call itself. A decline an earlier version stored and this
+      // segment only restores (see `_hasRestoredDecline`) was decided before it, so its reason
+      // never replaces the reason of a decline made here.
+      let declinedInSegment = false;
 
       for await (const chunk of result.fullStream) {
         await writer.write({
@@ -1035,7 +1039,10 @@ export async function createNetworkLoop({
         // no longer be the only signal now that the decline reason is caller-configurable.
         if (chunk.type === 'tool-output-denied') {
           toolCallDeclined = true;
-          declineReason = chunk.payload.approval?.reason ?? declineReason;
+          // A subagent stream of another kind carries no record of restored declines: its declines are its own.
+          const restored = '_hasRestoredDecline' in result && result._hasRestoredDecline(chunk.payload.toolCallId);
+          if (!restored || !declinedInSegment) declineReason = chunk.payload.approval?.reason ?? declineReason;
+          if (!restored) declinedInSegment = true;
         }
 
         if (chunk.type === 'tool-result') {

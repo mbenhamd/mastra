@@ -436,6 +436,11 @@ export type LoopRun<Tools extends ToolSet = ToolSet, OUTPUT = undefined> = LoopO
      * cold resume) reports tokens that step already billed (PF-5349).
      */
     recordPendingStepUsage?: (usage: PendingStepUsage | undefined) => void;
+    /**
+     * @internal Record a call whose decline this segment publishes for an earlier version that
+     * answered it and left it unpublished (see `MastraModelOutput._recordRestoredDecline`).
+     */
+    recordRestoredDecline?: (toolCallId: string) => void;
     deserialize: (state: any) => void;
   };
   methodType: ModelMethodType;
