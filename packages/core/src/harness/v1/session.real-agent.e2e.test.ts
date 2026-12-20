@@ -3729,7 +3729,11 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
     30000,
   );
 
-  it('closes a single declined call whose decline an output processor fails on, and lets the queue move on', async () => {
+  /**
+   * A harness whose agent asks for approval of one `deleteFile` call, then answers 'Next turn.', and whose output
+   * processor fails on the first decline; and a session whose queued turn parks on that approval.
+   */
+  const startFailingSingleDecline = async (resourceId: string) => {
     const execute = vi.fn(async () => 'must not run');
     let callCount = 0;
     const model = new MockLanguageModelV2({
@@ -3739,7 +3743,7 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
         stream: ++callCount === 1 ? toolCallStream('delete-call', 'deleteFile', '{}') : textStream(['Next turn.']),
       }),
     });
-    let declineInvocations = 0;
+    const declines = { count: 0 };
     const agent = new Agent({
       id: 'default',
       name: 'default',
@@ -3758,7 +3762,7 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
         {
           id: 'decline-redactor',
           processOutputStream: async ({ part }) => {
-            if (part.type === 'tool-output-denied' && ++declineInvocations === 1) {
+            if (part.type === 'tool-output-denied' && ++declines.count === 1) {
               throw new Error('The decline redactor failed.');
             }
             return part;
@@ -3767,23 +3771,59 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
       ],
     });
     const harness = newHarness(agent);
-    try {
-      const session = await harness.session({ resourceId: 'u-failed-single-decline', threadId: { fresh: true } });
-      const events: HarnessEvent[] = [];
-      session.subscribe(event => events.push(event));
-      void session.queue({ content: 'delete it' }).catch(() => undefined);
-      await waitFor(
-        () => session.getRecord().pendingResume?.queuedItemId !== undefined && !session.isRunning(),
-        'queued approval to become resumable',
+    const session = await harness.session({ resourceId, threadId: { fresh: true } });
+    const events: HarnessEvent[] = [];
+    session.subscribe(event => events.push(event));
+    void session.queue({ content: 'delete it' }).catch(() => undefined);
+    await waitFor(
+      () => session.getRecord().pendingResume?.queuedItemId !== undefined && !session.isRunning(),
+      'queued approval to become resumable',
+    );
+    const pending = session.getRecord().pendingResume!;
+    /** Fails the first read of the run's `agentic-loop` row that `fails` picks, once. */
+    const failOneRunRead = async (fails: (row: unknown) => boolean) => {
+      const workflows = (await harness.mastra.getStorage()!.getStore('workflows'))!;
+      const read = workflows.getWorkflowRunById.bind(workflows);
+      let failed = false;
+      vi.spyOn(workflows, 'getWorkflowRunById').mockImplementation(async args => {
+        const row = await read(args);
+        if (!failed && args.workflowName === 'agentic-loop' && args.runId === pending.runId && fails(row)) {
+          failed = true;
+          throw new Error('The workflow store could not be read.');
+        }
+        return row;
+      });
+      return () => failed;
+    };
+    /** Hides the run's `agentic-loop` row and snapshot until the returned function shows them again. */
+    const hideRun = async () => {
+      const workflows = (await harness.mastra.getStorage()!.getStore('workflows'))!;
+      const readRun = workflows.getWorkflowRunById.bind(workflows);
+      const readSnapshot = workflows.loadWorkflowSnapshot.bind(workflows);
+      let hidden = true;
+      const hides = (args: { workflowName: string; runId: string }) =>
+        hidden && args.workflowName === 'agentic-loop' && args.runId === pending.runId;
+      vi.spyOn(workflows, 'getWorkflowRunById').mockImplementation(async args => (hides(args) ? null : readRun(args)));
+      vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(async args =>
+        hides(args) ? null : readSnapshot(args),
       );
-      const pending = session.getRecord().pendingResume!;
+      return () => {
+        hidden = false;
+      };
+    };
+    return { harness, session, events, pending, execute, declines, failOneRunRead, hideRun };
+  };
 
+  it('closes a single declined call whose decline an output processor fails on, and lets the queue move on', async () => {
+    const { harness, session, events, pending, execute, declines } =
+      await startFailingSingleDecline('u-failed-single-decline');
+    try {
       await expect(session.respondToToolApproval({ approved: false, reason: 'Keep it.' })).rejects.toMatchObject({
         name: 'HarnessExecutionError',
       });
 
       expect(execute).not.toHaveBeenCalled();
-      expect(declineInvocations).toBe(1);
+      expect(declines.count).toBe(1);
       expect(events.filter(event => event.type === 'tool_end')).toEqual([]);
       expect(JSON.stringify(events)).not.toContain('Keep it.');
       expect(events.filter(event => event.type === 'resume_failed')).toEqual([
@@ -3798,6 +3838,97 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
         });
       }
       expect(execute).not.toHaveBeenCalled();
+      expect(((await session.queue({ content: 'carry on' })) as any).text).toBe('Next turn.');
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('keeps a single declined call answerable while its failed run cannot be read, and closes it once an answer finds no suspended run left', async () => {
+    const { harness, session, events, pending, execute, declines, failOneRunRead } =
+      await startFailingSingleDecline('u-failed-decline-unread');
+    try {
+      // The run fails on the decline and removes its snapshot; the read that would show it then fails.
+      const failedRead = await failOneRunRead(row => declines.count === 1 && row == null);
+      await expect(session.respondToToolApproval({ approved: false, reason: 'Keep it.' })).rejects.toMatchObject({
+        name: 'HarnessExecutionError',
+      });
+      expect(failedRead()).toBe(true);
+      // Whether the run consumed the suspension is unknown: the call stays answerable.
+      expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+        expect.objectContaining({ runId: pending.runId, retryable: true }),
+      ]);
+      expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+      // A turn queued now waits behind the call.
+      const next = session.queue({ content: 'carry on' });
+
+      // The next answer finds no suspended run: the failed run consumed it. The call closes as failed, for good,
+      // and the queue moves on.
+      await expect(session.respondToToolApproval({ approved: true })).rejects.toMatchObject({
+        name: 'HarnessExecutionError',
+      });
+      expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+        expect.objectContaining({ runId: pending.runId, retryable: true }),
+        expect.objectContaining({ runId: pending.runId, retryable: false }),
+      ]);
+      expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({ status: 'failed' });
+      expect(((await next) as any).text).toBe('Next turn.');
+      expect(session.getRecord().pendingResume).toBeUndefined();
+      await expect(session.respondToToolApproval({ approved: false })).rejects.toMatchObject({
+        name: 'HarnessValidationError',
+      });
+      expect(execute).not.toHaveBeenCalled();
+      expect(declines.count).toBe(1);
+      expect(events.filter(event => event.type === 'tool_end')).toEqual([]);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('keeps a single approval answerable when an answer finds no suspended run but no run of it failed unread', async () => {
+    const { harness, session, events, pending, execute, hideRun } =
+      await startFailingSingleDecline('u-missing-run-answerable');
+    try {
+      const show = await hideRun();
+      await expect(session.respondToToolApproval({ approved: true })).rejects.toMatchObject({
+        name: 'HarnessExecutionError',
+        cause: expect.objectContaining({ id: 'AGENT_RESUME_NO_SNAPSHOT_FOUND' }),
+      });
+      expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+        expect.objectContaining({ runId: pending.runId, retryable: true }),
+      ]);
+      expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+      expect(execute).not.toHaveBeenCalled();
+
+      show();
+      expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('stop');
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({ status: 'completed' });
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('keeps a single approval answerable when the resume cannot read its run before it answers, and answers it once', async () => {
+    const { harness, session, events, pending, execute, declines, failOneRunRead } =
+      await startFailingSingleDecline('u-unread-before-answer');
+    try {
+      // The resume's own read of the suspended run fails, before any answer is dispatched.
+      const failedRead = await failOneRunRead(() => declines.count === 0);
+      await expect(session.respondToToolApproval({ approved: true })).rejects.toMatchObject({
+        name: 'HarnessExecutionError',
+      });
+      expect(failedRead()).toBe(true);
+      expect(events.filter(event => event.type === 'resume_failed')).toEqual([
+        expect.objectContaining({ runId: pending.runId, retryable: true }),
+      ]);
+      expect(session.getRecord().pendingResume).toMatchObject({ runId: pending.runId, toolCallId: 'delete-call' });
+      expect(execute).not.toHaveBeenCalled();
+
+      expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('stop');
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(session.getRecord().pendingResume).toBeUndefined();
+      expect(await session.lookupQueueResult(pending.queuedItemId!)).toMatchObject({ status: 'completed' });
       expect(((await session.queue({ content: 'carry on' })) as any).text).toBe('Next turn.');
     } finally {
       await harness.shutdown();

@@ -1020,6 +1020,17 @@ export interface QueueBackpressureDrop {
   goalId?: string;
 }
 
+/**
+ * Whether a resume failed because the workflow store, read, holds no suspended run for `runId`: the agent's
+ * `AGENT_RESUME_NO_SNAPSHOT_FOUND` for that run with storage configured. A store that could not be read fails the
+ * resume with its own error instead.
+ */
+function findsNoSuspendedRun(err: unknown, runId: string): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const { id, details } = err as { id?: unknown; details?: { runId?: unknown; hasStorage?: unknown } };
+  return id === 'AGENT_RESUME_NO_SNAPSHOT_FOUND' && details?.runId === runId && details.hasStorage === true;
+}
+
 function isStorageAttachmentUnavailableError(err: unknown): err is HarnessStorageAttachmentUnavailableError {
   return (
     typeof err === 'object' &&
@@ -1482,6 +1493,12 @@ export class Session {
    * that path (see `_answeredResumeCallExecuted`).
    */
   private readonly _executedResumedCalls = new Set<string>();
+  /**
+   * Generations (`pendingInteractionGenerationKey`) of pending interactions whose resumed run failed while whether it
+   * consumed the suspension could not be read (see `_resumedRunConsumedSuspension`). Such a generation stays
+   * answerable, and a later answer to it that finds no suspended run left settles it as consumed.
+   */
+  private readonly _resumesOfUnknownConsumption = new Set<string>();
   private readonly _runToolReceipts = new Map<
     string,
     {
@@ -6435,33 +6452,57 @@ export class Session {
    * `agentic-loop` row no longer holds a suspension. A failed run ends its
    * workflow and deletes its snapshots (loop/workflows/stream.ts). A resume
    * that failed before the run started, a run that did not fail, or a row
-   * that still holds a suspension stays answerable. A row that cannot be read,
-   * or a read the turn's interruption cuts short, keeps the answerable default.
+   * that still holds a suspension stays answerable.
+   *
+   * A row that cannot be read, or a read the turn's interruption cuts short,
+   * keeps the answerable default, and the generation is noted as of unknown
+   * consumption. A later answer to that generation whose resume finds no
+   * suspended run for it in the store (`AGENT_RESUME_NO_SNAPSHOT_FOUND`, before
+   * any run starts) settles it: the failed run consumed the suspension.
    */
   private async _resumedRunConsumedSuspension(
     pending: PendingResume,
     output: { status?: unknown } | undefined,
+    error: unknown,
     interrupted: Promise<unknown>,
   ): Promise<boolean> {
-    if (output?.status !== 'failed') return false;
+    const generation = pendingInteractionGenerationKey({
+      kind: pending.kind,
+      itemId: pending.itemId,
+      runId: pending.runId,
+      toolCallId: pending.toolCallId,
+      requestedAt: pending.requestedAt,
+    });
+    if (output === undefined) {
+      const consumed = this._resumesOfUnknownConsumption.has(generation) && findsNoSuspendedRun(error, pending.runId);
+      if (consumed) this._resumesOfUnknownConsumption.delete(generation);
+      return consumed;
+    }
+    if (output.status !== 'failed') return false;
     const cutShort = Symbol('interrupted');
     const interruptedRead = interrupted.then((): typeof cutShort => cutShort);
+    let consumed: boolean | undefined;
     try {
       const workflows = await Promise.race([this._harness.mastra.getStorage()?.getStore('workflows'), interruptedRead]);
-      if (workflows === cutShort || typeof workflows?.getWorkflowRunById !== 'function') return false;
-      const run = await Promise.race([
-        workflows.getWorkflowRunById({ workflowName: 'agentic-loop', runId: pending.runId }),
-        interruptedRead,
-      ]);
-      if (run === cutShort) return false;
-      const status =
-        run != null && typeof run === 'object' && typeof (run as { snapshot?: unknown }).snapshot === 'object'
-          ? ((run as { snapshot: { status?: unknown } }).snapshot.status as string | undefined)
-          : undefined;
-      return run == null || (status !== undefined && UNSUSPENDED_AGENTIC_LOOP_STATUSES.has(status));
+      if (workflows !== cutShort && typeof workflows?.getWorkflowRunById === 'function') {
+        const run = await Promise.race([
+          workflows.getWorkflowRunById({ workflowName: 'agentic-loop', runId: pending.runId }),
+          interruptedRead,
+        ]);
+        if (run !== cutShort) {
+          const status =
+            run != null && typeof run === 'object' && typeof (run as { snapshot?: unknown }).snapshot === 'object'
+              ? ((run as { snapshot: { status?: unknown } }).snapshot.status as string | undefined)
+              : undefined;
+          consumed = run == null || (status !== undefined && UNSUSPENDED_AGENTIC_LOOP_STATUSES.has(status));
+        }
+      }
     } catch {
-      return false;
+      consumed = undefined;
     }
+    if (consumed === undefined) this._resumesOfUnknownConsumption.add(generation);
+    else this._resumesOfUnknownConsumption.delete(generation);
+    return consumed === true;
   }
 
   /** Drop the mark of a resume that settled without the failure path. */
@@ -13176,7 +13217,7 @@ export class Session {
       // `tool_end` and receipts.
       if (
         this._answeredResumeCallExecuted(pending) ||
-        (await this._resumedRunConsumedSuspension(pending, resumedRunOutput, activeTurnWaiter.promise))
+        (await this._resumedRunConsumedSuspension(pending, resumedRunOutput, err, activeTurnWaiter.promise))
       ) {
         let thrown: unknown = err;
         let terminalized = false;
