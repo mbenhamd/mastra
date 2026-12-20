@@ -3973,7 +3973,11 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         // them now — this is the one place a terminal error reaches processors.
         // A processor must never be able to swallow it: a blocked or missing
         // result falls back to the original chunk, and a throwing processor is
-        // logged and ignored.
+        // logged and ignored. The processors get a copy, so one that edits the
+        // chunk in place cannot change the original, and a result that is no
+        // longer an error chunk with an Error (a tool result made from it, say)
+        // falls back too, as the durable engine's does: readers fail the step
+        // from it.
         //
         // This pass runs before reportGenerationError on purpose. That call ends
         // the MODEL_STEP and MODEL_GENERATION spans and resets the current step,
@@ -3991,16 +3995,18 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
               processorStates,
             });
 
+            const offered = { ...errorChunk, payload: { ...errorChunk.payload } };
             const { part: processedErrorChunk } = await errorChunkRunner.processPart(
-              errorChunk as ChunkType,
+              offered as ChunkType,
               processorStates as Map<string, ProcessorState>,
               createObservabilityContext(modelSpanTracker?.getTracingContext() ?? tracingContext),
               requestContext,
               messageList,
             );
 
-            if (processedErrorChunk) {
-              errorChunk = processedErrorChunk as typeof errorChunk;
+            const processed = processedErrorChunk as typeof errorChunk | null | undefined;
+            if (processed?.type === 'error' && processed.payload?.error instanceof Error) {
+              errorChunk = processed;
             }
           } catch (processorError) {
             logger?.debug?.(`Output processor failed on deferred error chunk: ${processorError}`, { runId });
