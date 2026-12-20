@@ -68,7 +68,6 @@ import { ToolCallRepeats } from './tool-call-repeats';
 import {
   bindToolTerminalSource,
   bindToolTerminalTransforms,
-  carryToolTerminalSource,
   claimProcessorOutput,
   detachToolTerminal,
   misattributesToolTerminal,
@@ -1282,7 +1281,6 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                 enqueueTripwire(reason, tripwireOptions, processorId);
                 return;
               }
-              carryToolTerminalSource(chunk, processed);
               if (processed && claimProcessorOutput(processed, activeProcessorStates)) {
                 controller.enqueue(processed as ChunkType<OUTPUT>);
               }

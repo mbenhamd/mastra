@@ -55,6 +55,20 @@ export function toolTerminalIdentity(part: unknown): ToolTerminalSource | undefi
   };
 }
 
+/**
+ * Whether a part has a tool terminal's type (a tool result, tool error or decline) but no payload naming the call it
+ * settles: no payload, a payload that is no object, or one with no call id. Such a part settles no call: wherever a
+ * terminal is checked it is withheld, as a part that misattributes is (see `misattributesToolTerminal`).
+ */
+export function malformedToolTerminal(part: unknown): boolean {
+  return (
+    !!part &&
+    typeof part === 'object' &&
+    toolTerminalTypes.has((part as { type?: unknown }).type) &&
+    toolTerminalIdentity(part) === undefined
+  );
+}
+
 /** Whether two occurrences settle the same call of the same tool with the same type of terminal. */
 export function sameToolTerminal(a: ToolTerminalSource, b: ToolTerminalSource): boolean {
   return a.toolCallId === b.toolCallId && a.toolName === b.toolName && a.type === b.type;
@@ -89,24 +103,36 @@ export function carryToolTerminalSource(from: unknown, to: unknown): void {
  * terminal type, changed a terminal in place into a part that names no terminal (another type, or no call id), or put
  * out a terminal no terminal it received accounts for. A terminal that names, besides the call and tool in its payload,
  * another call or tool at its top level misattributes too, whatever it came from: what it says it settles depends on
- * who reads it. Such a part ends no call. A part with no recorded source (not made by the loop, and not put out by a
- * processor or stream transform) claims nothing more this can check, and a part that is no tool terminal, and was none
- * when it was bound, settles no call.
+ * who reads it. So does a part with a terminal's type and no payload naming a call (see `malformedToolTerminal`). Such
+ * a part ends no call. A part with no recorded source (not made by the loop, and not put out by a processor or stream
+ * transform) claims nothing more this can check, and a part that is no tool terminal, and was none when it was bound,
+ * settles no call.
  */
 export function misattributesToolTerminal(part: unknown): boolean {
   if (!part || typeof part !== 'object') return false;
   const bound = toolTerminalSources.get(part);
   if (bound === UNACCOUNTED) return true;
   const identity = toolTerminalIdentity(part);
-  if (bound !== undefined && (identity ? !sameToolTerminal(identity, bound.binding.source) : bound.terminal)) {
-    return true;
+  if (!identity) return (bound?.terminal ?? false) || malformedToolTerminal(part);
+  if (bound !== undefined && !sameToolTerminal(identity, bound.binding.source)) return true;
+  return wrapperNamesOther(part, identity);
+}
+
+/**
+ * Whether a record of a tool's run, read as a receipt, misattributes (see `misattributesToolTerminal`). A typed record
+ * with no payload that the run never bound as a part is a receipt of its own, naming its call at its top level, not a
+ * malformed terminal.
+ */
+export function misattributesToolReceipt(record: unknown): boolean {
+  if (
+    record &&
+    typeof record === 'object' &&
+    (record as { payload?: unknown }).payload === undefined &&
+    !toolTerminalSources.has(record)
+  ) {
+    return false;
   }
-  if (!identity) return false;
-  const { toolCallId, toolName } = part as { toolCallId?: unknown; toolName?: unknown };
-  return (
-    (toolCallId !== undefined && toolCallId !== identity.toolCallId) ||
-    (toolName !== undefined && toolName !== identity.toolName)
-  );
+  return misattributesToolTerminal(record);
 }
 
 /**
@@ -233,14 +259,20 @@ const OPAQUE: Shape = { kind: 'opaque' };
 
 /**
  * The bytes of one buffer the copied views share: the whole buffer when the value holds the buffer itself, else the
- * span from the first byte a view covers to the last, aligned for the largest element of those views.
+ * byte ranges the views cover (`ranges`, each `[start, end)`), copied into one buffer from the first byte a view covers
+ * to the last, aligned for the largest element of those views, with the bytes between ranges no view covers zeroed.
  */
-type Store = { whole: boolean; start: number; end: number; align: number; copy?: ArrayBuffer; base?: number };
+type Store = { whole: boolean; ranges: Array<[number, number]>; align: number; copy?: ArrayBuffer; base?: number };
 
-/** The values of an object's own properties as `copyOwn` will install them on its copy. */
-function readOwn(value: object): OwnRead[] {
+/**
+ * The values of an object's own properties as `copyOwn` will install them on its copy. `indexed`, for a typed array, is
+ * its length: its first own keys are its element indices, which its bytes carry, and are not read.
+ */
+function readOwn(value: object, indexed = 0): OwnRead[] {
   const reads: OwnRead[] = [];
-  for (const key of Reflect.ownKeys(value)) {
+  const keys = Reflect.ownKeys(value);
+  for (let index = indexed; index < keys.length; index++) {
+    const key = keys[index]!;
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor) continue;
     const { enumerable = false, configurable = false } = descriptor;
@@ -281,9 +313,9 @@ function platformInstance(prototype: object | null): boolean {
  * - arrays, plain objects and class instances: their own properties, copied; a getter's value is read once and the
  *   copy holds it as a value (a getter that throws throws the same error on the copy);
  * - `Date`, `RegExp`, `Map`, `Set` (keys and values copied), `URL` and `URLSearchParams`;
- * - `ArrayBuffer`, `DataView` and every typed array the platform has (a `Buffer` included), over a copy of their bytes:
- *   views of one buffer stay views of one buffer, at the same offsets when the value holds the buffer itself, else over
- *   a copy of just the bytes they cover;
+ * - `ArrayBuffer`, `DataView` and every typed array the platform has (a `Buffer` included), over a copy of their bytes,
+ *   with their own properties besides their elements: views of one buffer stay views of one buffer, at the same offsets
+ *   when the value holds the buffer itself, else over a copy of just the bytes they cover (zeros between them);
  * - errors: an error of the same class, with its message, stack, cause and other own properties copied.
  *
  * Functions and symbols are shared, as are instances of the platform's other classes (a `Promise`, a `WeakMap`, a
@@ -315,27 +347,28 @@ export function detachToolEvidence<T>(value: T): T {
       const align = (Constructor as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
       const store = stores.get(buffer);
       if (store) {
-        store.start = Math.min(store.start, byteOffset);
-        store.end = Math.max(store.end, end);
+        store.ranges.push([byteOffset, end]);
         store.align = Math.max(store.align, align);
       } else {
-        stores.set(buffer, { whole: false, start: byteOffset, end, align });
+        stores.set(buffer, { whole: false, ranges: [[byteOffset, end]], align });
       }
+      const length = tag === undefined ? end - byteOffset : viewOf.typed.length.call(object);
       return {
         kind: 'view',
         prototype,
-        // A typed array's own keys are its elements, which its bytes carry.
-        props: tag === undefined ? readOwn(object) : [],
+        // A typed array's own keys start with its element indices, which its bytes carry; its other own properties
+        // (a name, a symbol) are copied as any object's are.
+        props: readOwn(object, tag === undefined ? 0 : length),
         Constructor,
         buffer,
         byteOffset,
-        length: tag === undefined ? end - byteOffset : viewOf.typed.length.call(object),
+        length,
       };
     }
     if (object instanceof ArrayBuffer) {
       const store = stores.get(object);
       if (store) store.whole = true;
-      else stores.set(object, { whole: true, start: 0, end: 0, align: 1 });
+      else stores.set(object, { whole: true, ranges: [], align: 1 });
       return { kind: 'buffer', prototype, props: readOwn(object) };
     }
     if (object instanceof Date) return { kind: 'date', prototype, props: readOwn(object) };
@@ -397,13 +430,20 @@ export function detachToolEvidence<T>(value: T): T {
         store.copy = ArrayBuffer.prototype.slice.call(buffer, 0) as ArrayBuffer;
         store.base = 0;
       } else {
-        // Only the bytes the views cover (a pooled `Buffer`'s neighbours stay behind), at offsets each view's element
-        // size still divides.
-        store.base = store.start - (store.start % store.align);
-        store.copy = new ArrayBuffer(store.end - store.base);
-        new Uint8Array(store.copy, store.start - store.base).set(
-          new Uint8Array(buffer, store.start, store.end - store.start),
-        );
+        // Only the bytes the views cover (a pooled `Buffer`'s neighbours, and what lies between two views of it, stay
+        // behind as zeros), at offsets each view's element size still divides.
+        let start = Infinity;
+        let end = 0;
+        for (const [from, to] of store.ranges) {
+          start = Math.min(start, from);
+          end = Math.max(end, to);
+        }
+        store.base = start - (start % store.align);
+        store.copy = new ArrayBuffer(end - store.base);
+        const target = new Uint8Array(store.copy);
+        for (const [from, to] of store.ranges) {
+          if (to > from) target.set(new Uint8Array(buffer, from, to - from), from - store.base);
+        }
       }
     }
     return { copy: store.copy, base: store.base };
@@ -510,10 +550,20 @@ export function detachToolEvidence<T>(value: T): T {
 }
 
 /**
- * A terminal that went into a stream transform (see `feedOneAtATime`): the part, and the occurrence it is bound to.
- * `settled` once the transform put it out, or a part made from it, under its own call id, tool name and type.
+ * A terminal that went into a stream transform (see `feedOneAtATime`): the part, the occurrence it is bound to, and
+ * whether it is a provider's preliminary result (a preview its final result follows). `settled` once the transform put
+ * it out, or a part made from it, under its own call id, tool name and type.
  */
-type Written = { part: object; binding: ToolTerminalBinding | typeof UNACCOUNTED; settled: boolean };
+type Written = {
+  part: object;
+  binding: ToolTerminalBinding | typeof UNACCOUNTED;
+  preliminary: boolean;
+  settled: boolean;
+};
+
+/** Whether a tool terminal is a provider's preliminary result: a preview its final result follows. */
+const isPreliminary = (part: object): boolean =>
+  (part as { payload?: { preliminary?: unknown } }).payload?.preliminary === true;
 
 /** An object more than one terminal that went into a transform held: it tells none of them. */
 const SHARED = Symbol('shared by more than one tool terminal');
@@ -545,13 +595,15 @@ function track<V>(promise: Promise<V>): Read<V> {
  * occurrence of a terminal that went in and did not come out yet, when it is:
  * - that terminal, or a part made from it (it shares its payload, or an object of its payload, with that terminal
  *   alone), and names that terminal's call id, tool name and type, and no other call or tool at its top level;
- * - a new part with nothing of a terminal that went in, while one terminal is in the transform, and naming it so: a
- *   content edit;
+ * - a new part with nothing of a terminal that went in, while one terminal of its kind (a provider's preliminary
+ *   result, or a final one) is in the transform, and naming it so: a content edit. A preview the transform dropped
+ *   does not make its final result's edit ambiguous;
  * (a new part also keeps when its terminal was produced). Nothing else comes out: the same part again, a part made from
  * a terminal that names another call, tool or type, a second one for a terminal that came out, a new part more than one
- * terminal in the transform could have been made into, or a terminal changed in place into a part of another kind (see
- * `misattributesToolTerminal`). Such a part leaves the terminals in the transform as they were: the one it was made
- * from can still come out.
+ * terminal in the transform could have been made into, a terminal changed in place into a part of another kind, a part
+ * with a terminal's type and no call (see `misattributesToolTerminal`), or a part the run already bound elsewhere and
+ * that did not go into the transform as it is (kept from another run, or withheld before). Such a part leaves the
+ * terminals in the transform as they were, and its own binding as it was: the one it was made from can still come out.
  */
 function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<T, T>): ReadableStream<T> {
   const writer = transform.writable.getWriter();
@@ -599,6 +651,7 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
     const entry: Written = {
       part: object,
       binding: bound === UNACCOUNTED ? UNACCOUNTED : (bound?.binding ?? { source: identity, entered: new WeakMap() }),
+      preliminary: isPreliminary(object),
       settled: false,
     };
     inFlight.add(entry);
@@ -633,7 +686,19 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
     if (putOut.has(object)) return false;
     putOut.add(object);
     let from = madeFrom(object);
-    if (from === undefined && inFlight.size === 1) [from] = inFlight;
+    // A part the run already bound (to an occurrence of another run or pipeline, or as withheld) is not this
+    // transform's to account for unless it is a part that went in, or was made from one, under that same binding: it
+    // stays as it is bound, and spends no terminal in the transform.
+    const known = toolTerminalSources.get(object);
+    if (known !== undefined && (known === UNACCOUNTED || typeof from !== 'object' || known.binding !== from.binding)) {
+      return false;
+    }
+    if (from === undefined) {
+      // A content edit: the one terminal of its kind in the transform.
+      const preliminary = isPreliminary(object);
+      const candidates = [...inFlight].filter(entry => entry.preliminary === preliminary);
+      if (candidates.length === 1) [from] = candidates;
+    }
     if (
       from === undefined ||
       from === SHARED ||

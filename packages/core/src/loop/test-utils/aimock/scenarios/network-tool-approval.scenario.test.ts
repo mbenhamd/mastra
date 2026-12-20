@@ -367,8 +367,12 @@ describeForAllEngines(
     });
 
     it.each([
-      ['', false],
-      [", and the sub-agent's stream transform puts the decline out again with another reason", true],
+      ['', undefined],
+      [", and the sub-agent's stream transform puts the decline out again with another reason", 'for the call'],
+      [
+        ", and the sub-agent's stream transform puts the decline out again with another reason and no call id",
+        'for no call',
+      ],
     ] as const)(
       'keeps a declined sub-agent call reason in the result when the network suspends again for the rest of its batch%s',
       async (_title, repeats) => {
@@ -405,7 +409,9 @@ describeForAllEngines(
                         controller.enqueue(chunk);
                         if (chunk.type !== 'tool-output-denied') return;
                         const approval = { ...chunk.payload.approval, reason: 'Another reason.' };
-                        controller.enqueue({ ...chunk, payload: { ...chunk.payload, approval } });
+                        const payload = { ...chunk.payload, approval };
+                        if (repeats === 'for no call') delete payload.toolCallId;
+                        controller.enqueue({ ...chunk, payload });
                       },
                     }),
                 },

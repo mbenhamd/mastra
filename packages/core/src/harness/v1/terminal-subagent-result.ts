@@ -5,7 +5,7 @@ import {
   tryFormatTerminalToolResultForModel,
 } from '../../agent/message-list/terminal-tool-result';
 import type { HarnessRunToolReceipt } from '../../storage/domains/harness';
-import { misattributesToolTerminal } from '../../stream/base/tool-terminal-source';
+import { misattributesToolReceipt } from '../../stream/base/tool-terminal-source';
 
 export const HARNESS_SUBAGENT_DIRECT_ANSWER_KIND = 'subagent-direct-answer' as const;
 export const HARNESS_SUBAGENT_OUTCOME_REPORT_KIND = 'subagent-outcome-report' as const;
@@ -364,11 +364,11 @@ const CHUNK_ENVELOPE_FIELDS = ['payload', 'runId', 'from'] as const;
  * the call it names itself), or a receipt of its own (an untyped record naming the call, as the session records them).
  * A tool error or decline is no success. Nothing else is a receipt: a chunk of another type (a part a processor
  * retyped), an untyped record with a chunk's other fields (a chunk whose type was removed), and a terminal that names
- * another call or tool at its top level than in its payload, or that the run bound to another occurrence than it now
- * names (see `misattributesToolTerminal`).
+ * another call or tool at its top level than in its payload, that has a payload naming no call, or that the run bound
+ * to another occurrence than it now names (see `misattributesToolReceipt`).
  */
 function normalizeToolReceipt(value: unknown): HarnessSubagentToolReceipt | undefined {
-  if (!isRecord(value) || misattributesToolTerminal(value)) return undefined;
+  if (!isRecord(value) || misattributesToolReceipt(value)) return undefined;
   if (value.type !== undefined) {
     if (!TOOL_TERMINAL_CHUNK_TYPES.has(value.type)) return undefined;
     const status = value.type === 'tool-result' ? undefined : 'error';

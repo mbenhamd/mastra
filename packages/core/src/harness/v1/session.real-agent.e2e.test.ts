@@ -5352,13 +5352,14 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
    * copy's (`drop`), keeping who each result belongs to. With `processor-stash`, the output processor drops each result
    * it edits and stashes its edit for reprocessing in its place (see `REPROCESS_PART_KEY`). `repeat` puts each changed
    * result out twice: the transform puts out the same part again (`same`) or a copy of it (`copy`), or first a copy that
-   * names another tool (`misnamed`); the stashing processor returns the edit it stashes (`same`).
+   * names another tool (`misnamed`); the stashing processor returns the edit it stashes (`same`), or returns its edit
+   * and stashes it once the step finishes (`later`).
    */
   const changedResultAgent = (
     executions: string[],
     by: 'processor' | 'processor-stash' | 'transform',
     change: 'edit' | 'drop',
-    repeat?: 'same' | 'copy' | 'misnamed',
+    repeat?: 'same' | 'copy' | 'misnamed' | 'later',
   ) => {
     const changed = (part: any) => {
       if (part.type !== 'tool-result') return part;
@@ -5385,10 +5386,18 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
                 {
                   id: 'stashes-changed-results',
                   processOutputStream: async ({ part, state }: { part: any; state: Record<string, unknown> }) => {
+                    if (repeat === 'later' && part.type === 'step-finish' && state.returned) {
+                      state[REPROCESS_PART_KEY] = state.returned;
+                      state.returned = undefined;
+                    }
                     // The stashed edit goes through the processors again: it passes as it is.
                     if (part.type !== 'tool-result' || String(part.payload.result).startsWith('edited ')) return part;
                     const out = changed(part);
                     if (out === null || out === part) return out;
+                    if (repeat === 'later') {
+                      state.returned = out;
+                      return out;
+                    }
                     state[REPROCESS_PART_KEY] = out;
                     return repeat === 'same' ? out : null;
                   },
@@ -5467,6 +5476,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         ['transform', 'copy'],
         ['transform', 'misnamed'],
         ['processor-stash', 'same'],
+        ['processor-stash', 'later'],
       ] as const
     ).flatMap(([by, repeat]) => registrations.map(row => [by, repeat, ...row] as const)),
   )(
@@ -5505,6 +5515,77 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     },
   );
 
+  it.each(registrations)(
+    'ends each call with its result as an output processor holds the result back and releases it as the step finishes, when the resumed segment %s',
+    async (_label, failure) => {
+      const executions: string[] = [];
+      const { harness, session, pending, respondUnregistered, events, receipts } = await start(
+        new Agent({
+          id: 'default',
+          name: 'default',
+          instructions: 'request approvals in one response',
+          model: batchModel([
+            ['copy-call', 'copyFile'],
+            ['delete-call', 'deleteFile'],
+          ]),
+          tools: {
+            copyFile: batchApprovalTool('copyFile', executions),
+            deleteFile: batchApprovalTool('deleteFile', executions),
+          },
+          outputProcessors: [
+            {
+              id: 'holds-results',
+              processOutputStream: async ({ part, state }: { part: any; state: Record<string, unknown> }) => {
+                const released = (state.released ??= new Set<unknown>()) as Set<unknown>;
+                if (part.type === 'step-finish' && state.held) {
+                  released.add(state.held);
+                  state[REPROCESS_PART_KEY] = state.held;
+                  state.held = undefined;
+                }
+                if (part.type === 'tool-result' && !released.has(part) && !state.held) {
+                  state.held = part;
+                  return null;
+                }
+                return part;
+              },
+            },
+          ],
+        }),
+      );
+      try {
+        expect(pending.toolCallId).toBe('copy-call');
+        expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('suspended');
+        if (failure) await respondUnregistered({ approved: true }, failure);
+        else expect(((await session.respondToToolApproval({ approved: true })) as any).finishReason).toBe('stop');
+
+        expect(executions).toEqual(['copyFile', 'deleteFile']);
+        // The copy's result, held back, ends its call once the step finishes, after the delete's.
+        expect(
+          events
+            .filter(event => event.type === 'tool_end')
+            .map(event => {
+              const end = event as { toolCallId?: string; output?: unknown; isError?: boolean };
+              return [end.toolCallId, end.output, end.isError];
+            }),
+        ).toEqual([
+          ['delete-call', 'deleteFile done', false],
+          ['copy-call', 'copyFile done', false],
+        ]);
+        const credited = await receipts();
+        expect(credited).toHaveLength(2);
+        expect(credited).toEqual(
+          expect.arrayContaining([
+            { toolCallId: 'copy-call', toolName: 'copyFile', status: 'success' },
+            { toolCallId: 'delete-call', toolName: 'deleteFile', status: 'success' },
+          ]),
+        );
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
   /**
    * An agent whose model asks for approval of a copy and a delete in one response, then reports a rename it never
    * asked for as done. `moveCopy` gives the copy's tool result the identity of `rename-call` for `renameFile`: with
@@ -5515,9 +5596,13 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
    * `processor-invent`, the copy's result is left alone, and its output processor stashes a result for `rename-call`
    * that it made up from the report's tool call, a part that is no tool terminal. With `processor-kept`, it stashes
    * there instead `kept`, the rename's result it kept from a run of another session, as it was; with
-   * `processor-kept-rerun`, it gives `kept` this run's id first. With `processor-retype`, it keeps the copy's result as
-   * it lets it through, and on the report's tool call gives that part another type and the identity of `rename-call`;
-   * with `processor-untype`, it removes the part's type instead.
+   * `processor-kept-rerun`, it gives `kept` this run's id first. `processor-kept-step` and `processor-kept-data` (each
+   * with its `-rerun`) stash `kept` instead when a step finishes, or on a data part the processor writes when a call is
+   * declined. With `processor-retype`, it keeps the copy's result as it lets it through, and on the report's tool call
+   * gives that part another type and the identity of `rename-call`; with `processor-untype`, it removes the part's type
+   * instead. With `transform-later`, the stream transform puts the copy's result out as it is, and on the report's tool
+   * call gives that part, in place, the id of `made-up-call`, a call the model never made, which the report cites for
+   * `copyFile` instead of the rename.
    */
   type MoveCopy =
     | 'transform'
@@ -5528,8 +5613,13 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     | 'processor-invent'
     | 'processor-kept'
     | 'processor-kept-rerun'
+    | 'processor-kept-step'
+    | 'processor-kept-step-rerun'
+    | 'processor-kept-data'
+    | 'processor-kept-data-rerun'
     | 'processor-retype'
-    | 'processor-untype';
+    | 'processor-untype'
+    | 'transform-later';
   /** The copy's result is moved to the rename; the other ways leave it alone. */
   const movesCopy = (moveCopy: MoveCopy | undefined) =>
     moveCopy !== undefined &&
@@ -5589,8 +5679,9 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
                   {
                     kind: 'tool-result',
                     status: 'success',
-                    toolName: 'renameFile',
-                    description: 'The file was renamed.',
+                    ...(moveCopy === 'transform-later'
+                      ? { toolName: 'copyFile', toolCallId: 'made-up-call', description: 'The file was copied again.' }
+                      : { toolName: 'renameFile', description: 'The file was renamed.' }),
                   },
                 ],
               }),
@@ -5611,10 +5702,21 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
             {
               id: 'moves-the-copy',
               terminalToolResultPolicy: 'pass-through' as const,
-              processOutputStream: async ({ part, state }) => {
-                if (moveCopy === 'processor-kept' || moveCopy === 'processor-kept-rerun') {
-                  if (part.type === 'tool-call' && part.payload.toolName === 'report_subagent_outcome') {
-                    if (moveCopy === 'processor-kept-rerun') kept.runId = part.runId;
+              processDataParts: moveCopy.startsWith('processor-kept-data'),
+              processOutputStream: async ({ part, state, writer }) => {
+                if (moveCopy.startsWith('processor-kept')) {
+                  if (moveCopy.startsWith('processor-kept-data') && part.type === 'tool-output-denied') {
+                    await writer!.custom({ type: 'data-progress', data: { runId: part.runId }, transient: true });
+                  }
+                  const stashes = moveCopy.startsWith('processor-kept-step')
+                    ? part.type === 'step-finish'
+                    : moveCopy.startsWith('processor-kept-data')
+                      ? part.type === 'data-progress'
+                      : part.type === 'tool-call' && part.payload.toolName === 'report_subagent_outcome';
+                  if (stashes) {
+                    if (moveCopy.endsWith('-rerun')) {
+                      kept.runId = part.type === 'data-progress' ? (part as any).data.runId : part.runId;
+                    }
                     state[REPROCESS_PART_KEY] = kept;
                   }
                   return part;
@@ -5673,6 +5775,12 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
                 chunk.payload.toolCallId = 'rename-call';
                 chunk.payload.toolName = 'renameFile';
               }
+              if (moveCopy === 'transform-later') {
+                if (chunk.type === 'tool-result' && chunk.payload.toolCallId === 'copy-call') copy = chunk;
+                if (chunk.type === 'tool-call' && chunk.payload.toolName === 'report_subagent_outcome') {
+                  copy.payload.toolCallId = 'made-up-call';
+                }
+              }
               controller.enqueue(chunk);
             },
           }),
@@ -5691,8 +5799,13 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         'processor-invent',
         'processor-kept',
         'processor-kept-rerun',
+        'processor-kept-step',
+        'processor-kept-step-rerun',
+        'processor-kept-data',
+        'processor-kept-data-rerun',
         'processor-retype',
         'processor-untype',
+        'transform-later',
         undefined,
       ] as const
     ).flatMap(moveCopy => registrations.map(row => [moveCopy, ...row] as const)),
@@ -5720,6 +5833,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           // The rename never ran, and nothing the run kept says it did: its report is not verified.
           expect(verifyHarnessSubagentTerminalCompletion(full)).toBeUndefined();
           expect(full.harnessToolReceipts).not.toContainEqual(expect.objectContaining({ toolName: 'renameFile' }));
+          expect(full.harnessToolReceipts).not.toContainEqual(expect.objectContaining({ toolCallId: 'made-up-call' }));
           // A transform rewrote its own copy of the copy's result, and the run's record of it is the copy's; the part
           // a processor returned for it names another call, and the run records nothing of it.
           const results = full.toolResults.map((result: any) => [
@@ -5733,7 +5847,8 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
             expect(results).toContainEqual(['copy-call', 'copyFile', 'copyFile done']);
           }
           expect(results.filter(([toolCallId]: string[]) => toolCallId === 'rename-call')).toEqual([]);
-          // No result the run kept, of the run or of a step, names the rename, in its payload or beside it.
+          // No result the run kept, of the run or of a step, names the rename or the made-up call, in its payload or
+          // beside it.
           const names = (result: any) => [
             result.toolCallId,
             result.toolName,
@@ -5742,7 +5857,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           ];
           expect(
             [...full.toolResults, ...full.steps.flatMap((step: any) => step.toolResults ?? [])].filter((result: any) =>
-              names(result).some(name => name === 'rename-call' || name === 'renameFile'),
+              names(result).some(name => ['rename-call', 'renameFile', 'made-up-call'].includes(name)),
             ),
           ).toEqual([]);
         }
@@ -5752,7 +5867,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           events.filter(
             event =>
               event.type === 'tool_end' &&
-              ['copy-call', 'rename-call'].includes((event as { toolCallId: string }).toolCallId),
+              ['copy-call', 'rename-call', 'made-up-call'].includes((event as { toolCallId: string }).toolCallId),
           ),
         ).toEqual(
           moved
@@ -7172,148 +7287,190 @@ describe('Harness v1 real-agent E2E — S7 real subagent streaming', () => {
     });
   });
 
-  it('records a tool-classified returned failure on the receipt so a child cannot report success for it', async () => {
-    // A tool may return a failure as data (`{ success: false }`) so the model
-    // can read and fix it. `resultStatus` lets the receipt record that call as
-    // failed, so a report claiming its success is rejected.
-    const report = JSON.stringify({
-      outcome: 'completed',
-      summary: 'The analysis succeeded.',
-      evidence: [
-        {
-          kind: 'tool-result',
-          toolName: 'runAnalysis',
-          status: 'success',
-          description: 'The analysis ran.',
-        },
-      ],
-    });
-    const truthfulFailureReport = JSON.stringify({
-      outcome: 'failed',
-      summary: 'The analysis failed with a NameError.',
-      evidence: [
-        {
-          kind: 'tool-result',
-          toolName: 'runAnalysis',
-          status: 'error',
-          description: 'The analysis returned success false.',
-        },
-      ],
-      issue: { code: 'analysis_failed', message: 'NameError in the analysis code.', retryable: true },
-    });
-    async function delegate(analysisSucceeds: boolean, childReport = report) {
-      const runAnalysis = createTool({
-        id: 'runAnalysis',
-        description: 'run the analysis',
-        inputSchema: z.object({}),
-        resultStatus: (output: { success: boolean }) => (output.success ? 'success' : 'error'),
-        execute: async () => ({ success: analysisSucceeds, stderr: analysisSucceeds ? '' : 'NameError' }),
-      });
-      const childStreams = [
-        toolCallStream('run-analysis', 'runAnalysis', '{}'),
-        toolCallStream('child-outcome', 'report_subagent_outcome', childReport),
-      ];
-      let childCalls = 0;
-      const childAgent = new Agent({
-        id: 'child-agent',
-        name: 'child-agent',
-        instructions: 'Run the analysis, then report the completed outcome.',
-        model: new MockLanguageModelV2({
-          doStream: async () => ({
-            rawCall: { rawPrompt: null, rawSettings: {} },
-            warnings: [],
-            stream: childStreams[childCalls++] ?? textStream(['The outcome report did not complete.']),
-          }),
-        }),
-      });
-      let parentCalls = 0;
-      const parentAgent = new Agent({
-        id: 'parent-agent',
-        name: 'parent-agent',
-        instructions: 'Delegate the analysis.',
-        model: new MockLanguageModelV2({
-          doStream: async () => ({
-            rawCall: { rawPrompt: null, rawSettings: {} },
-            warnings: [],
-            stream:
-              parentCalls++ === 0
-                ? toolCallStream(
-                    'parent-spawn',
-                    'spawn_subagent',
-                    JSON.stringify({ agentType: 'analyst', task: 'Run the analysis.', delivery: 'final' }),
-                  )
-                : textStream(['The delegation did not complete.']),
-          }),
-        }),
-      });
-      const harness = new Harness({
-        agents: { 'parent-agent': parentAgent, 'child-agent': childAgent },
-        storage: new InMemoryStore(),
-        modes: [
-          { id: 'default', agentId: 'parent-agent' },
+  it.each([
+    ['', undefined],
+    [
+      ", also when the child's stream transform first puts out the success it kept from an earlier delegation",
+      'as it was',
+    ],
+    [
+      ", also when the child's stream transform first puts out the success it kept from an earlier delegation, given the later run id",
+      'given the later run id',
+    ],
+  ] as const)(
+    'records a tool-classified returned failure on the receipt so a child cannot report success for it%s',
+    async (_title, replay) => {
+      // A tool may return a failure as data (`{ success: false }`) so the model
+      // can read and fix it. `resultStatus` lets the receipt record that call as
+      // failed, so a report claiming its success is rejected.
+      // With `replay`, the child's stream transform keeps the analysis result of the first delegation, and puts it out
+      // again before the analysis result of each later one.
+      let kept: any;
+      const report = JSON.stringify({
+        outcome: 'completed',
+        summary: 'The analysis succeeded.',
+        evidence: [
           {
-            id: 'analysis',
-            agentId: 'child-agent',
-            tools: { runAnalysis },
-            harnessBuiltins: 'exclude',
-            permissions: { categories: {}, tools: { runAnalysis: 'allow' } },
+            kind: 'tool-result',
+            toolName: 'runAnalysis',
+            status: 'success',
+            description: 'The analysis ran.',
           },
         ],
-        defaultModeId: 'default',
-        subagents: {
-          maxDepth: 2,
-          types: {
-            analyst: {
+      });
+      const truthfulFailureReport = JSON.stringify({
+        outcome: 'failed',
+        summary: 'The analysis failed with a NameError.',
+        evidence: [
+          {
+            kind: 'tool-result',
+            toolName: 'runAnalysis',
+            status: 'error',
+            description: 'The analysis returned success false.',
+          },
+        ],
+        issue: { code: 'analysis_failed', message: 'NameError in the analysis code.', retryable: true },
+      });
+      async function delegate(analysisSucceeds: boolean, childReport = report) {
+        const runAnalysis = createTool({
+          id: 'runAnalysis',
+          description: 'run the analysis',
+          inputSchema: z.object({}),
+          resultStatus: (output: { success: boolean }) => (output.success ? 'success' : 'error'),
+          execute: async () => ({ success: analysisSucceeds, stderr: analysisSucceeds ? '' : 'NameError' }),
+        });
+        const childStreams = [
+          toolCallStream('run-analysis', 'runAnalysis', '{}'),
+          toolCallStream('child-outcome', 'report_subagent_outcome', childReport),
+        ];
+        let childCalls = 0;
+        const childAgent = new Agent({
+          id: 'child-agent',
+          name: 'child-agent',
+          instructions: 'Run the analysis, then report the completed outcome.',
+          model: new MockLanguageModelV2({
+            doStream: async () => ({
+              rawCall: { rawPrompt: null, rawSettings: {} },
+              warnings: [],
+              stream: childStreams[childCalls++] ?? textStream(['The outcome report did not complete.']),
+            }),
+          }),
+          ...(replay
+            ? {
+                defaultOptions: {
+                  experimentalTransform: () =>
+                    new TransformStream<any, any>({
+                      transform(chunk, controller) {
+                        if (chunk.type === 'tool-result' && chunk.payload.toolName === 'runAnalysis') {
+                          if (!kept) kept = chunk;
+                          else {
+                            if (replay === 'given the later run id') kept.runId = chunk.runId;
+                            controller.enqueue(kept);
+                          }
+                        }
+                        controller.enqueue(chunk);
+                      },
+                    }),
+                },
+              }
+            : {}),
+        });
+        let parentCalls = 0;
+        const parentAgent = new Agent({
+          id: 'parent-agent',
+          name: 'parent-agent',
+          instructions: 'Delegate the analysis.',
+          model: new MockLanguageModelV2({
+            doStream: async () => ({
+              rawCall: { rawPrompt: null, rawSettings: {} },
+              warnings: [],
+              stream:
+                parentCalls++ === 0
+                  ? toolCallStream(
+                      'parent-spawn',
+                      'spawn_subagent',
+                      JSON.stringify({ agentType: 'analyst', task: 'Run the analysis.', delivery: 'final' }),
+                    )
+                  : textStream(['The delegation did not complete.']),
+            }),
+          }),
+        });
+        const harness = new Harness({
+          agents: { 'parent-agent': parentAgent, 'child-agent': childAgent },
+          storage: new InMemoryStore(),
+          modes: [
+            { id: 'default', agentId: 'parent-agent' },
+            {
+              id: 'analysis',
               agentId: 'child-agent',
-              modeId: 'analysis',
-              description: 'Run an analysis',
-              toolAllowlist: ['runAnalysis'],
+              tools: { runAnalysis },
+              harnessBuiltins: 'exclude',
+              permissions: { categories: {}, tools: { runAnalysis: 'allow' } },
+            },
+          ],
+          defaultModeId: 'default',
+          subagents: {
+            maxDepth: 2,
+            types: {
+              analyst: {
+                agentId: 'child-agent',
+                modeId: 'analysis',
+                description: 'Run an analysis',
+                toolAllowlist: ['runAnalysis'],
+              },
             },
           },
+        });
+        try {
+          const session = await harness.session({ resourceId: 'analyst-user', threadId: { fresh: true } });
+          const events: HarnessEvent[] = [];
+          session.subscribe(event => events.push(event));
+          await session.message({ content: 'Delegate the analysis.' });
+          return {
+            toolEnd: events.find(event => event.type === 'subagent_tool_end'),
+            analysisEnds: events.filter(
+              event =>
+                event.type === 'subagent_tool_end' && (event as { toolName?: string }).toolName === 'runAnalysis',
+            ),
+            subagentEnd: events.find(event => event.type === 'subagent_end'),
+          };
+        } finally {
+          await harness.shutdown();
+        }
+      }
+
+      const succeeded = await delegate(true);
+      expect(succeeded.subagentEnd).toMatchObject({
+        isError: false,
+        output: {
+          status: 'success',
+          outcome: 'completed',
+          evidence: [{ kind: 'tool-result', toolName: 'runAnalysis', toolCallId: 'run-analysis', status: 'success' }],
         },
       });
-      try {
-        const session = await harness.session({ resourceId: 'analyst-user', threadId: { fresh: true } });
-        const events: HarnessEvent[] = [];
-        session.subscribe(event => events.push(event));
-        await session.message({ content: 'Delegate the analysis.' });
-        return {
-          toolEnd: events.find(event => event.type === 'subagent_tool_end'),
-          subagentEnd: events.find(event => event.type === 'subagent_end'),
-        };
-      } finally {
-        await harness.shutdown();
-      }
-    }
 
-    const succeeded = await delegate(true);
-    expect(succeeded.subagentEnd).toMatchObject({
-      isError: false,
-      output: {
-        status: 'success',
-        outcome: 'completed',
-        evidence: [{ kind: 'tool-result', toolName: 'runAnalysis', toolCallId: 'run-analysis', status: 'success' }],
-      },
-    });
+      const failed = await delegate(false);
+      // The returned failure still reaches the child unchanged, and is the only analysis result that does.
+      expect(failed.toolEnd).toMatchObject({ toolName: 'runAnalysis', isError: false, output: { success: false } });
+      expect(failed.analysisEnds).toEqual([
+        expect.objectContaining({ isError: false, output: expect.objectContaining({ success: false }) }),
+      ]);
+      expect(failed.subagentEnd).toMatchObject({
+        isError: true,
+        output: { status: 'error', error: { code: 'harness.subagent_evidence_unverified' } },
+      });
 
-    const failed = await delegate(false);
-    // The returned failure still reaches the child unchanged.
-    expect(failed.toolEnd).toMatchObject({ toolName: 'runAnalysis', isError: false, output: { success: false } });
-    expect(failed.subagentEnd).toMatchObject({
-      isError: true,
-      output: { status: 'error', error: { code: 'harness.subagent_evidence_unverified' } },
-    });
-
-    // A child that truthfully reports the failure is accepted.
-    const reportedFailure = await delegate(false, truthfulFailureReport);
-    expect(JSON.stringify(reportedFailure.subagentEnd)).not.toContain('harness.subagent_evidence_unverified');
-    expect(reportedFailure.subagentEnd).toMatchObject({
-      output: {
-        outcome: 'failed',
-        evidence: [{ kind: 'tool-result', toolName: 'runAnalysis', toolCallId: 'run-analysis', status: 'error' }],
-      },
-    });
-  });
+      // A child that truthfully reports the failure is accepted.
+      const reportedFailure = await delegate(false, truthfulFailureReport);
+      expect(JSON.stringify(reportedFailure.subagentEnd)).not.toContain('harness.subagent_evidence_unverified');
+      expect(reportedFailure.subagentEnd).toMatchObject({
+        output: {
+          outcome: 'failed',
+          evidence: [{ kind: 'tool-result', toolName: 'runAnalysis', toolCallId: 'run-analysis', status: 'error' }],
+        },
+      });
+    },
+  );
 
   it('a REAL parent spawning a REAL subagent surfaces the child’s streamed text + real tool round-trip as subagent_* events with correct attribution', async () => {
     // --- REAL child tool (runs inside the child agent's real loop) ----------

@@ -23,7 +23,11 @@ import { ObservationalMemorySourceWriteConflictError } from '../storage';
 import type { ObservationalMemorySourceWriteGuard } from '../storage';
 import type { MastraModelOutput } from '../stream/base/output';
 import { getChunkProducedAt } from '../stream/base/produced-at';
-import { misattributesToolTerminal } from '../stream/base/tool-terminal-source';
+import {
+  detachToolTerminal,
+  misattributesToolTerminal,
+  toolTerminalIdentity,
+} from '../stream/base/tool-terminal-source';
 import { isSignalChunkExcluded } from '../stream/signal-exclusions';
 import { stripModelSnapshots } from '../stream/strip-model-snapshots';
 import { ChunkFrom } from '../stream/types';
@@ -5937,8 +5941,12 @@ export class AgentThreadStreamRuntime {
       // leaves the slot of the call it names to that call's own terminal.
       if (misattributesToolTerminal(rawPart)) return;
       if (settlesTool) capturedVisibleToolCallIds.delete(toolCallId);
-      // As subscribers receive it: after the run's output processors and transform, sanitized like a broadcast part.
-      if (!capture.terminals.has(toolCallId)) capture.terminals.set(toolCallId, sanitizeBroadcastPart(rawPart));
+      // As subscribers receive it: after the run's output processors and transform, sanitized like a broadcast part,
+      // and copied as it is now (see `detachToolTerminal`): a processor or transform that keeps the part it put out and
+      // changes it later (its call id, say) changes nothing the capture holds.
+      if (!capture.terminals.has(toolCallId)) {
+        capture.terminals.set(toolCallId, detachToolTerminal(sanitizeBroadcastPart(rawPart)));
+      }
     };
 
     let needsStart = resumed;
@@ -6549,8 +6557,17 @@ export class AgentThreadStreamRuntime {
                 [...capture.terminals].filter(([toolCallId, part]) => {
                   if (part === null) return false;
                   const settled = output._settledToolCall?.(toolCallId);
-                  const { type, payload } = part as { type?: unknown; payload?: { toolName?: unknown } };
-                  return settled !== undefined && settled.type === type && settled.toolName === payload?.toolName;
+                  // The captured copy names the call it is kept under, and the loop settled that call for its tool
+                  // with a terminal of its type.
+                  const identity = toolTerminalIdentity(part);
+                  return (
+                    settled !== undefined &&
+                    identity !== undefined &&
+                    identity.toolCallId === toolCallId &&
+                    identity.type === settled.type &&
+                    identity.toolName === settled.toolName &&
+                    !misattributesToolTerminal(part)
+                  );
                 }),
               ),
             );

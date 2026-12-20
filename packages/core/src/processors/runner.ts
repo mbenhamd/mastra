@@ -918,9 +918,10 @@ function buildProcessInputStepSpanOutput(args: {
 
 /**
  * Binds what an output processor made from a part (see `ProcessorRunner.processPart`) to the tool terminal occurrence
- * `part`, the part the chain was given, came from: the part it returned, and a part it stashed for reprocessing (see
+ * `part`, the part that processor was given (not the part the chain was given: an earlier processor may have released
+ * a part it held, or returned another), came from: the part it returned, and a part it stashed for reprocessing (see
  * `REPROCESS_PART_KEY`) in place of `stashedBefore`, which re-enters the chain with no other record of where it came
- * from. A part a processor keeps and puts out later is then bound as well.
+ * from. A part a processor keeps and puts out later is then bound as well. A part already bound keeps its binding.
  */
 function carryToolTerminalSourceThrough(
   part: unknown,
@@ -1702,6 +1703,7 @@ export class ProcessorRunner {
 
           // Track input chunk (before processor transformation)
           state.addInputPart(processedPart);
+          const workflowInput = processedPart;
           const workflowStashed = state.customState[REPROCESS_PART_KEY];
 
           try {
@@ -1725,7 +1727,7 @@ export class ProcessorRunner {
             if ('part' in result) {
               processedPart = result.part as ChunkType<OUTPUT> | null | undefined;
             }
-            carryToolTerminalSourceThrough(part, processedPart, state, workflowStashed);
+            carryToolTerminalSourceThrough(workflowInput, processedPart, state, workflowStashed);
             // Track output chunk (after processor transformation or passthrough)
             state.addOutputPart(processedPart);
           } catch (error) {
@@ -1783,6 +1785,7 @@ export class ProcessorRunner {
 
             // Timed in a finally so a tripwire or error still reports the time spent so far.
             const hookStart = performance.now();
+            const stepInput = processedPart;
             const stashed = state.customState[REPROCESS_PART_KEY];
             let result: ChunkType | null | undefined;
             try {
@@ -1815,7 +1818,7 @@ export class ProcessorRunner {
 
             // Track output chunk and update processedPart
             processedPart = result as ChunkType<OUTPUT> | null | undefined;
-            carryToolTerminalSourceThrough(part, processedPart, state, stashed);
+            carryToolTerminalSourceThrough(stepInput, processedPart, state, stashed);
             state.addOutputPart(processedPart);
           }
         } catch (error) {
@@ -1967,7 +1970,6 @@ export class ProcessorRunner {
           abortSignal,
           next[1],
         );
-        carryToolTerminalSource(next[0], result.part);
         results.push(result);
         if (result.blocked) break;
         next = takeFrom();
@@ -1994,7 +1996,6 @@ export class ProcessorRunner {
         writer,
         abortSignal,
       );
-      carryToolTerminalSource(next, result.part);
       results.push(result);
       if (result.blocked) {
         break;
@@ -2098,7 +2099,6 @@ export class ProcessorRunner {
           abortSignal,
           index + 1,
         );
-        carryToolTerminalSource(part, result.part);
         results.push(result);
         if (result.blocked) return results;
         const reprocessed = await this.drainReprocessParts(

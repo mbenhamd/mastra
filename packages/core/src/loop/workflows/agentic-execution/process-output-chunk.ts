@@ -6,7 +6,6 @@ import type { RequestContext } from '../../../request-context';
 import { safeEnqueue } from '../../../stream/base';
 import {
   bindToolTerminalSource,
-  carryToolTerminalSource,
   claimProcessorOutput,
   toolTerminalIdentity,
 } from '../../../stream/base/tool-terminal-source';
@@ -88,7 +87,6 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
     return null;
   }
 
-  carryToolTerminalSource(chunk, returned);
   const processed = claimProcessorOutput(returned, states) ? returned : null;
   if (processed) {
     safeEnqueue(controller, processed as ChunkType<OUTPUT>);

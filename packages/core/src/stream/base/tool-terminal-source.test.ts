@@ -2,9 +2,14 @@ import { ReadableStream, TransformStream } from 'node:stream/web';
 import type { ReadableStreamDefaultController, TransformStreamDefaultController } from 'node:stream/web';
 import { describe, expect, it, vi } from 'vitest';
 import { getChunkProducedAt, stampChunkProducedAt } from './produced-at';
-import { bindToolTerminalSource, bindToolTerminalTransforms, misattributesToolTerminal } from './tool-terminal-source';
+import {
+  bindToolTerminalSource,
+  bindToolTerminalTransforms,
+  claimProcessorOutput,
+  misattributesToolTerminal,
+} from './tool-terminal-source';
 
-type Part = { type: string; payload: Record<string, unknown> };
+type Part = { type: string; payload: Record<string, unknown>; runId?: string };
 
 const result = (toolCallId: string, toolName: string, value: unknown): Part => ({
   type: 'tool-result',
@@ -613,6 +618,123 @@ describe('bindToolTerminalTransforms', () => {
     ]);
   });
 
+  it.each(['as it went out', 'given the later run id', 'withheld, then named for its call again'] as const)(
+    "puts out only a later run's own result when a transform first puts out a part it kept from an earlier run (%s)",
+    async how => {
+      let kept: Part | undefined;
+      const run = (runId: string) =>
+        readAll(
+          bindToolTerminalTransforms(streamOf(published({ ...result('copy-call', 'copyFile', runId), runId })), [
+            transformOf((part, controller) => {
+              if (kept) {
+                if (how === 'given the later run id') kept.runId = runId;
+                if (how === 'withheld, then named for its call again') kept.payload.toolName = 'copyFile';
+                controller.enqueue(kept);
+              } else if (how === 'withheld, then named for its call again') {
+                // Named for another tool, it does not come out.
+                kept = { ...part, payload: { ...part.payload, toolName: 'unrelated' } };
+                controller.enqueue(kept);
+              } else {
+                kept = part;
+              }
+              controller.enqueue(part);
+            }),
+          ]),
+        );
+
+      const earlier = await run('earlier-run');
+      const later = await run('later-run');
+
+      expect(earlier.map(part => part.payload.result)).toEqual(['earlier-run']);
+      expect(later.map(part => part.payload.result)).toEqual(['later-run']);
+      expect(later.map(misattributesToolTerminal)).toEqual([false]);
+    },
+  );
+
+  /** A provider's `webSearch` result for `search-call`; with `preliminary`, a preview its final result follows. */
+  const provider = (value: string, preliminary?: boolean): Part => ({
+    type: 'tool-result',
+    payload: {
+      toolCallId: 'search-call',
+      toolName: 'webSearch',
+      result: value,
+      providerExecuted: true,
+      ...(preliminary ? { preliminary } : {}),
+    },
+  });
+
+  it.each([
+    ['a copy of it', (part: Part) => structuredClone(part), ['final', 'final again']],
+    [
+      'a new part with an edited result',
+      (part: Part) => ({ ...part, payload: { ...part.payload, result: `edited ${part.payload.result}` } }),
+      ['edited final', 'edited final again'],
+    ],
+  ] as const)(
+    "puts out a provider's final result as %s when a transform drops its preliminary result, also for a call reusing the id",
+    async (_label, edit, expected) => {
+      const out = await readAll(
+        bindToolTerminalTransforms(
+          streamOf([
+            provider('partial', true),
+            provider('final'),
+            provider('partial again', true),
+            provider('final again'),
+          ]),
+          [
+            transformOf((part, controller) => {
+              if (part.payload.preliminary) return;
+              controller.enqueue(edit(part));
+            }),
+          ],
+        ),
+      );
+
+      expect(out.map(part => part.payload.result)).toEqual(expected);
+      expect(out.map(misattributesToolTerminal)).toEqual([false, false]);
+    },
+  );
+
+  it("withholds a new part a transform makes while it holds two of a provider's preliminary results, and puts out one for its one final result", async () => {
+    const out = await readAll(
+      bindToolTerminalTransforms(streamOf([provider('partial', true), provider('more', true), provider('final')]), [
+        transformOf(
+          () => {},
+          controller => {
+            // Either preview could be the one edited.
+            controller.enqueue({ ...provider('edited preview', true) });
+            controller.enqueue({ ...provider('edited final') });
+          },
+        ),
+      ]),
+    );
+
+    expect(out.map(part => part.payload.result)).toEqual(['edited final']);
+    expect(out.map(misattributesToolTerminal)).toEqual([false]);
+  });
+
+  it('withholds a decline a transform puts out with no call id, before the decline it came from or in its place', async () => {
+    const denied = (reason: string): Part => ({
+      type: 'tool-output-denied',
+      payload: { toolCallId: 'query-call', toolName: 'query', approval: { approved: false, reason } },
+    });
+    let seen = 0;
+    const out = await readAll(
+      bindToolTerminalTransforms(streamOf(published(denied('first'), denied('second'))), [
+        transformOf((part, controller) => {
+          const payload = { ...part.payload, approval: { approved: false, reason: 'Another reason.' } };
+          delete payload.toolCallId;
+          controller.enqueue({ ...part, payload });
+          if (++seen === 1) controller.enqueue(part);
+        }),
+      ]),
+    );
+
+    expect(out.map(part => [part.payload.toolCallId, (part.payload.approval as { reason: string }).reason])).toEqual([
+      ['query-call', 'first'],
+    ]);
+  });
+
   it.each([
     ['puts nothing more out', false, true, 0],
     ['puts a result it put out again, then a part', true, true, 0],
@@ -670,6 +792,21 @@ describe('misattributesToolTerminal', () => {
         payload: { toolCallId: 'rename-call', toolName: 'renameFile' },
       }),
     ).toBe(false);
+  });
+
+  it("tells a part with a tool terminal's type that names no call it settles, and no processor puts it out", () => {
+    const malformed = [
+      { type: 'tool-output-denied', payload: { toolName: 'query', approval: { approved: false } } },
+      { type: 'tool-result', payload: { toolCallId: 7, toolName: 'copyFile', result: 'done' } },
+      { type: 'tool-error', payload: 'failed' },
+      { type: 'tool-result' },
+    ];
+    const pipeline = new Map();
+
+    expect(malformed.map(misattributesToolTerminal)).toEqual([true, true, true, true]);
+    expect(malformed.map(part => claimProcessorOutput(part, pipeline))).toEqual([false, false, false, false]);
+    // A part of another type is no terminal, whatever its payload names.
+    expect(misattributesToolTerminal({ type: 'text-delta', payload: { text: 'done' } })).toBe(false);
   });
 });
 
@@ -780,6 +917,68 @@ describe('the copy of a tool terminal a stream transform gets', () => {
     expect([...new Uint8Array(seen.head.buffer)]).toEqual([3, 123, 5]);
     expect([seen.pooled.toString(), seen.pooled.buffer.byteLength]).toEqual(['abc', 3]);
     expect([...pool]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+
+  it('copies none of the bytes between views of one buffer that lie apart, and keeps their spacing and alignment', async () => {
+    // As `Buffer` pools small allocations: bytes outside the value lie between the views.
+    const slab = new ArrayBuffer(64);
+    const written = (offset: number, value: string) => {
+      const view = Buffer.from(slab, offset, value.length);
+      view.write(value);
+      return view;
+    };
+    const head = written(6, 'abc');
+    written(10, 'outside-of-payload');
+    const words = new Uint32Array(slab, 32, 2);
+    words.set([7, 9]);
+    const tail = written(41, 'xyz');
+    const seen = await throughTransform({ head, words, tail });
+
+    expect([seen.head.toString(), [...seen.words], seen.tail.toString()]).toEqual(['abc', [7, 9], 'xyz']);
+    expect(seen.words.buffer).toBe(seen.head.buffer);
+    expect(seen.tail.buffer).toBe(seen.head.buffer);
+    expect([seen.words.byteOffset - seen.head.byteOffset, seen.tail.byteOffset - seen.head.byteOffset]).toEqual([
+      26, 35,
+    ]);
+    expect(seen.words.byteOffset % Uint32Array.BYTES_PER_ELEMENT).toBe(0);
+    const copied = new Uint8Array(seen.head.buffer);
+    expect(Buffer.from(copied).includes('outside')).toBe(false);
+    // Zeros between the views, from the first byte the first covers, rounded down for the words, to the last.
+    expect([...copied]).toEqual([
+      0,
+      0,
+      ...Buffer.from('abc'),
+      ...new Array(23).fill(0),
+      7,
+      0,
+      0,
+      0,
+      9,
+      0,
+      0,
+      0,
+      0,
+      ...Buffer.from('xyz'),
+    ]);
+  });
+
+  it('copies the own properties of a typed array besides its elements, those with a symbol key included', async () => {
+    const tag = Symbol('tag');
+    const info = { units: 'bytes' };
+    const bytes = Object.assign(new Uint8Array([9, 8, 7]), { name: 'report', info, [tag]: 'marked' });
+    const seen = await throughTransform({ bytes }, copy => {
+      copy.bytes.info.units = 'edited';
+    });
+
+    expect(seen.bytes).toBeInstanceOf(Uint8Array);
+    expect([[...seen.bytes], seen.bytes.name, seen.bytes.info, seen.bytes[tag]]).toEqual([
+      [9, 8, 7],
+      'report',
+      { units: 'edited' },
+      'marked',
+    ]);
+    expect(Object.keys(seen.bytes)).toEqual(['0', '1', '2', 'name', 'info']);
+    expect(info.units).toBe('bytes');
   });
 
   it('shares a platform object it cannot copy, a namespaced one included, and copies a URL with its search params', async () => {

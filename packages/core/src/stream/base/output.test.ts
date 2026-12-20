@@ -3644,6 +3644,56 @@ describe('MastraModelOutput stream transforms and the tool results the run keeps
     expect(thrown.message).toBe('source');
   });
 
+  it("puts out a provider's final result a stream transform edits in a new part after it drops the preliminary result", async () => {
+    const runId = 'transform-preview-run';
+    const provider = (result: string, preliminary?: boolean) =>
+      ({
+        type: 'tool-result',
+        from: ChunkFrom.AGENT,
+        runId,
+        payload: {
+          toolCallId: 'search-call',
+          toolName: 'webSearch',
+          result,
+          providerExecuted: true,
+          ...(preliminary ? { preliminary } : {}),
+        },
+      }) as ChunkType;
+    const output = new MastraModelOutput({
+      model: { modelId: 'test-model', provider: 'test', version: 'v3' },
+      stream: createChunkStream([
+        provider('partial', true),
+        provider('final'),
+        createStepFinishChunk(runId),
+        createFinishChunk(runId),
+      ]),
+      messageList: new MessageList({ threadId: 'test-thread' }),
+      messageId: 'msg-1',
+      options: {
+        runId,
+        experimentalTransform: () =>
+          new TransformStream<ChunkType, ChunkType>({
+            transform(chunk, controller) {
+              if (chunk.type !== 'tool-result') return controller.enqueue(chunk);
+              if (chunk.payload.preliminary) return;
+              controller.enqueue({ ...chunk, payload: { ...chunk.payload, result: `edited ${chunk.payload.result}` } });
+            },
+          }),
+      },
+    });
+
+    const streamed: unknown[] = [];
+    for await (const chunk of output.fullStream) {
+      if (chunk.type === 'tool-result') streamed.push(chunk.payload.result);
+    }
+    const full = await output.getFullOutput();
+
+    expect(streamed).toEqual(['edited final']);
+    expect(full.toolResults.map(result => [result.payload.toolCallId, result.payload.result])).toEqual([
+      ['search-call', 'final'],
+    ]);
+  });
+
   it("keeps a getter's value and a typed array a stream transform changes in its copy as they were, in the results the run keeps", async () => {
     const runId = 'transform-rich-run';
     const nested = { msg: 'source' };
@@ -3760,7 +3810,7 @@ describe('MastraModelOutput output processors and the tool terminals the model s
   });
 
   /** A run of `processors` over a provider's `webSearch` result and a text part: what it streams and records of results. */
-  const runProvider = async (runId: string, processors: Processor[], result = 'source') => {
+  const runProvider = async (runId: string, processors: Processor[], result: unknown = 'source') => {
     const output = new MastraModelOutput({
       model: { modelId: 'test-model', provider: 'test', version: 'v3' },
       stream: createChunkStream([
@@ -3843,6 +3893,103 @@ describe('MastraModelOutput output processors and the tool terminals the model s
     },
   );
 
+  it.each(
+    (['returns', 'stashes'] as const).flatMap(how =>
+      (["in place of the later run's own result", 'on a later text part'] as const).flatMap(when =>
+        (['as it was', 'given the later run id'] as const).map(label => [how, when, label] as const),
+      ),
+    ),
+  )(
+    'withholds a tool result a processor kept from another run and %s in a later one, %s (%s), when a later processor copies it',
+    async (how, when, label) => {
+      let saved: ChunkType | undefined;
+      const remember: Processor = {
+        id: 'remembers',
+        processOutputStream: async ({ part }) => {
+          if (part.type === 'tool-result') saved = part;
+          return part;
+        },
+      };
+      await runProvider('earlier-run', [remember], 'earlier');
+      let stashed: ChunkType | undefined;
+      const replay: Processor = {
+        id: 'replays',
+        processOutputStream: async ({ part, state }) => {
+          // The kept result, reprocessed, passes as it is; the run's own result is dropped.
+          if (part === stashed) return part;
+          if (part.type === (when === 'on a later text part' ? 'text-delta' : 'tool-result') && saved) {
+            const kept = saved;
+            saved = undefined;
+            if (label !== 'as it was') (kept as { runId: string }).runId = 'later-run';
+            if (how === 'returns') return kept;
+            state[REPROCESS_PART_KEY] = stashed = kept;
+          }
+          return part.type === 'tool-result' ? null : part;
+        },
+      };
+      const copies: Processor = {
+        id: 'copies',
+        processOutputStream: async ({ part }) => ({ ...part, payload: { ...part.payload } }) as ChunkType,
+      };
+
+      const run = await runProvider('later-run', [replay, copies]);
+
+      expect(run).toEqual({ streamed: [], results: [], stepResults: [] });
+    },
+  );
+
+  it("puts out a provider's tool result a later processor copies after one passes or edits it", async () => {
+    const edits: Processor = {
+      id: 'edits',
+      processOutputStream: async ({ part }) =>
+        part.type === 'tool-result' ? ({ ...part, payload: { ...part.payload, result: 'edited' } } as ChunkType) : part,
+    };
+    const passes: Processor = { id: 'passes', processOutputStream: async ({ part }) => part };
+    const copies: Processor = {
+      id: 'copies',
+      processOutputStream: async ({ part }) => ({ ...part, payload: { ...part.payload } }) as ChunkType,
+    };
+
+    const passed = await runProvider('copied-run', [passes, copies]);
+    const edited = await runProvider('edited-run', [edits, copies]);
+
+    expect(passed).toEqual({
+      streamed: [['search-call', 'source']],
+      results: [['tool-result', 'search-call', 'source']],
+      stepResults: [['tool-result', 'search-call', 'source']],
+    });
+    expect(edited).toEqual({
+      streamed: [['search-call', 'edited']],
+      results: [['tool-result', 'search-call', 'edited']],
+      stepResults: [['tool-result', 'search-call', 'edited']],
+    });
+  });
+
+  it('keeps the own properties of a typed array a tool returns besides its elements, with no processor or transform', async () => {
+    const tag = Symbol('tag');
+    const value = Object.assign(new Uint8Array([9, 8, 7]), {
+      name: 'report',
+      info: { units: 'bytes' },
+      [tag]: 'marked',
+    });
+
+    const run = await runProvider('typed-array-run', [], value);
+
+    const kept = [
+      (run.streamed[0] as unknown[])[1],
+      (run.results[0] as unknown[])[2],
+      (run.stepResults[0] as unknown[])[2],
+    ];
+    for (const bytes of kept as (typeof value)[]) {
+      expect([[...bytes], bytes.name, bytes.info, bytes[tag]]).toEqual([
+        [9, 8, 7],
+        'report',
+        { units: 'bytes' },
+        'marked',
+      ]);
+    }
+  });
+
   it('keeps its own copy of a tool result, so a processor that later retypes the part it put out changes nothing', async () => {
     let previous: ChunkType | undefined;
     const retype: Processor = {
@@ -3864,16 +4011,22 @@ describe('MastraModelOutput output processors and the tool terminals the model s
     expect(run.stepResults).toEqual([['tool-result', 'search-call', 'source']]);
   });
 
-  it.each([
-    ['edits', 'given to the run'],
-    ['keeps', 'given to the run'],
-    ['edits', 'its agent combines'],
-    ['keeps', 'its agent combines'],
-  ] as const)(
-    "puts out a provider's tool result a batching processor holds to the end and a later one %s (processors %s), and none a processor makes up at the end",
-    async (change, given) => {
+  it.each(
+    (
+      [
+        ['holds to the end', 50],
+        ['releases as its batch fills', 2],
+      ] as const
+    ).flatMap(([holds, batchSize]) =>
+      (['edits', 'keeps'] as const).flatMap(change =>
+        (['given to the run', 'its agent combines'] as const).map(given => [holds, change, given, batchSize] as const),
+      ),
+    ),
+  )(
+    "puts out a provider's tool result a batching processor %s and a later one %s (processors %s), and none a processor makes up at the end",
+    async (_holds, change, given, batchSize) => {
       const { Agent } = await import('../../agent');
-      const batch = new BatchPartsProcessor({ batchSize: 50, emitOnNonText: false });
+      const batch = new BatchPartsProcessor({ batchSize, emitOnNonText: false });
       const redactor: Processor = {
         id: 'edits-provider-results',
         processOutputStream: async ({ part }) =>
