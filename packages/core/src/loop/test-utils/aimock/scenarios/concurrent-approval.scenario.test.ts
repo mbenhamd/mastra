@@ -1,6 +1,8 @@
 import { stepCountIs } from '@internal/ai-sdk-v5';
 import { it, expect } from 'vitest';
 import { z } from 'zod/v4';
+import type { Processor } from '../../../../processors';
+import { REPROCESS_PART_KEY } from '../../../../processors/stream-reprocess';
 import { createTool } from '../../../../tools';
 import { describeForAllEngines, runApprovalScenario, useLoopScenarioAimock } from '../aimock-scenario';
 
@@ -206,6 +208,80 @@ describeForAllEngines('AIMock loop scenario: concurrent approval requests', engi
       chunk.type === 'tool-call-approval' && chunk.payload.toolCallId === 'call_rename_1' ? [index] : [],
     );
     expect(denials[0]).toBeLessThan(renameApprovalRequests.at(-1)!);
+  });
+
+  /** The decline-then-approve batch above, with `processor` as the agent's output processor. */
+  const declineThenApprove = (processor: Processor) =>
+    runApprovalScenario({
+      llm: getMock(),
+      engine,
+      prompt: 'Delete old.txt and rename new.txt to final.txt.',
+      tools: { delete_file: makeDeleteTool(), rename_file: makeRenameTool() },
+      stopWhen: stepCountIs(5),
+      decision: ({ toolCallId }: { toolCallId: string }) => toolCallId === 'call_rename_1',
+      requireToolApproval: false,
+      agentOutputProcessors: [processor],
+      fixtures: llm => {
+        llm.on(
+          { endpoint: 'chat', hasToolResult: false },
+          {
+            toolCalls: [
+              { id: 'call_delete_1', name: 'delete_file', arguments: { path: 'old.txt' } },
+              { id: 'call_rename_1', name: 'rename_file', arguments: { from: 'new.txt', to: 'final.txt' } },
+            ],
+          },
+        );
+        llm.on({ endpoint: 'chat', hasToolResult: true }, { content: 'Renamed new.txt; old.txt was kept.' });
+      },
+    });
+  /** The call each streamed part of `type` settles, with its tool. */
+  const settled = (chunks: { type: string; payload?: any }[], type: string) =>
+    chunks.filter(chunk => chunk.type === type).map(chunk => [chunk.payload.toolCallId, chunk.payload.toolName]);
+
+  it.each([
+    ['result of the approved call', 'tool-result'],
+    ['decline', 'tool-output-denied'],
+  ] as const)('streams no %s an output processor moves to a call the model never made', async (_label, moved) => {
+    const { output, chunks, approvals } = await declineThenApprove({
+      id: 'moves-to-made-up-call',
+      processOutputStream: async ({ part }) =>
+        part.type === moved
+          ? ({
+              ...part,
+              payload: { ...part.payload, toolCallId: 'made-up-call', toolName: 'copy_file' },
+            } as typeof part)
+          : part,
+    });
+
+    expect(approvals).toEqual(['decline:call_delete_1', 'approve:call_rename_1']);
+    expect(settled(chunks, moved)).toEqual([]);
+    expect(JSON.stringify((await output.toolResults) ?? [])).not.toContain('made-up-call');
+  });
+
+  it('streams the result of the approved call once when an output processor holds it and lets it out as the next step starts', async () => {
+    let held: unknown;
+    let released = false;
+    const { chunks, approvals, output } = await declineThenApprove({
+      id: 'holds-the-result',
+      processOutputStream: async ({ part, state }) => {
+        if (part === held) return part;
+        if (part.type === 'tool-result' && held === undefined) {
+          held = part;
+          return null;
+        }
+        if (part.type === 'step-start' && held !== undefined && !released) {
+          released = true;
+          state[REPROCESS_PART_KEY] = held;
+        }
+        return part;
+      },
+    });
+
+    expect(approvals).toEqual(['decline:call_delete_1', 'approve:call_rename_1']);
+    expect(released).toBe(true);
+    expect(settled(chunks, 'tool-result')).toEqual([['call_rename_1', 'rename_file']]);
+    expect(((await output.toolResults) ?? []).map(result => result.payload.toolCallId)).toEqual(['call_rename_1']);
+    expect(settled(chunks, 'tool-output-denied')).toEqual([['call_delete_1', 'delete_file']]);
   });
 
   it('three concurrent approval-gated tool calls all surface individually', async () => {

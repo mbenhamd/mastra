@@ -348,102 +348,131 @@ describe('eager tool dispatch — result reuse and caller cancellation', () => {
     }
   });
 
-  it('ends caller cancellation before a running eager call settles and discards its late result', async () => {
-    // COR-1488: abort must not wait for an eager tool that ignores its signal.
-    const executions: string[] = [];
-    const abortController = new AbortController();
-    const started = deferred();
-    const release = deferred();
-    const finished = deferred();
-    const processedResults: unknown[] = [];
-    let streamedResults = 0;
-    const agent = new Agent({
-      id: 'eager-abort-agent',
-      name: 'Eager abort agent',
-      outputProcessors: [
-        {
-          id: 'inspect-carried-cancellation',
-          processToolResult: ({ result, messageList }) => {
-            processedResults.push(result);
-            return messageList;
+  it.each([
+    ['', 'passes'],
+    [', streaming the result an output processor edits', 'edits'],
+    [', streaming no result an output processor moves to a call the model never made', 'moves'],
+  ] as const)(
+    'ends caller cancellation before a running eager call settles and discards its late result%s',
+    async (_title, change) => {
+      // COR-1488: abort must not wait for an eager tool that ignores its signal.
+      const executions: string[] = [];
+      const abortController = new AbortController();
+      const started = deferred();
+      const release = deferred();
+      const finished = deferred();
+      const processedResults: unknown[] = [];
+      let streamedResults = 0;
+      const agent = new Agent({
+        id: 'eager-abort-agent',
+        name: 'Eager abort agent',
+        outputProcessors: [
+          {
+            id: 'inspect-carried-cancellation',
+            processToolResult: ({ result, messageList }) => {
+              processedResults.push(result);
+              return messageList;
+            },
+            processOutputStream: ({ part }) => {
+              if (part.type !== 'tool-result') return part;
+              streamedResults++;
+              if (change === 'edits') return { ...part, payload: { ...part.payload, result: 'edited notice' } };
+              if (change === 'moves') {
+                return { ...part, payload: { ...part.payload, toolCallId: 'made-up-call', toolName: 'copyFile' } };
+              }
+              return part;
+            },
           },
-          processOutputStream: ({ part }) => {
-            if (part.type === 'tool-result') streamedResults++;
-            return part;
-          },
-        },
-      ],
-      instructions: 'Call tool-a.',
-      model: new MockLanguageModelV2({
-        doStream: async ({ abortSignal }) =>
-          toolCallThen(async controller => {
-            await started.promise;
-            abortController.abort();
-            await new Promise<void>(resolve => {
-              if (abortSignal?.aborted) return resolve();
-              abortSignal?.addEventListener('abort', () => resolve(), { once: true });
-            });
-            controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' }));
-            // The tool stays blocked until after the aborted stream is drained.
-          }),
-      }),
-      tools: {
-        'tool-a': createTool({
-          id: 'tool-a',
-          description: 'Ignores its abort signal',
-          inputSchema: z.object({ value: z.string() }),
-          outputSchema: z.object({ answer: z.string() }),
-          execute: async ({ value }) => {
-            executions.push(value);
-            started.resolve();
-            await release.promise;
-            finished.resolve();
-            return { answer: `answered-${value}` };
-          },
+        ],
+        instructions: 'Call tool-a.',
+        model: new MockLanguageModelV2({
+          doStream: async ({ abortSignal }) =>
+            toolCallThen(async controller => {
+              await started.promise;
+              abortController.abort();
+              await new Promise<void>(resolve => {
+                if (abortSignal?.aborted) return resolve();
+                abortSignal?.addEventListener('abort', () => resolve(), { once: true });
+              });
+              controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+              // The tool stays blocked until after the aborted stream is drained.
+            }),
         }),
-      },
-    });
+        tools: {
+          'tool-a': createTool({
+            id: 'tool-a',
+            description: 'Ignores its abort signal',
+            inputSchema: z.object({ value: z.string() }),
+            outputSchema: z.object({ answer: z.string() }),
+            execute: async ({ value }) => {
+              executions.push(value);
+              started.resolve();
+              await release.promise;
+              finished.resolve();
+              return { answer: `answered-${value}` };
+            },
+          }),
+        },
+      });
 
-    const stream = await agent.stream('go', {
-      maxSteps: 2,
-      eagerToolExecution: true,
-      abortSignal: abortController.signal,
-    });
-    const types: string[] = [];
-    let drained = false;
-    const draining = (async () => {
+      const stream = await agent.stream('go', {
+        maxSteps: 2,
+        eagerToolExecution: true,
+        abortSignal: abortController.signal,
+      });
+      const types: string[] = [];
+      const streamed: unknown[] = [];
+      let drained = false;
+      const draining = (async () => {
+        try {
+          for await (const chunk of stream.fullStream) {
+            types.push((chunk as { type: string }).type);
+            if (chunk.type === 'tool-result') {
+              streamed.push([chunk.payload.toolCallId, chunk.payload.toolName, chunk.payload.result]);
+            }
+          }
+        } catch {
+          // abort ends the stream
+        }
+        drained = true;
+      })();
       try {
-        for await (const chunk of stream.fullStream) types.push((chunk as { type: string }).type);
-      } catch {
-        // abort ends the stream
+        await expect.poll(() => drained, { timeout: 1_000 }).toBe(true);
+        expect(executions).toEqual(['a']);
+        expect(types.filter(type => type === 'abort')).toHaveLength(1);
+        expect(streamed).toEqual(
+          change === 'moves'
+            ? []
+            : [
+                [
+                  'call-a',
+                  'tool-a',
+                  change === 'edits' ? 'edited notice' : expect.stringContaining('aborted while running'),
+                ],
+              ],
+        );
+        expect(JSON.stringify(await stream.toolResults)).not.toContain('made-up-call');
+        expect(types).not.toContain('tool-error');
+        expect(recordedResults(stream)).not.toContain('answered-a');
+        expect(recordedResults(stream)).toContain('"state":"result"');
+        expect(recordedResults(stream)).toContain('The tool may still be running and its effects are unknown.');
+        expect(processedResults).toEqual([
+          'Tool execution was aborted while running. The tool may still be running and its effects are unknown. Check its status before retrying.',
+        ]);
+        expect(streamedResults).toBe(1);
+        const history = recordedResults(stream);
+        const chunkCount = types.length;
+        release.resolve();
+        await finished.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        expect(recordedResults(stream)).toBe(history);
+        expect(types).toHaveLength(chunkCount);
+      } finally {
+        release.resolve();
+        await draining;
       }
-      drained = true;
-    })();
-    try {
-      await expect.poll(() => drained, { timeout: 1_000 }).toBe(true);
-      expect(executions).toEqual(['a']);
-      expect(types.filter(type => type === 'abort')).toHaveLength(1);
-      expect(types.filter(type => type === 'tool-result')).toHaveLength(1);
-      expect(types).not.toContain('tool-error');
-      expect(recordedResults(stream)).not.toContain('answered-a');
-      expect(recordedResults(stream)).toContain('"state":"result"');
-      expect(recordedResults(stream)).toContain('The tool may still be running and its effects are unknown.');
-      expect(processedResults).toEqual([
-        'Tool execution was aborted while running. The tool may still be running and its effects are unknown. Check its status before retrying.',
-      ]);
-      expect(streamedResults).toBe(1);
-      const history = recordedResults(stream);
-      const chunkCount = types.length;
-      release.resolve();
-      await finished.promise;
-      await new Promise(resolve => setImmediate(resolve));
-      expect(recordedResults(stream)).toBe(history);
-      expect(types).toHaveLength(chunkCount);
-    } finally {
-      release.resolve();
-      await draining;
-    }
-  });
+    },
+  );
 
   it('records a cancellation notice for a call that stopped on abort in the saved thread', async () => {
     const executions: string[] = [];
