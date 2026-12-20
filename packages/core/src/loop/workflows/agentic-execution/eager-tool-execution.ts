@@ -687,14 +687,54 @@ export function isEagerlyExecutableToolCall({
   // attempt and again in the foreach — so only an explicit `allow` with no hook
   // may start early. Fails closed.
   if (hasBeforeToolExecutionHook) return false;
-  if (permissionPolicy !== undefined) {
-    if (typeof permissionPolicy !== 'function') return false;
-    try {
-      if ((permissionPolicy as (toolName: string) => unknown)(toolCall.toolName) !== 'allow') return false;
-    } catch {
-      return false;
-    }
-  }
+  if (!permissionPolicyAllows(permissionPolicy, toolCall.toolName)) return false;
 
   return true;
+}
+
+function permissionPolicyAllows(permissionPolicy: unknown, toolName: string): boolean {
+  if (permissionPolicy === undefined) return true;
+  if (typeof permissionPolicy !== 'function') return false;
+  try {
+    return (permissionPolicy as (toolName: string) => unknown)(toolName) === 'allow';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a call that is not dispatched eagerly can end its batch before the calls after it run:
+ * it may park the run to ask for approval or a resume, and a declined answer can stop the batch
+ * there. The foreach runs a batch's calls in model order, so a later call must not start ahead of
+ * such a call: nothing would then hold the work it did. Fails closed: a tool the step's tool set
+ * does not name is resolved by the tool-call step in other ways, and may require approval there.
+ */
+export function toolCallMayEndBatch({
+  toolCall,
+  tool,
+  requireToolApproval,
+  autoResumeSuspendedTools,
+  getNeedsApprovalFn,
+  permissionPolicy,
+}: {
+  toolCall: { toolName: string; providerExecuted?: boolean };
+  tool: unknown;
+  requireToolApproval: unknown;
+  autoResumeSuspendedTools: boolean | undefined;
+  getNeedsApprovalFn: (tool: any) => unknown;
+  permissionPolicy?: unknown;
+}): boolean {
+  if (toolCall.providerExecuted) return false;
+  if (!tool) return true;
+  if (autoResumeSuspendedTools) return true;
+  if (toolCall.toolName.startsWith('agent-') || toolCall.toolName.startsWith('workflow-')) return true;
+  if ('hasSuspendSchema' in (tool as object) && Boolean((tool as { hasSuspendSchema?: unknown }).hasSuspendSchema)) {
+    return true;
+  }
+  if (requireToolApproval === true || typeof requireToolApproval === 'function') return true;
+  if ('requireApproval' in (tool as object) && Boolean((tool as { requireApproval?: unknown }).requireApproval)) {
+    return true;
+  }
+  if (getNeedsApprovalFn(tool)) return true;
+  return !permissionPolicyAllows(permissionPolicy, toolCall.toolName);
 }

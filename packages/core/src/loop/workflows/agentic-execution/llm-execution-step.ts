@@ -160,6 +160,7 @@ import {
   EAGER_TOOL_EXECUTION_MARKER,
   EagerToolExecutionNotRun,
   isEagerlyExecutableToolCall,
+  toolCallMayEndBatch,
 } from './eager-tool-execution';
 import type { EagerToolBailout, EagerToolExecutionCoordinator } from './eager-tool-execution';
 import { getToolResultInvocationState } from './provider-tool-result-state';
@@ -3039,6 +3040,9 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
 
         let toolResultTripwireFromStream: TripWire | null = null;
         const attemptChunks: CollectedChunk[] = [];
+        // Set once a call of this attempt that may end the batch (see toolCallMayEndBatch) is left
+        // to the foreach. The foreach runs the calls in model order, so no call after it starts early.
+        let eagerDispatchHeld = false;
         // Same build as the success path below, for a stream that throws before reaching it.
         materializeFailedAttempt = () => {
           for (const msg of buildMessagesFromChunks({
@@ -3107,7 +3111,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             onCompleteToolCall:
               eagerCoordinator && eagerToolCallStep
                 ? toolCall => {
-                    if (options?.abortSignal?.aborted) return;
+                    if (options?.abortSignal?.aborted || eagerDispatchHeld) return;
+                    const runToolApprovalPolicy = resolveRunToolApprovalPolicy(requireToolApproval, requestContext);
                     if (
                       !isEagerlyExecutableToolCall({
                         toolCall,
@@ -3118,7 +3123,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                         activeTools: readScoped(scopeCtx, STEP_ACTIVE_TOOLS_KEY, 'stepActiveTools') as
                           | string[]
                           | undefined,
-                        requireToolApproval: resolveRunToolApprovalPolicy(requireToolApproval, requestContext),
+                        requireToolApproval: runToolApprovalPolicy,
                         autoResumeSuspendedTools,
                         permissionPolicy: requestContext?.get(TOOL_PERMISSION_POLICY_KEY),
                         hasBeforeToolExecutionHook:
@@ -3171,6 +3176,14 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                         ),
                       })
                     ) {
+                      eagerDispatchHeld = toolCallMayEndBatch({
+                        toolCall,
+                        tool: currentStep.tools?.[toolCall.toolName],
+                        requireToolApproval: runToolApprovalPolicy,
+                        autoResumeSuspendedTools,
+                        getNeedsApprovalFn,
+                        permissionPolicy: requestContext?.get(TOOL_PERMISSION_POLICY_KEY),
+                      });
                       return;
                     }
 

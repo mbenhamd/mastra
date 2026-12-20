@@ -255,17 +255,33 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
   const declineStreamWriter = outputWriter
     ? { custom: async (data: { type: string }) => outputWriter(data as ChunkType<OUTPUT>) }
     : undefined;
-  // Set when an output processor blocks a decline (see publishDeclinedApproval). That tripwire ends
-  // the run once the mapping step has mapped the calls before the decline, so no later call of the
-  // batch may start.
-  let batchStoppedAtBlockedDecline = false;
+  // Set when an output processor blocks a decline, or fails on it (see publishDeclinedApproval).
+  // That tripwire or error ends the run once the mapping step has mapped the calls of the batch that
+  // settled, so no later call of the batch may start.
+  let batchStoppedAtDecline = false;
   return createStep({
     id: 'toolCallStep',
     inputSchema: toolCallInputSchema,
     outputSchema: toolCallOutputSchema,
     execute: async executionContext => {
-      // A later call of a batch stopped at a blocked decline neither runs nor asks for approval.
-      if (batchStoppedAtBlockedDecline) return executionContext.inputData;
+      // A later call of a batch stopped at a decline neither runs nor asks for approval. Work the LLM
+      // step already started for it eagerly is not dropped: it is adopted, so the mapping step
+      // records what it did.
+      if (batchStoppedAtDecline) {
+        const startedEagerly = readScoped(
+          { mastra, runId, _internal },
+          EAGER_TOOL_EXECUTION_KEY,
+          'eagerToolExecutionCoordinator',
+        )?.take(executionContext.inputData.toolCallId);
+        if (!startedEagerly || (executionContext as any)[EAGER_TOOL_EXECUTION_MARKER])
+          return executionContext.inputData;
+        try {
+          return (await startedEagerly) as any;
+        } catch (error) {
+          if (!eagerToolCallDidNotExecute(error)) throw error;
+          return executionContext.inputData;
+        }
+      }
       const { suspend, resumeData: workflowResumeData, requestContext } = executionContext;
       let inputData = executionContext.inputData;
       // Eager dispatch invokes this step with its own signal, chained to the run's, so a
@@ -656,14 +672,16 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       // `tool-output-denied` chunk now: the mapping step runs only after the whole batch, and
       // another call of the batch can park the run before then, leaving this call open. The
       // chunk goes through the run's output stream processors like the mapping step's tool
-      // results, and a processor failure fails the step rather than publishing the raw part.
-      // The mapping step persists the decline with the transform metadata returned here, and
-      // does not publish it again.
+      // results. The mapping step persists the decline with the transform metadata returned here,
+      // and does not publish it again.
       //
       // A processor that blocks the decline ends the run with a tripwire, as a blocked tool
       // result does. The step records the decline, holds the tripwire and returns it with the
-      // decline, and stops the batch: no later call starts. The mapping step maps the calls before
-      // this one, which ran and are published and recorded as usual, then publishes the tripwire.
+      // decline, and stops the batch: no later call starts. The mapping step maps the calls of the
+      // batch that settled, which are published and recorded as usual, then publishes the tripwire.
+      // A processor that fails on the decline stops the batch the same way, with the raw part
+      // neither published nor recorded: the mapping step maps the settled calls, then fails the run
+      // with the processor's error.
       const publishDeclinedApproval = async <
         Declined extends {
           toolCallId: string;
@@ -697,19 +715,29 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           structuredClone(deniedChunk.metadata),
         );
         let blocked = undefined as TripwirePayload | undefined;
-        const processed = await processAndEnqueueOutputChunk(deniedChunk, {
-          runner: declineProcessorRunner,
-          processorStates,
-          observabilityContext: declineObservabilityContext,
-          requestContext: factoryRequestContext,
-          messageList,
-          streamWriter: declineStreamWriter,
-          controller,
-          onBlocked: tripwire => {
-            blocked = tripwire;
-          },
-          holdTripwire: true,
-        });
+        let processed: ChunkType<OUTPUT> | null;
+        try {
+          processed = await processAndEnqueueOutputChunk(deniedChunk, {
+            runner: declineProcessorRunner,
+            processorStates,
+            observabilityContext: declineObservabilityContext,
+            requestContext: factoryRequestContext,
+            messageList,
+            streamWriter: declineStreamWriter,
+            controller,
+            onBlocked: tripwire => {
+              blocked = tripwire;
+            },
+            holdTripwire: true,
+          });
+        } catch (error) {
+          // The processor failed rather than blocked (a block reaches onBlocked). The unprocessed
+          // decline stays unpublished and unrecorded, and the batch stops here. Calls of the batch
+          // that already ran are not lost with it: the error goes to the mapping step, which maps
+          // them and then fails the run with it.
+          batchStoppedAtDecline = true;
+          return { ...declined, declineFailed: error } as Declined;
+        }
         if (processed) await options?.onChunk?.(processed);
         const settled = {
           ...declined,
@@ -724,7 +752,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           providerMetadata as ProviderMetadata | undefined,
           () => _internal?.generateId?.() ?? crypto.randomUUID(),
         );
-        batchStoppedAtBlockedDecline = true;
+        batchStoppedAtDecline = true;
         return { ...settled, declineBlocked: blocked };
       };
 

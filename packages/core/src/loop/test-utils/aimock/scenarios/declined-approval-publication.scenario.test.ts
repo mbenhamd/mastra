@@ -315,9 +315,14 @@ describe('AIMock loop scenario: declined approval publication', () => {
     },
   );
 
-  it.each(routes)(
-    'publishes and records an approved call that ran before a decline a processor blocks ($route route)',
-    async ({ evented }) => {
+  it.each(
+    routes.flatMap(route => [
+      { ...route, outcome: 'blocks' as const },
+      { ...route, outcome: 'throws on' as const },
+    ]),
+  )(
+    'publishes and records an approved call that ran before a decline a processor $outcome ($route route)',
+    async ({ evented, outcome }) => {
       if (evented) vi.stubEnv('MASTRA_EVENTED_EXECUTION', 'true');
       const llm = getMock();
       const executed: string[] = [];
@@ -335,7 +340,10 @@ describe('AIMock loop scenario: declined approval publication', () => {
       const blocker: Processor = {
         id: 'decline-blocker',
         processOutputStream: async ({ part, abort }) => {
-          if (part.type === 'tool-output-denied') abort('Declines are not shown here.');
+          if (part.type === 'tool-output-denied') {
+            if (outcome === 'throws on') throw new Error('The decline processor failed.');
+            abort('Declines are not shown here.');
+          }
           // Marks the results the output processors handled.
           if (part.type === 'tool-result')
             return { ...part, payload: { ...part.payload, result: { processed: true } } };
@@ -381,16 +389,27 @@ describe('AIMock loop scenario: declined approval publication', () => {
         );
 
         // The copy that ran is published once, as the output processors returned it, and then the
-        // decline's tripwire ends the run: the decline is not shown and the rename never asks.
+        // decline's tripwire, or the processor's error, ends the run: the decline is not shown and
+        // the rename never asks.
         const segments = [...asked, ...approved, ...declined];
         expect(indexesOf(segments, 'tool-result', 'call_copy_1')).toHaveLength(1);
         const copyResult = indexesOf(declined, 'tool-result', 'call_copy_1');
         expect(copyResult).toHaveLength(1);
         expect(declined[copyResult[0]!]).toMatchObject({ payload: { result: { processed: true } } });
         const tripwires = declined.flatMap((chunk, index) => (chunk.type === 'tripwire' ? [index] : []));
-        expect(tripwires).toHaveLength(1);
-        expect(declined[tripwires[0]!]).toMatchObject({ payload: { reason: 'Declines are not shown here.' } });
-        expect(copyResult[0]!).toBeLessThan(tripwires[0]!);
+        const errors = declined.flatMap((chunk, index) => (chunk.type === 'error' ? [index] : []));
+        const [ending] = outcome === 'blocks' ? tripwires : errors;
+        expect(outcome === 'blocks' ? [tripwires.length, errors.length] : [errors.length, tripwires.length]).toEqual([
+          1, 0,
+        ]);
+        if (outcome === 'blocks') {
+          expect(declined[ending!]).toMatchObject({ payload: { reason: 'Declines are not shown here.' } });
+        } else {
+          expect(String((declined[ending!]!.payload as { error?: Error }).error?.message)).toContain(
+            'The decline processor failed.',
+          );
+        }
+        expect(copyResult[0]!).toBeLessThan(ending!);
         expect(indexesOf(segments, 'tool-output-denied', 'call_delete_1')).toEqual([]);
         expect(indexesOf(segments, 'tool-call-approval', 'call_rename_1')).toEqual([]);
 
@@ -405,6 +424,12 @@ describe('AIMock loop scenario: declined approval publication', () => {
         const { calls, pending } = await recalledCalls(memory, threadId, resourceId);
         expect(calls.filter(call => call.toolCallId === 'call_rename_1' && call.state === 'result')).toEqual([]);
         expect(pending).not.toContain('call_rename_1');
+        // The decline the processor failed on is not recorded either.
+        if (outcome === 'throws on') {
+          expect(calls.filter(call => call.toolCallId === 'call_delete_1' && call.state === 'output-denied')).toEqual(
+            [],
+          );
+        }
       } finally {
         await mastra.shutdown();
       }

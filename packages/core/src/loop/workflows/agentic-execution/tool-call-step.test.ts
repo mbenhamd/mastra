@@ -3770,15 +3770,47 @@ describe('createToolCallStep tool approval workflow', () => {
       expectNoToolExecution();
     });
 
-    it('fails the step, and never publishes the unprocessed decline, when a processor throws', async () => {
-      const { execution, onChunk } = declineWith(() => {
-        throw new Error('redactor failed');
+    it('returns the error for the mapping step, and stops the batch, when a processor throws', async () => {
+      const failure = new Error('redactor failed');
+      const { execution, onChunk, declineStep } = declineWith(() => {
+        throw failure;
       });
 
-      await expect(execution).rejects.toThrow('redactor failed');
+      // The step settles, so the calls of the batch that already ran still reach the mapping step,
+      // which maps them and then fails the run with this error (see llm-mapping-step).
+      const settled = (await execution) as Record<string, unknown>;
+      expect(settled.declineFailed).toBe(failure);
+      expect(settled).not.toHaveProperty('declinePublished');
+      expect(settled).not.toHaveProperty('declineBlocked');
 
+      // The unprocessed decline is neither published nor recorded.
       expect(published('tool-output-denied')).toEqual([]);
       expect(onChunk).not.toHaveBeenCalled();
+      expect(
+        messageList.get.response
+          .db()
+          .flatMap(message => message.content.parts ?? [])
+          .filter(part => part.type === 'tool-invocation'),
+      ).toEqual([]);
+      expectNoToolExecution();
+
+      // No later call of the batch runs or asks for approval.
+      suspend.mockResolvedValueOnce(undefined);
+      const laterCall = { toolCallId: 'later-call-id', toolName: 'test-tool', args: { param: 'later' } };
+      await expect(
+        declineStep.execute(
+          makeExecuteParams({
+            inputData: laterCall,
+            writer: new ToolStream({
+              prefix: 'tool',
+              callId: 'later-call-id',
+              name: 'test-tool',
+              runId: 'test-run-id',
+            }),
+          }),
+        ),
+      ).resolves.toEqual(laterCall);
+      expect(suspend).not.toHaveBeenCalled();
       expectNoToolExecution();
     });
 

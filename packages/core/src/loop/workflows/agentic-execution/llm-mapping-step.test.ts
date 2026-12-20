@@ -459,6 +459,86 @@ describe('createLLMMappingStep HITL behavior', () => {
       expect(bail).toHaveBeenCalledTimes(1);
       expect(bail.mock.calls[0]![0].stepResult).toMatchObject({ reason: 'tripwire', isContinued: false });
     });
+
+    it('maps a call after the decline that had already started, so the work it did is kept', async () => {
+      const step = withOutputProcessor(({ part }) => part);
+      const [callA, callB] = stoppedBatch();
+      // C started before the batch stopped (eager work the tool-call step adopted) and returned.
+      const startedC = { toolCallId: 'call-c', toolName: 'plain-op', args: { n: 3 }, result: { done: 'c' } };
+
+      await step.execute(createExecuteParams([callA!, callB!, startedC]));
+
+      expect(enqueued()).toEqual([
+        expect.objectContaining({ type: 'tool-result', payload: expect.objectContaining({ toolCallId: 'call-a' }) }),
+        expect.objectContaining({ type: 'tool-result', payload: expect.objectContaining({ toolCallId: 'call-c' }) }),
+        { type: 'tripwire', payload: declineTripwire },
+      ]);
+      expect(recordedCallIds()).toEqual([
+        ['call-a', 'result'],
+        ['call-c', 'result'],
+      ]);
+      expect(bail.mock.calls[0]![0].stepResult).toMatchObject({ reason: 'tripwire', isContinued: false });
+    });
+
+    describe('when the processor failed on the decline instead', () => {
+      const failure = new Error('decline processor failed');
+      const failedBatch = (): ToolCallOutput[] =>
+        stoppedBatch().map(toolCall =>
+          toolCall.toolCallId === 'call-b'
+            ? {
+                toolCallId: 'call-b',
+                toolName: 'sensitive-op',
+                args: { n: 2 },
+                approval: { id: 'call-b', approved: false, reason: 'No' },
+                declineFailed: failure,
+              }
+            : toolCall,
+        );
+
+      it('maps the calls that ran through the processors once, then fails the run with the error', async () => {
+        const step = withOutputProcessor(({ part }) =>
+          part.type === 'tool-result' ? { ...part, payload: { ...part.payload, result: '[redacted]' } } : part,
+        );
+
+        await expect(step.execute(createExecuteParams(failedBatch()))).rejects.toBe(failure);
+
+        // A is published once, as processed; B's decline and a tripwire never are; C never ran.
+        expect(enqueued()).toEqual([
+          expect.objectContaining({
+            type: 'tool-result',
+            payload: expect.objectContaining({ toolCallId: 'call-a', result: '[redacted]' }),
+          }),
+        ]);
+        expect(recordedCallIds()).toEqual([['call-a', 'result']]);
+        expect(bail).not.toHaveBeenCalled();
+      });
+
+      it('fails the run with the error, publishing and recording nothing, for a single declined call', async () => {
+        const step = withOutputProcessor(({ part }) => part);
+        const [, callB] = failedBatch();
+
+        await expect(step.execute(createExecuteParams([callB!]))).rejects.toBe(failure);
+
+        expect(enqueued()).toEqual([]);
+        expect(recordedCallIds()).toEqual([]);
+        expect(messageList.add).not.toHaveBeenCalled();
+        expect(bail).not.toHaveBeenCalled();
+      });
+
+      it('keeps the ending of a call before the decline whose own processing ended the run', async () => {
+        const step = withOutputProcessor(({ part, abort }) =>
+          part.type === 'tool-result' ? abort('result blocked') : part,
+        );
+
+        await step.execute(createExecuteParams(failedBatch()));
+
+        expect(enqueued()).toEqual([
+          expect.objectContaining({ type: 'tripwire', payload: expect.objectContaining({ reason: 'result blocked' }) }),
+        ]);
+        expect(bail).toHaveBeenCalledTimes(1);
+        expect(bail.mock.calls[0]![0].stepResult).toMatchObject({ reason: 'tripwire', isContinued: false });
+      });
+    });
   });
 
   it('should emit tool-error for tools with errors and continue the loop for self-recovery', async () => {

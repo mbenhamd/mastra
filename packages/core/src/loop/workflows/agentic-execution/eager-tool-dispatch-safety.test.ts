@@ -2226,3 +2226,94 @@ describe('eager tool dispatch — runtime suspension handback', () => {
     expect(types).not.toContain('tool-call-suspended');
   }, 30000);
 });
+
+describe('eager tool dispatch — calls behind an approval', () => {
+  // A and B need approval, so the foreach runs them; C is an ordinary eligible tool. The foreach
+  // runs the batch in model order and B's decline can end it, so C must wait for A and B rather
+  // than start while the model is still streaming: work it did then would be dropped with the
+  // rest of the batch.
+  it.each(['blocks', 'throws'] as const)(
+    'does not start a later call early when an earlier one needs approval (decline processor %s)',
+    async outcome => {
+      const storage = new InMemoryStore();
+      const { record } = createRecorder();
+      const executions = { a: 0, b: 0, c: 0 };
+      const tool = (id: 'a' | 'b' | 'c', requireApproval: boolean) =>
+        createTool({
+          id: `tool-${id}`,
+          description: `Tool ${id}`,
+          inputSchema: z.object({ value: z.string() }),
+          outputSchema: z.object({ value: z.string() }),
+          requireApproval,
+          execute: async ({ value }) => {
+            executions[id] += 1;
+            return { value };
+          },
+        });
+      const agent = new Agent({
+        id: `eager-behind-approval-agent-${outcome}`,
+        name: 'Eager behind approval agent',
+        instructions: 'Call the tools.',
+        model: createOneShotToolCallModel(
+          [
+            { toolCallId: 'call-a', toolName: 'tool-a', input: { value: 'a' } },
+            { toolCallId: 'call-b', toolName: 'tool-b', input: { value: 'b' } },
+            { toolCallId: 'call-c', toolName: 'tool-c', input: { value: 'c' } },
+          ],
+          record,
+        ),
+        tools: { 'tool-a': tool('a', true), 'tool-b': tool('b', true), 'tool-c': tool('c', false) },
+      });
+      new Mastra({ agents: { agent }, logger: false, storage });
+      const outputProcessors = [
+        {
+          id: 'decline-guard',
+          processOutputStream: async ({ part, abort }: any) => {
+            if (part.type !== 'tool-output-denied') return part;
+            if (outcome === 'throws') throw new Error('decline guard failed');
+            abort('decline blocked');
+          },
+        },
+      ];
+      const options = { maxSteps: 1, eagerToolExecution: true, outputProcessors } as const;
+
+      const stream = await agent.stream('go', options);
+      const first = await drain(stream);
+      expect(first.filter(chunk => chunk.type === 'tool-call-approval').map(chunk => chunk.payload.toolCallId)).toEqual(
+        ['call-a'],
+      );
+      expect(executions).toEqual({ a: 0, b: 0, c: 0 });
+
+      const second = await drain(
+        await agent.resumeStream({ approved: true }, { runId: stream.runId, toolCallId: 'call-a', ...options }),
+      );
+      expect(
+        second.filter(chunk => chunk.type === 'tool-call-approval').map(chunk => chunk.payload.toolCallId),
+      ).toEqual(['call-b']);
+      expect(executions).toEqual({ a: 1, b: 0, c: 0 });
+
+      const third = await drain(
+        await agent.resumeStream(
+          { approved: false, reason: 'not now' },
+          { runId: stream.runId, toolCallId: 'call-b', ...options },
+        ),
+      );
+      expect(executions).toEqual({ a: 1, b: 0, c: 0 });
+      expect(third.filter(chunk => chunk.type === 'tool-output-denied')).toEqual([]);
+      // A ran before the decline: its result is mapped once, as the batch ends.
+      expect(third.filter(chunk => chunk.type === 'tool-result').map(chunk => chunk.payload.toolCallId)).toEqual([
+        'call-a',
+      ]);
+      if (outcome === 'blocks') {
+        expect(third.filter(chunk => chunk.type === 'tripwire').map(chunk => chunk.payload.reason)).toEqual([
+          'decline blocked',
+        ]);
+      } else {
+        expect(
+          third.filter(chunk => chunk.type === 'error').map(chunk => String(chunk.payload?.error?.message ?? '')),
+        ).toEqual([expect.stringContaining('decline guard failed')]);
+      }
+    },
+    30000,
+  );
+});

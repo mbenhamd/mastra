@@ -96,7 +96,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
   const streamWriter = rest.outputWriter
     ? { custom: async (data: { type: string }) => rest.outputWriter(data as ChunkType<OUTPUT>) }
     : undefined;
-  // Set when this step publishes a tripwire, which ends the run's stream (see endAtBlockedDecline).
+  // Set when this step publishes a tripwire, which ends the run's stream (see endAtStoppedBatch).
   let publishedTripwire = false;
   // Helper function to process a chunk through output processors and enqueue it.
   // Returns the processed chunk, or null if the chunk was blocked by a processor.
@@ -962,19 +962,30 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
   type MappedIteration = z.infer<typeof llmIterationOutputSchema>;
 
   /**
-   * An output processor blocked a decline of this batch, and the tool-call step stopped the batch
-   * there (see its publishDeclinedApproval): no call after the decline started. The calls before
-   * it are mapped as usual, so one that ran is published, processed and recorded, then the run
-   * ends with the decline's tripwire. A call before it whose own processing already ended the run,
-   * or a request abort, keeps that ending.
+   * An output processor blocked a decline of this batch, or failed on it, and the tool-call step
+   * stopped the batch there (see its publishDeclinedApproval). The calls of the batch that settled
+   * are mapped as usual, so one that ran is published, processed and recorded once: the calls
+   * before the decline, and any after it that had already started (work the LLM step started
+   * eagerly, which the tool-call step adopts). A call after it that never started is not mapped.
+   * Then the run ends with the decline's tripwire, or fails with the processor's error. A settled
+   * call whose own processing already ended the run, or a request abort, keeps that ending.
    */
-  async function endAtBlockedDecline(params: MappingStepParams, blockedAt: number) {
-    const tripwire = params.inputData[blockedAt]!.declineBlocked!;
+  async function endAtStoppedBatch(
+    params: MappingStepParams,
+    stoppedAt: number,
+  ): Promise<{ ended: Awaited<ReturnType<MappingStepParams['bail']>> } | { failed: unknown }> {
+    const stoppedBy = params.inputData[stoppedAt]!;
+    const settled = params.inputData.filter(
+      (toolCall, index) =>
+        index < stoppedAt ||
+        (index > stoppedAt && ('result' in toolCall || toolCall.error !== undefined || toolCall.aborted === true)),
+    );
+    if (stoppedBy.declineFailed !== undefined && settled.length === 0) return { failed: stoppedBy.declineFailed };
     publishedTripwire = false;
     let bailedWith: MappedIteration | undefined;
     const mapped = await mappingStep.execute({
       ...params,
-      inputData: params.inputData.slice(0, blockedAt),
+      inputData: settled,
       bail: (result: MappedIteration) => {
         bailedWith = result;
         return undefined as unknown as ReturnType<MappingStepParams['bail']>;
@@ -982,28 +993,48 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     });
     const iteration = (bailedWith ?? mapped) as MappedIteration;
     const endedBy = iteration.stepResult.reason;
-    if (endedBy === 'tripwire' || endedBy === 'abort') return params.bail(iteration);
-    if (!publishedTripwire) safeEnqueue(rest.controller, { type: 'tripwire', payload: tripwire } as ChunkType<OUTPUT>);
+    if (endedBy === 'tripwire' || endedBy === 'abort') return { ended: params.bail(iteration) };
+    if (stoppedBy.declineFailed !== undefined) {
+      if (!publishedTripwire) return { failed: stoppedBy.declineFailed };
+      // A settled call's own processing already ended the stream with its tripwire; the
+      // run keeps that ending, and the decline's failure is logged rather than lost.
+      rest.logger?.error?.('An output processor failed on a declined tool call after the run had ended', {
+        runId: rest.runId,
+        toolCallId: stoppedBy.toolCallId,
+        error: stoppedBy.declineFailed,
+      });
+    }
+    if (!publishedTripwire) {
+      safeEnqueue(rest.controller, { type: 'tripwire', payload: stoppedBy.declineBlocked! } as ChunkType<OUTPUT>);
+    }
     const { terminalToolResult: _terminalToolResult, ...ended } = iteration;
-    return params.bail({
-      ...ended,
-      stepResult: { ...iteration.stepResult, reason: 'tripwire', isContinued: false },
-      messages: {
-        all: rest.messageList.get.all.aiV5.model(),
-        user: rest.messageList.get.input.aiV5.model(),
-        nonUser: rest.messageList.get.response.aiV5.model(),
-      },
-    });
+    return {
+      ended: params.bail({
+        ...ended,
+        stepResult: { ...iteration.stepResult, reason: 'tripwire', isContinued: false },
+        messages: {
+          all: rest.messageList.get.all.aiV5.model(),
+          user: rest.messageList.get.input.aiV5.model(),
+          nonUser: rest.messageList.get.response.aiV5.model(),
+        },
+      }),
+    };
   }
 
   return {
     ...mappingStep,
     execute: async (params: MappingStepParams) => {
-      const blockedAt = params.inputData?.findIndex(toolCall => toolCall.declineBlocked !== undefined) ?? -1;
-      const result = blockedAt < 0 ? await mappingStep.execute(params) : await endAtBlockedDecline(params, blockedAt);
+      const stoppedAt =
+        params.inputData?.findIndex(
+          toolCall => toolCall.declineBlocked !== undefined || toolCall.declineFailed !== undefined,
+        ) ?? -1;
+      const stopped = stoppedAt < 0 ? undefined : await endAtStoppedBatch(params, stoppedAt);
+      const result =
+        stopped === undefined ? await mappingStep.execute(params) : 'ended' in stopped ? stopped.ended : undefined;
       // The iteration has written its tool results; what follows belongs to the next one.
       const located = readScoped(scopeCtx, STEP_CONTENT_KEY, 'stepContent');
       if (located) rest.messageList.closeStepContent(located.location);
+      if (stopped && 'failed' in stopped) throw stopped.failed;
       return result;
     },
   };

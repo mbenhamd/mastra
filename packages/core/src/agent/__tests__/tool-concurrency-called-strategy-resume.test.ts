@@ -2,10 +2,13 @@ import { convertArrayToReadableStream, MockLanguageModelV2 } from '@internal/ai-
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod/v4';
 import { Mastra } from '../../mastra';
+import { RequestContext } from '../../request-context';
 import { InMemoryStore } from '../../storage';
 import { createTool } from '../../tools';
 import { delay } from '../../utils';
 import { Agent } from '../agent';
+import { TOOL_PERMISSION_POLICY_KEY } from '../tool-permission-prefilter';
+import type { ToolPermissionPolicy } from '../tool-permission-prefilter';
 
 /**
  * Resuming a batch of suspended tool calls under the 'called' strategy must keep the
@@ -212,4 +215,101 @@ describe("toolCallConcurrency strategy: 'called' across resume (#24581)", () => 
     expect(tracker.resumed).toBe(3);
     expect(tracker.peak).toBe(1);
   });
+});
+
+describe('a resumed approval batch whose permission rule changed while it waited', () => {
+  // B asks only because of a session permission rule; C is allowed. The rule turns to allow while
+  // B waits, so nothing in the batch asks any more and the 'called' limit alone would run B and C
+  // together. The answer to B still decides the batch: its decline can end it, so C stays behind.
+  it.each(['blocks', 'throws'] as const)(
+    'does not run the next call beside a declined one (decline processor %s)',
+    async outcome => {
+      const executions = { b: 0, c: 0 };
+      const tool = (id: 'b' | 'c') =>
+        createTool({
+          id: `tool-${id}`,
+          description: id,
+          inputSchema: z.object({ q: z.string() }),
+          execute: async () => {
+            executions[id] += 1;
+            return { ok: true };
+          },
+        });
+      const agent = new Agent({
+        id: `permission-flip-${outcome}`,
+        name: 'permission flip',
+        instructions: 'x',
+        model: supervisorModel(['tool-b', 'tool-c']),
+        tools: { 'tool-b': tool('b'), 'tool-c': tool('c') },
+      });
+      new Mastra({ agents: { agent }, logger: false, storage: new InMemoryStore() });
+      const withPolicy = (policy: ToolPermissionPolicy) => {
+        const requestContext = new RequestContext();
+        requestContext.set(TOOL_PERMISSION_POLICY_KEY, policy);
+        return requestContext;
+      };
+      const toolCallConcurrency = { limit: 2, strategy: 'called' as const };
+
+      const stream = await agent.stream('go', {
+        toolCallConcurrency,
+        requestContext: withPolicy(toolName => (toolName === 'tool-b' ? 'ask' : 'allow')),
+      });
+      const approvals: string[] = [];
+      for await (const chunk of stream.fullStream) {
+        if (chunk.type === 'tool-call-approval') approvals.push(chunk.payload.toolCallId);
+      }
+      expect(approvals).toEqual(['call-0']);
+      expect(executions).toEqual({ b: 0, c: 0 });
+
+      let entered!: () => void;
+      const processorEntered = new Promise<void>(resolve => (entered = resolve));
+      let release!: () => void;
+      const processorReleased = new Promise<void>(resolve => (release = resolve));
+      const outputProcessors = [
+        {
+          id: 'decline-guard',
+          processOutputStream: async ({ part, abort }: any) => {
+            if (part.type !== 'tool-output-denied') return part;
+            entered();
+            await processorReleased;
+            if (outcome === 'throws') throw new Error('decline guard failed');
+            abort('decline blocked');
+          },
+        },
+      ];
+      const resumed = await agent.resumeStream(
+        { approved: false, reason: 'not now' },
+        {
+          runId: stream.runId,
+          toolCallId: 'call-0',
+          toolCallConcurrency,
+          outputProcessors,
+          requestContext: withPolicy(() => 'allow'),
+        },
+      );
+      const chunks: any[] = [];
+      const drained = (async () => {
+        for await (const chunk of resumed.fullStream) chunks.push(chunk);
+      })();
+      await processorEntered;
+      await delay(50);
+      expect(executions).toEqual({ b: 0, c: 0 });
+      release();
+      await drained;
+
+      expect(executions).toEqual({ b: 0, c: 0 });
+      expect(chunks.filter(chunk => chunk.type === 'tool-output-denied')).toEqual([]);
+      expect(chunks.filter(chunk => chunk.type === 'tool-result')).toEqual([]);
+      if (outcome === 'blocks') {
+        expect(chunks.filter(chunk => chunk.type === 'tripwire').map(chunk => chunk.payload.reason)).toEqual([
+          'decline blocked',
+        ]);
+      } else {
+        expect(
+          chunks.filter(chunk => chunk.type === 'error').map(chunk => String(chunk.payload?.error?.message ?? '')),
+        ).toEqual([expect.stringContaining('decline guard failed')]);
+      }
+    },
+    30000,
+  );
 });
