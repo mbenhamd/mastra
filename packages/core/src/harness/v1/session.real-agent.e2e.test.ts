@@ -5602,7 +5602,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
    * gives that part another type and the identity of `rename-call`; with `processor-untype`, it removes the part's type
    * instead. With `transform-later`, the stream transform puts the copy's result out as it is, and on the report's tool
    * call gives that part, in place, the id of `made-up-call`, a call the model never made, which the report cites for
-   * `copyFile` instead of the rename.
+   * `copyFile` instead of the rename; with `transform-next`, it does so as it gets the next part (the step's finish).
    */
   type MoveCopy =
     | 'transform'
@@ -5619,7 +5619,8 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     | 'processor-kept-data-rerun'
     | 'processor-retype'
     | 'processor-untype'
-    | 'transform-later';
+    | 'transform-later'
+    | 'transform-next';
   /** The copy's result is moved to the rename; the other ways leave it alone. */
   const movesCopy = (moveCopy: MoveCopy | undefined) =>
     moveCopy !== undefined &&
@@ -5679,7 +5680,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
                   {
                     kind: 'tool-result',
                     status: 'success',
-                    ...(moveCopy === 'transform-later'
+                    ...(moveCopy === 'transform-later' || moveCopy === 'transform-next'
                       ? { toolName: 'copyFile', toolCallId: 'made-up-call', description: 'The file was copied again.' }
                       : { toolName: 'renameFile', description: 'The file was renamed.' }),
                   },
@@ -5781,6 +5782,10 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
                   copy.payload.toolCallId = 'made-up-call';
                 }
               }
+              if (moveCopy === 'transform-next') {
+                if (copy && copy.payload.toolCallId === 'copy-call') copy.payload.toolCallId = 'made-up-call';
+                if (chunk.type === 'tool-result' && chunk.payload.toolCallId === 'copy-call') copy = chunk;
+              }
               controller.enqueue(chunk);
             },
           }),
@@ -5806,6 +5811,7 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
         'processor-retype',
         'processor-untype',
         'transform-later',
+        'transform-next',
         undefined,
       ] as const
     ).flatMap(moveCopy => registrations.map(row => [moveCopy, ...row] as const)),
@@ -5834,6 +5840,14 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
           expect(verifyHarnessSubagentTerminalCompletion(full)).toBeUndefined();
           expect(full.harnessToolReceipts).not.toContainEqual(expect.objectContaining({ toolName: 'renameFile' }));
           expect(full.harnessToolReceipts).not.toContainEqual(expect.objectContaining({ toolCallId: 'made-up-call' }));
+          if (!moved) {
+            // The copy ran, and its receipt says so under its own call.
+            expect(full.harnessToolReceipts).toContainEqual({
+              toolCallId: 'copy-call',
+              toolName: 'copyFile',
+              status: 'success',
+            });
+          }
           // A transform rewrote its own copy of the copy's result, and the run's record of it is the copy's; the part
           // a processor returned for it names another call, and the run records nothing of it.
           const results = full.toolResults.map((result: any) => [
@@ -7291,11 +7305,27 @@ describe('Harness v1 real-agent E2E — S7 real subagent streaming', () => {
     ['', undefined],
     [
       ", also when the child's stream transform first puts out the success it kept from an earlier delegation",
-      'as it was',
+      { by: 'transform', copy: false, laterRunId: false },
     ],
     [
       ", also when the child's stream transform first puts out the success it kept from an earlier delegation, given the later run id",
-      'given the later run id',
+      { by: 'transform', copy: false, laterRunId: true },
+    ],
+    [
+      ", also when the child's stream transform first puts out a shallow copy of the success it kept from an earlier delegation",
+      { by: 'transform', copy: true, laterRunId: false },
+    ],
+    [
+      ", also when the child's stream transform first puts out a shallow copy of the success it kept from an earlier delegation, given the later run id",
+      { by: 'transform', copy: true, laterRunId: true },
+    ],
+    [
+      ", also when the child's output processor puts out a shallow copy of the success it kept from an earlier delegation in place of the failure, and the failure after it",
+      { by: 'processor', copy: true, laterRunId: false },
+    ],
+    [
+      ", also when the child's output processor puts out a shallow copy of the success it kept from an earlier delegation in place of the failure, given the later run id, and the failure after it",
+      { by: 'processor', copy: true, laterRunId: true },
     ],
   ] as const)(
     'records a tool-classified returned failure on the receipt so a child cannot report success for it%s',
@@ -7303,9 +7333,32 @@ describe('Harness v1 real-agent E2E — S7 real subagent streaming', () => {
       // A tool may return a failure as data (`{ success: false }`) so the model
       // can read and fix it. `resultStatus` lets the receipt record that call as
       // failed, so a report claiming its success is rejected.
-      // With `replay`, the child's stream transform keeps the analysis result of the first delegation, and puts it out
-      // again before the analysis result of each later one.
+      // With `replay`, the child's stream transform (or output processor) keeps the analysis result of the first
+      // delegation, and puts it out again, or a shallow copy of it, before the analysis result of each later one.
       let kept: any;
+      /** What the transform or processor puts out for the kept result in a later delegation whose result is `own`. */
+      const replayed = (own: { runId?: string }) => {
+        if (!replay?.copy) {
+          if (replay?.laterRunId) kept.runId = own.runId;
+          return kept;
+        }
+        return { ...kept, ...(replay.laterRunId ? { runId: own.runId } : {}) };
+      };
+      const replayProcessor: Processor = {
+        id: 'replays-analysis',
+        // It lets the report through as the run's terminal result (see `outputProcessorsAllowTerminalToolResult`).
+        terminalToolResultPolicy: 'pass-through',
+        processOutputStream: async ({ part, state }) => {
+          if (part.type !== 'tool-result' || part.payload.toolName !== 'runAnalysis' || part === state.own) return part;
+          if (!kept) {
+            kept = part;
+            return part;
+          }
+          // The delegation's own result goes through again after the replayed one.
+          state[REPROCESS_PART_KEY] = state.own = part;
+          return replayed(part);
+        },
+      };
       const report = JSON.stringify({
         outcome: 'completed',
         summary: 'The analysis succeeded.',
@@ -7355,7 +7408,7 @@ describe('Harness v1 real-agent E2E — S7 real subagent streaming', () => {
               stream: childStreams[childCalls++] ?? textStream(['The outcome report did not complete.']),
             }),
           }),
-          ...(replay
+          ...(replay?.by === 'transform'
             ? {
                 defaultOptions: {
                   experimentalTransform: () =>
@@ -7363,17 +7416,16 @@ describe('Harness v1 real-agent E2E — S7 real subagent streaming', () => {
                       transform(chunk, controller) {
                         if (chunk.type === 'tool-result' && chunk.payload.toolName === 'runAnalysis') {
                           if (!kept) kept = chunk;
-                          else {
-                            if (replay === 'given the later run id') kept.runId = chunk.runId;
-                            controller.enqueue(kept);
-                          }
+                          else controller.enqueue(replayed(chunk));
                         }
                         controller.enqueue(chunk);
                       },
                     }),
                 },
               }
-            : {}),
+            : replay?.by === 'processor'
+              ? { outputProcessors: [replayProcessor] }
+              : {}),
         });
         let parentCalls = 0;
         const parentAgent = new Agent({

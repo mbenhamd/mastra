@@ -6,6 +6,7 @@ import {
   bindToolTerminalSource,
   bindToolTerminalTransforms,
   claimProcessorOutput,
+  detachToolEvidence,
   misattributesToolTerminal,
 } from './tool-terminal-source';
 
@@ -618,7 +619,13 @@ describe('bindToolTerminalTransforms', () => {
     ]);
   });
 
-  it.each(['as it went out', 'given the later run id', 'withheld, then named for its call again'] as const)(
+  it.each([
+    'as it went out',
+    'given the later run id',
+    'withheld, then named for its call again',
+    'in a shallow copy',
+    'in a shallow copy with the later run id',
+  ] as const)(
     "puts out only a later run's own result when a transform first puts out a part it kept from an earlier run (%s)",
     async how => {
       let kept: Part | undefined;
@@ -629,7 +636,9 @@ describe('bindToolTerminalTransforms', () => {
               if (kept) {
                 if (how === 'given the later run id') kept.runId = runId;
                 if (how === 'withheld, then named for its call again') kept.payload.toolName = 'copyFile';
-                controller.enqueue(kept);
+                if (how === 'in a shallow copy') controller.enqueue({ ...kept });
+                else if (how === 'in a shallow copy with the later run id') controller.enqueue({ ...kept, runId });
+                else controller.enqueue(kept);
               } else if (how === 'withheld, then named for its call again') {
                 // Named for another tool, it does not come out.
                 kept = { ...part, payload: { ...part.payload, toolName: 'unrelated' } };
@@ -650,6 +659,35 @@ describe('bindToolTerminalTransforms', () => {
       expect(later.map(misattributesToolTerminal)).toEqual([false]);
     },
   );
+
+  it('puts out a terminal as it was when a transform put it out, whatever the transform does to it after', async () => {
+    let held: Part | undefined;
+    const reader = bindToolTerminalTransforms(
+      streamOf([...published(result('copy-call', 'copyFile', 'first')), text('later'), text('last')]),
+      [
+        transformOf((part, controller) => {
+          if (held) {
+            // Once the reader has the result, as the transform gets the next part.
+            held.payload.toolCallId = 'made-up-call';
+            held.payload.result = 'changed';
+            held.type = 'tool-error';
+          }
+          if (part.type === 'tool-result') held = part;
+          controller.enqueue(part);
+        }),
+      ],
+    ).getReader();
+    const first = await reader.read();
+    const rest: Part[] = [];
+    for (let next = await reader.read(); !next.done; next = await reader.read()) rest.push(next.value);
+
+    expect(first.value).toEqual(result('copy-call', 'copyFile', 'first'));
+    expect(misattributesToolTerminal(first.value)).toBe(false);
+    expect(getChunkProducedAt(first.value!)).toBe(1_000);
+    expect(rest.map(part => part.payload.text)).toEqual(['later', 'last']);
+    // The part the transform holds is changed.
+    expect(held!.payload.toolCallId).toBe('made-up-call');
+  });
 
   /** A provider's `webSearch` result for `search-call`; with `preliminary`, a preview its final result follows. */
   const provider = (value: string, preliminary?: boolean): Part => ({
@@ -979,6 +1017,76 @@ describe('the copy of a tool terminal a stream transform gets', () => {
     // The copy's properties are its own.
     seen.bytes.info.units = 'edited';
     expect(info.units).toBe('bytes');
+  });
+
+  it('keeps the own properties of a DataView, and of a typed array of up to 4096 elements, besides its elements', async () => {
+    const tag = Symbol('tag');
+    const annotate = <T extends object>(view: T) => Object.assign(view, { name: 'report', [tag]: 'marked' });
+    const value = {
+      plain: new Uint8Array([1, 2, 3]),
+      small: annotate(new Uint8Array(4096).fill(4)),
+      view: annotate(new DataView(new ArrayBuffer(8), 2, 4)),
+      largeView: annotate(new DataView(new ArrayBuffer(2 * 1024 * 1024))),
+    };
+    const seen = await throughTransform(value);
+
+    expect([...seen.plain]).toEqual([1, 2, 3]);
+    expect(Object.keys(seen.plain)).toEqual(['0', '1', '2']);
+    for (const key of ['small', 'view', 'largeView'] as const) {
+      expect(seen[key]).not.toBe(value[key]);
+      expect([seen[key].name, seen[key][tag]]).toEqual(['report', 'marked']);
+    }
+    expect(seen.small).toHaveLength(4096);
+    expect(seen.small.every((byte: number) => byte === 4)).toBe(true);
+    // Over a copy of just the bytes it covers.
+    expect([seen.view.byteLength, seen.view.buffer.byteLength, seen.largeView.byteLength]).toEqual([
+      4,
+      4,
+      2 * 1024 * 1024,
+    ]);
+  });
+
+  it.each([
+    ['Buffer', (size: number) => Buffer.alloc(size, 6)],
+    ['Uint8Array', (size: number) => new Uint8Array(size).fill(6)],
+  ] as const)(
+    'copies a typed array of more than 4096 elements (a 2 MiB %s) with its symbol-keyed properties, at the cost of its bytes',
+    async (name, make) => {
+      const tag = Symbol('tag');
+      const large = Object.assign(make(2 * 1024 * 1024), { name: 'report', [tag]: 'marked' });
+      const justOver = Object.assign(make(4097), { name: 'report', [tag]: 'marked' });
+      const seen = await throughTransform({ large, justOver });
+
+      for (const copy of [seen.large, seen.justOver]) {
+        expect([copy instanceof Uint8Array, Buffer.isBuffer(copy)]).toEqual([true, name === 'Buffer']);
+        expect(copy[tag]).toBe('marked');
+        // Its string-keyed properties besides its elements are not kept.
+        expect(Object.prototype.hasOwnProperty.call(copy, 'name')).toBe(false);
+      }
+      expect([seen.large.length, seen.justOver.length]).toEqual([2 * 1024 * 1024, 4097]);
+      expect(Buffer.compare(Buffer.from(seen.large), Buffer.from(large))).toBe(0);
+      seen.large[0] = 0;
+      expect(large[0]).toBe(6);
+
+      // Copying it takes about as long as copying its bytes, not a moment per element (most of a second for 2 MiB).
+      detachToolEvidence({ large });
+      const started = performance.now();
+      for (let i = 0; i < 5; i++) detachToolEvidence({ large });
+      expect((performance.now() - started) / 5).toBeLessThan(100);
+    },
+  );
+
+  it('copies a small typed array and DataView, plain or annotated, quickly', () => {
+    const tag = Symbol('tag');
+    const values = {
+      plain: new Uint8Array([1, 2, 3]),
+      annotated: Object.assign(new Uint8Array(64), { name: 'report', [tag]: 'marked' }),
+      view: Object.assign(new DataView(new ArrayBuffer(64)), { name: 'report', [tag]: 'marked' }),
+    };
+    detachToolEvidence(values);
+    const started = performance.now();
+    for (let i = 0; i < 1_000; i++) detachToolEvidence(values);
+    expect((performance.now() - started) / 1_000).toBeLessThan(1);
   });
 
   it('shares a platform object it cannot copy, a namespaced one included, and copies a URL with its search params', async () => {

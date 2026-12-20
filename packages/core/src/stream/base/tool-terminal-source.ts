@@ -34,6 +34,50 @@ const UNACCOUNTED = Symbol('unaccounted tool terminal');
  */
 const toolTerminalSources = new WeakMap<object, BoundPart | typeof UNACCOUNTED>();
 
+/**
+ * Per payload object of a part bound to an occurrence, the occurrences the parts holding it were bound to, or
+ * UNACCOUNTED when only withheld parts held it. A processor or stream transform that copies a part (`{ ...part }`)
+ * keeps its payload, so a new part around the payload of another occurrence's part is a copy of that part, not a
+ * content edit of the part the processor or transform was given: it is that occurrence's, or no one's (see
+ * `payloadAllows`). A content edit holds a payload of its own.
+ */
+const payloadOccurrences = new WeakMap<object, Set<ToolTerminalBinding> | typeof UNACCOUNTED>();
+
+/** The payload object of a part, if it has one. */
+function payloadOf(part: object): object | undefined {
+  const payload = (part as { payload?: unknown }).payload;
+  return payload && typeof payload === 'object' ? payload : undefined;
+}
+
+/**
+ * Record that `part`'s payload is held by a part bound to `binding`, or (UNACCOUNTED) by a withheld part. A withheld
+ * part never changes what a payload another part was bound with already tells; a bound part adds its occurrence.
+ */
+function notePayload(part: object, binding: ToolTerminalBinding | typeof UNACCOUNTED): void {
+  const payload = payloadOf(part);
+  if (!payload) return;
+  const known = payloadOccurrences.get(payload);
+  if (binding === UNACCOUNTED) {
+    if (known === undefined) payloadOccurrences.set(payload, UNACCOUNTED);
+    return;
+  }
+  if (known === undefined || known === UNACCOUNTED) payloadOccurrences.set(payload, new Set([binding]));
+  else known.add(binding);
+}
+
+/**
+ * Whether `part` may stand for `binding`'s occurrence (for no occurrence, when `binding` is undefined) as far as its
+ * payload tells: undefined when its payload is its own (no bound part held it before: a content edit), true when a
+ * part bound to that occurrence held it, and false when only parts of other occurrences (another run's, another
+ * step's), or withheld parts, did.
+ */
+function payloadAllows(part: object, binding: ToolTerminalBinding | undefined): boolean | undefined {
+  const payload = payloadOf(part);
+  const known = payload ? payloadOccurrences.get(payload) : undefined;
+  if (known === undefined) return undefined;
+  return binding !== undefined && known !== UNACCOUNTED && known.has(binding);
+}
+
 const toolTerminalTypes: ReadonlySet<unknown> = new Set<SettledToolCallTerminal>([
   'tool-result',
   'tool-error',
@@ -87,13 +131,25 @@ export function bindToolTerminalSource(chunk: object, source: ToolTerminalSource
       : { source, entered: new WeakMap<object, boolean>() };
   if (pipeline) binding.entered.set(pipeline, false);
   toolTerminalSources.set(chunk, { binding, terminal: true });
+  notePayload(chunk, binding);
 }
 
-/** Bind `to`, a part made in place of `from`, to the occurrence `from` came from, if any (and if `to` has none yet). */
+/**
+ * Bind `to`, a part made in place of `from`, to the occurrence `from` came from, if any (and if `to` has none yet). A
+ * new part around the payload of a part bound to another occurrence, or of a withheld part (a copy of a part kept
+ * from another run or step: see `payloadAllows`), is no part made from `from`: a tool terminal is withheld instead,
+ * and the payload it holds stays bound as it was.
+ */
 export function carryToolTerminalSource(from: unknown, to: unknown): void {
   const bound = from && typeof from === 'object' ? toolTerminalSources.get(from) : undefined;
   if (bound && bound !== UNACCOUNTED && to !== from && to && typeof to === 'object' && !toolTerminalSources.has(to)) {
-    toolTerminalSources.set(to, { binding: bound.binding, terminal: toolTerminalIdentity(to) !== undefined });
+    const terminal = toolTerminalIdentity(to) !== undefined;
+    if (payloadAllows(to, bound.binding) === false) {
+      if (terminal) toolTerminalSources.set(to, UNACCOUNTED);
+      return;
+    }
+    toolTerminalSources.set(to, { binding: bound.binding, terminal });
+    notePayload(to, bound.binding);
   }
 }
 
@@ -157,7 +213,9 @@ export function claimProcessorOutput(part: unknown, pipeline: object): boolean {
 /**
  * Pipe `stream` through the run's stream transforms so that each tool terminal coming out of them is bound to the
  * occurrence it came from. Every tool terminal that goes in is first copied (see `detachToolTerminal`), so a transform
- * that edits a part in place edits its own copy and never the run's records.
+ * that edits a part in place edits its own copy and never the run's records; and every tool terminal that comes out of
+ * a transform is copied as it comes out, so a transform that keeps a part it put out and changes it later changes
+ * nothing a reader downstream receives.
  *
  * The transforms are fed one part at a time: a part goes in only once everything the transform put out for the parts
  * before it has come out. What a transform puts out while it waits for the next part (from a timer, say) comes out at
@@ -191,14 +249,20 @@ export function bindToolTerminalTransforms<T>(
 export function detachToolTerminal<T>(chunk: T): T {
   const identity = toolTerminalIdentity(chunk);
   if (!identity) return chunk;
-  const copy = detachToolEvidence(chunk);
   const bound = toolTerminalSources.get(chunk as object);
-  toolTerminalSources.set(
-    copy as object,
+  return snapshotToolTerminal(
+    chunk,
     bound === UNACCOUNTED
       ? UNACCOUNTED
       : { binding: { source: bound?.binding.source ?? identity, entered: new WeakMap() }, terminal: true },
   );
+}
+
+/** A copy of a tool terminal (see `detachToolEvidence`) bound as `bound`, stamped with when the terminal was produced. */
+function snapshotToolTerminal<T>(chunk: T, bound: BoundPart | typeof UNACCOUNTED): T {
+  const copy = detachToolEvidence(chunk) as T & object;
+  toolTerminalSources.set(copy, bound);
+  notePayload(copy, bound === UNACCOUNTED ? UNACCOUNTED : bound.binding);
   const producedAt = getChunkProducedAt(chunk);
   if (producedAt !== undefined) stampChunkProducedAt(copy, producedAt);
   return copy;
@@ -265,14 +329,32 @@ const OPAQUE: Shape = { kind: 'opaque' };
 type Store = { whole: boolean; ranges: Array<[number, number]>; align: number; copy?: ArrayBuffer; base?: number };
 
 /**
- * The values of an object's own properties as `copyOwn` will install them on its copy. `indexed`, for a typed array, is
- * its length: its first own keys are its element indices, which its bytes carry, and are not read.
+ * The largest typed array (in elements) whose own string-keyed properties besides its elements a copy keeps (see
+ * `detachToolEvidence`). The platform lists a typed array's own string keys only together with one key per element,
+ * so reading them costs time and memory in proportion to its length: a 2 MiB `Buffer` would allocate two million
+ * index strings, and stall the event loop for most of a second, on every copy. A longer typed array keeps its
+ * symbol-keyed properties, which are listed apart from its elements, and not its string-keyed ones.
  */
-function readOwn(value: object, indexed = 0): OwnRead[] {
+export const MAX_TYPED_ARRAY_OWN_STRING_KEY_LENGTH = 4096;
+
+/**
+ * The own property keys of a value `copyOwn` copies: all of them, except a typed array's element indices, which its
+ * bytes carry. For a typed array of `length` elements the indices are its first own keys; past
+ * `MAX_TYPED_ARRAY_OWN_STRING_KEY_LENGTH` elements only its symbol keys are read, which takes no time per element.
+ */
+function ownKeysOf(value: object, typedArrayLength?: number): PropertyKey[] {
+  if (typedArrayLength === undefined) return Reflect.ownKeys(value);
+  if (typedArrayLength > MAX_TYPED_ARRAY_OWN_STRING_KEY_LENGTH) return Object.getOwnPropertySymbols(value);
+  return Reflect.ownKeys(value).slice(typedArrayLength);
+}
+
+/**
+ * The values of an object's own properties (by default all of them, see `ownKeysOf`) as `copyOwn` will install them
+ * on its copy.
+ */
+function readOwn(value: object, keys: PropertyKey[] = Reflect.ownKeys(value)): OwnRead[] {
   const reads: OwnRead[] = [];
-  const keys = Reflect.ownKeys(value);
-  for (let index = indexed; index < keys.length; index++) {
-    const key = keys[index]!;
+  for (const key of keys) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor) continue;
     const { enumerable = false, configurable = false } = descriptor;
@@ -313,9 +395,12 @@ function platformInstance(prototype: object | null): boolean {
  * - arrays, plain objects and class instances: their own properties, copied; a getter's value is read once and the
  *   copy holds it as a value (a getter that throws throws the same error on the copy);
  * - `Date`, `RegExp`, `Map`, `Set` (keys and values copied), `URL` and `URLSearchParams`;
- * - `ArrayBuffer`, `DataView` and every typed array the platform has (a `Buffer` included), over a copy of their bytes,
- *   with their own properties besides their elements: views of one buffer stay views of one buffer, at the same offsets
- *   when the value holds the buffer itself, else over a copy of just the bytes they cover (zeros between them);
+ * - `ArrayBuffer`, `DataView` and every typed array the platform has (a `Buffer` included), over a copy of their bytes:
+ *   views of one buffer stay views of one buffer, at the same offsets when the value holds the buffer itself, else over
+ *   a copy of just the bytes they cover (zeros between them). An `ArrayBuffer`, a `DataView` and a typed array of at
+ *   most `MAX_TYPED_ARRAY_OWN_STRING_KEY_LENGTH` (4096) elements keep all their own properties besides their elements;
+ *   a longer typed array keeps its symbol-keyed own properties, not its string-keyed ones (a `name` set on a large
+ *   `Buffer`), so a copy of it takes no time per element beyond copying its bytes;
  * - errors: an error of the same class, with its message, stack, cause and other own properties copied.
  *
  * Functions and symbols are shared, as are instances of the platform's other classes (a `Promise`, a `WeakMap`, a
@@ -357,8 +442,9 @@ export function detachToolEvidence<T>(value: T): T {
         kind: 'view',
         prototype,
         // A typed array's own keys start with its element indices, which its bytes carry; its other own properties
-        // (a name, a symbol) are copied as any object's are.
-        props: readOwn(object, tag === undefined ? 0 : length),
+        // (a name, a symbol) are copied as any object's are, within the bound `ownKeysOf` sets. A `DataView` has no
+        // element indices: all its own properties are copied.
+        props: readOwn(object, ownKeysOf(object, tag === undefined ? undefined : length)),
         Constructor,
         buffer,
         byteOffset,
@@ -601,9 +687,10 @@ function track<V>(promise: Promise<V>): Read<V> {
  * (a new part also keeps when its terminal was produced). Nothing else comes out: the same part again, a part made from
  * a terminal that names another call, tool or type, a second one for a terminal that came out, a new part more than one
  * terminal in the transform could have been made into, a terminal changed in place into a part of another kind, a part
- * with a terminal's type and no call (see `misattributesToolTerminal`), or a part the run already bound elsewhere and
- * that did not go into the transform as it is (kept from another run, or withheld before). Such a part leaves the
- * terminals in the transform as they were, and its own binding as it was: the one it was made from can still come out.
+ * with a terminal's type and no call (see `misattributesToolTerminal`), a part the run already bound elsewhere and
+ * that did not go into the transform as it is (kept from another run, or withheld before), or a new part around the
+ * payload of such a part (`{ ...kept }`, see `payloadAllows`). Such a part leaves the terminals in the transform as they
+ * were, and its own binding, and its payload's, as they were: the one it was made from can still come out.
  */
 function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<T, T>): ReadableStream<T> {
   const writer = transform.writable.getWriter();
@@ -655,6 +742,7 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       settled: false,
     };
     inFlight.add(entry);
+    if (entry.binding !== UNACCOUNTED) notePayload(object, entry.binding);
     note(object, entry);
     const payload = (object as { payload?: unknown }).payload;
     note(payload, entry);
@@ -693,6 +781,18 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
     if (known !== undefined && (known === UNACCOUNTED || typeof from !== 'object' || known.binding !== from.binding)) {
       return false;
     }
+    // A new part around a payload the run bound before is a copy of the part that held it: it comes out only as that
+    // part's occurrence, when that part went into this transform. One around the payload of another run's or another
+    // transform's part, or of a part withheld before, is neither that part nor a content edit: it is withheld, and
+    // spends no terminal in the transform.
+    if (
+      known === undefined &&
+      payloadAllows(object, typeof from === 'object' && from.binding !== UNACCOUNTED ? from.binding : undefined) ===
+        false
+    ) {
+      toolTerminalSources.set(object, UNACCOUNTED);
+      return false;
+    }
     if (from === undefined) {
       // A content edit: the one terminal of its kind in the transform.
       const preliminary = isPreliminary(object);
@@ -708,18 +808,22 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       wrapperNamesOther(object, identity)
     ) {
       // Not put out, and settles nothing wherever else it goes; the terminal it was made from, if any, stays in the
-      // transform.
+      // transform, and the payload it holds stays bound as it was.
       toolTerminalSources.set(object, UNACCOUNTED);
+      notePayload(object, UNACCOUNTED);
       return false;
     }
     from.settled = true;
     inFlight.delete(from);
     toolTerminalSources.set(object, { binding: from.binding, terminal: true });
+    notePayload(object, from.binding);
     const producedAt = getChunkProducedAt(from.part);
     if (producedAt !== undefined && getChunkProducedAt(object) === undefined) stampChunkProducedAt(object, producedAt);
     return true;
   };
-  // Hands on the settled output read.
+  // Hands on the settled output read. A terminal that comes out comes out as a copy taken now, bound as the part the
+  // transform put out is (see `snapshotToolTerminal`): the transform may keep that part and change it when it takes
+  // a later one, and no reader downstream, however late it reads, sees the change.
   const forward = (controller: ReadableStreamDefaultController<T>): 'enqueued' | 'skipped' | 'closed' => {
     const result = output!.result!;
     output = undefined;
@@ -729,8 +833,10 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       if (!inputDone) void inputReader.cancel().catch(() => {});
       return 'closed';
     }
-    if (!account(result.value.value)) return 'skipped';
-    controller.enqueue(result.value.value);
+    const part = result.value.value;
+    if (!account(part)) return 'skipped';
+    const bound = toolTerminalIdentity(part) ? toolTerminalSources.get(part as object) : undefined;
+    controller.enqueue(bound === undefined ? part : snapshotToolTerminal(part, bound));
     return 'enqueued';
   };
 

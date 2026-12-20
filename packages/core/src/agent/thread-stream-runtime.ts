@@ -5950,8 +5950,12 @@ export class AgentThreadStreamRuntime {
     };
 
     let needsStart = resumed;
-    const emitPart = async (rawPart: unknown): Promise<void> => {
+    const emitPart = async (streamedPart: unknown): Promise<void> => {
       if (forceStopped || segmentFenced) return;
+      // A tool terminal goes out, and into the replay buffer later readers read, as a copy taken now, when it is
+      // checked (see `detachToolTerminal`): an output processor or stream transform that keeps the part it put out and
+      // changes it later (its call id, say) changes nothing a subscriber reads, however late it reads.
+      const rawPart = detachToolTerminal(streamedPart);
       // A stream whose registration failed is unknown to followers, and the run it would have resumed is still parked:
       // none of its parts go out, nor to sessions in this process that attached while the registration was pending.
       // Only the end of the broadcast is kept, so the stream's end can still be announced.
