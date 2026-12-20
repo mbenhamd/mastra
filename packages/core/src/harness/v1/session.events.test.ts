@@ -1573,6 +1573,23 @@ describe('Session synthetic tool_end on unsettled tools (§10.2)', () => {
       }
     });
 
+    it('ends nothing for a restored decline outside an admitted resume', async () => {
+      const { harness, agent } = setup();
+      agent.chunks = [{ ...decline('tc-unknown'), metadata: { mastra: { restoredDecline: true } } }];
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        const result = (await session.message({ content: 'hi' })) as any;
+
+        expect(events.filter(e => e.type === 'tool_end')).toEqual([]);
+        expect(result.harnessToolReceipts).toBeUndefined();
+        expect(toolRollupOf(events)).toMatchObject({ count: 0 });
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
     it('keeps suppressing a decline delivered again after the aborted terminal', async () => {
       const { harness } = setup();
       const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });

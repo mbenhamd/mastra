@@ -46,6 +46,7 @@ import { convertArrayToReadableStream, MockLanguageModelV2 } from '../../agent/_
 import { AgentThreadOutputDrainError } from '../../agent/thread-stream-runtime';
 import { PubSub } from '../../events/pubsub';
 import type { Event, EventCallback, SubscribeOptions } from '../../events/types';
+import { removeStoredRunKeys } from '../../loop/test-utils/aimock/stored-run-keys';
 import { Mastra } from '../../mastra';
 import { MockMemory } from '../../memory/mock';
 import type { Processor } from '../../processors';
@@ -3004,6 +3005,107 @@ describe('Harness v1 real-agent E2E — S3 approval suspend/resume', () => {
       expect(
         events.filter(event => event.type === 'tool_approval_required' && event.toolCallId === 'rename-call'),
       ).toEqual([]);
+      expect(session.getRecord().pendingResume).toBeUndefined();
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('ends a decline an earlier version left unpublished in a parked batch once, when the batch resumes after the upgrade', async () => {
+    const deleteExecute = vi.fn(async () => 'must not run');
+    const renameExecute = vi.fn(async () => 'renamed');
+    const approvalTool = (id: string, execute: () => Promise<string>) =>
+      createTool({ id, description: `${id} a file`, inputSchema: z.object({}), requireApproval: true, execute });
+    let callCount = 0;
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream:
+          ++callCount === 1
+            ? convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                { type: 'response-metadata', id: 'id-batch', modelId: 'mock-model-id', timestamp: new Date(0) },
+                ...[
+                  ['delete-call', 'deleteFile'],
+                  ['rename-call', 'renameFile'],
+                ].map(([toolCallId, toolName]) => ({
+                  type: 'tool-call',
+                  toolCallId,
+                  toolName,
+                  input: '{}',
+                  providerExecuted: false,
+                })),
+                { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+              ])
+            : textStream(['Kept the file and renamed the other.']),
+      }),
+    });
+    // An earlier version published a decline only when its whole batch ended, and saved no mark
+    // that it had: the processor withholds the decline until the upgrade, and the mark is removed.
+    let upgraded = false;
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'request both approvals in one response',
+      model,
+      tools: {
+        deleteFile: approvalTool('deleteFile', deleteExecute),
+        renameFile: approvalTool('renameFile', renameExecute),
+      },
+      outputProcessors: [
+        {
+          id: 'earlier-version',
+          processOutputStream: async ({ part }) => (!upgraded && part.type === 'tool-output-denied' ? null : part),
+        },
+      ],
+    });
+    const mastra = new Mastra({ agents: { default: agent }, storage: new InMemoryStore() });
+    const harness = new Harness({ mastra, modes: [{ id: 'default', agentId: 'default' }], defaultModeId: 'default' });
+    try {
+      const session = await harness.session({ resourceId: 'u-pre-upgrade-decline', threadId: { fresh: true } });
+      const events: HarnessEvent[] = [];
+      session.subscribe(event => events.push(event));
+      expect(((await session.message({ content: 'delete and rename' })) as any).finishReason).toBe('suspended');
+      const runId = session.getRecord().pendingResume!.runId;
+      expect(session.getRecord().pendingResume).toMatchObject({ toolCallId: 'delete-call' });
+      expect(((await session.respondToToolApproval({ approved: false, reason: 'Keep it.' })) as any).finishReason).toBe(
+        'suspended',
+      );
+      expect(session.getRecord().pendingResume).toMatchObject({ runId, toolCallId: 'rename-call' });
+      expect(events.filter(event => event.type === 'tool_end')).toEqual([]);
+      expect((await removeStoredRunKeys(mastra, ['declinePublished'])).declinePublished).toBeGreaterThan(0);
+      upgraded = true;
+
+      const ended = (await session.respondToToolApproval({ approved: true })) as any;
+
+      expect(deleteExecute).not.toHaveBeenCalled();
+      expect(renameExecute).toHaveBeenCalledOnce();
+      expect(
+        events
+          .filter(event => event.type === 'tool_end')
+          .map(event => [(event as { toolCallId?: string }).toolCallId, event]),
+      ).toEqual([
+        ['delete-call', expect.objectContaining({ runId, toolName: 'deleteFile', output: 'Keep it.', isError: false })],
+        ['rename-call', expect.objectContaining({ runId, toolName: 'renameFile', output: 'renamed', isError: false })],
+      ]);
+      // The declined call never ran, so its receipt is an error; the run counts both calls.
+      expect(ended.harnessToolReceipts).toEqual([
+        { toolCallId: 'delete-call', toolName: 'deleteFile', status: 'error' },
+        { toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+      ]);
+      expect(events.filter(event => event.type === 'run_completed' && event.runId === runId)).toEqual([
+        expect.objectContaining({
+          status: 'completed',
+          toolRollup: expect.objectContaining({
+            count: 2,
+            perTool: {
+              deleteFile: expect.objectContaining({ count: 1 }),
+              renameFile: expect.objectContaining({ count: 1 }),
+            },
+          }),
+        }),
+      ]);
       expect(session.getRecord().pendingResume).toBeUndefined();
     } finally {
       await harness.shutdown();

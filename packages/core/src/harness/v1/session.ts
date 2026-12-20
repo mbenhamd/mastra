@@ -6776,14 +6776,23 @@ export class Session {
           // when the turn suspended). A replayed decline for a settled call, one
           // for a call the run never started, or one that reaches a parked call
           // before its resume was admitted ends nothing.
+          //
+          // A run that parked before declines were published (an earlier
+          // version) declined an earlier call of its batch without publishing
+          // it; the resumed run publishes that decline once, marked
+          // `restoredDecline` (see the mapping step). It ends that call too, in
+          // the run the admitted resume continues.
           const pending = this._record.pendingResume;
-          const answersParkedCall =
-            pending !== undefined &&
-            pending.resumedAt !== undefined &&
-            pending.runId === runId &&
-            pending.toolCallId === payload.toolCallId;
+          const continuesAdmittedResume =
+            pending !== undefined && pending.resumedAt !== undefined && pending.runId === runId;
+          const answersParkedCall = continuesAdmittedResume && pending.toolCallId === payload.toolCallId;
+          const restoredDecline =
+            continuesAdmittedResume &&
+            (chunk.metadata as { mastra?: { restoredDecline?: unknown } } | undefined)?.mastra?.restoredDecline ===
+              true;
           const settles =
-            activeTool !== undefined || (answersParkedCall && !this._hasEmittedToolTerminal(runId, payload.toolCallId));
+            activeTool !== undefined ||
+            ((answersParkedCall || restoredDecline) && !this._hasEmittedToolTerminal(runId, payload.toolCallId));
           if (!settles) return;
           this._emitToolEnd(runId, chunk, toolName);
         }
