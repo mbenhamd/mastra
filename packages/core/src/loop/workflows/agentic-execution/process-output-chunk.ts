@@ -88,13 +88,11 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
   }
 
   const processed = claimProcessorOutput(returned, states) ? returned : null;
-  if (processed) {
-    safeEnqueue(controller, processed as ChunkType<OUTPUT>);
-  }
 
-  // Emit any parts a processor stashed for reprocessing (e.g. the non-text
-  // part that triggered a BatchPartsProcessor flush), pushing each back
-  // through the whole chain so it gets downstream processing.
+  // Drain any parts a processor stashed for reprocessing (e.g. the non-text
+  // part that triggered a BatchPartsProcessor flush) before publishing so a
+  // throwing drain does not leave `processed` already on the stream while the
+  // caller treats publication as failed.
   const reprocessed = await runner.drainReprocessParts(
     states,
     observabilityContext,
@@ -103,6 +101,9 @@ export async function processAndEnqueueOutputChunk<OUTPUT>(
     0,
     streamWriter,
   );
+  if (processed) {
+    safeEnqueue(controller, processed as ChunkType<OUTPUT>);
+  }
   for (const r of reprocessed) {
     if (r.blocked) {
       enqueueTripwire(r.reason, r.tripwireOptions, r.processorId);

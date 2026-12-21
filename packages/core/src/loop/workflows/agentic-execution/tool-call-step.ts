@@ -740,7 +740,13 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           // them and then fails the run with it. The envelope marks the failure whatever was thrown,
           // `undefined` included.
           batchStoppedAtDecline = true;
-          return { ...declined, declineFailure: { error, published: false } } as Declined;
+          return {
+            ...declined,
+            declineFailure:
+              error instanceof Error
+                ? { error: serializeToolError(error), serializedError: true as const, published: false }
+                : { error, published: false },
+          } as Declined;
         }
         const settled = {
           ...declined,
@@ -763,7 +769,13 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             // batch that settled before it: it maps them, then fails the run with this error.
             record();
             batchStoppedAtDecline = true;
-            return { ...settled, declineFailure: { error, published: true } };
+            return {
+              ...settled,
+              declineFailure:
+                error instanceof Error
+                  ? { error: serializeToolError(error), serializedError: true as const, published: true }
+                  : { error, published: true },
+            };
           }
         }
         if (!blocked) return settled;
@@ -2013,6 +2025,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               }
             }
 
+            const settledEagerCalls = await settledEagerCallsForSuspend();
+            const streamState = await serializeStreamStateForSuspend();
             return suspend(
               {
                 // Top-level type marker (upstream contract): delegated-approval
@@ -2031,8 +2045,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                   toolName: approvalToolName,
                   args: approvalArgs,
                 },
-                __streamState: await serializeStreamStateForSuspend(),
-                ...(await settledEagerCallsForSuspend()),
+                __streamState: streamState,
+                ...settledEagerCalls,
                 __agentId: agentId,
                 ...(agentVersionId ? { __agentVersionId: agentVersionId } : {}),
                 // Persisted unconditionally — [] included — so absence marks a pre-upgrade snapshot,
@@ -2105,6 +2119,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             safeEnqueue(controller, suspensionChunk);
           }
 
+          const settledEagerCalls = await settledEagerCallsForSuspend();
+          const streamState = await serializeStreamStateForSuspend();
           return await suspend(
             {
               toolCallResume: {
@@ -2114,8 +2130,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                 ...(approvalGrant ?? {}),
               },
               toolCallSuspended: suspendPayload,
-              __streamState: await serializeStreamStateForSuspend(),
-              ...(await settledEagerCallsForSuspend()),
+              __streamState: streamState,
+              ...settledEagerCalls,
               __agentId: agentId,
               ...(agentVersionId ? { __agentVersionId: agentVersionId } : {}),
               // Persisted unconditionally — [] included — so absence marks a pre-upgrade snapshot,
@@ -2242,6 +2258,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               }
             }
 
+            const settledEagerCalls = await settledEagerCallsForSuspend();
+            const streamState = await serializeStreamStateForSuspend();
             return suspend(
               {
                 toolCallResume: {
@@ -2256,8 +2274,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                   args: inputData.args,
                   ...(approvalReasons.length > 0 ? { approvalReasons } : {}),
                 },
-                __streamState: await serializeStreamStateForSuspend(),
-                ...(await settledEagerCallsForSuspend()),
+                __streamState: streamState,
+                ...settledEagerCalls,
                 __agentId: agentId,
                 ...(agentVersionId ? { __agentVersionId: agentVersionId } : {}),
                 // Persisted unconditionally — [] included — so absence marks a pre-upgrade snapshot,

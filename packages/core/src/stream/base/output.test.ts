@@ -4136,4 +4136,150 @@ describe('MastraModelOutput output processors and the tool terminals the model s
       });
     },
   );
+
+  it('keeps edited or stashed tool results in evented processor workflows while still withholding foreign copies', async () => {
+    const { Mastra } = await import('../../mastra');
+    const { createStep: createEventedStep, createWorkflow: createEventedWorkflow } =
+      await import('../../workflows/evented');
+    const { EventEmitterPubSub } = await import('../../events/event-emitter');
+    const { ProcessorStepSchema } = await import('../../processors/step-schema');
+
+    const edits: Processor = {
+      id: 'evented-edits',
+      processOutputStream: async ({ part }) =>
+        part.type === 'tool-result' ? ({ ...part, payload: { ...part.payload, result: 'edited' } } as ChunkType) : part,
+    };
+    let stashed: ChunkType | undefined;
+    const stashes: Processor = {
+      id: 'evented-stashes',
+      processOutputStream: async ({ part, state }) => {
+        if (part.type !== 'tool-result' || part === stashed) return part;
+        state[REPROCESS_PART_KEY] = stashed = { ...part, payload: { ...part.payload, result: 'stashed' } } as ChunkType;
+        return null;
+      },
+    };
+    const runEvented = async (runId: string, id: string, ...processors: Processor[]) => {
+      let wf: any = createEventedWorkflow({
+        id,
+        type: 'processor',
+        inputSchema: ProcessorStepSchema,
+        outputSchema: ProcessorStepSchema,
+        options: { validateInputs: false },
+      });
+      for (const p of processors) wf = wf.then(createEventedStep(p));
+      wf.commit();
+      const mastra = new Mastra({ workflows: { [id]: wf }, pubsub: new EventEmitterPubSub() });
+      await mastra.startWorkers();
+      try {
+        return await runProvider(runId, [wf] as OutputProcessorOrWorkflow[]);
+      } finally {
+        await mastra.stopWorkers();
+      }
+    };
+
+    expect(await runEvented('evented-edit-run', 'evented-edit', edits)).toEqual({
+      streamed: [['search-call', 'edited']],
+      results: [['tool-result', 'search-call', 'edited']],
+      stepResults: [['tool-result', 'search-call', 'edited']],
+    });
+
+    expect(await runEvented('evented-stash-run', 'evented-stash', stashes)).toEqual({
+      streamed: [['search-call', 'stashed']],
+      results: [['tool-result', 'search-call', 'stashed']],
+      stepResults: [['tool-result', 'search-call', 'stashed']],
+    });
+
+    // Foreign-run replay copied inside a second evented step is still withheld.
+    let saved: ChunkType | undefined;
+    const recorder: Processor = {
+      id: 'evented-records',
+      processOutputStream: async ({ part }) => {
+        if (part.type === 'tool-result') saved = part;
+        return part;
+      },
+    };
+    await runProvider('evented-first-run', [recorder]);
+    expect(saved).toBeDefined();
+    const replays: Processor = {
+      id: 'evented-replays',
+      processOutputStream: async ({ part }) => (part.type === 'tool-result' ? saved! : part),
+    };
+    const copies: Processor = {
+      id: 'evented-copies',
+      processOutputStream: async ({ part }) => ({ ...part, payload: { ...part.payload } }) as ChunkType,
+    };
+    expect(await runEvented('evented-foreign-run', 'evented-foreign', replays, copies)).toEqual({
+      streamed: [],
+      results: [],
+      stepResults: [],
+    });
+  });
+
+  it('keeps edited or copied tool results from .map() and custom createStep steps in processor workflows', async () => {
+    const { createStep, createWorkflow } = await import('../../workflows');
+    const { ProcessorStepSchema } = await import('../../processors/step-schema');
+
+    const passes: Processor = { id: 'passes', processOutputStream: async ({ part }) => part };
+    const mapWf = createWorkflow({
+      id: 'map-edit-wf',
+      type: 'processor',
+      inputSchema: ProcessorStepSchema,
+      outputSchema: ProcessorStepSchema,
+      options: { validateInputs: false },
+    })
+      .then(createStep(passes))
+      .map(async ({ inputData }) => ({
+        ...inputData,
+        part:
+          (inputData.part as ChunkType | undefined)?.type === 'tool-result'
+            ? {
+                ...(inputData.part as Record<string, unknown>),
+                payload: {
+                  ...((inputData.part as { payload: Record<string, unknown> }).payload ?? {}),
+                  result: 'mapped',
+                },
+              }
+            : inputData.part,
+      }))
+      .commit();
+
+    const customStep = createStep({
+      id: 'custom-edit-step',
+      inputSchema: ProcessorStepSchema,
+      outputSchema: ProcessorStepSchema,
+      execute: async ({ inputData }) => ({
+        ...inputData,
+        part:
+          (inputData.part as ChunkType | undefined)?.type === 'tool-result'
+            ? {
+                ...(inputData.part as Record<string, unknown>),
+                payload: {
+                  ...((inputData.part as { payload: Record<string, unknown> }).payload ?? {}),
+                  result: 'custom',
+                },
+              }
+            : inputData.part,
+      }),
+    });
+    const customWf = createWorkflow({
+      id: 'custom-edit-wf',
+      type: 'processor',
+      inputSchema: ProcessorStepSchema,
+      outputSchema: ProcessorStepSchema,
+      options: { validateInputs: false },
+    })
+      .then(customStep)
+      .commit();
+
+    expect(await runProvider('map-edit-run', [mapWf as unknown as OutputProcessorOrWorkflow])).toEqual({
+      streamed: [['search-call', 'mapped']],
+      results: [['tool-result', 'search-call', 'mapped']],
+      stepResults: [['tool-result', 'search-call', 'mapped']],
+    });
+    expect(await runProvider('custom-edit-run', [customWf as unknown as OutputProcessorOrWorkflow])).toEqual({
+      streamed: [['search-call', 'custom']],
+      results: [['tool-result', 'search-call', 'custom']],
+      stepResults: [['tool-result', 'search-call', 'custom']],
+    });
+  });
 });

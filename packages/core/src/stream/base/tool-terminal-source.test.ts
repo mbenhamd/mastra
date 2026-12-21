@@ -1089,6 +1089,55 @@ describe('the copy of a tool terminal a stream transform gets', () => {
     expect((performance.now() - started) / 1_000).toBeLessThan(1);
   });
 
+  it('copies large JSON-shaped datasets (100k rows and 1M numbers) quickly while isolating mutations and preserving special shapes', () => {
+    const tag = Symbol('tag');
+    const rows = Array.from({ length: 100_000 }, (_, i) => ({
+      id: i,
+      name: `row-${i}`,
+      ok: i % 2 === 0,
+      score: i * 0.5,
+      tag: 't',
+    }));
+    const nums = Object.assign(
+      Array.from({ length: 1_000_000 }, (_, i) => i),
+      { [tag]: 'marked' },
+    );
+
+    const tRows = performance.now();
+    const copiedRows = detachToolEvidence(rows);
+    const rowsMs = performance.now() - tRows;
+    expect(copiedRows).toHaveLength(100_000);
+    expect(copiedRows[42]).toEqual({ id: 42, name: 'row-42', ok: true, score: 21, tag: 't' });
+    copiedRows[42]!.name = 'mutated';
+    expect(rows[42]!.name).toBe('row-42');
+    expect(rowsMs).toBeLessThan(350);
+
+    const tNums = performance.now();
+    const copiedNums = detachToolEvidence(nums);
+    const numsMs = performance.now() - tNums;
+    expect(copiedNums).toHaveLength(1_000_000);
+    expect(copiedNums[999_999]).toBe(999_999);
+    expect((copiedNums as unknown as Record<symbol, unknown>)[tag]).toBe('marked');
+    copiedNums[0] = -1;
+    expect(nums[0]).toBe(0);
+    expect(numsMs).toBeLessThan(200);
+
+    // Sparse arrays, own `__proto__` keys, and non-enumerable properties still fall back to the descriptor path.
+    const sparse = new Array<number>(5_000);
+    sparse[0] = 1;
+    sparse[4_999] = 2;
+    const copiedSparse = detachToolEvidence(sparse);
+    expect(0 in copiedSparse).toBe(true);
+    expect(1 in copiedSparse).toBe(false);
+    expect(copiedSparse[4_999]).toBe(2);
+
+    const withProto = JSON.parse('{"__proto__":{"polluted":true},"ok":1}') as Record<string, unknown>;
+    const copiedProto = detachToolEvidence(withProto);
+    expect(Object.getPrototypeOf(copiedProto)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(copiedProto, '__proto__')).toBe(true);
+    expect((copiedProto as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
   it('shares a platform object it cannot copy, a namespaced one included, and copies a URL with its search params', async () => {
     const format = new Intl.NumberFormat('en-US');
     const url = new URL('https://example.com/source?q=1');

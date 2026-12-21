@@ -1715,7 +1715,13 @@ export function createStepFromProcessor<TProcessorId extends string>(
                 // another run copies that run's occurrence, not this one's.
                 carryToolTerminalSource(part, result);
                 const stashed = mutableState[REPROCESS_PART_KEY];
-                if (stashed !== stashedBefore) carryToolTerminalSource(part, stashed);
+                if (stashed !== stashedBefore) {
+                  carryToolTerminalSource(part, stashed);
+                  if (state && state !== mutableState) {
+                    delete mutableState[REPROCESS_PART_KEY];
+                    state[REPROCESS_PART_KEY] = stashed;
+                  }
+                }
 
                 // Shared runtime state owns a span across chunks. Without it,
                 // this invocation owns the span and must end it directly.

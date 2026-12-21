@@ -1262,6 +1262,12 @@ type AgentThreadRuntimeState = {
   claimedThreadOwners: Map<string, ClaimedThreadOwner<any>>;
   advertisedThreadPeers: Map<string, AdvertisedThreadPeer>;
   watchedThreadStreamIds: Set<string>;
+  /**
+   * The restored declines of the latest segment registered per run id on this PubSub
+   * (the output's live set), so a subscriber can read them (`_hasRestoredDecline`) for
+   * the parts it reads, however far behind the pump it is. Bounded.
+   */
+  latestSegmentRestoredDeclines: Map<string, ReadonlySet<string>>;
   preparedRunsById: Map<string, PreparedThreadRun>;
   reservedAgentIdsByRunId: Map<string, string>;
   reservationWaitersByRunId: Map<string, Array<() => void>>;
@@ -1763,6 +1769,7 @@ function createRuntimeState(): AgentThreadRuntimeState {
     claimedThreadOwners: new Map(),
     advertisedThreadPeers: new Map(),
     watchedThreadStreamIds: new Set(),
+    latestSegmentRestoredDeclines: new Map(),
     preparedRunsById: new Map(),
     reservedAgentIdsByRunId: new Map(),
     reservationWaitersByRunId: new Map(),
@@ -1842,12 +1849,6 @@ export class AgentThreadStreamRuntime {
    * `#withBroadcastStream`).
    */
   #resumedToolTerminals = new WeakMap<object, Promise<ReadonlyMap<string, unknown>>>();
-  /**
-   * The restored declines of the latest segment registered per run id (the output's live set), so a
-   * subscriber can read them (`_hasRestoredDecline`) for the parts it reads, however far behind the
-   * pump it is. Bounded.
-   */
-  #latestSegmentRestoredDeclines = new Map<string, ReadonlySet<string>>();
   /**
    * Parked-abort delivery receipts keyed by the exact retired output object.
    * `#finalizeParkedRunRelease` installs the retired attempt's authenticated
@@ -7969,6 +7970,7 @@ export class AgentThreadStreamRuntime {
     state.activeThreadStreamIds.clear();
     state.streamSeqByRunId.clear();
     state.watchedThreadStreamIds.clear();
+    state.latestSegmentRestoredDeclines.clear();
     for (const preparedRun of state.preparedRunsById.values()) {
       if (preparedRun.finalizerToken) this.#threadlessRunFinalizer?.unregister(preparedRun.finalizerToken);
     }
@@ -10259,11 +10261,11 @@ export class AgentThreadStreamRuntime {
       broadcastFinished,
       captureToolTerminals,
     } = this.#withBroadcastStream(output, pubsub, key, streamId, streamSeq > 1, () => record.generation);
-    this.#latestSegmentRestoredDeclines.delete(output.runId);
+    state.latestSegmentRestoredDeclines.delete(output.runId);
     const restoredDeclines = output._restoredDeclines?.();
-    if (restoredDeclines) this.#latestSegmentRestoredDeclines.set(output.runId, restoredDeclines);
-    if (this.#latestSegmentRestoredDeclines.size > MAX_LATEST_SEGMENT_RESTORED_DECLINES) {
-      this.#latestSegmentRestoredDeclines.delete(this.#latestSegmentRestoredDeclines.keys().next().value!);
+    if (restoredDeclines) state.latestSegmentRestoredDeclines.set(output.runId, restoredDeclines);
+    if (state.latestSegmentRestoredDeclines.size > MAX_LATEST_SEGMENT_RESTORED_DECLINES) {
+      state.latestSegmentRestoredDeclines.delete(state.latestSegmentRestoredDeclines.keys().next().value!);
     }
     const resumedToolCallId = (streamOptions as AgentExecutionOptions<OUTPUT> & { toolCallId?: string }).toolCallId;
     // The tool terminals of a segment that resumed a call, for a caller that must end the calls when this
@@ -16261,7 +16263,7 @@ export class AgentThreadStreamRuntime {
       _waitForOutputDrain: waitForOutputDrain,
       _resumedToolTerminals: output => this.#resumedToolTerminals.get(output),
       _hasRestoredDecline: (runId, toolCallId) =>
-        this.#latestSegmentRestoredDeclines.get(runId)?.has(toolCallId) === true,
+        state.latestSegmentRestoredDeclines.get(runId)?.has(toolCallId) === true,
       stream: (async function* () {
         try {
           if (historyChunk) yield historyChunk;

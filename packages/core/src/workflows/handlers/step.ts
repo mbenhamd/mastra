@@ -15,7 +15,9 @@ import {
 import type { ObservabilityContext, Span } from '../../observability';
 import { getSpanErrorOrigin, setSpanErrorOrigin } from '../../observability/error-count';
 import { executeWithContext } from '../../observability/utils';
+import { REPROCESS_PART_KEY } from '../../processors/stream-reprocess';
 import type { PersistWorkflowStepUpdateResult } from '../../storage/types';
+import { carryToolTerminalSource } from '../../stream/base/tool-terminal-source';
 import { ToolStream } from '../../tools/stream';
 import type { DynamicArgument } from '../../types';
 import { resolveDynamicArgument } from '../../utils/dynamic-argument';
@@ -588,7 +590,31 @@ export async function executeStep(
       logger: engine.getLogger(),
     });
 
-    return executeWithContext({ span: stepSpan, fn: () => step.execute(proxiedData) });
+    const stepInput = data?.inputData;
+    const inputPart =
+      stepInput && typeof stepInput === 'object' && 'part' in stepInput
+        ? (stepInput as { part?: unknown }).part
+        : undefined;
+    const inputState =
+      stepInput && typeof stepInput === 'object' && 'state' in stepInput
+        ? (stepInput as { state?: unknown }).state
+        : undefined;
+    const stashedBefore =
+      inputState && typeof inputState === 'object'
+        ? (inputState as Record<string, unknown>)[REPROCESS_PART_KEY]
+        : undefined;
+
+    const result = await executeWithContext({ span: stepSpan, fn: () => step.execute(proxiedData) });
+    if (inputPart !== undefined) {
+      if (result && typeof result === 'object' && 'part' in result) {
+        carryToolTerminalSource(inputPart, (result as { part?: unknown }).part);
+      }
+      if (inputState && typeof inputState === 'object') {
+        const stashed = (inputState as Record<string, unknown>)[REPROCESS_PART_KEY];
+        if (stashed !== stashedBefore) carryToolTerminalSource(inputPart, stashed);
+      }
+    }
+    return result;
   };
 
   let execResults: any;

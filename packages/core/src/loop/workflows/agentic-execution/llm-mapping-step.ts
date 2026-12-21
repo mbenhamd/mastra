@@ -1051,7 +1051,14 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         index < stoppedAt ||
         (index > stoppedAt && ('result' in toolCall || toolCall.error !== undefined || toolCall.aborted === true)),
     );
-    const failure = stoppedBy.declineFailure;
+    const rawFailure = stoppedBy.declineFailure;
+    const failure =
+      rawFailure === undefined
+        ? undefined
+        : {
+            ...rawFailure,
+            error: rawFailure.serializedError ? deserializeToolError(rawFailure.error) : rawFailure.error,
+          };
     if (failure !== undefined && settled.length === 0) return { failed: failure };
     let bailedWith: MappedIteration | undefined;
     const mapped = await mappingStep.execute({

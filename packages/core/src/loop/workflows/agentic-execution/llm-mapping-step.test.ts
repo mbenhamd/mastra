@@ -22,7 +22,7 @@ type ToolCallOutput = {
   toolName: string;
   args: Record<string, any>;
   result?: any;
-  error?: Error;
+  error?: unknown;
   aborted?: boolean;
   providerMetadata?: Record<string, any>;
   providerExecuted?: boolean;
@@ -31,8 +31,7 @@ type ToolCallOutput = {
   approval?: { id: string; approved: boolean; reason?: string };
   declinePublished?: true;
   declineBlocked?: { reason: string; retry?: boolean; metadata?: unknown; processorId?: string };
-  declineFailure?: { error: unknown; published: boolean };
-  error?: unknown;
+  declineFailure?: { error: unknown; serializedError?: true; published: boolean };
 };
 
 describe('createLLMMappingStep HITL behavior', () => {

@@ -272,7 +272,9 @@ export const toolCallOutputSchema = toolCallInputSchema.extend({
   // failure too. `published` says whether the chunk reached the stream: a decline a processor
   // failed on is neither published nor recorded, one `onChunk` failed on was both. The calls after
   // it never start. The mapping step maps the calls of the batch that settled, then throws `error`.
-  declineFailure: z.object({ error: z.any(), published: z.boolean() }).optional(),
+  declineFailure: z
+    .object({ error: z.any(), serializedError: z.literal(true).optional(), published: z.boolean() })
+    .optional(),
   // Preserve general suspension provenance through workflow serialization so
   // a resumed result can never be mistaken for an uninterrupted terminal tool.
   resumedFromSuspension: z.literal(true).optional(),

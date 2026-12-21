@@ -300,6 +300,8 @@ type ViewConstructor = new (buffer: ArrayBufferLike, byteOffset: number, length:
 /** How an object is copied (see `detachToolEvidence`), with everything of it the copy needs, read once. */
 type Shape =
   | { kind: 'opaque' }
+  | { kind: 'fast-array'; items: unknown[]; props?: OwnRead[] }
+  | { kind: 'fast-object'; keys: string[]; values: unknown[] }
   | {
       kind: 'object' | 'array' | 'date' | 'regexp' | 'error' | 'buffer';
       prototype: object | null;
@@ -416,9 +418,87 @@ export function detachToolEvidence<T>(value: T): T {
 
   const shapeOf = (object: object): Shape => {
     const prototype = Object.getPrototypeOf(object) as object | null;
-    if (Array.isArray(object)) return { kind: 'array', prototype, props: readOwn(object) };
-    if (prototype === Object.prototype || prototype === null)
+    if (Array.isArray(object)) {
+      if (prototype === Array.prototype) {
+        const len = object.length;
+        if (len > MAX_TYPED_ARRAY_OWN_STRING_KEY_LENGTH) {
+          // Dense large plain arrays skip per-index string key / descriptor allocation (which blocks the event loop
+          // on 100k–1M elements), keeping every element value and symbol-keyed own properties. Sparse arrays or
+          // throwing element getters fall back to the full descriptor path.
+          const items = new Array<unknown>(len);
+          let dense = true;
+          try {
+            for (let i = 0; i < len; i++) {
+              if (!(i in object)) {
+                dense = false;
+                break;
+              }
+              items[i] = object[i];
+            }
+          } catch {
+            dense = false;
+          }
+          if (dense) {
+            const symbols = Object.getOwnPropertySymbols(object);
+            return {
+              kind: 'fast-array',
+              items,
+              props: symbols.length > 0 ? readOwn(object, symbols) : undefined,
+            };
+          }
+        } else if (Object.getOwnPropertySymbols(object).length === 0) {
+          const names = Object.getOwnPropertyNames(object);
+          if (names.length === len + 1) {
+            const items = new Array<unknown>(len);
+            let ordinary = true;
+            for (let i = 0; i < len; i++) {
+              const descriptor = Object.getOwnPropertyDescriptor(object, i);
+              if (
+                !descriptor ||
+                !('value' in descriptor) ||
+                !descriptor.enumerable ||
+                !descriptor.writable ||
+                !descriptor.configurable
+              ) {
+                ordinary = false;
+                break;
+              }
+              items[i] = descriptor.value;
+            }
+            if (ordinary) return { kind: 'fast-array', items };
+          }
+        }
+      }
+      return { kind: 'array', prototype, props: readOwn(object) };
+    }
+    if (prototype === Object.prototype || prototype === null) {
+      if (prototype === Object.prototype && Object.getOwnPropertySymbols(object).length === 0) {
+        const names = Object.getOwnPropertyNames(object);
+        const values = new Array<unknown>(names.length);
+        let ordinary = true;
+        for (let i = 0; i < names.length; i++) {
+          const key = names[i]!;
+          if (key === '__proto__') {
+            ordinary = false;
+            break;
+          }
+          const descriptor = Object.getOwnPropertyDescriptor(object, key);
+          if (
+            !descriptor ||
+            !('value' in descriptor) ||
+            !descriptor.enumerable ||
+            !descriptor.writable ||
+            !descriptor.configurable
+          ) {
+            ordinary = false;
+            break;
+          }
+          values[i] = descriptor.value;
+        }
+        if (ordinary) return { kind: 'fast-object', keys: names, values };
+      }
       return { kind: 'object', prototype, props: readOwn(object) };
+    }
     if (ArrayBuffer.isView(object)) {
       const tag = typedArrayTag.call(object);
       const of = tag === undefined ? viewOf.data : viewOf.typed;
@@ -499,6 +579,21 @@ export function detachToolEvidence<T>(value: T): T {
     }
     shapes.set(item, shape);
     if (shape.kind === 'opaque') return;
+    if (shape.kind === 'fast-array') {
+      for (let i = 0; i < shape.items.length; i++) {
+        const entry = shape.items[i];
+        if (entry && typeof entry === 'object') scan(entry);
+      }
+      if (shape.props) for (const read of shape.props) if ('value' in read) scan(read.value);
+      return;
+    }
+    if (shape.kind === 'fast-object') {
+      for (let i = 0; i < shape.values.length; i++) {
+        const entry = shape.values[i];
+        if (entry && typeof entry === 'object') scan(entry);
+      }
+      return;
+    }
     for (const read of shape.props) if ('value' in read) scan(read.value);
     if (shape.kind === 'map') {
       for (const [key, entry] of shape.entries) {
@@ -566,6 +661,25 @@ export function detachToolEvidence<T>(value: T): T {
   };
 
   const build = (object: object, shape: Exclude<Shape, { kind: 'opaque' }>): unknown => {
+    if (shape.kind === 'fast-array') {
+      const len = shape.items.length;
+      const copy = new Array<unknown>(len);
+      copies.set(object, copy);
+      for (let i = 0; i < len; i++) {
+        const entry = shape.items[i];
+        copy[i] = entry && typeof entry === 'object' ? copyOf(entry) : entry;
+      }
+      return shape.props ? copyOwn(copy, shape.props) : copy;
+    }
+    if (shape.kind === 'fast-object') {
+      const copy: Record<string, unknown> = {};
+      copies.set(object, copy);
+      for (let i = 0; i < shape.keys.length; i++) {
+        const entry = shape.values[i];
+        copy[shape.keys[i]!] = entry && typeof entry === 'object' ? copyOf(entry) : entry;
+      }
+      return copy;
+    }
     const { prototype, props } = shape;
     switch (shape.kind) {
       case 'array':
@@ -641,7 +755,7 @@ export function detachToolEvidence<T>(value: T): T {
  * it out, or a part made from it, under its own call id, tool name and type.
  */
 type Written = {
-  part: object;
+  producedAt: number | undefined;
   binding: ToolTerminalBinding | typeof UNACCOUNTED;
   preliminary: boolean;
   settled: boolean;
@@ -736,7 +850,7 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
     const object = part as object;
     const bound = toolTerminalSources.get(object);
     const entry: Written = {
-      part: object,
+      producedAt: getChunkProducedAt(object),
       binding: bound === UNACCOUNTED ? UNACCOUNTED : (bound?.binding ?? { source: identity, entered: new WeakMap() }),
       preliminary: isPreliminary(object),
       settled: false,
@@ -817,8 +931,9 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
     inFlight.delete(from);
     toolTerminalSources.set(object, { binding: from.binding, terminal: true });
     notePayload(object, from.binding);
-    const producedAt = getChunkProducedAt(from.part);
-    if (producedAt !== undefined && getChunkProducedAt(object) === undefined) stampChunkProducedAt(object, producedAt);
+    if (from.producedAt !== undefined && getChunkProducedAt(object) === undefined) {
+      stampChunkProducedAt(object, from.producedAt);
+    }
     return true;
   };
   // Hands on the settled output read. A terminal that comes out comes out as a copy taken now, bound as the part the

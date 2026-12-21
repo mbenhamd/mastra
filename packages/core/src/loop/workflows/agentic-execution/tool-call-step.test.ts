@@ -3777,9 +3777,14 @@ describe('createToolCallStep tool approval workflow', () => {
       });
 
       // The step settles, so the calls of the batch that already ran still reach the mapping step,
-      // which maps them and then fails the run with this error (see llm-mapping-step).
+      // which maps them and then fails the run with this error (see llm-mapping-step). Errors are
+      // serialized across the step output so they survive the evented pubsub bus.
       const settled = (await execution) as Record<string, unknown>;
-      expect(settled.declineFailure).toEqual({ error: failure, published: false });
+      expect(settled.declineFailure).toEqual({
+        error: expect.objectContaining({ name: 'Error', message: 'redactor failed' }),
+        serializedError: true,
+        published: false,
+      });
       expect(settled).not.toHaveProperty('declinePublished');
       expect(settled).not.toHaveProperty('declineBlocked');
 
@@ -3841,7 +3846,11 @@ describe('createToolCallStep tool approval workflow', () => {
       // decline already reached the stream, so the envelope says so and the mapping step does not publish it again.
       await expect(execution).resolves.toEqual({
         ...declinedResult,
-        declineFailure: { error: failure, published: true },
+        declineFailure: {
+          error: expect.objectContaining({ name: 'Error', message: 'onChunk failed' }),
+          serializedError: true,
+          published: true,
+        },
       });
       expect(published('tool-output-denied')).toEqual([
         expect.objectContaining({ payload: expect.objectContaining({ toolCallId: 'test-call-id' }) }),
