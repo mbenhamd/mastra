@@ -96,8 +96,9 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
   const streamWriter = rest.outputWriter
     ? { custom: async (data: { type: string }) => rest.outputWriter(data as ChunkType<OUTPUT>) }
     : undefined;
-  // Set when this step publishes a tripwire, which ends the run's stream (see endAtStoppedBatch).
+  // Set when this step publishes a tripwire or aborts the run, which ends the run's stream (see endAtStoppedBatch).
   let publishedTripwire = false;
+  let abortedRun = false;
   // The first failure publishing a decline restored from an earlier version's snapshot (an output
   // processor or `onChunk` failed on it; see processDeniedApproval). The step maps the batch's other
   // settled calls first, then fails the run with it. An envelope, so a reasonless rejection counts.
@@ -858,6 +859,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
 
         // A cancellation notice records the outcome without making the aborted run continue.
         if (rest.options?.abortSignal?.aborted && inputData.some(tc => tc.aborted)) {
+          abortedRun = true;
           initialResult.stepResult.reason = 'abort';
           initialResult.stepResult.isContinued = false;
           await rest.options?.onAbort?.({ steps: initialResult.output?.steps ?? [], text: '' });
@@ -1107,6 +1109,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     ...mappingStep,
     execute: async (params: MappingStepParams) => {
       publishedTripwire = false;
+      abortedRun = false;
       restoredDeclineFailure = undefined;
       heldRestoredDeclineTripwire = undefined;
       const stoppedAt =
@@ -1126,7 +1129,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       // Written by the mapping awaited above (processDeniedApproval), not by this function.
       const restoredFailure = restoredDeclineFailure as { error: unknown } | undefined;
       if (restoredFailure !== undefined) {
-        if (failure === undefined && !publishedTripwire) throw restoredFailure.error;
+        if (failure === undefined && !publishedTripwire && !abortedRun) throw restoredFailure.error;
         logLateDeclineFailure(undefined, restoredFailure.error);
       }
       if (failure !== undefined) throw failure.error;

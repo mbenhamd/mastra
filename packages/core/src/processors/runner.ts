@@ -1067,12 +1067,25 @@ export class ProcessorRunner {
   ): ChunkType<OUTPUT> | undefined {
     for (const { processorOrWorkflow } of this.outputStreamProcessors) {
       const state = processorStates.get(processorOrWorkflow.id);
-      if (!state) continue;
-      const custom = state.customState as Record<string, unknown>;
-      const stashed = custom[REPROCESS_PART_KEY];
-      if (stashed) {
-        delete custom[REPROCESS_PART_KEY];
-        return stashed as ChunkType<OUTPUT>;
+      if (state) {
+        const custom = state.customState as Record<string, unknown>;
+        const stashed = custom[REPROCESS_PART_KEY];
+        if (stashed) {
+          delete custom[REPROCESS_PART_KEY];
+          return stashed as ChunkType<OUTPUT>;
+        }
+      }
+      if (isProcessorWorkflow(processorOrWorkflow)) {
+        // Steps inside a processor workflow keep their per-processor customState on
+        // `this.processorStates` (not on the workflow's own ProcessorState entry).
+        for (const stepState of this.processorStates.values()) {
+          const custom = stepState.customState as Record<string, unknown>;
+          const stashed = custom[REPROCESS_PART_KEY];
+          if (stashed) {
+            delete custom[REPROCESS_PART_KEY];
+            return stashed as ChunkType<OUTPUT>;
+          }
+        }
       }
     }
     return undefined;

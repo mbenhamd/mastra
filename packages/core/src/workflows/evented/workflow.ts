@@ -1504,13 +1504,7 @@ function createStepFromProcessor<TProcessorId extends string>(
                 // (mirroring default `createStepFromProcessor` so evented processor workflows keep edits bound).
                 carryToolTerminalSource(part, result);
                 const stashed = mutableState[REPROCESS_PART_KEY];
-                if (stashed !== stashedBefore) {
-                  carryToolTerminalSource(part, stashed);
-                  if (state && state !== mutableState) {
-                    delete mutableState[REPROCESS_PART_KEY];
-                    state[REPROCESS_PART_KEY] = stashed;
-                  }
-                }
+                if (stashed !== stashedBefore) carryToolTerminalSource(part, stashed);
 
                 // Shared runtime state owns a span across chunks. Without it,
                 // this invocation owns the span and must end it directly.

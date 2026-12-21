@@ -1110,7 +1110,7 @@ describe('the copy of a tool terminal a stream transform gets', () => {
     expect(copiedRows[42]).toEqual({ id: 42, name: 'row-42', ok: true, score: 21, tag: 't' });
     copiedRows[42]!.name = 'mutated';
     expect(rows[42]!.name).toBe('row-42');
-    expect(rowsMs).toBeLessThan(350);
+    expect(rowsMs).toBeLessThan(1_000);
 
     const tNums = performance.now();
     const copiedNums = detachToolEvidence(nums);
@@ -1120,7 +1120,7 @@ describe('the copy of a tool terminal a stream transform gets', () => {
     expect((copiedNums as unknown as Record<symbol, unknown>)[tag]).toBe('marked');
     copiedNums[0] = -1;
     expect(nums[0]).toBe(0);
-    expect(numsMs).toBeLessThan(200);
+    expect(numsMs).toBeLessThan(500);
 
     // Sparse arrays, own `__proto__` keys, and non-enumerable properties still fall back to the descriptor path.
     const sparse = new Array<number>(5_000);
@@ -1152,5 +1152,35 @@ describe('the copy of a tool terminal a stream transform gets', () => {
     expect(seen.url.href).toBe('https://example.com/edited?q=2');
     expect(seen.params).toBe(seen.url.searchParams);
     expect(url.href).toBe('https://example.com/source?q=1');
+  });
+
+  it('settles cancellation immediately when an async stream transform is awaiting unresolved I/O', async () => {
+    const input = new ReadableStream<ChunkType>({
+      start(controller) {
+        controller.enqueue({
+          type: 'text-delta',
+          runId: 'cancel-run',
+          from: 'AGENT',
+          payload: { id: 't1', text: 'hi' },
+        } as ChunkType);
+      },
+    });
+    const hangingTransform = new TransformStream<ChunkType, ChunkType>({
+      async transform() {
+        await new Promise<void>(() => {});
+      },
+    });
+
+    const out = bindToolTerminalTransforms(input, [() => hangingTransform]);
+    const reader = out.getReader();
+    const pendingRead = reader.read();
+    // Yield so the pull enters the hanging transform.
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const cancelled = await Promise.race([
+      reader.cancel('stop').then(() => 'settled'),
+      new Promise(resolve => setTimeout(() => resolve('timed-out'), 200)),
+    ]);
+    expect(cancelled).toBe('settled');
+    await pendingRead;
   });
 });

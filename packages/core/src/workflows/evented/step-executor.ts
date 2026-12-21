@@ -195,11 +195,23 @@ export class StepExecutor extends MastraBase {
     let suspended: { payload: any } | undefined;
     let bailed: { payload: any } | undefined;
     const startedAt = Date.now();
+    const rawInput = typeof params.foreachIdx === 'number' ? params.input?.[params.foreachIdx] : params.input;
     const { inputData, validationError } = await validateStepInput({
-      prevOutput: typeof params.foreachIdx === 'number' ? params.input?.[params.foreachIdx] : params.input,
+      prevOutput: rawInput,
       step: schemas,
       validateInputs: params.validateInputs ?? true,
     });
+    // When inputSchema transforms or rebuilds `part`, preserve the tool terminal occurrence from the raw input.
+    if (
+      rawInput &&
+      typeof rawInput === 'object' &&
+      'part' in rawInput &&
+      inputData &&
+      typeof inputData === 'object' &&
+      'part' in inputData
+    ) {
+      carryToolTerminalSource((rawInput as { part?: unknown }).part, (inputData as { part?: unknown }).part);
+    }
 
     let stepInfo: {
       startedAt: number;

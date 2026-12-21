@@ -4281,5 +4281,71 @@ describe('MastraModelOutput output processors and the tool terminals the model s
       results: [['tool-result', 'search-call', 'custom']],
       stepResults: [['tool-result', 'search-call', 'custom']],
     });
+
+    // Multi-processor workflow where step B stashes a replacement keeps step A's customState clean
+    // and emits B's stashed replacement through the runner drain.
+    let aState: Record<string, unknown> | undefined;
+    let bStashed: ChunkType | undefined;
+    const stepA: Processor = {
+      id: 'stash-step-a',
+      processOutputStream: async ({ part, state }) => {
+        aState = state;
+        return part;
+      },
+    };
+    const stepB: Processor = {
+      id: 'stash-step-b',
+      processOutputStream: async ({ part, state }) => {
+        if (part.type !== 'tool-result' || part === bStashed) return part;
+        state[REPROCESS_PART_KEY] = bStashed = {
+          ...part,
+          payload: { ...part.payload, result: 'b-stashed' },
+        } as ChunkType;
+        return null;
+      },
+    };
+    expect(await runProvider('two-step-stash-run', await inWorkflow(stepA, stepB))).toEqual({
+      streamed: [['search-call', 'b-stashed']],
+      results: [['tool-result', 'search-call', 'b-stashed']],
+      stepResults: [['tool-result', 'search-call', 'b-stashed']],
+    });
+    expect(aState?.[REPROCESS_PART_KEY]).toBeUndefined();
+
+    // Schema-validated workflow step whose inputSchema rebuilds `part` keeps the terminal binding.
+    const { z } = await import('zod/v4');
+    const rebuildingStep = createStep({
+      id: 'rebuilding-schema-step',
+      inputSchema: z
+        .object({ part: z.any().transform(p => (p && typeof p === 'object' ? { ...p } : p)) })
+        .passthrough(),
+      outputSchema: ProcessorStepSchema,
+      execute: async ({ inputData }) => ({
+        ...inputData,
+        part:
+          (inputData.part as ChunkType | undefined)?.type === 'tool-result'
+            ? {
+                ...(inputData.part as Record<string, unknown>),
+                payload: {
+                  ...((inputData.part as { payload: Record<string, unknown> }).payload ?? {}),
+                  result: 'validated',
+                },
+              }
+            : inputData.part,
+      }),
+    });
+    const validatedWf = createWorkflow({
+      id: 'validated-part-wf',
+      type: 'processor',
+      inputSchema: ProcessorStepSchema,
+      outputSchema: ProcessorStepSchema,
+      options: { validateInputs: true },
+    })
+      .then(rebuildingStep)
+      .commit();
+    expect(await runProvider('validated-part-run', [validatedWf as unknown as OutputProcessorOrWorkflow])).toEqual({
+      streamed: [['search-call', 'validated']],
+      results: [['tool-result', 'search-call', 'validated']],
+      stepResults: [['tool-result', 'search-call', 'validated']],
+    });
   });
 });

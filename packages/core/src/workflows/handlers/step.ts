@@ -187,6 +187,17 @@ export async function executeStep(
     step,
     validateInputs: engine.options?.validateInputs ?? true,
   });
+  // When inputSchema transforms or rebuilds `part`, preserve the tool terminal occurrence from the raw input.
+  if (
+    prevOutput &&
+    typeof prevOutput === 'object' &&
+    'part' in prevOutput &&
+    inputData &&
+    typeof inputData === 'object' &&
+    'part' in inputData
+  ) {
+    carryToolTerminalSource((prevOutput as { part?: unknown }).part, (inputData as { part?: unknown }).part);
+  }
 
   const { validationError: requestContextValidationError } = await validateStepRequestContext({
     requestContext,

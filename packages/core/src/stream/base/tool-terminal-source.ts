@@ -395,7 +395,9 @@ function platformInstance(prototype: object | null): boolean {
  * A copy of a value that shares nothing a stream transform can change in place with the value a run keeps as evidence,
  * with the same prototypes, cycles and shared references:
  * - arrays, plain objects and class instances: their own properties, copied; a getter's value is read once and the
- *   copy holds it as a value (a getter that throws throws the same error on the copy);
+ *   copy holds it as a value (a getter that throws throws the same error on the copy). Dense plain arrays of more than
+ *   `MAX_TYPED_ARRAY_OWN_STRING_KEY_LENGTH` (4096) elements copy their elements and symbol-keyed own properties without
+ *   enumerating per-index string keys (avoiding multi-second event-loop stalls on 100k–1M-element JSON datasets);
  * - `Date`, `RegExp`, `Map`, `Set` (keys and values copied), `URL` and `URLSearchParams`;
  * - `ArrayBuffer`, `DataView` and every typed array the platform has (a `Buffer` included), over a copy of their bytes:
  *   views of one buffer stay views of one buffer, at the same offsets when the value holds the buffer itself, else over
@@ -1019,14 +1021,21 @@ function feedOneAtATime<T>(input: ReadableStream<T>, transform: TransformStream<
       try {
         await pull(controller);
       } catch (error) {
-        // As `pipeThrough` would: a failure on either side ends both.
-        await Promise.allSettled([inputReader.cancel(error), reader.cancel(error), writer.abort(error)]);
+        // As `pipeThrough` would: a failure on either side ends both, without blocking error delivery on an
+        // unresolved `transform()` promise inside `writer.abort()`.
+        void inputReader.cancel(error).catch(() => {});
+        void reader.cancel(error).catch(() => {});
+        void writer.abort(error).catch(() => {});
         throw error;
       }
     },
-    async cancel(reason) {
+    cancel(reason) {
       cancelled = true;
-      await Promise.allSettled([inputReader.cancel(reason), reader.cancel(reason), writer.abort(reason)]);
+      // Start teardown immediately without awaiting `writer.abort()`, which stays pending while an async
+      // `transform()` awaits unresolved I/O.
+      void inputReader.cancel(reason).catch(() => {});
+      void reader.cancel(reason).catch(() => {});
+      void writer.abort(reason).catch(() => {});
     },
   });
 }
