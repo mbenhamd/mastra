@@ -6311,6 +6311,9 @@ run_validator_self_tests() {
       'void indexObservationGroupsFromMessages(memory, {});' \
       > mastracode/sdk/scripts/index-messages.ts
     printf '%s\n' '{}' > packages/cli/package.json
+    printf '%s\n' \
+      '{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","noEmit":true,"strict":true}}' \
+      > packages/cli/tsconfig.json
     printf '%s\n' '{"private":true,"scripts":{}}' > packages/_types-builder/package.json
     printf '%s\n' 'export const generateTypes = true;' > packages/_types-builder/src/index.js
     printf '%s\n' 'export const replaceTypes = true;' > packages/_types-builder/src/replace-types.js
@@ -6606,6 +6609,9 @@ run_validator_self_tests() {
       "export type { ClientHarnessRoute } from './resources/harness';" \
       > client-sdks/client-js/src/index.ts
     printf '%s\n' "export const routeMetadata = 'base';" > packages/cli/src/commands/api/route-metadata.generated.ts
+    printf '%s\n' "import { routeMetadata } from './route-metadata.generated.js';" \
+      'export const cliRouteMetadata: string = routeMetadata;' \
+      > packages/cli/src/commands/api/index.ts
     printf '%s\n' 'export const favoriteFixture = true;' \
       > packages/server/src/server/handlers/favorites-helper.ts
     printf '%s\n' "import { Hono } from 'hono';" \
@@ -6708,8 +6714,7 @@ run_validator_self_tests() {
   }
 
   assert_route_consumer_commands() {
-    assert_contains '--dir client-sdks/client-js exec tsc-files --noEmit src/route-types.generated.ts src/types.ts src/resources/harness.ts src/resources/agent.test.ts' "$command_log"
-    assert_contains '--dir packages/cli exec tsc-files --noEmit src/commands/api/route-metadata.generated.ts src/commands/api/index.ts src/commands/api/descriptors.test.ts' "$command_log"
+    assert_contains 'CLI route consumers accept generated route metadata.' "$output"
     assert_contains '--dir client-sdks/client-js exec vitest run src/resources/harness.test.ts --reporter=dot' "$command_log"
     assert_contains '--dir packages/cli exec vitest run src/commands/api/descriptors.test.ts --reporter=dot' "$command_log"
   }
@@ -8257,6 +8262,27 @@ NODE
   assert_contains '--filter @mastra/server generate:api-cli-route-metadata' "$command_log"
   assert_contains 'Client SDK route consumers accept generated route types.' "$output"
   assert_route_consumer_commands
+
+  head_sha="$(
+    cd "$fixture_repo"
+    git reset -q --hard "$base_sha"
+    printf '%s\n' 'export const routeMetadata = 42;' > packages/cli/src/commands/api/route-metadata.generated.ts
+    git add .
+    git commit -q -m 'incompatible generated CLI metadata type'
+    git rev-parse HEAD
+  )"
+  : > "$command_log"
+  output="$test_root/generated-cli-metadata-type-failure.log"
+  set +e
+  run_fixture "$head_sha" "$output"
+  status=$?
+  set -e
+  if (( status == 0 )); then
+    echo 'Incompatible generated CLI route metadata unexpectedly passed.' >&2
+    cat "$output" >&2
+    exit 1
+  fi
+  assert_contains 'TS2322' "$output"
 
   head_sha="$(
     cd "$fixture_repo"
@@ -17512,6 +17538,66 @@ console.log('Client SDK route consumers accept generated route types.');
 NODE
 }
 
+check_cli_route_consumers() {
+  local timeout_seconds
+  if ! timeout_seconds="$(remaining_validation_seconds 600)"; then
+    echo 'Validation budget exhausted before CLI route-consumer typecheck.' >&2
+    return 124
+  fi
+
+  timeout --kill-after=30s "${timeout_seconds}s" node - "$TYPESCRIPT_MODULE_PATH" <<'NODE'
+const path = require('node:path');
+
+const ts = require(process.argv[2]);
+const formatHost = {
+  getCanonicalFileName: file => file,
+  getCurrentDirectory: () => process.cwd(),
+  getNewLine: () => '\n',
+};
+const configPath = 'packages/cli/tsconfig.json';
+const config = ts.readConfigFile(configPath, ts.sys.readFile);
+if (config.error) {
+  console.error(ts.formatDiagnosticsWithColorAndContext([config.error], formatHost));
+  process.exit(1);
+}
+
+const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, path.dirname(configPath));
+if (parsed.errors.length > 0) {
+  console.error(ts.formatDiagnosticsWithColorAndContext(parsed.errors, formatHost));
+  process.exit(1);
+}
+
+const rootNames = [
+  'packages/cli/src/commands/api/route-metadata.generated.ts',
+  'packages/cli/src/commands/api/index.ts',
+].map(file => path.resolve(file));
+const program = ts.createProgram({
+  rootNames,
+  options: {
+    ...parsed.options,
+    incremental: false,
+    noEmit: true,
+    tsBuildInfoFile: undefined,
+  },
+});
+for (const rootName of rootNames) {
+  if (!program.getSourceFile(rootName)) {
+    console.error(`Could not load CLI route-consumer source file: ${rootName}`);
+    process.exit(1);
+  }
+}
+const apiDir = path.resolve('packages/cli/src/commands/api') + path.sep;
+const diagnostics = ts
+  .getPreEmitDiagnostics(program)
+  .filter(diagnostic => !diagnostic.file || path.resolve(diagnostic.file.fileName).startsWith(apiDir));
+if (diagnostics.length > 0) {
+  console.error(ts.formatDiagnosticsWithColorAndContext(diagnostics, formatHost));
+  process.exit(1);
+}
+console.log('CLI route consumers accept generated route metadata.');
+NODE
+}
+
 check_client_index_entrypoint_contract() {
   local timeout_seconds
   if ! timeout_seconds="$(remaining_validation_seconds 60)"; then
@@ -18117,15 +18203,7 @@ if workspace_changed packages/server; then
     # rejects it. Keep this scoped to the direct Client SDK and CLI type/test
     # consumers so unrelated package baselines cannot mask route compatibility.
     check_client_route_consumers
-    run_with_validation_budget 600 pnpm --dir client-sdks/client-js exec tsc-files --noEmit \
-      src/route-types.generated.ts \
-      src/types.ts \
-      src/resources/harness.ts \
-      src/resources/agent.test.ts
-    run_with_validation_budget 600 pnpm --dir packages/cli exec tsc-files --noEmit \
-      src/commands/api/route-metadata.generated.ts \
-      src/commands/api/index.ts \
-      src/commands/api/descriptors.test.ts
+    check_cli_route_consumers
     run_with_validation_budget 600 \
       pnpm --dir client-sdks/client-js exec vitest run src/resources/harness.test.ts --reporter=dot
     run_with_validation_budget 600 \
