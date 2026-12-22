@@ -52,11 +52,14 @@ describe('jsonSchemaToZod admitted dialect', () => {
       expect(jsonSchemaToZod({ type: 'object', properties: props }).parse({ a: 'x', b: 2 })).toEqual({ a: 'x', b: 2 });
     });
 
-    it('keeps unknown keys when additionalProperties is true or {}', () => {
-      for (const additionalProperties of [true, {}]) {
-        const zod = jsonSchemaToZod({ type: 'object', properties: props, additionalProperties });
-        expect(zod.parse({ a: 'x', b: 2 })).toEqual({ a: 'x', b: 2 });
-      }
+    it('keeps unknown keys when additionalProperties is true', () => {
+      const zod = jsonSchemaToZod({ type: 'object', properties: props, additionalProperties: true });
+      expect(zod.parse({ a: 'x', b: 2 })).toEqual({ a: 'x', b: 2 });
+    });
+
+    // Fork (PF-3608): the admitted dialect has no untyped schema node, here as anywhere else.
+    it('rejects an empty additionalProperties schema', () => {
+      expectRejected({ type: 'object', properties: props, additionalProperties: {} }, 'type', '#/additionalProperties');
     });
 
     it('rejects unknown keys when additionalProperties is false', () => {
