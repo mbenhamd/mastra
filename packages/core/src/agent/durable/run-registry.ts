@@ -154,6 +154,11 @@ export function clearGlobalRunRegistry(): void {
   retiredRuntimeBindings.clear();
 }
 
+// Core's test setup clears the registry after every test. It reads the function here instead of importing this
+// module, which would load the whole durable module graph again after a test called `vi.resetModules()`.
+(globalThis as { [key: symbol]: unknown })[Symbol.for('mastra.agent.durable.clearGlobalRunRegistry')] =
+  clearGlobalRunRegistry;
+
 /**
  * Process-wide registry for accessing run entries from workflow steps.
  * This is necessary because workflow steps don't have direct access to

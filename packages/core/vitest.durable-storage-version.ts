@@ -43,6 +43,7 @@ export const durableTestsWithoutDurableAgent = [
   'src/agent/durable/__tests__/stream-adapter-publish-failure.test.ts',
   'src/agent/durable/__tests__/stream-adapter-suspend-order.test.ts',
   'src/agent/durable/__tests__/stream-adapter-timeout-dedupe.test.ts',
+  'src/agent/durable/__tests__/test-setup.test.ts',
   'src/agent/durable/__tests__/workflow-restart-shapes.test.ts',
   'src/agent/durable/__tests__/wrapper-forwarding.test.ts',
   'src/agent/durable/observe-full-stream.test.ts',
