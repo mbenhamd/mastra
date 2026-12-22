@@ -34,8 +34,8 @@ import type {
 } from '../types';
 import { getSingleStepEntryId, isSingleStepEntry } from '../utils';
 import { getControlFlowIdentityAttributes, getControlFlowSpanName } from './control-flow';
-
 import { admitStepResultPublication } from './step';
+
 function publishStepEvent(
   engine: DefaultExecutionEngine,
   pubsub: PubSub,
@@ -1018,6 +1018,8 @@ async function executeEntryBody(
   // `suspended` — e.g. a payload-free resume of a nested run re-enters the parent block while
   // leaving the parent snapshot `suspended` on purpose (issue #31873).
   let resumedEntryCompleted = false;
+  // Canonical events that wait for this entry's own write, which stores what they announce.
+  let entryEvents: WorkflowLifecycleEvent[] = [];
 
   if (isSingleStepEntry(entry)) {
     // The engine dispatches by step type: a plain `step` runs as-is, while the
@@ -1046,8 +1048,6 @@ async function executeEntryBody(
       resourceId,
       stepResults,
       executionContext,
-  // Canonical events that wait for this entry's own write, which stores what they announce.
-  let entryEvents: WorkflowLifecycleEvent[] = [];
       timeTravel,
       restart,
       resume,
@@ -1326,6 +1326,9 @@ async function executeEntryBody(
       disableScorers,
       serializedStepGraph,
       perStep,
+      deferItemEvents: events => {
+        entryEvents.push(...events);
+      },
     });
   } else if (entry.type === 'sleep') {
     executionContext.stepExecutionPath?.push(entry.id);
@@ -1354,9 +1357,6 @@ async function executeEntryBody(
       payload: prevOutput,
       startedAt,
     };
-      deferItemEvents: events => {
-        entryEvents.push(...events);
-      },
     executionContext.activeStepsPath[entry.id] = executionContext.executionPath;
 
     if (!executionContext.transientExecution) {
@@ -1639,7 +1639,13 @@ async function executeEntryBody(
       requestContext,
       phase: 'entry-result',
       recordResumedEntryCompletion: resumedEntryCompleted && execResults.status === 'success',
-    });
+      ...(entryEvents.length > 0 ? { lifecycleEvents: entryEvents } : {}),
+    };
+    persistOutcome = await engine.persistStepUpdate(entryWrite);
+    if (entryEvents.length > 0) {
+      const publication = await admitStepResultPublication(engine, entryWrite, persistOutcome);
+      entryEvents = publication.blocked ? [] : (publication.canonicalEvents ?? entryEvents);
+    }
     if (persistOutcome?.status === 'protected_state' && workflowStatus === 'running') {
       const executionGeneration = requireWorkflowExecutionGeneration(
         executionContext.executionGeneration,
@@ -1671,6 +1677,16 @@ async function executeEntryBody(
     }
   }
 
+  if (entryEvents.length > 0) {
+    const executionGeneration = requireWorkflowExecutionGeneration(
+      executionContext.executionGeneration,
+      `Workflow entry ${workflowId}/${runId}`,
+    );
+    for (const event of entryEvents) {
+      await publishWorkflowLifecycleEvent({ pubsub, workflowId, runId, executionGeneration, event });
+    }
+  }
+
   if (
     !suppressLifecycleEvents &&
     execResults.status === 'canceled' &&
@@ -1680,13 +1696,7 @@ async function executeEntryBody(
       type: 'watch',
       runId,
       data: { type: 'workflow-canceled', payload: {} },
-      ...(entryEvents.length > 0 ? { lifecycleEvents: entryEvents } : {}),
-    };
-    persistOutcome = await engine.persistStepUpdate(entryWrite);
-    if (entryEvents.length > 0) {
-      const publication = await admitStepResultPublication(engine, entryWrite, persistOutcome);
-      entryEvents = publication.blocked ? [] : (publication.canonicalEvents ?? entryEvents);
-    }
+    });
   }
 
   return {
@@ -1704,13 +1714,3 @@ async function executeEntryBody(
       (engine.requiresDurableContextSerialization() ? engine.serializeRequestContext(requestContext) : undefined),
   };
 }
-  if (entryEvents.length > 0) {
-    const executionGeneration = requireWorkflowExecutionGeneration(
-      executionContext.executionGeneration,
-      `Workflow entry ${workflowId}/${runId}`,
-    );
-    for (const event of entryEvents) {
-      await publishWorkflowLifecycleEvent({ pubsub, workflowId, runId, executionGeneration, event });
-    }
-  }
-

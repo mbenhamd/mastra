@@ -179,7 +179,6 @@ export async function executeStep(
       ? stepResults[step.id]?.suspendPayload?.__workflow_meta?.foreachOutput?.[executionContext.foreachIndex]?.metadata
           ?.nestedRunId
       : stepResults[step.id]?.suspendPayload?.__workflow_meta?.runId;
-  const nestedRunId =
   // An agent loop keeps one nested row for all its iterations, under this run's id. On storage v1
   // this run's row stays at the suspension it was resumed from, so it couldn't name the row of a
   // later iteration, and a restart would resume the answered iteration again.
@@ -188,6 +187,7 @@ export async function executeStep(
     executionContext.foreachIndex === undefined &&
     iterationCount !== undefined &&
     (step as { options?: WorkflowOptions }).options?.parentRetiresResumedRun === true;
+  const nestedRunId =
     step.component === 'WORKFLOW'
       ? executionContext.foreachIndex !== undefined
         ? (persistedNestedRunId ?? globalThis.crypto.randomUUID())
@@ -956,6 +956,9 @@ export async function executeStep(
             ? (((state: unknown) => journal.baseFor(state)) satisfies ParentStateLink)
             : undefined,
         [HAND_BACK_STATE_SYMBOL]: isNestedWorkflow ? setState : undefined,
+        [RECORDED_SUSPENSION_SYMBOL]: sharesNestedRow
+          ? (priorStepResult?.suspendPayload?.__workflow_meta as RecordedSuspension | undefined)
+          : undefined,
         engine: engine.getEngineContext(),
         abortSignal: abortController?.signal,
         outputWriter,
@@ -963,9 +966,6 @@ export async function executeStep(
         scorers: disableScorers === false ? undefined : step.scorers,
         validateInputs: engine.options?.validateInputs,
         perStep,
-        [RECORDED_SUSPENSION_SYMBOL]: sharesNestedRow
-          ? (priorStepResult?.suspendPayload?.__workflow_meta as RecordedSuspension | undefined)
-          : undefined,
       };
       const output = await runStep(
         defineLazyWriter(
