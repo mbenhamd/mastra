@@ -364,12 +364,17 @@ describe('recovery after an approved tool', () => {
   // R2-3: storage v1 recovery between iterations preserves `__workflowKind` so the next approval succeeds.
   it('approves a call after storage v1 recovery between iterations', async () => {
     let approvedB = false;
-    const { runId, gate, executed, scenario } = start({
+    const { runId, executed, scenario } = start({
       kind: 'durable',
       storageVersion: 1,
       turns: [[note('n')], [pay('b')]],
-      // Cut at turn 1 (after iteration 1's pruned result became iteration 2's input).
-      stopIn: { turn: 1 },
+      // Cut late in iteration 1: a step's pruned output is stored and becomes the next iteration's input.
+      hold: {
+        workflowName: DurableStepIds.AGENTIC_EXECUTION,
+        when: snapshot =>
+          snapshot.status === 'running' &&
+          (snapshot.context?.[DurableStepIds.IS_TASK_COMPLETE] as any)?.status === 'success',
+      },
       onRecoveredChunk: (chunk, graph) => {
         if (!approvedB && chunk.type === 'tool-call-approval' && chunk.payload?.toolCallId === 'b') {
           approvedB = true;
@@ -380,7 +385,7 @@ describe('recovery after an approved tool', () => {
     const original = await scenario.start(async ({ agent }) => {
       void agent.stream('go', { runId });
     });
-    await gate.reached;
+    await original.held;
     const recovered = await scenario.restart(await original.checkpoint());
     expect(approvedB).toBe(true);
     expect(recovered.streamErrors).toEqual([]);
