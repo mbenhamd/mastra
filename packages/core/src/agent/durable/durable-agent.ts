@@ -32,6 +32,7 @@ import {
   RequestContext,
   isInfrastructureRequestContextKey,
   mergeVersionOverrides,
+  withoutLiveRequestKeys,
 } from '../../request-context';
 import type { VersionOverrides } from '../../request-context';
 import type { DeclaredAgentSchedule } from '../../schedules/define';
@@ -408,6 +409,16 @@ function mergeRegisteredRunRequestContext(
  * every matching row's snapshot at once (#21501).
  */
 const LIST_ACTIVE_RUNS_STORAGE_BATCH_SIZE = 100;
+
+/**
+ * Copy of the context a run is registered with, for a resume that passes no context of its own. The
+ * starting request's token and signed-in user are left out: those come only from the resuming request, so
+ * a resume without them can neither be authorized nor run as the user who started the run.
+ */
+function carriedRunRequestContext(registered: RequestContext | undefined): RequestContext | undefined {
+  if (!registered) return undefined;
+  return new RequestContext<unknown>(Object.entries(withoutLiveRequestKeys(Object.fromEntries(registered.entries()))));
+}
 
 export type { DurableAgentStreamOptions, DurableAgentStreamResult } from './types';
 
@@ -5587,11 +5598,11 @@ export class DurableAgent<
     const registryRequestContext = entry?.requestContext as RequestContext | undefined;
     const initialResumeRequestContext = entry
       ? mergeRegisteredRunRequestContext(
-          explicitRequestContext,
+          explicitRequestContext ?? carriedRunRequestContext(registryRequestContext),
           registryRequestContext,
           this.#durableRequestContextKeys,
         )
-      : (explicitRequestContext ?? registryRequestContext);
+      : explicitRequestContext;
     const contextResourceId = explicitRequestContext?.get(MASTRA_RESOURCE_ID_KEY);
     const contextThreadId = explicitRequestContext?.get(MASTRA_THREAD_ID_KEY);
     const requestedThread = options?.memory?.thread;
@@ -5611,12 +5622,12 @@ export class DurableAgent<
     )) as DurableAgentResumeOptions<TOutput>;
     validateModelTimeoutSettings(resolvedOptions.modelSettings?.timeout);
 
-    // Warm resumes may authorize against the registered request context (the
-    // run was admitted through this instance's own preflights). Cold resumes
-    // with no explicit caller context fall back to the context the resolved
-    // dynamic defaults just supplied — the same context the execution options
-    // carry — instead of authorizing against an empty context. The reserved
-    // owner ids above still come exclusively from the caller's own explicit
+    // Warm resumes with no explicit caller context authorize against the values
+    // carried over from the registered request context, never as the user who
+    // started the run. Cold resumes with no explicit caller context fall back to
+    // the context the resolved dynamic defaults just supplied — the same context
+    // the execution options carry — instead of authorizing against an empty
+    // context. The reserved owner ids above still come exclusively from the caller's own explicit
     // context: neither the registered nor the defaults-resolved context ever
     // vouches for a caller's thread ownership, so the fail-closed
     // AGENT_RESUME_OWNER_UNVERIFIED gate below is unaffected.
@@ -5855,13 +5866,14 @@ export class DurableAgent<
       // Snapshot the parked entry's context when the caller did not supply its
       // own context (or passed the same reference) so mutations made during
       // preflight or dynamic tool resolution cannot leak into parked state if
-      // resume setup throws before publication.
-      const baseContext =
-        options?.requestContext && options.requestContext !== registeredContext
-          ? options.requestContext
-          : registeredContext
-            ? new RequestContext<unknown>(Array.from(registeredContext.entries()))
-            : undefined;
+      // resume setup throws before publication. A caller that passes the parked
+      // context itself vouches for all of it, including its user.
+      const callerContext = options?.requestContext;
+      const baseContext = !callerContext
+        ? carriedRunRequestContext(registeredContext)
+        : callerContext === registeredContext
+          ? new RequestContext<unknown>([...callerContext.entries()])
+          : callerContext;
       let context = mergeRegisteredRunRequestContext(baseContext, registeredContext, this.#durableRequestContextKeys);
       // Scoped runs execute on a run-scoped copy of the request context.
       if (context && resumeScopes) context = deriveAgentRunRequestContext(context, resumeScopes);

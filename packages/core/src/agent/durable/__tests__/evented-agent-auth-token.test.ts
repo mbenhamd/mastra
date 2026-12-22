@@ -60,6 +60,7 @@ it('does not persist mastra__authToken while an evented agent waits for approval
       tools: { deleteFile },
     }),
     pubsub,
+    durableRequestContextKeys: ['tenant'],
   });
   const storage = new InMemoryStore();
   const mastra = new Mastra({ agents: { agent }, storage, logger: false });

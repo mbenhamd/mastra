@@ -109,6 +109,7 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
         return messageList;
       };
 
+      const liveRunContext = getLiveRunRequestContext(registryEntry, state.runId, params.requestContext);
       const lastStep = (await loadAccumulatedSteps(params, state)).at(-1);
       const outcome = await evaluateTaskCompletion({
         policy,
@@ -136,10 +137,7 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
         agentName: initData.agentName,
         threadId: initData.state?.threadId,
         resourceId: initData.state?.resourceId,
-        customContext: restoreCustomContext(
-          initData.requestContextEntries,
-          getLiveRunRequestContext(registryEntry, state.runId, params.requestContext) ?? params.requestContext,
-        ),
+        customContext: restoreCustomContext(initData.requestContextEntries, params.requestContext, liveRunContext),
         generateId: () => mastra?.generateId?.(),
         // Marked processed: plain enqueues the completion check's chunks past the output processors. A
         // process without the call's own outputProcessors leaves every chunk to the reader, unmarked.

@@ -543,11 +543,19 @@ async function buildToolsForSegment(
  * The run's `requestContextEntries` as handed to scorers (`customContext`), with
  * the signed-in user taken from the live run-level context rather than the
  * snapshot. The bearer token is never included.
+ *
+ * Fork: the snapshot holds only the allowlisted keys, so a step that still has the
+ * run's own live context (`liveRunContext`) hands scorers that context's entries.
  */
 export function restoreCustomContext(
   entries?: Record<string, unknown>,
   runLevel?: RequestContext,
+  liveRunContext?: RequestContext,
 ): Record<string, unknown> | undefined {
+  if (liveRunContext) {
+    const live = [...liveRunContext.entries()].filter(([key]) => key !== MASTRA_AUTH_TOKEN_KEY);
+    return live.length > 0 ? Object.fromEntries(live) : undefined;
+  }
   if (!entries) return undefined;
   return Object.fromEntries([
     ...Object.entries(withoutLiveRequestKeys(entries)),

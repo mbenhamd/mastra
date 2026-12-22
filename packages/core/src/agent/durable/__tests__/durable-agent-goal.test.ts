@@ -17,7 +17,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
 import { MockMemory } from '../../../memory/mock';
-import { RequestContext } from '../../../request-context';
+import { MASTRA_AUTH_TOKEN_KEY, RequestContext } from '../../../request-context';
 import { InMemoryStore } from '../../../storage';
 import { Agent } from '../../agent';
 import { GOAL_STATE_TYPE } from '../../goal';
@@ -317,6 +317,7 @@ describe('DurableAgent goal step', () => {
     const RESOURCE = 'user-context';
     const requestContext = new RequestContext();
     requestContext.set('tenantId', 'tenant-live');
+    requestContext.set(MASTRA_AUTH_TOKEN_KEY, 'bearer-secret');
 
     const baseAgent = new Agent({
       id: 'goal-context-agent',
@@ -363,6 +364,8 @@ describe('DurableAgent goal step', () => {
     expect(scorerRun.mock.calls[0]?.[0]).toMatchObject({
       requestContext: { tenantId: 'tenant-live' },
     });
+    // The scorer gets the caller's entries, never the caller's bearer token.
+    expect(scorerRun.mock.calls[0]?.[0].requestContext).not.toHaveProperty(MASTRA_AUTH_TOKEN_KEY);
   });
 
   it('preserves a terminal primary-agent error without judging or emitting goal progress', async () => {

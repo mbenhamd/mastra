@@ -80,7 +80,7 @@ export function createDurableGoalStep() {
         liveRunContext,
         state.state?.scopeGrant,
       );
-      const customContext = restoreCustomContext(initData.requestContextEntries, currentRequestContext);
+      const customContext = restoreCustomContext(initData.requestContextEntries, currentRequestContext, liveRunContext);
 
       // No goal configured on the agent → nothing to judge.
       if (!goalConfig) return state;
