@@ -133,11 +133,14 @@ export const accumulatedUsageSchema = z.object({
   reasoningTokens: z.number().optional(),
 }) as z.ZodType<AccumulatedUsage>;
 
-/** `z.json()` built from constructors that the supported Zod 3 peer has too. */
+/**
+ * `z.json()` built from constructors that the supported Zod 3 peer has too. Zod 3's `z.number()`
+ * also accepts the infinities, which JSON stores as `null`.
+ */
 const jsonValueSchema: z.ZodType<unknown> = z.lazy(() =>
   z.union([
     z.string(),
-    z.number(),
+    z.number().finite(),
     z.boolean(),
     z.null(),
     z.array(jsonValueSchema),

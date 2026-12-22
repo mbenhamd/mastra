@@ -65,6 +65,7 @@ export const durableTestsWithoutDurableAgent = [
   'src/agent/durable/workflows/shared/iteration-state.test.ts',
   'src/agent/durable/workflows/shared/message-list-state.test.ts',
   'src/agent/durable/workflows/shared/reported-cost.test.ts',
+  'src/agent/durable/workflows/shared/schemas-zod-v3.test.ts',
   'src/agent/durable/workflows/shared/tool-call-concurrency.test.ts',
   'src/agent/durable/workflows/steps/background-task-check.test.ts',
   'src/agent/durable/workflows/steps/is-task-complete-restore.test.ts',
