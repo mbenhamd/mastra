@@ -176,6 +176,7 @@ export const isolatedTestFiles = [
   'src/workflows/fetch-import.test.ts', // global
   'src/workflows/lifecycle-identity-reservation.test.ts', // vi.mock
   'src/workflows/on-start.test.ts', // vi.mock
+  'src/workflows/restart-claim.test.ts', // vi.mock
   'src/workflows/schedule-declaration.test.ts', // env
   'src/workflows/storage-v2-suite.test.ts', // global: patches RunJournal.prototype.write
   'src/workflows/workflow.test.ts', // vi.mock
