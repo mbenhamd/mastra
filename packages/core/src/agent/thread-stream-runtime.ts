@@ -7308,7 +7308,7 @@ export class AgentThreadStreamRuntime {
       // longer live, so a follow-up doesn't take the lease from the worker. A failed close still waits for the claim.
       const queued = this.#hasPendingThreadWork(state, key);
       if (!queued) this.#releaseEndedStoredRun(state, pubsub, key, record);
-      const check = () => void this.#drainPendingSignals(state, pubsub, key, record, { freshLease: !queued });
+      const check = () => this.#startDrainingPendingSignals(state, pubsub, key, record, { freshLease: !queued });
       const claimReleased = record.produced
         ? this.#waitForRunClaimRelease(record, this.#claimWaitWanted(pubsub, state, key, record))
         : undefined;
@@ -7320,7 +7320,7 @@ export class AgentThreadStreamRuntime {
       return true;
     }
     if (this.#hasPendingThreadWork(state, key)) {
-      void this.#drainPendingSignals(state, pubsub, key, record);
+      this.#startDrainingPendingSignals(state, pubsub, key, record);
     } else {
       this.#releaseThreadLease(pubsub, key, runId);
     }
@@ -7381,7 +7381,7 @@ export class AgentThreadStreamRuntime {
     if (state.activeThreadStreamIds.get(key) === record.streamId) state.activeThreadStreamIds.delete(key);
     this.#stopReadingDisplacedRun(state, runId);
     if (this.#hasPendingThreadWork(state, key)) {
-      void this.#drainPendingSignals(state, pubsub, key, record);
+      this.#startDrainingPendingSignals(state, pubsub, key, record);
     } else {
       this.#releaseThreadLease(pubsub, key, runId);
     }
@@ -7548,7 +7548,7 @@ export class AgentThreadStreamRuntime {
     // check of the store acquires it fresh.
     const queued = this.#hasPendingThreadWork(state, key);
     if (!queued) this.#releaseEndedStoredRun(state, pubsub, key, record);
-    void this.#drainPendingSignals(state, pubsub, key, record, { freshLease: !queued });
+    this.#startDrainingPendingSignals(state, pubsub, key, record, { freshLease: !queued });
     return true;
   }
 
@@ -8449,12 +8449,12 @@ export class AgentThreadStreamRuntime {
       }
       const target = abortHandoff ? this.#getThreadTarget(abortHandoff.streamOptions) : undefined;
       if (abortHandoff && target?.threadId) {
-        void this.#drainPendingSignals(state, pubsub, key, {
+        this.#startDrainingPendingSignals(state, pubsub, key, {
           ...abortHandoff,
           runId,
           threadId: target.threadId,
           resourceId: target.resourceId,
-        }).catch(() => {});
+        });
       } else {
         void this.#drainPendingIdleSignals(state, pubsub, key).catch(() => {});
       }
@@ -8689,7 +8689,7 @@ export class AgentThreadStreamRuntime {
     if (record) this.#startQueuedTurnAfterParkedRunLater(state, pubsub, key, record);
     // The run ended here but is still the thread's signal run until it is settled, so the insert was accepted for it.
     // Its end-of-run check already ran, so run it again: the signal starts the thread's next turn.
-    else void this.#drainPendingSignals(state, pubsub, key, run, { freshLease: true });
+    else this.#startDrainingPendingSignals(state, pubsub, key, run, { freshLease: true });
   }
 
   /**
@@ -8756,7 +8756,7 @@ export class AgentThreadStreamRuntime {
         const later = this.#takeQueuedSignals(state, 'pre-run', key);
         for (const signal of [...unstored, ...later]) this.#enqueueSignal(state, 'pre-run', key, signal);
       }
-      if (leftForNextRun) void this.#drainPendingSignals(state, pubsub, key, run, { freshLease: true });
+      if (leftForNextRun) this.#startDrainingPendingSignals(state, pubsub, key, run, { freshLease: true });
     });
   }
 
@@ -8997,7 +8997,7 @@ export class AgentThreadStreamRuntime {
     signal: CreatedAgentSignal,
   ): void {
     this.#publishPendingUserMessage(pubsub, key, endedRun.runId, signal, 'pending');
-    void this.#drainPendingSignals(state, pubsub, key, endedRun, { freshLease: true });
+    this.#startDrainingPendingSignals(state, pubsub, key, endedRun, { freshLease: true });
   }
 
   /**
@@ -11617,10 +11617,10 @@ export class AgentThreadStreamRuntime {
           // run drains at once, in this turn: the drain claims the queued work before anything else can.
           if (record.produced) {
             void this.#waitForProducedRunRelease(pubsub, key, record.runId).then(() =>
-              this.#drainPendingSignals(state, pubsub, key, record),
+              this.#startDrainingPendingSignals(state, pubsub, key, record),
             );
           } else {
-            void this.#drainPendingSignals(state, pubsub, key, record);
+            this.#startDrainingPendingSignals(state, pubsub, key, record);
           }
         } else if (this.#isStorageBacked(record)) {
           // A storage-backed run's leftovers are only known to the store. The lease is released first, as for
@@ -11629,7 +11629,7 @@ export class AgentThreadStreamRuntime {
           // a follow-up taking the lease meanwhile makes it lose the run: the check waits until the run's claim is no
           // longer live. The release itself is harmless to the worker, which takes a free lease back.
           this.#releaseEndedStoredRun(state, pubsub, key, record);
-          const check = () => void this.#drainPendingSignals(state, pubsub, key, record, { freshLease: true });
+          const check = () => this.#startDrainingPendingSignals(state, pubsub, key, record, { freshLease: true });
           if (record.produced) {
             void this.#waitForRunClaimRelease(record, this.#claimWaitWanted(pubsub, state, key, record)).then(go => {
               if (go) check();
@@ -11770,6 +11770,21 @@ export class AgentThreadStreamRuntime {
       this.#trimRun(pubsub, key, runId).catch(() => {});
     }, UNSAVED_RUN_TRIM_DELAY_MS);
     timer.unref?.();
+  }
+
+  /**
+   * Drains for a caller that cannot wait for it. A follow-up that fails to start is settled by the drain, which
+   * publishes its `run-failed` and queues its input again; the drain rejects only for callers that await it. Left
+   * unhandled here, that rejection would end the process.
+   */
+  #startDrainingPendingSignals(
+    state: AgentThreadRuntimeState,
+    pubsub: PubSub | undefined,
+    key: string,
+    previousRun: EndedThreadRun,
+    options?: { freshLease?: boolean },
+  ): void {
+    void this.#drainPendingSignals(state, pubsub, key, previousRun, options).catch(() => {});
   }
 
   async #drainPendingSignals(
@@ -14172,7 +14187,7 @@ export class AgentThreadStreamRuntime {
       if (wasAborted && failedRun && target?.threadId) {
         // Failed preparation never registers a completion watcher. Recover pending input before idle work.
         this.#cleanupPreparedRun(state, runId, false, expectedPreparedRun);
-        void this.#drainPendingSignals(state, pubsub, key, {
+        this.#startDrainingPendingSignals(state, pubsub, key, {
           ...failedRun,
           threadId: target.threadId,
           resourceId: target.resourceId,
