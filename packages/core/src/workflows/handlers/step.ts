@@ -65,6 +65,7 @@ import {
   defineLazyWriter,
   defineStateAccessors,
   omitPriorCompletionFields,
+  removedNestedStateKeys,
   runCountDeprecationMessage,
   validateStepResumeData,
   validateStepSuspendData,
@@ -774,6 +775,11 @@ export async function executeStep(
         // keys another step changed while it ran keep their newer value instead of reverting to the
         // nested run's copy, and changes it handed back before parking aren't applied twice.
         contextMutations.stateBase = completedNestedOutput.base;
+        contextMutations.stateDelta = await removedNestedStateKeys(
+          step,
+          completedNestedOutput.base,
+          completedNestedOutput.state,
+        );
         if (engine.requiresDurableContextSerialization()) {
           contextMutations.requestContextUpdate = engine.serializeRequestContext(requestContext);
         }
@@ -799,8 +805,9 @@ export async function executeStep(
         }
         contextMutations.stateUpdate = stateData;
         // Replacing the pending state also drops pending updateState changes, so an earlier update
-        // can't override this call when the step's mutations are applied.
-        contextMutations.stateDelta = undefined;
+        // can't override this call when the step's mutations are applied. What is left are the keys
+        // a nested run removed.
+        contextMutations.stateDelta = await removedNestedStateKeys(step, base, state);
         contextMutations.stateBase = base;
       };
 

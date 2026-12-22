@@ -189,6 +189,29 @@ export async function validateStepStateData({
   return { stateData, validationError };
 }
 
+/**
+ * The top-level state keys a nested run removed since `base`, as a delta that removes them from its
+ * parent's state too. A key the nested workflow's `stateSchema` doesn't accept was never in the
+ * nested run's state, so the nested run can't have removed it.
+ */
+export async function removedNestedStateKeys(
+  step: Partial<Pick<Step<string, any, any>, 'stateSchema'>>,
+  base: Record<string, unknown> | undefined,
+  state: unknown,
+): Promise<Record<string, undefined> | undefined> {
+  if (!base || !isPlainObject(state)) return undefined;
+  const missing = Object.keys(base).filter(key => !Object.hasOwn(state, key));
+  if (missing.length === 0) return undefined;
+  const { stateData: accepted, validationError } = await validateStepStateData({
+    stateData: { ...state, ...Object.fromEntries(missing.map(key => [key, base[key]])) },
+    step,
+    validateInputs: true,
+  });
+  if (validationError) return undefined;
+  const removed = missing.filter(key => Object.hasOwn(accepted, key));
+  return removed.length > 0 ? Object.fromEntries(removed.map(key => [key, undefined])) : undefined;
+}
+
 export async function validateStepRequestContext({
   requestContext,
   step,
