@@ -133,6 +133,18 @@ export const accumulatedUsageSchema = z.object({
   reasoningTokens: z.number().optional(),
 }) as z.ZodType<AccumulatedUsage>;
 
+/** `z.json()` built from constructors that the supported Zod 3 peer has too. */
+const jsonValueSchema: z.ZodType<unknown> = z.lazy(() =>
+  z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(jsonValueSchema),
+    z.record(z.string(), jsonValueSchema),
+  ]),
+);
+
 /** JSON-safe result emitted when a tool intentionally ends an agent run. */
 export const terminalToolResultSchema = z.object({
   status: z.literal('success'),
@@ -142,7 +154,7 @@ export const terminalToolResultSchema = z.object({
         toolName: z.string().min(1),
         toolCallId: z.string().min(1),
         status: z.literal('success'),
-        value: z.json(),
+        value: jsonValueSchema,
       }),
     )
     .min(1),
