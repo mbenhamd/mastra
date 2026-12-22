@@ -319,8 +319,11 @@ describe.each([
     expect(await stream.text).toBe('hello');
     if (!evented) {
       // The two absent capabilities must not each add a pair of authoritative
-      // snapshot reads to this ordinary single-response execution.
-      expect(snapshotReads).toBe(19);
+      // snapshot reads to this ordinary single-response execution: the loop and
+      // its execution workflow each load the snapshot once to resolve their
+      // execution and once to check its admission. Step boundaries read only the
+      // compact execution state (PF-4201).
+      expect(snapshotReads).toBe(4);
     }
 
     // Previously the nested executionWorkflow row leaked as a permanent

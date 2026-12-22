@@ -11,7 +11,7 @@
  * - Optional `postPipeInner` hooks for durable-specific cleanup/abort tracking
  */
 import { AGENT_EXECUTION_OPTION_COMPOSERS, mergeAgentExecutionOptions } from '../../agent/merge-execution-options';
-import { incomingAgentScopes, resolveAgentScopes } from '../../agent/scopes';
+import { assertRequestContextMatchesResolvedScopes, incomingAgentScopes, resolveAgentScopes } from '../../agent/scopes';
 import type { BackgroundTaskManager } from '../../background-tasks/manager';
 import type { MastraMemory } from '../../memory/memory';
 import {
@@ -65,6 +65,7 @@ export interface ResolvedScope {
   threadId: string | undefined;
   resourceId: string | undefined;
   scopeKey: string | null;
+  scopes?: readonly string[];
 }
 
 /**
@@ -89,7 +90,7 @@ export async function resolveScope(
   const incoming = incomingAgentScopes({ requestContext, callScopes });
   const agentScopes = agent.getScopes ? await agent.getScopes({ requestContext, scopes: incoming }) : incoming;
   if (agentScopes.length || callScopes?.length || requestContext.has(MASTRA_SCOPES_KEY)) {
-    const { threadId, resourceId } = resolveAgentScopes({
+    const { threadId, resourceId, scopes } = resolveAgentScopes({
       requestContext,
       agentScopes,
       incomingScopes: incoming,
@@ -97,7 +98,7 @@ export async function resolveScope(
       memory: mergedOptions?.memory,
     });
     const scopeKey = threadId || resourceId ? `${threadId ?? ''}|${resourceId ?? ''}` : null;
-    return { memory, threadId, resourceId, scopeKey };
+    return { memory, threadId, resourceId, scopeKey, scopes };
   }
 
   const threadIdFromContext = requestContext.get(MASTRA_THREAD_ID_KEY) as string | undefined;
@@ -736,6 +737,11 @@ export async function runIdleLoop<
         continuationDefaultOptions as Record<string, any>,
         baseContinuationOpts,
       );
+      // The merge copies string keys only. The wrapper's own symbols, such as the scopes the run resolved, still
+      // apply to this turn: without them it would resolve scopes from the current defaults and could leave the thread.
+      for (const key of Object.getOwnPropertySymbols(deps.continuationOptions ?? {})) {
+        (mergedContinuationOptions as Record<symbol, unknown>)[key] = deps.continuationOptions![key];
+      }
       // Every continuation is a distinct execution. Strip one-shot wrapper,
       // resume, hook, and reservation state after merging so defaults cannot
       // silently reintroduce any of it.
@@ -767,8 +773,17 @@ export async function runIdleLoop<
       continuationOpts.abortSignal = existingAbortSignal
         ? AbortSignal.any([existingAbortSignal, segmentAbort.signal])
         : segmentAbort.signal;
-      const continuationScope = await resolveScope(agent, continuationOpts);
-      const inner = await streamForContinuation(continuationOpts, continuationScope.memory, continuationDefaultOptions);
+      // Only the memory is resolved again, and only after the hook above authorized this turn. The turn already names
+      // the run's thread, resource and scopes; resolving scopes from the current defaults could conflict with them.
+      // Still verify that the continuation's request context did not move off the pinned scope identity.
+      const continuationReqCtx = continuationOpts.requestContext as RequestContext | undefined;
+      if (scope.scopes?.length) {
+        assertRequestContextMatchesResolvedScopes({ scopes: scope.scopes, threadId, resourceId }, continuationReqCtx);
+      }
+      const continuationMemory = await agent.getMemory({
+        requestContext: continuationReqCtx ?? new RequestContext(),
+      });
+      const inner = await streamForContinuation(continuationOpts, continuationMemory, continuationDefaultOptions);
       activeInnerRunId = inner.runId;
       hooks?.onInnerResult?.(inner);
       if (closed) {

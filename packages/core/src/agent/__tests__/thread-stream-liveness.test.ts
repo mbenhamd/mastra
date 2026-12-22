@@ -35,14 +35,17 @@ describe('thread stream remote-run liveness', () => {
     async kind => {
       vi.useFakeTimers();
       const harness = createHarness('liveness-qualified');
-      const { runtime, pubsub, emit, streamPart } = setupRuntime(harness);
+      const { runtime, pubsub, emit: emitAs } = setupRuntime(harness);
       const key = [harness.resourceId, harness.threadId].join(AGENT_THREAD_KEY_SEPARATOR);
-      pubsub.owners.set(
-        key,
+      const leaseOwner =
         kind === 'run'
           ? harness.runId
-          : `mastra:thread-lease:${JSON.stringify([harness.runId, kind, kind === 'generation' ? 42 : 'worker'])}`,
-      );
+          : `mastra:thread-lease:${JSON.stringify([harness.runId, kind, kind === 'generation' ? 42 : 'worker'])}`;
+      pubsub.owners.set(key, leaseOwner);
+      // The producer signs its events with the same qualified token it holds the lease under.
+      const emit = (data: Record<string, unknown>) => emitAs({ leaseOwner, ...data });
+      const streamPart = (part: unknown) =>
+        emit({ type: 'stream-part', runId: harness.runId, streamId: harness.streamId, sourceId: 'origin', part });
       const subscription = await runtime.subscribeToThread(
         harness.agent,
         { threadId: harness.threadId, resourceId: harness.resourceId },

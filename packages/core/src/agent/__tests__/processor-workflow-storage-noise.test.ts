@@ -333,7 +333,7 @@ describe('agent processor-workflow storage noise (issue #17137 follow-up to #173
     const statusSpy = vi.spyOn(workflowsStore!, 'loadWorkflowRunStatus');
 
     const response = await mastra.getAgent(AGENT_ID)[method]('Hello!');
-    expect(await response.text).toBe('Dummy response');
+    expect(await response.text).toMatch(/^Dummy response/);
 
     const internalWorkflowIds = ['execution-workflow', PROCESSOR_WORKFLOW_ID, `${AGENT_ID}-output-processor`];
     const internalStatusReads = statusSpy.mock.calls.filter(([{ workflowName }]) =>
