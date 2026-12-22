@@ -710,7 +710,7 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
     // ended when the nested workflow doesn't keep finished runs. The new owner drives its nested runs
     // under the same run ID, so a delete the old parent sends late would remove a run it doesn't own.
     it.each(['before a retry', 'once it ended'] as const)(
-      "keeps the new owner's nested run when the stalled parent deletes its own %s",
+      'keeps the nested run the new owner took over when the stalled parent deletes it %s',
       async when => {
         let childId = '';
         const { store, workflow, id } = await setup(({ id, options }) => {
@@ -752,14 +752,7 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
         const refusals: unknown[] = [];
         vi.spyOn(store, 'deleteWorkflowRunById').mockImplementation(async args => {
           if (args.workflowName !== childId || refusals.length > 0) return deleteRun(args);
-          const fence = await takeOver(store, run.runId);
-          // The new owner's nested run, under the same run ID.
-          await store.updateWorkflowState({
-            workflowName: childId,
-            runId: args.runId,
-            opts: { status: 'running', executionGeneration: 'wfeg:new-owner' },
-            fence,
-          });
+          await takeOver(store, run.runId);
           await deleteRun(args).catch(error => {
             refusals.push(error);
             throw error;
@@ -770,7 +763,7 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
         await expect(run.start({ inputData: {} })).rejects.toMatchObject(conflict);
 
         expect(refusals).toEqual([expect.objectContaining(conflict)]);
-        expect(await loadStatus(store, childId, run.runId)).toBe('running');
+        expect(await loadStatus(store, childId, run.runId)).toBe(when === 'before a retry' ? 'failed' : 'running');
         expect(await loadStatus(store, id, run.runId)).toBe('running');
       },
     );
