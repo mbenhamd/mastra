@@ -1089,6 +1089,12 @@ export interface ExecuteForeachParams extends ObservabilityContext {
   disableScorers?: boolean;
   serializedStepGraph: SerializedStepFlowEntry[];
   perStep?: boolean;
+  /**
+   * @internal Receives the canonical events of the items that ended without a success. Only the
+   * foreach's own result records those items, so the entry publishes the events once it stored it.
+   * A caller that stores no result has nothing to publish.
+   */
+  deferItemEvents?: (events: WorkflowLifecycleEvent[]) => void;
 }
 
 export async function executeForeach(
@@ -1114,6 +1120,7 @@ export async function executeForeach(
     disableScorers,
     serializedStepGraph,
     perStep,
+    deferItemEvents,
     ...rest
   } = params;
 
@@ -1258,7 +1265,7 @@ export async function executeForeach(
     ({ ...runningFields, metadata: { ...stepInfo.metadata, foreachProgress } }) as StepResult<any, any, any, any>;
   /** Items finished since the latest progress write started. */
   let unsentItems: number[] = [];
-  /** Canonical events of the items that ended since then, published once a write is stored. */
+  /** Canonical events of the items that succeeded since then, published once a write is stored. */
   let unpublishedEvents: WorkflowLifecycleEvent[] = [];
 
   // Finished items are checkpointed on one serialized chain per foreach: at most one
@@ -1352,7 +1359,7 @@ export async function executeForeach(
   type ForeachTask = { item: any; k: number; resumeToUse: typeof resume };
   let errorResult: StepFailure<any, any, any, any> | null = null;
   let exitResult = null as ForeachStepResult | null;
-  let canceledResult: ForeachStepResult | null = null;
+  let canceledResult = null as ForeachStepResult | null;
   let inFlight = 0;
   let resolveCompletion: (() => void) | undefined;
   const lifecycleResultEmissions: Promise<void>[] = [];
@@ -1541,12 +1548,13 @@ export async function executeForeach(
         };
         unsentItems.push(k);
         stepResults[stepId] = runningWithProgress();
-      }
-      if (checkpointProgress && (result.status === 'success' || itemEvents.length > 0)) {
         unpublishedEvents.push(...itemEvents);
         // Not awaited: holding the queue slot for the write would change which
         // items start before a sibling suspends and stops the queue.
         scheduleCheckpoint();
+      } else if (itemEvents.length > 0) {
+        // Fork (PF-3750): progress records only successes, so a checkpoint is no evidence of this result.
+        deferItemEvents?.(itemEvents);
       }
 
       if (result.status !== 'success') {
@@ -1652,6 +1660,11 @@ export async function executeForeach(
     } as StepFailure<any, any, any, any>;
   }
 
+  // A canceled foreach has no error of its own, so it keeps the record of an item that failed first.
+  const failedItemRecords = errorResult
+    ? { suspendPayload: { __workflow_meta: { foreachOutput: prevForeachOutput } } }
+    : undefined;
+
   // Handle cancellation
   if (canceledResult) {
     await engine.endChildSpan({
@@ -1662,7 +1675,7 @@ export async function executeForeach(
         output: results,
       },
     });
-    return canceledResult;
+    return { ...canceledResult, ...failedItemRecords } as StepResult<any, any, any, any>;
   }
 
   // Honor cancellation that landed during the final items. Without this check,
@@ -1678,7 +1691,7 @@ export async function executeForeach(
         output: results,
       },
     });
-    return { ...stepInfo, status: 'canceled', output: results, endedAt: Date.now() };
+    return { ...stepInfo, status: 'canceled', output: results, endedAt: Date.now(), ...failedItemRecords };
   }
 
   // Handle error result first (matches previous behavior of returning on first error)
