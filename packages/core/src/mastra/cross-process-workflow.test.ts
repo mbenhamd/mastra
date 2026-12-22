@@ -444,6 +444,32 @@ describe('mastra.pubsub proxy localOnly tagging', () => {
     await result;
   }
 
+  /**
+   * Fork (PF-2007): a cancel or a failure is announced only once the run's stored row admits it, so
+   * these cases store the running row a started run has.
+   */
+  async function storeRunningRun(mastra: Mastra, workflowId: string, runId: string): Promise<void> {
+    const workflows = await mastra.getStorage()!.getStore('workflows');
+    await workflows!.persistWorkflowSnapshot({
+      workflowName: workflowId,
+      runId,
+      snapshot: {
+        runId,
+        status: 'running',
+        executionGeneration: makeStartEvent(workflowId, runId).data.executionGeneration,
+        value: {},
+        context: {},
+        serializedStepGraph: [],
+        activePaths: [],
+        activeStepsPath: {},
+        suspendedPaths: {},
+        resumeLabels: {},
+        waitingPaths: {},
+        timestamp: Date.now(),
+      },
+    });
+  }
+
   function makeStepRunEvent(
     workflowId: string,
     runId: string,
@@ -613,7 +639,10 @@ describe('mastra.pubsub proxy localOnly tagging', () => {
     });
 
     await mastra.scheduler!.tick();
-    expect(pubsub.calls).toContainEqual(expect.objectContaining({ topic: 'workflows', localOnly: false }));
+    // This process runs the fire itself, so its start stays local (#19169); the run's other events are portable.
+    await vi.waitFor(() =>
+      expect(pubsub.calls).toContainEqual(expect.objectContaining({ topic: 'workflows', localOnly: false })),
+    );
     await mastra.shutdown();
   });
 
@@ -752,6 +781,7 @@ describe('mastra.pubsub proxy localOnly tagging', () => {
     const pubsub = new RecordingPushOnlyPubSub();
     const mastra = new Mastra({ logger: false, storage: new MockStore(), workflows: {} as any, pubsub });
     mastra.__registerInternalWorkflow(makeNoopWorkflow('cancel-workflow') as any, 'cancel-run');
+    await storeRunningRun(mastra, 'cancel-workflow', 'cancel-run');
     await mastra.startWorkers();
     const handle = vi.spyOn(mastra, 'handleWorkflowEvent');
 
@@ -824,6 +854,7 @@ describe('mastra.pubsub proxy localOnly tagging', () => {
     const pubsub = new RecordingPushOnlyPubSub();
     const mastra = new Mastra({ logger: false, storage: new MockStore(), workflows: {} as any, pubsub });
     mastra.__registerInternalWorkflow(makeNoopWorkflow('terminal-race') as any, 'terminal-race-run');
+    await storeRunningRun(mastra, 'terminal-race', 'terminal-race-run');
     const cancelEvent = {
       ...makeStartEvent('terminal-race', 'terminal-race-run'),
       type: 'workflow.cancel',
@@ -1023,6 +1054,9 @@ describe('mastra.pubsub proxy localOnly tagging', () => {
       step: 'pause',
     });
     expect(resumed.status).toBe('success');
+
+    // As above: the result can resolve just before the event handler drains its lifecycle barrier.
+    await new Promise<void>(resolve => setImmediate(resolve));
     await mastra.pubsub.publish('workflow.events.v2.suspend-run', {
       type: 'watch',
       runId: 'suspend-run',
@@ -1046,6 +1080,7 @@ describe('mastra.pubsub proxy localOnly tagging', () => {
     });
     try {
       mastra.__registerInternalWorkflow(makeNoopWorkflow('unix-cancel') as any, 'unix-run');
+      await storeRunningRun(mastra, 'unix-cancel', 'unix-run');
       await mastra.startWorkers();
       await remotePubsub.subscribe('workflows', remoteEvents);
       await remotePubsub.subscribe('workflows-finish', remoteEvents);

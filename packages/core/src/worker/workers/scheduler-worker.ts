@@ -111,7 +111,10 @@ export class SchedulerWorker extends MastraWorker {
       // [PF-1723] Cross-process workflow ownership: prefer the host Mastra
       // instance's pubsub so scheduler events route through the same bus the
       // owning process consumes, falling back to the worker-local pubsub.
-      pubsub: deps.mastra?.pubsub ?? deps.pubsub,
+      // `__self` unwraps the `Mastra.pubsub` proxy: it tags a declared schedule's
+      // run `localOnly`, so a process that only schedules would keep a fire no
+      // worker of its own can run.
+      pubsub: (deps.mastra?.pubsub ?? deps.pubsub).__self(),
       config: {
         ...this.#config,
         isTargetReady,
