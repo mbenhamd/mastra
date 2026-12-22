@@ -202,6 +202,90 @@ describe('storage v2 pruneSnapshot', () => {
   }
 
   it.each(['default', 'evented'] as const)(
+    'returns the unpruned results and state of a %s run whose hook edits the snapshot it is given',
+    async engine => {
+      const create = engine === 'default' ? createWorkflow : createEventedWorkflow;
+      const workflow = create({
+        id: 'pruned',
+        inputSchema: z.object({}),
+        outputSchema: z.any(),
+        options: {
+          storageVersion: 2,
+          pruneSnapshot: ({ snapshot }) => {
+            delete (snapshot.context.finish as any).output.secret;
+            delete snapshot.value.token;
+            return snapshot;
+          },
+        },
+      })
+        .then(
+          createStep({
+            id: 'finish',
+            inputSchema: z.any(),
+            outputSchema: z.any(),
+            execute: async () => ({ kept: 1, secret: 'result' }),
+          }),
+        )
+        .commit();
+      await host(engine, workflow, async storage => {
+        const run = await workflow.createRun();
+        const started = await run.start({
+          inputData: {},
+          initialState: { kept: 1, token: 'state' },
+          outputOptions: { includeState: true },
+        } as any);
+        const result = await withLoadedSteps(started);
+
+        expect(result.status).toBe('success');
+        expect((result as any).result).toEqual({ kept: 1, secret: 'result' });
+        expect(result.state).toEqual({ kept: 1, token: 'state' });
+        const stored = await storage.stores.workflows!.loadWorkflowSnapshot({
+          workflowName: 'pruned',
+          runId: run.runId,
+          storageVersion: 2,
+        });
+        expect((stored?.context.finish as any).output).toEqual({ kept: 1 });
+      });
+    },
+  );
+
+  it('stores only the step results its hook changed again', async () => {
+    const step = (id: string) =>
+      createStep({
+        id,
+        inputSchema: z.any(),
+        outputSchema: z.any(),
+        execute: async () => ({ text: BIG, at: new Date(0) }),
+      });
+    const workflow = createWorkflow({
+      id: 'pruned',
+      inputSchema: z.object({}),
+      outputSchema: z.any(),
+      options: {
+        storageVersion: 2,
+        pruneSnapshot: ({ snapshot }) => {
+          (snapshot.context.big as any).output.text = 'pruned';
+          return snapshot;
+        },
+      },
+    })
+      .then(step('big'))
+      .then(step('between'))
+      .then(step('last'))
+      .commit();
+    await host('default', workflow, async storage => {
+      const append = vi.spyOn(storage.stores.workflows!, 'appendWorkflowRunEntries');
+      const run = await workflow.createRun();
+      expect((await run.start({ inputData: {} })).status).toBe('success');
+
+      const lastWrite = append.mock.calls.at(-1)![0];
+      expect(lastWrite.header).toMatchObject({ status: 'success' });
+      expect(Object.keys(lastWrite.steps)).toEqual(['big']);
+      expect(await storedBig(storage, run.runId)).toMatchObject({ output: { text: 'pruned' } });
+    });
+  });
+
+  it.each(['default', 'evented'] as const)(
     'prunes a %s run once it finishes, from every step result, and returns the unpruned results',
     async engine => {
       const { workflow, prune } = prunedWorkflow(engine, gateStep());

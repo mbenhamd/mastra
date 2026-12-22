@@ -29,6 +29,7 @@ import type {
   StepFlowEntry,
   StepResult,
   TimeTravelExecutionParams,
+  WorkflowOptions,
   WorkflowRunStatus,
   WorkflowRunState,
 } from '../types';
@@ -626,6 +627,33 @@ function buildStepSnapshot(engine: DefaultExecutionEngine, params: PersistStepUp
   };
 }
 
+/**
+ * What `pruneSnapshot` leaves of a finished storage v2 run. The hook gets its own copy, as on v1,
+ * because the run's result still reads the live state and step results. A step result the hook didn't
+ * change is returned as the original object, which the journal doesn't store again.
+ */
+function pruneFinishedSnapshot(
+  prune: NonNullable<WorkflowOptions['pruneSnapshot']>,
+  snapshot: WorkflowRunState,
+  workflowStatus: WorkflowRunStatus,
+): WorkflowRunState {
+  const pruned = prune({ snapshot: cloneLifecyclePayload(snapshot) as WorkflowRunState, workflowStatus });
+  const context = { ...pruned.context };
+  for (const stepId of Object.keys(context)) {
+    const original = snapshot.context[stepId];
+    if (original !== undefined && storesTheSame(context[stepId], original)) context[stepId] = original;
+  }
+  return { ...pruned, context };
+}
+
+function storesTheSame(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
 export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: PersistStepUpdateParams) {
   const { workflowStatus, lifecycleEvents } = params;
   const snapshot = buildStepSnapshot(engine, params);
@@ -754,7 +782,7 @@ export async function persistStepUpdate(
       const snapshot = buildStepSnapshot(engine, { ...params, lifecycleEvents: undefined });
       const written = await journal.write({
         resourceId,
-        snapshot: prune ? prune({ snapshot, workflowStatus }) : snapshot,
+        snapshot: prune ? pruneFinishedSnapshot(prune, snapshot, workflowStatus) : snapshot,
         stepIds,
         foreachItems,
         ...(guardCancellation ? { expectedStatus: NOT_CANCELED_STATUSES } : {}),
