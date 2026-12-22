@@ -172,7 +172,9 @@ const textDeltas = (chunks: any[]) =>
   chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.payload.text);
 
 describe('Agent.streamUntilIdle', () => {
-  const storage = new MockStore();
+  // A store per test: the UUID mock counts from one again in every test, so a shared store would hold the finished
+  // runs of earlier tests under the ids of this test's runs.
+  let storage: InstanceType<typeof MockStore>;
 
   it('passes completion directives as execution-only system context', () => {
     const options = buildContinuationOpts({}, undefined, [
@@ -219,6 +221,7 @@ describe('Agent.streamUntilIdle', () => {
   let mastra: Mastra;
 
   beforeEach(async () => {
+    storage = new MockStore();
     mastra = new Mastra({
       logger: false,
       storage,
@@ -231,8 +234,6 @@ describe('Agent.streamUntilIdle', () => {
   afterEach(async () => {
     await mastra.backgroundTaskManager?.shutdown();
     await mastra.stopEventEngine();
-    const bgStore = await storage.getStore('backgroundTasks');
-    await bgStore?.dangerouslyClearAll();
   });
 
   it('falls through to a plain stream when no bg manager or memory is configured', async () => {
@@ -939,6 +940,25 @@ describe('Agent.streamUntilIdle', () => {
         expect(JSON.stringify(thread.messages)).toContain('continuation response');
       });
 
+      it('still refuses the resume when the default resource is not the run’s owner', async () => {
+        let defaults: Record<string, unknown> = {};
+        const id = call === 'resumeStreamUntilIdle()' ? 'resume-owner-wrapper' : 'resume-owner-option';
+        const { agent, getCallCount } = suspendingAgent(id, () => defaults);
+        const initial = await agent.stream('start', { memory: { thread: `${id}-thread`, resource: 'user-1' } });
+        const initialChunks = await drain(initial.fullStream as ReadableStream<any>);
+        expect(initialChunks.some(chunk => chunk.type === 'tool-call-suspended')).toBe(true);
+
+        // The run's own thread replaces the default one, but its resource never stands in for the caller's.
+        defaults = { memory: { thread: `${id}-other-thread`, resource: 'user-2' } };
+        const resumed = (async () => {
+          const result = await resume(agent, { runId: initial.runId, toolCallId: 'approval' });
+          await drain(result.fullStream as ReadableStream<any>);
+        })();
+
+        await expect(resumed).rejects.toThrow('from a different resource');
+        expect(getCallCount()).toBe(1);
+      });
+
       it('keeps the run’s returnScorerData over the default', async () => {
         const id = call === 'resumeStreamUntilIdle()' ? 'resume-scorer-wrapper' : 'resume-scorer-option';
         const { agent } = suspendingAgent(id, () => ({ returnScorerData: true }));
@@ -978,30 +998,36 @@ describe('Agent.streamUntilIdle', () => {
         expect(JSON.stringify(thread.messages)).toContain('continuation response');
       });
 
-      it('watches the thread the caller resumes the run onto', async () => {
+      it('refuses to resume the run onto another thread, and leaves it resumable on its own', async () => {
         const id = call === 'resumeStreamUntilIdle()' ? 'resume-moved-wrapper' : 'resume-moved-option';
-        const movedThread = `${id}-moved-thread`;
+        const threadId = `${id}-thread`;
         const { agent, getCallCount } = suspendingAgent(id, () => ({}));
-        const initial = await agent.stream('start', { memory: { thread: `${id}-thread`, resource: 'user-1' } });
+        const initial = await agent.stream('start', { memory: { thread: threadId, resource: 'user-1' } });
         const initialChunks = await drain(initial.fullStream as ReadableStream<any>);
         expect(initialChunks.some(chunk => chunk.type === 'tool-call-suspended')).toBe(true);
+
+        // Fork (PF-1875): a suspended run resumes only on the thread it was suspended on. Upstream moves it instead.
+        await expect(
+          resume(agent, {
+            runId: initial.runId,
+            toolCallId: 'approval',
+            memory: { thread: `${id}-moved-thread`, resource: 'user-1' },
+          }),
+        ).rejects.toMatchObject({ id: 'AGENT_RESUME_THREAD_MISMATCH' });
+        expect(getCallCount()).toBe(1);
 
         const resumed = await resume(agent, {
           runId: initial.runId,
           toolCallId: 'approval',
-          memory: { thread: movedThread, resource: 'user-1' },
+          memory: { thread: threadId, resource: 'user-1' },
         });
-        await publishTaskEvent(mastra, id, movedThread, 'task.running');
+        await publishTaskEvent(mastra, id, threadId, 'task.running');
         await new Promise(r => setTimeout(r, 50));
-        await publishTaskEvent(mastra, id, movedThread, 'task.completed');
+        await publishTaskEvent(mastra, id, threadId, 'task.completed');
         const chunks = await drain(resumed.fullStream as ReadableStream<any>);
 
         expect(textDeltas(chunks)).toEqual(['resumed', 'continuation response']);
         expect(getCallCount()).toBe(3);
-        const thread = await agent
-          .getMemory()
-          .then(memory => memory!.recall({ threadId: movedThread, resourceId: 'user-1' }));
-        expect(JSON.stringify(thread.messages)).toContain('continuation response');
       });
 
       it('resumes the run named by defaultOptions', async () => {
@@ -1094,14 +1120,13 @@ describe('Agent.streamUntilIdle', () => {
     await publishEvent('task.completed');
     await drain(result.fullStream as ReadableStream<any>);
 
-    // The deprecated wrapper delegates to stream({ untilIdle }), which runs the initial turn and the continuation.
-    expect(streamSpy).toHaveBeenCalledTimes(3);
-    expect(streamSpy.mock.calls[0]?.[1]).toMatchObject({ runId: 'caller-run-id', untilIdle: true });
-    expect(streamSpy.mock.calls[1]?.[1]).toMatchObject({ runId: 'caller-run-id' });
+    // The wrapper runs the initial turn and the continuation through stream().
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(streamSpy.mock.calls[0]?.[1]).toMatchObject({ runId: 'caller-run-id' });
     // Fork (PF-2238): a continuation gets a fresh runId (its resolved-memory handoff is keyed
     // by run), never the caller's segment-scoped one.
-    expect(streamSpy.mock.calls[2]?.[1]?.runId).toEqual(expect.any(String));
-    expect(streamSpy.mock.calls[2]?.[1]?.runId).not.toBe('caller-run-id');
+    expect(streamSpy.mock.calls[1]?.[1]?.runId).toEqual(expect.any(String));
+    expect(streamSpy.mock.calls[1]?.[1]?.runId).not.toBe('caller-run-id');
   });
 
   it.each([
@@ -1226,8 +1251,8 @@ describe('Agent.streamUntilIdle', () => {
     });
     let creationWasAborted = false;
     vi.spyOn(agent, 'stream').mockImplementation((messages: any, options: any) => {
-      // The wrapper's own stream() call and the initial turn carry the caller's runId; continuations drop it.
-      if (options?.runId) return originalStream(messages, options) as any;
+      // The initial turn carries the caller's runId; a continuation gets a fresh one.
+      if (options?.runId === runId) return originalStream(messages, options) as any;
 
       return new Promise((_, reject) => {
         markCreationStarted();
@@ -1296,8 +1321,8 @@ describe('Agent.streamUntilIdle', () => {
     });
     let creationWasAborted = false;
     vi.spyOn(agent, 'stream').mockImplementation((messages: any, options: any) => {
-      // The wrapper's own stream() call and the initial turn carry the caller's runId; continuations drop it.
-      if (options?.runId) return originalStream(messages, options) as any;
+      // The initial turn carries the caller's runId; a continuation gets a fresh one.
+      if (options?.runId === runId) return originalStream(messages, options) as any;
 
       return new Promise((_, reject) => {
         markCreationStarted();
@@ -1310,10 +1335,11 @@ describe('Agent.streamUntilIdle', () => {
       }) as any;
     });
 
+    const runId = 'cancel-pending-continuation-run';
     const threadId = 'cancel-pending-continuation-thread';
     const resourceId = 'user-1';
     const result = await agent.streamUntilIdle('hi', {
-      runId: 'cancel-pending-continuation-run',
+      runId,
       memory: { thread: threadId, resource: resourceId },
     });
     const reader = (result.fullStream as ReadableStream<any>).getReader();
@@ -1377,8 +1403,8 @@ describe('Agent.streamUntilIdle', () => {
     let onFinishCalled = false;
     let lateDrainPromise: Promise<any[]> | undefined;
     vi.spyOn(agent, 'stream').mockImplementation(async (messages: any, options: any) => {
-      // The wrapper's own stream() call and the initial turn carry the caller's runId; continuations drop it.
-      if (options?.runId) return originalStream(messages, options) as any;
+      // The initial turn carries the caller's runId; a continuation gets a fresh one.
+      if (options?.runId === runId) return originalStream(messages, options) as any;
 
       markCreationStarted();
       await creationGate;

@@ -736,6 +736,11 @@ export async function runIdleLoop<
         continuationDefaultOptions as Record<string, any>,
         baseContinuationOpts,
       );
+      // The merge copies string keys only. The wrapper's own symbols, such as the scopes the run resolved, still
+      // apply to this turn: without them it would resolve scopes from the current defaults and could leave the thread.
+      for (const key of Object.getOwnPropertySymbols(deps.continuationOptions ?? {})) {
+        (mergedContinuationOptions as Record<symbol, unknown>)[key] = deps.continuationOptions![key];
+      }
       // Every continuation is a distinct execution. Strip one-shot wrapper,
       // resume, hook, and reservation state after merging so defaults cannot
       // silently reintroduce any of it.
@@ -767,8 +772,12 @@ export async function runIdleLoop<
       continuationOpts.abortSignal = existingAbortSignal
         ? AbortSignal.any([existingAbortSignal, segmentAbort.signal])
         : segmentAbort.signal;
-      const continuationScope = await resolveScope(agent, continuationOpts);
-      const inner = await streamForContinuation(continuationOpts, continuationScope.memory, continuationDefaultOptions);
+      // Only the memory is resolved again, and only after the hook above authorized this turn. The turn already names
+      // the run's thread, resource and scopes; resolving scopes from the current defaults could conflict with them.
+      const continuationMemory = await agent.getMemory({
+        requestContext: (continuationOpts.requestContext as RequestContext | undefined) ?? new RequestContext(),
+      });
+      const inner = await streamForContinuation(continuationOpts, continuationMemory, continuationDefaultOptions);
       activeInnerRunId = inner.runId;
       hooks?.onInnerResult?.(inner);
       if (closed) {
