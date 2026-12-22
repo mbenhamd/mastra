@@ -329,208 +329,228 @@ describe.each([1, 2] as const)(
       return restartFromCapture(build, runId, unsettled.at(-1)!);
     }
 
-    it('does not re-run a resumed branch once the conditional entry completed', async () => {
-      const build = (): Built => {
-        const start = step('start', async () => ({}));
-        const gate = approvalStep('gate');
-        const skipped = step('skipped', async () => ({ skipped: true }));
-        const after = step('after', async ({ inputData }) => ({ after: inputData.gate.approved }));
-        const takeBranch = vi.fn(async () => true);
-        const skipBranch = vi.fn(async () => false);
-        const workflow = workflowOf('resume-conditional-boundary')
-          .then(start.step)
-          .branch([
-            [takeBranch, gate.step],
-            [skipBranch, skipped.step],
-          ])
-          .then(after.step)
-          .commit();
-        return {
-          workflow,
-          fns: {
-            start: start.fn,
-            gate: gate.fn,
-            skipped: skipped.fn,
-            after: after.fn,
-            takeBranch,
-            skipBranch,
-          },
+    it(
+      storageVersion === 1
+        ? 'runs a resumed branch again, without picking it again, when the process stopped before the run settled'
+        : 'does not re-run a resumed branch once the conditional entry completed',
+      async () => {
+        const build = (): Built => {
+          const start = step('start', async () => ({}));
+          const gate = approvalStep('gate');
+          const skipped = step('skipped', async () => ({ skipped: true }));
+          const after = step('after', async ({ inputData }) => ({ after: inputData.gate.approved }));
+          const takeBranch = vi.fn(async () => true);
+          const skipBranch = vi.fn(async () => false);
+          const workflow = workflowOf('resume-conditional-boundary')
+            .then(start.step)
+            .branch([
+              [takeBranch, gate.step],
+              [skipBranch, skipped.step],
+            ])
+            .then(after.step)
+            .commit();
+          return {
+            workflow,
+            fns: {
+              start: start.fn,
+              gate: gate.fn,
+              skipped: skipped.fn,
+              after: after.fn,
+              takeBranch,
+              skipBranch,
+            },
+          };
         };
-      };
 
-      const { first, run, resumed, captures } = await resumeBlock(build, 'gate');
-      expect(resumed.status).toBe('success');
-      expect(first.fns.gate).toHaveBeenCalledTimes(2);
-      // Both branches are evaluated on the first run, and only then.
-      expect(first.fns.takeBranch).toHaveBeenCalledTimes(1);
-      expect(first.fns.skipBranch).toHaveBeenCalledTimes(1);
-      expect(first.fns.skipped).not.toHaveBeenCalled();
+        const { first, run, resumed, captures } = await resumeBlock(build, 'gate');
+        expect(resumed.status).toBe('success');
+        expect(first.fns.gate).toHaveBeenCalledTimes(2);
+        // Both branches are evaluated on the first run, and only then.
+        expect(first.fns.takeBranch).toHaveBeenCalledTimes(1);
+        expect(first.fns.skipBranch).toHaveBeenCalledTimes(1);
+        expect(first.fns.skipped).not.toHaveBeenCalled();
 
-      if (storageVersion === 1) {
-        const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
-        expect(fns.gate).toHaveBeenCalledTimes(1);
+        if (storageVersion === 1) {
+          const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+          expect(fns.gate).toHaveBeenCalledTimes(1);
+          expect(fns.takeBranch).not.toHaveBeenCalled();
+          expect(fns.skipBranch).not.toHaveBeenCalled();
+          expect(fns.after).toHaveBeenCalledTimes(1);
+          expect(restarted.result).toEqual(resumed.result);
+          return;
+        }
+
+        const boundary = completedBlockCapture(captures, 1, ['gate'], 'after');
+        expect(boundary, 'the resumed conditional entry never persisted its own completion').toBeDefined();
+
+        const { restarted, fns } = await restartFromCapture(build, run.runId, boundary!);
+        expect(fns.gate).not.toHaveBeenCalled();
+        expect(fns.skipped).not.toHaveBeenCalled();
+        // A restart from the finished block runs the next entry; it must not pick a branch again.
         expect(fns.takeBranch).not.toHaveBeenCalled();
         expect(fns.skipBranch).not.toHaveBeenCalled();
         expect(fns.after).toHaveBeenCalledTimes(1);
+        expect(restarted.status).toBe('success');
         expect(restarted.result).toEqual(resumed.result);
-        return;
-      }
+      },
+    );
 
-      const boundary = completedBlockCapture(captures, 1, ['gate'], 'after');
-      expect(boundary, 'the resumed conditional entry never persisted its own completion').toBeDefined();
+    it(
+      storageVersion === 1
+        ? 'runs only the resumed arm of a parallel entry again when the process stopped before the run settled'
+        : 'does not re-run a parallel entry once it completed after a resume',
+      async () => {
+        const build = (): Built => {
+          const start = step('start', async () => ({}));
+          const gate = approvalStep('gate');
+          const other = step('other', async () => ({ other: true }));
+          const after = step('after', async ({ inputData }) => ({
+            after: inputData.gate.approved && inputData.other.other,
+          }));
+          const workflow = workflowOf('resume-parallel-boundary')
+            .then(start.step)
+            .parallel([gate.step, other.step])
+            .then(after.step)
+            .commit();
+          return { workflow, fns: { start: start.fn, gate: gate.fn, other: other.fn, after: after.fn } };
+        };
 
-      const { restarted, fns } = await restartFromCapture(build, run.runId, boundary!);
-      expect(fns.gate).not.toHaveBeenCalled();
-      expect(fns.skipped).not.toHaveBeenCalled();
-      // A restart from the finished block runs the next entry; it must not pick a branch again.
-      expect(fns.takeBranch).not.toHaveBeenCalled();
-      expect(fns.skipBranch).not.toHaveBeenCalled();
-      expect(fns.after).toHaveBeenCalledTimes(1);
-      expect(restarted.status).toBe('success');
-      expect(restarted.result).toEqual(resumed.result);
-    });
+        const { first, run, resumed, captures } = await resumeBlock(build, 'gate');
+        expect(resumed.status).toBe('success');
+        expect(first.fns.gate).toHaveBeenCalledTimes(2);
+        expect(first.fns.other).toHaveBeenCalledTimes(1);
 
-    it('does not re-run a parallel entry once it completed after a resume', async () => {
-      const build = (): Built => {
-        const start = step('start', async () => ({}));
-        const gate = approvalStep('gate');
-        const other = step('other', async () => ({ other: true }));
-        const after = step('after', async ({ inputData }) => ({
-          after: inputData.gate.approved && inputData.other.other,
-        }));
-        const workflow = workflowOf('resume-parallel-boundary')
-          .then(start.step)
-          .parallel([gate.step, other.step])
-          .then(after.step)
-          .commit();
-        return { workflow, fns: { start: start.fn, gate: gate.fn, other: other.fn, after: after.fn } };
-      };
+        if (storageVersion === 1) {
+          const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+          expect(fns.gate).toHaveBeenCalledTimes(1);
+          expect(fns.other).not.toHaveBeenCalled();
+          expect(fns.after).toHaveBeenCalledTimes(1);
+          expect(restarted.result).toEqual(resumed.result);
+          return;
+        }
 
-      const { first, run, resumed, captures } = await resumeBlock(build, 'gate');
-      expect(resumed.status).toBe('success');
-      expect(first.fns.gate).toHaveBeenCalledTimes(2);
-      expect(first.fns.other).toHaveBeenCalledTimes(1);
+        const boundary = completedBlockCapture(captures, 1, ['gate', 'other'], 'after');
+        expect(boundary, 'the resumed parallel entry never persisted its own completion').toBeDefined();
 
-      if (storageVersion === 1) {
-        const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
-        expect(fns.gate).toHaveBeenCalledTimes(1);
+        const { restarted, fns } = await restartFromCapture(build, run.runId, boundary!);
+        expect(fns.gate).not.toHaveBeenCalled();
         expect(fns.other).not.toHaveBeenCalled();
         expect(fns.after).toHaveBeenCalledTimes(1);
+        expect(restarted.status).toBe('success');
         expect(restarted.result).toEqual(resumed.result);
-        return;
-      }
+      },
+    );
 
-      const boundary = completedBlockCapture(captures, 1, ['gate', 'other'], 'after');
-      expect(boundary, 'the resumed parallel entry never persisted its own completion').toBeDefined();
-
-      const { restarted, fns } = await restartFromCapture(build, run.runId, boundary!);
-      expect(fns.gate).not.toHaveBeenCalled();
-      expect(fns.other).not.toHaveBeenCalled();
-      expect(fns.after).toHaveBeenCalledTimes(1);
-      expect(restarted.status).toBe('success');
-      expect(restarted.result).toEqual(resumed.result);
-    });
-
-    it('does not re-run a resumed conditional entry that completed without resume data', async () => {
-      const build = (): Built => {
-        const start = step('start', async () => ({}));
-        const gate = suspendOnceStep('gate');
-        const skipped = step('skipped', async () => ({ skipped: true }));
-        const after = step('after', async () => ({ after: true }));
-        const takeBranch = vi.fn(async () => true);
-        const skipBranch = vi.fn(async () => false);
-        const workflow = workflowOf('resume-conditional-no-data')
-          .then(start.step)
-          .branch([
-            [takeBranch, gate.step],
-            [skipBranch, skipped.step],
-          ])
-          .then(after.step)
-          .commit();
-        return {
-          workflow,
-          fns: {
-            start: start.fn,
-            gate: gate.fn,
-            skipped: skipped.fn,
-            after: after.fn,
-            takeBranch,
-            skipBranch,
-          },
+    it(
+      storageVersion === 1
+        ? 'runs a branch resumed without data again, without picking it again, when the process stopped before the run settled'
+        : 'does not re-run a resumed conditional entry that completed without resume data',
+      async () => {
+        const build = (): Built => {
+          const start = step('start', async () => ({}));
+          const gate = suspendOnceStep('gate');
+          const skipped = step('skipped', async () => ({ skipped: true }));
+          const after = step('after', async () => ({ after: true }));
+          const takeBranch = vi.fn(async () => true);
+          const skipBranch = vi.fn(async () => false);
+          const workflow = workflowOf('resume-conditional-no-data')
+            .then(start.step)
+            .branch([
+              [takeBranch, gate.step],
+              [skipBranch, skipped.step],
+            ])
+            .then(after.step)
+            .commit();
+          return {
+            workflow,
+            fns: {
+              start: start.fn,
+              gate: gate.fn,
+              skipped: skipped.fn,
+              after: after.fn,
+              takeBranch,
+              skipBranch,
+            },
+          };
         };
-      };
 
-      const { first, run, resumed, captures } = await resumeBlockWithoutData(build, 'gate');
-      expect(resumed.status).toBe('success');
-      expect(first.fns.gate).toHaveBeenCalledTimes(2);
-      expect(first.fns.takeBranch).toHaveBeenCalledTimes(1);
-      expect(first.fns.skipBranch).toHaveBeenCalledTimes(1);
-      expect(first.fns.skipped).not.toHaveBeenCalled();
+        const { first, run, resumed, captures } = await resumeBlockWithoutData(build, 'gate');
+        expect(resumed.status).toBe('success');
+        expect(first.fns.gate).toHaveBeenCalledTimes(2);
+        expect(first.fns.takeBranch).toHaveBeenCalledTimes(1);
+        expect(first.fns.skipBranch).toHaveBeenCalledTimes(1);
+        expect(first.fns.skipped).not.toHaveBeenCalled();
 
-      if (storageVersion === 1) {
-        const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
-        // The rebuilt gate counts its calls anew, so it suspends again: the resume continued at the gate.
-        expect(restarted.status).toBe('suspended');
-        expect(fns.gate).toHaveBeenCalledTimes(1);
+        if (storageVersion === 1) {
+          const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+          // The rebuilt gate counts its calls anew, so it suspends again: the resume continued at the gate.
+          expect(restarted.status).toBe('suspended');
+          expect(fns.gate).toHaveBeenCalledTimes(1);
+          expect(fns.takeBranch).not.toHaveBeenCalled();
+          expect(fns.skipBranch).not.toHaveBeenCalled();
+          expect(fns.after).not.toHaveBeenCalled();
+          return;
+        }
+
+        const boundary = completedBlockCapture(captures, 1, ['gate'], 'after');
+        expect(boundary, 'a resume with no resume data never persisted the conditional entry completion').toBeDefined();
+
+        const { restarted, fns } = await restartFromCapture(build, run.runId, boundary!);
+        expect(fns.gate).not.toHaveBeenCalled();
         expect(fns.takeBranch).not.toHaveBeenCalled();
         expect(fns.skipBranch).not.toHaveBeenCalled();
-        expect(fns.after).not.toHaveBeenCalled();
-        return;
-      }
+        expect(fns.after).toHaveBeenCalledTimes(1);
+        expect(restarted.status).toBe('success');
+        expect(restarted.result).toEqual(resumed.result);
+      },
+    );
 
-      const boundary = completedBlockCapture(captures, 1, ['gate'], 'after');
-      expect(boundary, 'a resume with no resume data never persisted the conditional entry completion').toBeDefined();
+    it(
+      storageVersion === 1
+        ? 'runs only the arm resumed without data again when the process stopped before the run settled'
+        : 'does not re-run a parallel entry that completed without resume data',
+      async () => {
+        const build = (): Built => {
+          const start = step('start', async () => ({}));
+          const gate = suspendOnceStep('gate');
+          const other = step('other', async () => ({ other: true }));
+          const after = step('after', async ({ inputData }) => ({
+            after: inputData.gate.done && inputData.other.other,
+          }));
+          const workflow = workflowOf('resume-parallel-no-data')
+            .then(start.step)
+            .parallel([gate.step, other.step])
+            .then(after.step)
+            .commit();
+          return { workflow, fns: { start: start.fn, gate: gate.fn, other: other.fn, after: after.fn } };
+        };
 
-      const { restarted, fns } = await restartFromCapture(build, run.runId, boundary!);
-      expect(fns.gate).not.toHaveBeenCalled();
-      expect(fns.takeBranch).not.toHaveBeenCalled();
-      expect(fns.skipBranch).not.toHaveBeenCalled();
-      expect(fns.after).toHaveBeenCalledTimes(1);
-      expect(restarted.status).toBe('success');
-      expect(restarted.result).toEqual(resumed.result);
-    });
+        const { first, run, resumed, captures } = await resumeBlockWithoutData(build, 'gate');
+        expect(resumed.status).toBe('success');
+        expect(first.fns.gate).toHaveBeenCalledTimes(2);
+        expect(first.fns.other).toHaveBeenCalledTimes(1);
 
-    it('does not re-run a parallel entry that completed without resume data', async () => {
-      const build = (): Built => {
-        const start = step('start', async () => ({}));
-        const gate = suspendOnceStep('gate');
-        const other = step('other', async () => ({ other: true }));
-        const after = step('after', async ({ inputData }) => ({
-          after: inputData.gate.done && inputData.other.other,
-        }));
-        const workflow = workflowOf('resume-parallel-no-data')
-          .then(start.step)
-          .parallel([gate.step, other.step])
-          .then(after.step)
-          .commit();
-        return { workflow, fns: { start: start.fn, gate: gate.fn, other: other.fn, after: after.fn } };
-      };
+        if (storageVersion === 1) {
+          const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+          // The rebuilt gate counts its calls anew, so it suspends again: the resume continued at the gate.
+          expect(restarted.status).toBe('suspended');
+          expect(fns.gate).toHaveBeenCalledTimes(1);
+          expect(fns.other).not.toHaveBeenCalled();
+          expect(fns.after).not.toHaveBeenCalled();
+          return;
+        }
 
-      const { first, run, resumed, captures } = await resumeBlockWithoutData(build, 'gate');
-      expect(resumed.status).toBe('success');
-      expect(first.fns.gate).toHaveBeenCalledTimes(2);
-      expect(first.fns.other).toHaveBeenCalledTimes(1);
+        const boundary = completedBlockCapture(captures, 1, ['gate', 'other'], 'after');
+        expect(boundary, 'a resume with no resume data never persisted the parallel entry completion').toBeDefined();
 
-      if (storageVersion === 1) {
-        const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
-        // The rebuilt gate counts its calls anew, so it suspends again: the resume continued at the gate.
-        expect(restarted.status).toBe('suspended');
-        expect(fns.gate).toHaveBeenCalledTimes(1);
+        const { restarted, fns } = await restartFromCapture(build, run.runId, boundary!);
+        expect(fns.gate).not.toHaveBeenCalled();
         expect(fns.other).not.toHaveBeenCalled();
-        expect(fns.after).not.toHaveBeenCalled();
-        return;
-      }
-
-      const boundary = completedBlockCapture(captures, 1, ['gate', 'other'], 'after');
-      expect(boundary, 'a resume with no resume data never persisted the parallel entry completion').toBeDefined();
-
-      const { restarted, fns } = await restartFromCapture(build, run.runId, boundary!);
-      expect(fns.gate).not.toHaveBeenCalled();
-      expect(fns.other).not.toHaveBeenCalled();
-      expect(fns.after).toHaveBeenCalledTimes(1);
-      expect(restarted.status).toBe('success');
-      expect(restarted.result).toEqual(resumed.result);
-    });
+        expect(fns.after).toHaveBeenCalledTimes(1);
+        expect(restarted.status).toBe('success');
+        expect(restarted.result).toEqual(resumed.result);
+      },
+    );
 
     it('keeps a parallel entry suspended when only one of its arms resumes', async () => {
       const build = (): Built => {

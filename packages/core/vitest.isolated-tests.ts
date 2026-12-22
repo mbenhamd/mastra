@@ -174,6 +174,7 @@ export const isolatedTestFiles = [
   'src/workflows/evented/restart-completed-boundary.test.ts', // reset-modules
   'src/workflows/evented/test-utils/redelivery-contract.test.ts', // timers
   'src/workflows/fetch-import.test.ts', // global
+  'src/workflows/lifecycle-identity-reservation.test.ts', // vi.mock
   'src/workflows/on-start.test.ts', // vi.mock
   'src/workflows/schedule-declaration.test.ts', // env
   'src/workflows/storage-v2-suite.test.ts', // global: patches RunJournal.prototype.write

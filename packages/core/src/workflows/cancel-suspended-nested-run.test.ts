@@ -10,10 +10,14 @@ import { createStep } from './workflow';
 const createWorkflowOnV2 = (params: Parameters<typeof createWorkflow>[0]) =>
   createWorkflow({ ...params, options: { ...params.options, storageVersion: 2 } });
 
+const createEventedWorkflowOnV2 = (params: Parameters<typeof createEventedWorkflow>[0]) =>
+  createEventedWorkflow({ ...params, options: { ...params.options, storageVersion: 2 } });
+
 const engines = [
   ['default', createWorkflow, createStep],
   ['default (storage v2)', createWorkflowOnV2, createStep],
   ['evented', createEventedWorkflow, createEventedStep],
+  ['evented (storage v2)', createEventedWorkflowOnV2, createEventedStep],
 ] as const;
 
 const schema = z.object({ value: z.string() });
@@ -91,7 +95,7 @@ describe.each(engines)('cancel() with suspended nested runs on the %s engine', (
       if (parentAlreadyCanceled) {
         // The state a cancel() without this fix left behind: parent canceled, nested runs still suspended.
         const parentRun = { workflowName: 'parent', runId: 'parent-run', opts: { status: 'canceled' as const } };
-        await (engine === 'default (storage v2)'
+        await (engine.endsWith('(storage v2)')
           ? store.updateWorkflowRunHeader(parentRun)
           : store.updateWorkflowState(parentRun));
       }
