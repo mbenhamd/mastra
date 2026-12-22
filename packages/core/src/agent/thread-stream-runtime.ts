@@ -13592,6 +13592,10 @@ export class AgentThreadStreamRuntime {
       const keptInput = state.preRunSignalsByThread.get(key) ?? [];
       state.preRunSignalsByThread.delete(key);
       for (const kept of keptInput) this.#forgetCurrentSignalAdmission(state, key, kept);
+      // The signal's own record goes too, whichever run it names: a forward taken in from another process is recorded
+      // under the run it was addressed to, and a wake that skipped the reservation is not released below. A copy
+      // queued again records itself when it drains, and would otherwise take its own old record for a retry's.
+      this.#forgetCurrentSignalAdmission(state, key, pendingIdle.signal);
       if (reserveBeforePreflight) {
         this.#releaseReservedRun(state, pubsub, key, pendingIdle.runId, {
           cleanupPrepared: true,

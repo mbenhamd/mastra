@@ -490,6 +490,27 @@ type ScopedRunOptions = {
 };
 
 /**
+ * Verifies that a continuation's request context does not conflict with the
+ * `thread:` or `resource:` scopes pinned when the run started.
+ */
+export function assertRequestContextMatchesResolvedScopes(
+  resolved: { scopes: readonly string[]; threadId?: string; resourceId?: string },
+  requestContext: RequestContext<any> | undefined,
+): void {
+  if (!requestContext || resolved.scopes.length === 0) return;
+  if (resolved.threadId && resolved.scopes.some(scope => parseAgentScope(scope)?.type === 'thread')) {
+    assertMatches('thread', resolved.threadId, [
+      ['requestContext "mastra__threadId"', requestContext.get(MASTRA_THREAD_ID_KEY) as string | undefined],
+    ]);
+  }
+  if (resolved.resourceId && resolved.scopes.some(scope => parseAgentScope(scope)?.type === 'resource')) {
+    assertMatches('resource', resolved.resourceId, [
+      ['requestContext "mastra__resourceId"', requestContext.get(MASTRA_RESOURCE_ID_KEY) as string | undefined],
+    ]);
+  }
+}
+
+/**
  * Returns the options a run executes with once its scopes are resolved. When scopes carry
  * `resource:`/`thread:`, `memory` is set from them so every downstream reader sees the same
  * identity. When the run has scopes, `requestContext` is the run-scoped copy from

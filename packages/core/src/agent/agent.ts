@@ -386,6 +386,7 @@ import type { AgentScopesConfig, AgentScopesSnapshot, DurableRunScopeGrant, Reso
 import {
   applyAgentScopesConfig,
   applyResolvedAgentScopes,
+  assertRequestContextMatchesResolvedScopes,
   incomingAgentScopes,
   parseAgentScope,
   readPersistedRunScopes,
@@ -14730,6 +14731,9 @@ export class Agent<
       // Upstream (#26593): resolve the run's agent scopes after the fork's preflight, before the
       // thread reservation reads the (possibly scope-derived) memory identity.
       const idleScopes = (streamOptionsWithRunId as { [IDLE_RUN_SCOPES]?: ResolvedAgentScopes })[IDLE_RUN_SCOPES];
+      if (idleScopes) {
+        assertRequestContextMatchesResolvedScopes(idleScopes, mergedBaseOptions.requestContext);
+      }
       const { options: mergedOptions, resolved: resolvedScopes } = idleScopes
         ? {
             options: applyResolvedAgentScopes(
@@ -15187,6 +15191,7 @@ export class Agent<
           resourceId,
           memory,
           scopeKey: threadId || resourceId ? [threadId ?? '', resourceId ?? ''].join('|') : null,
+          scopes: idleScopes.scopes,
         },
         continuationOptions: idleContinuationOptions(streamOptions?.memory, runOptions.memory, idleScopes),
         bgManager: this.#mastra?.backgroundTaskManager,
@@ -15388,6 +15393,7 @@ export class Agent<
           resourceId,
           memory,
           scopeKey: threadId || resourceId ? [threadId ?? '', resourceId ?? ''].join('|') : null,
+          scopes: idleScopes.scopes,
         },
         continuationOptions: idleContinuationOptions(streamOptions?.memory, runOptions.memory, idleScopes),
         bgManager: this.#mastra?.backgroundTaskManager,

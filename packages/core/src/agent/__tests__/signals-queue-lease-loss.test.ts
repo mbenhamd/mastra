@@ -813,7 +813,10 @@ describe('Agent signals: queued input drained to another process after lease los
         const trigger = opts?.requestContext?.get?.('mastra__triggerSignal') ?? opts?._signal;
         const id = trigger?.id ?? `run-${seenIds.length + 1}`;
         seenIds.push(id);
-        return createFakeThreadRun(opts?.runId ?? `run-${seenIds.length}`, Promise.resolve());
+        // The run has to be registered and end, or nothing drains the requeued copy and the test cannot fail.
+        const output = createFakeThreadRun(opts?.runId ?? `run-${seenIds.length}`, Promise.resolve());
+        runtime.registerRun(agent, output, opts, pubsub);
+        return output;
       }),
       getMemory: async () => undefined,
     } as unknown as Agent<any, any, any, any>;
@@ -860,6 +863,8 @@ describe('Agent signals: queued input drained to another process after lease los
     expect(agent.stream).not.toHaveBeenCalled();
 
     // The remote winner releases the lease and the sender retries sigA with the same id.
+    pubsub.onTransferLease = undefined;
+    pubsub.transferLeaseWait = undefined;
     pubsub.owners.delete(key);
     pubsub.denyLeaseAcquisition = false;
     const retry = runtime.sendSignal(
@@ -963,5 +968,103 @@ describe('Agent signals: queued input drained to another process after lease los
 
     expect(ran[0]).toContain('FIRST_SIGNAL');
     expect(ran[1]).toContain('SECOND_SIGNAL');
+  });
+
+  it('runs a non-reserving requeued forward once instead of discarding it against its own admission', async () => {
+    const pubsub = new ControlledLeasePubSub();
+    const runtime = new AgentThreadStreamRuntime();
+    const resourceId = 'res-d3-nonreserve';
+    const threadId = 'thread-d3-nonreserve';
+    const key = `${resourceId}\u0000${threadId}`;
+    const ran: string[] = [];
+    const agent = {
+      id: 'd3-nonreserve-agent',
+      stream: vi.fn(async (messages: unknown, opts: any) => {
+        ran.push(typeof messages === 'string' ? messages : JSON.stringify(messages));
+        const output = createFakeThreadRun(opts?.runId ?? `run-${ran.length}`, Promise.resolve());
+        runtime.registerRun(agent, output, opts, pubsub);
+        return output;
+      }),
+      getMemory: async () => undefined,
+    } as unknown as Agent<any, any, any, any>;
+
+    let finishLocal!: () => void;
+    const localFinished = new Promise<void>(resolve => (finishLocal = resolve));
+    const otherAgent = { id: 'other-local-agent', getMemory: async () => undefined } as unknown as Agent<
+      any,
+      any,
+      any,
+      any
+    >;
+    runtime.registerRun(
+      otherAgent,
+      createFakeThreadRun('local-run', localFinished),
+      { memory: { resource: resourceId, thread: threadId } } as any,
+      pubsub,
+    );
+    await pubsub.flush();
+
+    const sig = {
+      id: 'sig-nonreserve-requeue',
+      type: 'notification' as const,
+      tagName: 'background-task',
+      contents: 'NON_RESERVING_PAYLOAD',
+    };
+    await runtime.sendSignal(
+      agent,
+      sig,
+      {
+        resourceId,
+        threadId,
+        ifIdle: {
+          behavior: 'wake',
+          streamOptions: {},
+          _skipThreadRunReservationBeforePreflight: true,
+        } as any,
+      },
+      pubsub,
+    ).accepted;
+
+    pubsub.transferLeaseWait = new Promise<void>(resolve => {
+      pubsub.onTransferLease = () => {
+        pubsub.owners.set(key, 'remote-winner');
+        resolve();
+      };
+    });
+    pubsub.denyLeaseAcquisition = true;
+    const publish = pubsub.publish.bind(pubsub);
+    let failedPublish = false;
+    pubsub.publish = (async (t: string, event: any) => {
+      if (!failedPublish && event?.data?.type === 'signal-enqueued' && event.data.signal?.id === sig.id) {
+        failedPublish = true;
+        throw new Error('signal-enqueued publish failed');
+      }
+      return publish(t, event);
+    }) as typeof pubsub.publish;
+
+    finishLocal();
+    await waitForCondition(() => failedPublish);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(ran).toEqual([]);
+
+    // Release the remote lease and trigger a drain via a local turn ending.
+    pubsub.onTransferLease = undefined;
+    pubsub.transferLeaseWait = undefined;
+    pubsub.owners.delete(key);
+    pubsub.denyLeaseAcquisition = false;
+    let finishTrigger!: () => void;
+    const triggerFinished = new Promise<void>(resolve => (finishTrigger = resolve));
+    runtime.registerRun(
+      agent,
+      createFakeThreadRun('local-trigger', triggerFinished),
+      { memory: { resource: resourceId, thread: threadId } } as any,
+      pubsub,
+    );
+    await pubsub.flush();
+    finishTrigger();
+    await waitForCondition(() => ran.length === 1);
+
+    expect(ran).toHaveLength(1);
+    expect(ran[0]).toContain('NON_RESERVING_PAYLOAD');
   });
 });

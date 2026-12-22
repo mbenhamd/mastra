@@ -839,6 +839,38 @@ describe('Agent.streamUntilIdle', () => {
     },
   );
 
+  it('rejects a scoped continuation when requestContext moves to a different thread', async () => {
+    const id = 'scoped-continuation-conflict';
+    const threadId = `${id}-thread`;
+    const reqCtx = new RequestContext();
+    const { model, getCallCount } = makeScriptedModel([textResponse('first response'), textResponse('should not run')]);
+    const agent = new Agent({
+      id,
+      name: id,
+      instructions: 'test',
+      model,
+      memory: new MockMemory(),
+    });
+    mastra.addAgent(agent, id);
+
+    const result = await agent.streamUntilIdle('hi', {
+      scopes: [`thread:${threadId}`, 'resource:user-1'],
+      requestContext: reqCtx,
+    });
+    await publishTaskEvent(mastra, id, threadId, 'task.running');
+    // Mutate requestContext between turns to point at a conflicting thread.
+    reqCtx.set('mastra__threadId', `${id}-other-thread`);
+    await new Promise(r => setTimeout(r, 50));
+    await publishTaskEvent(mastra, id, threadId, 'task.completed');
+
+    await expect(drain(result.fullStream as ReadableStream<any>)).rejects.toMatchObject({
+      id: 'AGENT_SCOPES_CONFLICT',
+    });
+    expect(getCallCount()).toBe(1);
+    const memory = (await agent.getMemory())!;
+    expect(await memory.getThreadById({ threadId: `${id}-other-thread` })).toBeNull();
+  });
+
   describe.each(['resumeStream({ untilIdle })', 'resumeStreamUntilIdle()'] as const)(
     '%s keeps what the suspended run recorded over defaultOptions',
     call => {
