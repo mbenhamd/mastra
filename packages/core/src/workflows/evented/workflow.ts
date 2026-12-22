@@ -105,6 +105,7 @@ import type {
   WorkflowLifecycleWatchOptions,
   InferWorkflowRequestContext,
 } from '../../workflows/types';
+import { workflowCancelRequestFor } from '../cancel-request';
 import { PUBSUB_SYMBOL, STREAM_FORMAT_SYMBOL, TRANSIENT_EXECUTION_SYMBOL } from '../constants';
 import { resolveLegacyAgent } from '../entry-executors';
 import type { ClassifierStepOutput } from '../entry-executors';
@@ -2170,6 +2171,42 @@ export class EventedRun<
     }
   }
 
+  protected override async assertLifecycleExecutionAdmission(
+    lifecycleExecution: Parameters<Run['assertLifecycleExecutionAdmission']>[0],
+  ): Promise<WorkflowRunHeader | null> {
+    const stored = await super.assertLifecycleExecutionAdmission(lifecycleExecution);
+    this.#assertNotCanceledBeforeStart(stored, lifecycleExecution);
+    return stored;
+  }
+
+  /**
+   * Refuses to start a run that was canceled first. Its row can still be `pending`, with the cancel
+   * request on it, until a worker consumes the cancel.
+   */
+  #assertNotCanceledBeforeStart(
+    stored: WorkflowRunHeader | null,
+    lifecycleExecution: { executionGeneration: WorkflowExecutionGeneration; lifecycleResumeAttempt: number },
+  ): void {
+    const canceled =
+      stored?.executionGeneration === lifecycleExecution.executionGeneration &&
+      (stored.status === 'canceled' || !!workflowCancelRequestFor(stored.cancelRequest, lifecycleExecution));
+    if (canceled) {
+      throw new Error(
+        `Workflow run ${this.workflowId}/${this.runId} lifecycle execution admission is stale: the run was canceled before it started`,
+      );
+    }
+  }
+
+  /** `onStart`, then once more the check that nobody canceled the run: another handle can while the callback runs. */
+  async #runStartCallback(
+    info: Parameters<ExecutionEngine['invokeStartCallback']>[0],
+    lifecycleExecution: { executionGeneration: WorkflowExecutionGeneration; lifecycleResumeAttempt: number },
+  ): Promise<void> {
+    await this.executionEngine.invokeStartCallback(info);
+    if (!this.executionEngine.options.onStart) return;
+    this.#assertNotCanceledBeforeStart(await this.runStorage.loadHeader(), lifecycleExecution);
+  }
+
   private completeWorkflowTracing(
     span: TracingContext['currentSpan'],
     completion: Parameters<typeof completeWorkflowSpan>[1],
@@ -2320,14 +2357,17 @@ export class EventedRun<
     // Pre-flight gate: runs ahead of the initial run-record write below, and rejects the caller
     // if it throws. createRun() has already persisted a pending record, which stays pending.
     try {
-      await this.executionEngine.invokeStartCallback({
-        runId: this.runId,
-        workflowId: this.workflowId,
-        resourceId: this.resourceId,
-        getInitData: () => inputDataToUse,
-        requestContext,
-        state: initialStateToUse as Record<string, any>,
-      });
+      await this.#runStartCallback(
+        {
+          runId: this.runId,
+          workflowId: this.workflowId,
+          resourceId: this.resourceId,
+          getInitData: () => inputDataToUse,
+          requestContext,
+          state: initialStateToUse as Record<string, any>,
+        },
+        lifecycleExecution,
+      );
     } catch (error) {
       // Cancellation or another lineage may supersede the hook while it awaits. Restore
       // pending only for the still-unclaimed preflight state; never overwrite cancellation.
@@ -2539,14 +2579,17 @@ export class EventedRun<
     // Pre-flight gate: runs ahead of the initial run-record write below, and rejects the caller
     // if it throws. createRun() has already persisted a pending record, which stays pending.
     try {
-      await this.executionEngine.invokeStartCallback({
-        runId: this.runId,
-        workflowId: this.workflowId,
-        resourceId: this.resourceId,
-        getInitData: () => inputDataToUse,
-        requestContext,
-        state: initialStateToUse as Record<string, any>,
-      });
+      await this.#runStartCallback(
+        {
+          runId: this.runId,
+          workflowId: this.workflowId,
+          resourceId: this.resourceId,
+          getInitData: () => inputDataToUse,
+          requestContext,
+          state: initialStateToUse as Record<string, any>,
+        },
+        lifecycleExecution,
+      );
     } catch (error) {
       // Cancellation or another lineage may supersede the hook while it awaits. Restore
       // pending only for the still-unclaimed preflight state; never overwrite cancellation.
@@ -3577,6 +3620,42 @@ export class EventedRun<
     // row nonterminal until the worker consumes it; when the publish failed, the
     // guarded write below cancels the run without the event.
     const unstartedRun = snapshot?.status === 'pending' && !snapshot.startRequested;
+    // The storage couldn't record the cancel: stop this handle's run, and let the caller retry.
+    const abortUnrecorded = (error: unknown): never => {
+      cancellationSpan?.endTree({
+        outcome: 'abort',
+        stopReason: 'caller_cancelled',
+        attributes: { status: 'canceled' },
+      });
+      if (this.abortController === cancellationController) this.workflowRunStatus = 'canceled';
+      cancellationController.abort();
+      throw error;
+    };
+    // Without a subscribed worker nothing ever consumes the event. The mark, written before it, keeps
+    // every later start of this run from executing it (see #assertNotCanceledBeforeStart).
+    let markFailure: { error: unknown } | undefined;
+    if (
+      unstartedRun &&
+      workflowsStore?.supportsConcurrentUpdates() &&
+      !workflowCancelRequestFor(snapshot.cancelRequest, snapshot)
+    ) {
+      try {
+        await this.runStorage.updateHeader({
+          cancelRequest: {
+            version: 1,
+            requestId: globalThis.crypto.randomUUID(),
+            executionGeneration,
+            lifecycleResumeAttempt: 0,
+            requestedAt: Date.now(),
+          },
+          expectedStatus: 'pending',
+          expectedExecutionGeneration: executionGeneration,
+          expectedLifecycleResumeAttempt: 0,
+        });
+      } catch (error) {
+        markFailure = { error };
+      }
+    }
     let dispatched = true;
     try {
       dispatched = await this.dispatchCancelEvent();
@@ -3585,6 +3664,8 @@ export class EventedRun<
       dispatched = false;
     }
     if (this.abortController !== cancellationController) return;
+    // A worker may still consume the event, but until then nothing stored refuses a later start.
+    if (markFailure && dispatched) abortUnrecorded(markFailure.error);
 
     if (workflowsStore && !(unstartedRun && dispatched)) {
       const concurrentCas = workflowsStore.supportsConcurrentUpdates();
@@ -3601,14 +3682,7 @@ export class EventedRun<
             : {}),
         });
       } catch (error) {
-        cancellationSpan?.endTree({
-          outcome: 'abort',
-          stopReason: 'caller_cancelled',
-          attributes: { status: 'canceled' },
-        });
-        if (this.abortController === cancellationController) this.workflowRunStatus = 'canceled';
-        cancellationController.abort();
-        throw error;
+        abortUnrecorded(error);
       }
       if (this.abortController !== cancellationController) return;
       if (concurrentCas && !canceled) {

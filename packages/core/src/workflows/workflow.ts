@@ -5673,14 +5673,14 @@ export class Run<
     this.#restartableStartGeneration = executionGeneration;
   }
 
-  /** @internal Fail closed when another fresh-run creator owns the durable lineage. */
+  /** @internal Fail closed when another fresh-run creator owns the durable lineage. Returns the admitted row, if any. */
   protected async assertLifecycleExecutionAdmission(lifecycleExecution: {
     executionGeneration: WorkflowExecutionGeneration;
     lifecycleResumeAttempt: number;
     lifecycleStepStates: WorkflowStepLifecycleStateMap;
   }): Promise<void> {
     const snapshot = await this.runStorage.loadHeader();
-    if (!snapshot) return;
+    if (!snapshot) return null;
 
     const persistedStates = Object.entries(snapshot.lifecycleStepStates ?? {});
     const suppliedStateKeys = Object.keys(lifecycleExecution.lifecycleStepStates);
@@ -5720,7 +5720,7 @@ export class Run<
     executionGeneration: WorkflowExecutionGeneration;
     lifecycleResumeAttempt: number;
     lifecycleStepStates: WorkflowStepLifecycleStateMap;
-  }): Promise<void> {
+  }): Promise<WorkflowRunHeader | null> {
     if (this.#mastra) return;
     const mastra = this.executionEngine.mastra;
     const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
@@ -5778,6 +5778,7 @@ export class Run<
       return;
     }
     await workflowsStore.persistWorkflowSnapshot(admission);
+    return snapshot;
   }
 
   #getParentWorkflow(parent: NestedWorkflowParent) {
