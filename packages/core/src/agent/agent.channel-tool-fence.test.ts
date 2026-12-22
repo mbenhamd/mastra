@@ -62,6 +62,7 @@ function injectChannels(agent: Agent, toolNames: string[]) {
     getTools: () => tools,
     getInputProcessors: () => [],
     __setAgent: () => {},
+    __setLogger: () => {},
   };
   agent.setChannels(fake as unknown as AgentChannels);
 }
@@ -104,7 +105,8 @@ describe('Agent §14.7 channel tool strip', () => {
   it('leaves channel tools intact on a non-channel-bound harness turn', async () => {
     const agent = makeAgent();
     injectChannels(agent, ['add_reaction', 'remove_reaction']);
-    const tools = await convert(agent, plainContext());
+    // Channel tools reach the model only when the app passes them in (upstream #20152).
+    const tools = await convert(agent, plainContext(), { toolsets: { channel: agent.getChannels()!.getTools() } });
     expect(tools.add_reaction).toBeDefined();
     expect(tools.remove_reaction).toBeDefined();
   });

@@ -569,9 +569,12 @@ describe('Agent signals: claimed thread ownership', () => {
 
         await expect(first.accepted).resolves.toEqual(expect.objectContaining({ action: 'deliver' }));
         const runs = [await withTimeout(firstRun, 'Timed out waiting for the first owner run')];
+        // Read before the run starts: the sender may learn of its acceptance only after the run was saved, and the
+        // thread stream drops a saved run's parts for readers that open later.
+        const secondRun = readNextRunWithParts(iterator);
         releaseSecondRequest();
         await expect(second.accepted).resolves.toEqual(expect.objectContaining({ action: 'deliver' }));
-        runs.push(await withTimeout(readNextRunWithParts(iterator), 'Timed out waiting for the second owner run'));
+        runs.push(await withTimeout(secondRun, 'Timed out waiting for the second owner run'));
         expect(runs.map(run => run.value.text)).toEqual(['report for acme', 'report for globex']);
       } finally {
         releaseSecondRequest();

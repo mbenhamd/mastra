@@ -386,6 +386,7 @@ import type { AgentScopesConfig, AgentScopesSnapshot, DurableRunScopeGrant, Reso
 import {
   applyAgentScopesConfig,
   applyResolvedAgentScopes,
+  assertRequestContextMatchesResolvedScopes,
   incomingAgentScopes,
   parseAgentScope,
   readPersistedRunScopes,
@@ -14730,6 +14731,9 @@ export class Agent<
       // Upstream (#26593): resolve the run's agent scopes after the fork's preflight, before the
       // thread reservation reads the (possibly scope-derived) memory identity.
       const idleScopes = (streamOptionsWithRunId as { [IDLE_RUN_SCOPES]?: ResolvedAgentScopes })[IDLE_RUN_SCOPES];
+      if (idleScopes) {
+        assertRequestContextMatchesResolvedScopes(idleScopes, mergedBaseOptions.requestContext);
+      }
       const { options: mergedOptions, resolved: resolvedScopes } = idleScopes
         ? {
             options: applyResolvedAgentScopes(
@@ -15187,6 +15191,7 @@ export class Agent<
           resourceId,
           memory,
           scopeKey: threadId || resourceId ? [threadId ?? '', resourceId ?? ''].join('|') : null,
+          scopes: idleScopes.scopes,
         },
         continuationOptions: idleContinuationOptions(streamOptions?.memory, runOptions.memory, idleScopes),
         bgManager: this.#mastra?.backgroundTaskManager,
@@ -15329,8 +15334,21 @@ export class Agent<
     const idleDefaults =
       streamOptionsWithPubSub[STREAM_UNTIL_IDLE_DEFAULT_OPTIONS] ??
       (await this.getDefaultOptions({ requestContext: streamOptionsWithPubSub.requestContext }));
-    const idleOptions = mergeAgentExecutionOptions(idleDefaults, streamOptionsWithPubSub);
-    const runId = streamOptionsWithPubSub.runId;
+    let idleOptions = mergeAgentExecutionOptions(idleDefaults, streamOptionsWithPubSub);
+    // As upstream, an until-idle resume also takes the run id from defaultOptions.
+    const runId = idleOptions.runId as string | undefined;
+    if (runId && !streamOptionsWithPubSub.runId) {
+      // The preflight above saw the caller's options only when the caller passed a request context, so it has not
+      // authorized this run yet.
+      if (streamOptionsWithPubSub.requestContext) {
+        await this.#assertAgentExecutionPreflight(streamOptionsWithPubSub.requestContext, {
+          memory: streamOptionsWithPubSub.memory,
+          runId,
+          actor: streamOptionsWithPubSub.actor,
+        });
+      }
+      streamOptionsWithPubSub.runId = runId;
+    }
     const snapshot = runId
       ? (
           await this.#loadAgenticLoopSnapshotOrThrow({
@@ -15340,6 +15358,22 @@ export class Agent<
           })
         ).snapshot
       : undefined;
+    // Upstream (#30190): a caller that names no thread resumes the run on its own thread, not on the thread
+    // `defaultOptions` names by now. Only the thread comes from the snapshot: the ownership check in `resumeStream`
+    // compares `memory.resource` with the run's owner, so a resource filled in here would pass it for any caller.
+    const runThreadId = this.#getSnapshotMemoryInfo(snapshot)?.threadId;
+    const defaultThread = idleOptions.memory?.thread as AgentMemoryOption['thread'] | undefined;
+    const defaultThreadId = typeof defaultThread === 'string' ? defaultThread : defaultThread?.id;
+    if (
+      runThreadId &&
+      defaultThreadId &&
+      defaultThreadId !== runThreadId &&
+      !streamOptions?.memory?.thread &&
+      !idleOptions.requestContext?.get(MASTRA_THREAD_ID_KEY)
+    ) {
+      streamOptionsWithPubSub.memory = { ...streamOptions?.memory, thread: runThreadId } as AgentMemoryOption;
+      idleOptions = { ...idleOptions, memory: { ...idleOptions.memory, thread: runThreadId } };
+    }
     const { options: runOptions, resolved: idleScopes } = await this.#resolveRunScopes(idleOptions, {
       callScopes: streamOptions?.scopes,
       defaultScopes: idleDefaults.scopes,
@@ -15359,6 +15393,7 @@ export class Agent<
           resourceId,
           memory,
           scopeKey: threadId || resourceId ? [threadId ?? '', resourceId ?? ''].join('|') : null,
+          scopes: idleScopes.scopes,
         },
         continuationOptions: idleContinuationOptions(streamOptions?.memory, runOptions.memory, idleScopes),
         bgManager: this.#mastra?.backgroundTaskManager,

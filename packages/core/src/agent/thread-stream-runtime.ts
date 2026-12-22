@@ -970,6 +970,8 @@ type PendingIdleSignal<OUTPUT = unknown> = {
   cancelSettled?: boolean;
   /** Queued with `queueSignal`: it waits for the thread to be idle, so a run in flight elsewhere must not take it. */
   queued?: boolean;
+  /** Requeued after its forward failed: its admission record was forgotten, so the drain records it again. */
+  readmit?: boolean;
 };
 
 type PendingContinuation<OUTPUT = unknown> = {
@@ -2735,6 +2737,12 @@ export class AgentThreadStreamRuntime {
     const leaseProvider = this.#getLeaseProvider(pubsub);
     // Shared evented dispatch delegates lease-loss decisions to the worker's execution fence.
     const timer = setInterval(() => {
+      // An execution that lost its durable claim stops renewing, so the thread lease lapses to the claim's new
+      // execution instead of blocking it until this output ends. (PF-5928)
+      if (state.threadRunsById.get(runId)?.ownershipLost?.()) {
+        this.#stopLeaseRenewal(pubsub, runId, timer);
+        return;
+      }
       if (workerFenced && state.pendingLeaseRenewals.has(runId)) return;
       const sentAt = Date.now();
       state.pendingLeaseRenewals.set(runId, (state.pendingLeaseRenewals.get(runId) ?? 0) + 1);
@@ -3465,7 +3473,10 @@ export class AgentThreadStreamRuntime {
                 }
               } catch (error) {
                 // No row was stored, so a redelivery of the event may store it, unless a cancel named it meanwhile.
-                if (!subscription.cancelledSignalIds.has(signal.id)) subscription.admittedSignalIds.delete(signal.id);
+                if (!subscription.cancelledSignalIds.has(signal.id)) {
+                  subscription.admittedSignalIds.delete(signal.id);
+                  this.#forgetCurrentSignalAdmission(state, key, signal);
+                }
                 live.agent.__getLogger?.()?.warn?.('Could not store a queued signal forwarded to a running run', {
                   runId,
                   signalId: signal.id,
@@ -5718,6 +5729,7 @@ export class AgentThreadStreamRuntime {
         claimedOwnerSourceId,
         waitForIdle,
         joinSignal,
+        requestContext,
       );
     } catch (error) {
       if (error instanceof ClaimedOwnerPreAdmissionError) onPreAdmissionFailure?.();
@@ -7298,7 +7310,7 @@ export class AgentThreadStreamRuntime {
       // longer live, so a follow-up doesn't take the lease from the worker. A failed close still waits for the claim.
       const queued = this.#hasPendingThreadWork(state, key);
       if (!queued) this.#releaseEndedStoredRun(state, pubsub, key, record);
-      const check = () => void this.#drainPendingSignals(state, pubsub, key, record, { freshLease: !queued });
+      const check = () => this.#startDrainingPendingSignals(state, pubsub, key, record, { freshLease: !queued });
       const claimReleased = record.produced
         ? this.#waitForRunClaimRelease(record, this.#claimWaitWanted(pubsub, state, key, record))
         : undefined;
@@ -7310,7 +7322,7 @@ export class AgentThreadStreamRuntime {
       return true;
     }
     if (this.#hasPendingThreadWork(state, key)) {
-      void this.#drainPendingSignals(state, pubsub, key, record);
+      this.#startDrainingPendingSignals(state, pubsub, key, record);
     } else {
       this.#releaseThreadLease(pubsub, key, runId);
     }
@@ -7371,7 +7383,7 @@ export class AgentThreadStreamRuntime {
     if (state.activeThreadStreamIds.get(key) === record.streamId) state.activeThreadStreamIds.delete(key);
     this.#stopReadingDisplacedRun(state, runId);
     if (this.#hasPendingThreadWork(state, key)) {
-      void this.#drainPendingSignals(state, pubsub, key, record);
+      this.#startDrainingPendingSignals(state, pubsub, key, record);
     } else {
       this.#releaseThreadLease(pubsub, key, runId);
     }
@@ -7538,7 +7550,7 @@ export class AgentThreadStreamRuntime {
     // check of the store acquires it fresh.
     const queued = this.#hasPendingThreadWork(state, key);
     if (!queued) this.#releaseEndedStoredRun(state, pubsub, key, record);
-    void this.#drainPendingSignals(state, pubsub, key, record, { freshLease: !queued });
+    this.#startDrainingPendingSignals(state, pubsub, key, record, { freshLease: !queued });
     return true;
   }
 
@@ -8439,12 +8451,12 @@ export class AgentThreadStreamRuntime {
       }
       const target = abortHandoff ? this.#getThreadTarget(abortHandoff.streamOptions) : undefined;
       if (abortHandoff && target?.threadId) {
-        void this.#drainPendingSignals(state, pubsub, key, {
+        this.#startDrainingPendingSignals(state, pubsub, key, {
           ...abortHandoff,
           runId,
           threadId: target.threadId,
           resourceId: target.resourceId,
-        }).catch(() => {});
+        });
       } else {
         void this.#drainPendingIdleSignals(state, pubsub, key).catch(() => {});
       }
@@ -8657,7 +8669,10 @@ export class AgentThreadStreamRuntime {
         }
       } catch (error) {
         // No row was stored, so a redelivery of the event may store it, unless a cancel named it meanwhile.
-        if (!subscription.cancelledSignalIds.has(data.signal.id)) subscription.admittedSignalIds.delete(data.signal.id);
+        if (!subscription.cancelledSignalIds.has(data.signal.id)) {
+          subscription.admittedSignalIds.delete(data.signal.id);
+          this.#forgetCurrentSignalAdmission(state, key, signal);
+        }
         run.agent
           .__getLogger?.()
           ?.warn?.('Could not store a signal forwarded to a running run', { runId, signalId: signal.id, error });
@@ -8676,7 +8691,7 @@ export class AgentThreadStreamRuntime {
     if (record) this.#startQueuedTurnAfterParkedRunLater(state, pubsub, key, record);
     // The run ended here but is still the thread's signal run until it is settled, so the insert was accepted for it.
     // Its end-of-run check already ran, so run it again: the signal starts the thread's next turn.
-    else void this.#drainPendingSignals(state, pubsub, key, run, { freshLease: true });
+    else this.#startDrainingPendingSignals(state, pubsub, key, run, { freshLease: true });
   }
 
   /**
@@ -8743,7 +8758,7 @@ export class AgentThreadStreamRuntime {
         const later = this.#takeQueuedSignals(state, 'pre-run', key);
         for (const signal of [...unstored, ...later]) this.#enqueueSignal(state, 'pre-run', key, signal);
       }
-      if (leftForNextRun) void this.#drainPendingSignals(state, pubsub, key, run, { freshLease: true });
+      if (leftForNextRun) this.#startDrainingPendingSignals(state, pubsub, key, run, { freshLease: true });
     });
   }
 
@@ -8984,7 +8999,7 @@ export class AgentThreadStreamRuntime {
     signal: CreatedAgentSignal,
   ): void {
     this.#publishPendingUserMessage(pubsub, key, endedRun.runId, signal, 'pending');
-    void this.#drainPendingSignals(state, pubsub, key, endedRun, { freshLease: true });
+    this.#startDrainingPendingSignals(state, pubsub, key, endedRun, { freshLease: true });
   }
 
   /**
@@ -10522,8 +10537,14 @@ export class AgentThreadStreamRuntime {
     const key = this.#threadKey(resourceId, threadId);
     // A claimed resume can arrive before the prior reader processes the
     // suspension. A second start must never replace a live invocation.
+    // An execution under another claim generation is no second start: a recovery and the execution it replaced both
+    // produce this run, and only the generation that owns the thread lease keeps it. (PF-5928)
     const replaced = state.threadRunsById.get(output.runId);
-    if (replaced?.lifecycle === 'running' && !registrationOptions?.discardIfUnregistered) {
+    const otherGeneration =
+      registrationOptions?.generation !== undefined &&
+      replaced?.generation !== undefined &&
+      registrationOptions.generation !== replaced.generation;
+    if (replaced?.lifecycle === 'running' && !registrationOptions?.discardIfUnregistered && !otherGeneration) {
       throw new Error(`Agent thread run id "${output.runId}" is already registered`);
     }
     const runOptions = keepRunAutoResume(streamOptions, replaced?.streamOptions);
@@ -11436,7 +11457,13 @@ export class AgentThreadStreamRuntime {
         this.#restoreParkedRecord(state, pubsub, key, record, record.replacedParkedRecord, forgetUnregistered);
         return;
       }
-      this.#cleanupPreparedRun(state, record.runId);
+      const ownsRunId = () => {
+        const current = state.threadRunsById.get(record.runId);
+        return current === undefined || current === record;
+      };
+      if (ownsRunId()) {
+        this.#cleanupPreparedRun(state, record.runId);
+      }
 
       // The output settles ahead of the broadcast pump, which awaits one publish
       // per part. Only the pump marks the run suspended (when it reads the
@@ -11462,7 +11489,9 @@ export class AgentThreadStreamRuntime {
       }
 
       record.lifecycle = 'completed';
-      this.#clearSuspendedRun(state, record.runId);
+      if (ownsRunId()) {
+        this.#clearSuspendedRun(state, record.runId);
+      }
       state.threadRunsByStreamId.delete(record.streamId);
       // The list keeps only the newest streams, so newer runs can push out a long run's stream before it ends. Listing
       // it again as it ends means it only has to stay listed until the worker puts the end on the thread.
@@ -11598,10 +11627,10 @@ export class AgentThreadStreamRuntime {
           // run drains at once, in this turn: the drain claims the queued work before anything else can.
           if (record.produced) {
             void this.#waitForProducedRunRelease(pubsub, key, record.runId).then(() =>
-              this.#drainPendingSignals(state, pubsub, key, record),
+              this.#startDrainingPendingSignals(state, pubsub, key, record),
             );
           } else {
-            void this.#drainPendingSignals(state, pubsub, key, record);
+            this.#startDrainingPendingSignals(state, pubsub, key, record);
           }
         } else if (this.#isStorageBacked(record)) {
           // A storage-backed run's leftovers are only known to the store. The lease is released first, as for
@@ -11610,7 +11639,7 @@ export class AgentThreadStreamRuntime {
           // a follow-up taking the lease meanwhile makes it lose the run: the check waits until the run's claim is no
           // longer live. The release itself is harmless to the worker, which takes a free lease back.
           this.#releaseEndedStoredRun(state, pubsub, key, record);
-          const check = () => void this.#drainPendingSignals(state, pubsub, key, record, { freshLease: true });
+          const check = () => this.#startDrainingPendingSignals(state, pubsub, key, record, { freshLease: true });
           if (record.produced) {
             void this.#waitForRunClaimRelease(record, this.#claimWaitWanted(pubsub, state, key, record)).then(go => {
               if (go) check();
@@ -11751,6 +11780,21 @@ export class AgentThreadStreamRuntime {
       this.#trimRun(pubsub, key, runId).catch(() => {});
     }, UNSAVED_RUN_TRIM_DELAY_MS);
     timer.unref?.();
+  }
+
+  /**
+   * Drains for a caller that cannot wait for it. A follow-up that fails to start is settled by the drain, which
+   * publishes its `run-failed` and queues its input again; the drain rejects only for callers that await it. Left
+   * unhandled here, that rejection would end the process.
+   */
+  #startDrainingPendingSignals(
+    state: AgentThreadRuntimeState,
+    pubsub: PubSub | undefined,
+    key: string,
+    previousRun: EndedThreadRun,
+    options?: { freshLease?: boolean },
+  ): void {
+    void this.#drainPendingSignals(state, pubsub, key, previousRun, options).catch(() => {});
   }
 
   async #drainPendingSignals(
@@ -12928,7 +12972,8 @@ export class AgentThreadStreamRuntime {
       }
     }
     if (!leaseRunId) return;
-    if (await this.#drainPendingContinuations(state, pubsub, key, leaseRunId)) return;
+    // An unresolved forward fences the thread like a started run does: nothing after it may start or release the lease.
+    if ((await this.#drainPendingContinuations(state, pubsub, key, leaseRunId)) !== 'none') return;
     if (await this.#drainPendingIdleSignals(state, pubsub, key, leaseRunId)) return;
     if (leaseRunId === previousRun.runId) this.#releaseEndedStoredRun(state, pubsub, key, previousRun);
     else this.#releaseThreadLease(pubsub, key, leaseRunId);
@@ -13335,6 +13380,19 @@ export class AgentThreadStreamRuntime {
       }
     }
 
+    // A retry admitted under the same id since the requeue carries the signal now, so this copy must not run too.
+    if (
+      pendingIdle.readmit &&
+      this.#rememberSignalPayloadForRun(state, key, pendingIdle.runId, pendingIdle.signal).disposition !== 'accepted'
+    ) {
+      state.drainingIdleSignalsByThread.delete(key);
+      const rejectSuperseded = pendingIdle.onRunRejected;
+      pendingIdle.onRunRejected = undefined;
+      rejectSuperseded?.();
+      this.#notifyThreadEvents(state);
+      return await this.#drainPendingIdleSignals(state, pubsub, key, fromRunId);
+    }
+
     const existingRunKey = state.threadKeysByRunId.get(pendingIdle.runId);
     if (existingRunKey && existingRunKey !== key) {
       pendingIdle.onRunRejected?.();
@@ -13534,6 +13592,10 @@ export class AgentThreadStreamRuntime {
       const keptInput = state.preRunSignalsByThread.get(key) ?? [];
       state.preRunSignalsByThread.delete(key);
       for (const kept of keptInput) this.#forgetCurrentSignalAdmission(state, key, kept);
+      // The signal's own record goes too, whichever run it names: a forward taken in from another process is recorded
+      // under the run it was addressed to, and a wake that skipped the reservation is not released below. A copy
+      // queued again records itself when it drains, and would otherwise take its own old record for a retry's.
+      this.#forgetCurrentSignalAdmission(state, key, pendingIdle.signal);
       if (reserveBeforePreflight) {
         this.#releaseReservedRun(state, pubsub, key, pendingIdle.runId, {
           cleanupPrepared: true,
@@ -13571,27 +13633,33 @@ export class AgentThreadStreamRuntime {
       if (owns.owner) {
         const winnerRunId = owns.owner;
         this.#readdressLocallyQueuedSignal(state, key, pendingIdle.signal.id, winnerRunId);
+        // The rollback above rejected this reservation's run id, so a copy queued again runs as a new turn under
+        // a new run id, as upstream's held copies do; a retry of the message is pointed at that run.
+        const copyForNewTurn = () => {
+          const copy: PendingIdleSignal<any> = { ...pendingIdle, runId: globalThis.crypto.randomUUID() };
+          if (drainedIdentity) {
+            const accepted = state.acceptedIdleMessagesByIdentity.get(drainedIdentity);
+            if (accepted?.runId === pendingIdle.runId && accepted.terminalReason === undefined) {
+              state.acceptedIdleMessagesByIdentity.set(drainedIdentity, { ...accepted, runId: copy.runId });
+            }
+          }
+          return copy;
+        };
         // Upstream (#29142), PF-11637 sync: a forwarded user message is held here until the winner admits it. If
         // the winner's run ends without admitting it, that end or the lease check queues it again. Only user
         // messages have an admission the owner announces, so only they are held.
         if (holdsForward) {
-          // The rollback above rejected this reservation's run id, so a copy queued again runs as a new turn under
-          // a new run id, as upstream's held copies do; a retry of the message is pointed at that run.
-          const heldIdle: PendingIdleSignal<any> = { ...pendingIdle, runId: globalThis.crypto.randomUUID() };
-          if (drainedIdentity) {
-            const accepted = state.acceptedIdleMessagesByIdentity.get(drainedIdentity);
-            if (accepted?.runId === pendingIdle.runId && accepted.terminalReason === undefined) {
-              state.acceptedIdleMessagesByIdentity.set(drainedIdentity, { ...accepted, runId: heldIdle.runId });
-            }
-          }
           const forwarded = state.forwardedIdleSignalsByThread.get(key) ?? new Map();
-          forwarded.set(pendingIdle.signal.id, { pendingIdle: heldIdle, runId: forwardedSignalRunId(winnerRunId) });
+          forwarded.set(pendingIdle.signal.id, {
+            pendingIdle: copyForNewTurn(),
+            runId: forwardedSignalRunId(winnerRunId),
+          });
           state.forwardedIdleSignalsByThread.set(key, forwarded);
           this.#ensureThreadControlSubscription(state, pubsub, key);
           this.#watchForwardedIdleLease(state, pubsub, key);
           this.#notifyThreadEvents(state);
         }
-        await this.#publishAndWait(pubsub, key, {
+        const published = await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
           runId: winnerRunId,
           signal: this.#serializeSignal(pendingIdle.signal),
@@ -13599,17 +13667,31 @@ export class AgentThreadStreamRuntime {
           // Upstream (#32093): a queued message waits for the winner's run to end instead of joining it.
           ...(pendingIdle.queued === true ? { queued: true } : {}),
         }).then(
-          // PF-6944: a failed forward requeues the undelivered input for the next local run.
-          () =>
-            this.#forwardKeptInput(state, pubsub, key, winnerRunId, keptInput, {
-              readmit: true,
-              onUndelivered: (undelivered, readmitted) =>
-                this.#requeueKeptInput(state, key, undelivered, winnerRunId, readmitted),
-            }),
-          // PF-6944: never forward input past a failed publish of its own wake signal; it is
-          // dropped as on fork main (its records were already forgotten above).
-          () => {},
+          () => true,
+          () => false,
         );
+        if (published) {
+          // PF-6944: a failed forward requeues the undelivered input for the next local run.
+          this.#forwardKeptInput(state, pubsub, key, winnerRunId, keptInput, {
+            readmit: true,
+            onUndelivered: (undelivered, readmitted) =>
+              this.#requeueKeptInput(state, key, undelivered, winnerRunId, readmitted),
+          });
+        } else if (
+          !holdsForward &&
+          !state.threadControlSubscriptions.get(key)?.cancelledSignalIds.has(pendingIdle.signal.id)
+        ) {
+          // PF-11783: nothing holds this signal for the winner, so it waits at the front of the queue for the next
+          // drain trigger, with the input queued behind it, as when the lease is under a handover token above.
+          const requeued = { ...copyForNewTurn(), readmit: true };
+          state.pendingIdleSignalsByThread.set(key, [requeued, ...(state.pendingIdleSignalsByThread.get(key) ?? [])]);
+          this.#requeueKeptInput(state, key, keptInput, requeued.runId);
+          this.#ensureThreadControlSubscription(state, pubsub, key);
+          this.#notifyThreadEvents(state);
+          return true;
+        }
+        // PF-6944: otherwise input is never forwarded past a failed publish of its own wake signal; it is dropped as
+        // on fork main (its records were already forgotten above). A held message is queued again by its winner's end.
       } else {
         // PF-6944: no winner to hand it to; keep it for the next local run.
         this.#requeueKeptInput(state, key, keptInput, pendingIdle.runId);
@@ -14132,14 +14214,14 @@ export class AgentThreadStreamRuntime {
       if (wasAborted && failedRun && target?.threadId) {
         // Failed preparation never registers a completion watcher. Recover pending input before idle work.
         this.#cleanupPreparedRun(state, runId, false, expectedPreparedRun);
-        void this.#drainPendingSignals(state, pubsub, key, {
+        this.#startDrainingPendingSignals(state, pubsub, key, {
           ...failedRun,
           threadId: target.threadId,
           resourceId: target.resourceId,
           runId,
         });
       } else {
-        void this.#drainPendingIdleSignals(state, pubsub, key);
+        void this.#drainPendingIdleSignals(state, pubsub, key).catch(() => {});
       }
     } finally {
       this.#cleanupPreparedRun(state, runId, false, expectedPreparedRun);
@@ -17947,12 +18029,28 @@ export class AgentThreadStreamRuntime {
             this.#requeueKeptInput(state, reservedKey, keptInput);
             throw new Error('Agent thread idle wake lost its lease without an owning run');
           }
-          await this.#publishAndWait(pubsub, reservedKey, {
-            type: 'signal-enqueued',
-            runId: winnerRunId,
-            signal: this.#serializeSignal(signal),
-            sourceId: this.#getSourceId(),
-          });
+          // Queued input waits for the winner's run to end, and a winner that shares its signals store gets a row.
+          // Any other input is published here: `#forwardToOwner` ignores a failed publish of it, while this wake
+          // rejects so its sender can retry.
+          if (
+            waitForIdle ||
+            (this.#mayStoreForRunHeldElsewhere(state, agent, winnerRunId) &&
+              (await this.#runSignalsStore(state, agent, winnerRunId, reservedKey)))
+          ) {
+            if (!(await this.#forwardToOwner(state, pubsub, reservedKey, agent, winnerRunId, signal, waitForIdle))) {
+              // The winner's run ended before it took the row.
+              this.#forgetSignalAdmission(state, reservedKey, reservedRunId, signal);
+              this.#requeueKeptInput(state, reservedKey, keptInput);
+              return { action: 'blocked' as const, reason: 'thread-blocked' as const, runId: winnerRunId };
+            }
+          } else {
+            await this.#publishAndWait(pubsub, reservedKey, {
+              type: 'signal-enqueued',
+              runId: winnerRunId,
+              signal: this.#serializeSignal(signal),
+              sourceId: this.#getSourceId(),
+            });
+          }
           // PF-6944: only after the wake signal's own publish succeeded (a failure drops
           // the input, as fork main does).
           this.#forwardKeptInput(state, pubsub, reservedKey, winnerRunId, keptInput);
@@ -18007,7 +18105,7 @@ export class AgentThreadStreamRuntime {
         rollbackLocalReservation(true, false);
         if (!reserveBeforeIdleWake) {
           this.#releaseThreadLease(pubsub, reservedKey, reservedRunId);
-          void this.#drainPendingIdleSignals(state, pubsub, reservedKey);
+          void this.#drainPendingIdleSignals(state, pubsub, reservedKey).catch(() => {});
         }
         // The authenticated terminal above is this wake's only run-failed
         // publish; delete it from the topic once it has been observed.

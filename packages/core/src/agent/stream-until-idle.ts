@@ -50,6 +50,7 @@ function agentForIdleLoop(
   getDefaultOptions: (opts?: any) => any | Promise<any>;
   getMemory: (opts?: any) => Promise<any>;
   getScopes?: (opts?: any) => Promise<string[]>;
+  abortRunStream: (runId: string) => boolean;
 } {
   const preflightedDefaultOptions = (streamOptions as Record<string | symbol, any> | undefined)?.[
     STREAM_UNTIL_IDLE_DEFAULT_OPTIONS
@@ -67,6 +68,8 @@ function agentForIdleLoop(
     },
     getMemory: (opts?: any) => agent.getMemory(opts),
     getScopes: (opts?: any) => agent.getScopes(opts),
+    // Stops an inner run the wrapper's own abort signal can't reach, such as a continuation created after the abort.
+    abortRunStream: (runId: string) => agent.abortRunStream(runId),
   };
 }
 

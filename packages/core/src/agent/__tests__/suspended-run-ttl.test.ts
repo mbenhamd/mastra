@@ -940,7 +940,14 @@ describe('suspended run in-memory TTL', () => {
         renewLease.mockResolvedValue(false);
         const agent = { id: 'lease-lost-agent', ...abilities } as unknown as Agent<any, any, any, any>;
         const run = createFakeRun('run-1');
-        await runtime.registerRun(agent, run.output, { memory: { thread: 'thread-1', resource: RESOURCE_ID } }, pubsub);
+        // registerRun's promise settles when the run ends, and rejects once the run loses its lease.
+        const completion = runtime.registerRun(
+          agent,
+          run.output,
+          { memory: { thread: 'thread-1', resource: RESOURCE_ID } },
+          pubsub,
+        );
+        void completion?.catch(() => {});
 
         await vi.waitFor(() => expect(renewLease).toHaveBeenCalled());
         await new Promise(resolve => setTimeout(resolve, LEASE_RENEW_INTERVAL_MS * 5));
@@ -1061,12 +1068,13 @@ describe('suspended run in-memory TTL', () => {
     const suspendedRegistration = watcher.find('run-registered', 'run-1')!;
 
     const resumed = createFakeRun('run-1');
-    await runtime.registerRun(
+    const resumedCompletion = runtime.registerRun(
       fakeAgent,
       resumed.output,
       { memory: { thread: 'thread-1', resource: RESOURCE_ID } },
       pubsub,
     );
+    void resumedCompletion?.catch(() => {});
     resumed.emitFinishPart();
     resumed.settle('success');
     await watcher.waitFor('run-completed', 'run-1');
