@@ -1,5 +1,6 @@
 import type { StepResult, ToolSet } from '@internal/ai-sdk-v5';
 import { normalizeToolOutput } from '../agent/message-list/utils/unwrap-legacy-tool-output';
+import { parseToolApprovalDecision } from '../agent/tool-call-identity';
 import { TOOL_PERMISSION_POLICY_KEY } from '../agent/tool-permission-prefilter';
 import type { ToolPermissionPolicy } from '../agent/tool-permission-prefilter';
 import type { MastraDBMessage } from '../memory';
@@ -407,6 +408,11 @@ export class AgenticLoopBuilder<Tools extends ToolSet = ToolSet, OUTPUT = undefi
           // Verdicts cached before the step suspended are stale: the policy may have changed
           // while it waited. Calls that have not run yet are judged again when they start.
           writeScoped(scopeCtx, TOOL_APPROVAL_VERDICTS_KEY, 'toolApprovalVerdicts', undefined);
+          // An approval answer resumes a batch that parked on the call it answers. The calls after
+          // it stay behind it, whatever the policy says now (a session permission may have turned to
+          // allow while it waited): a declined answer can end the batch, and a call running beside
+          // the decline would do work that nothing then holds.
+          if (parseToolApprovalDecision(rest.resumeContext?.resumeData) !== undefined) return 1;
           const toolCalls = Array.isArray(inputData) ? (inputData as { toolName?: unknown }[]) : [];
           return resolveToolCallConcurrency({
             // A function policy is gone on resume; its stored stand-in keeps the calls sequential.

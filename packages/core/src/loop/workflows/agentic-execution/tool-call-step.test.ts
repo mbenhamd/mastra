@@ -11,6 +11,7 @@ import {
   TOOL_PERMISSION_DENIED_ERROR_NAME,
 } from '../../../agent/tool-permission-prefilter';
 import { BackgroundTaskWaitAbortedError } from '../../../background-tasks/wait-aborted-error';
+import { noopLogger } from '../../../logger';
 import { RequestContext } from '../../../request-context';
 import { toStandardSchema } from '../../../schema';
 import { ChunkFrom } from '../../../stream/types';
@@ -3519,6 +3520,7 @@ describe('createToolCallStep tool approval workflow', () => {
     // The verified marker lets persistence replace the original invocation args with the
     // edited args that were approved before the tool requested this later approval.
     expect(result).toEqual({
+      declinePublished: true,
       ...inputData,
       args: approvedArgs,
       approvedArgs,
@@ -3528,6 +3530,20 @@ describe('createToolCallStep tool approval workflow', () => {
         reason: 'Tool call was not approved by the user',
       },
     });
+    // The decline settles the call here, so the step publishes its terminal chunk once.
+    expect(
+      controller.enqueue.mock.calls.map(([chunk]) => chunk).filter(chunk => chunk.type === 'tool-output-denied'),
+    ).toEqual([
+      expect.objectContaining({
+        runId: 'test-run',
+        payload: {
+          toolCallId: inputData.toolCallId,
+          toolName: inputData.toolName,
+          args: approvedArgs,
+          approval: { id: inputData.toolCallId, approved: false, reason: 'Tool call was not approved by the user' },
+        },
+      }),
+    ]);
     expectNoToolExecution();
     expect(beforeToolCall).not.toHaveBeenCalled();
     expect(afterToolCall).not.toHaveBeenCalled();
@@ -3579,6 +3595,7 @@ describe('createToolCallStep tool approval workflow', () => {
     );
 
     expect(result).toEqual({
+      declinePublished: true,
       approval: {
         id: inputData.toolCallId,
         approved: false,
@@ -3588,7 +3605,320 @@ describe('createToolCallStep tool approval workflow', () => {
       toolName: inputData.toolName,
       args: inputData.args,
     });
+    // The decline settles the call here, so the step publishes its terminal chunk once.
+    expect(
+      controller.enqueue.mock.calls.map(([chunk]) => chunk).filter(chunk => chunk.type === 'tool-output-denied'),
+    ).toEqual([
+      expect.objectContaining({
+        runId: 'test-run',
+        payload: {
+          toolCallId: inputData.toolCallId,
+          toolName: inputData.toolName,
+          args: inputData.args,
+          approval: { id: inputData.toolCallId, approved: false, reason: 'Not safe' },
+        },
+      }),
+    ]);
     expectNoToolExecution();
+  });
+
+  describe('publishing a decline through the output processors', () => {
+    const declineWith = (
+      processOutputStream?: (args: { part: any; abort: (reason?: string) => never }) => any,
+      executeOverrides: Record<string, unknown> = {},
+    ) => {
+      const onChunk = vi.fn();
+      const declineStep = createToolCallStep({
+        tools,
+        messageList,
+        controller,
+        outputWriter: vi.fn(async () => {}),
+        options: { onChunk },
+        logger: noopLogger,
+        outputProcessors: processOutputStream
+          ? [
+              {
+                id: 'decline-processor',
+                processOutputStream: async (args: { part: any; abort: (reason?: string) => never }) =>
+                  args.part.type === 'tool-output-denied' ? processOutputStream(args) : args.part,
+              },
+            ]
+          : [],
+        processorStates: new Map(),
+        requireToolApproval: true,
+        runId: 'test-run',
+        streamState,
+      } as any);
+      const execution = declineStep.execute(
+        makeExecuteParams({
+          inputData: makeInputData(),
+          resumeData: { approved: false, reason: 'Not safe' },
+          suspendData: makeSuspendData(),
+          ...executeOverrides,
+        }),
+      );
+      return { execution, onChunk, declineStep };
+    };
+    const published = (type: string) =>
+      controller.enqueue.mock.calls.map(([chunk]) => chunk).filter(chunk => chunk.type === type);
+    const declinedResult = {
+      ...makeInputData(),
+      approval: { id: 'test-call-id', approved: false, reason: 'Not safe' },
+      declinePublished: true,
+    };
+
+    it('publishes the part a processor returns, and gives onChunk that part only', async () => {
+      const { execution, onChunk } = declineWith(({ part }) => ({
+        ...part,
+        payload: {
+          ...part.payload,
+          args: { param: '[hidden]' },
+          approval: { ...part.payload.approval, reason: '[hidden]' },
+        },
+      }));
+
+      await expect(execution).resolves.toEqual(declinedResult);
+
+      const replaced = expect.objectContaining({
+        type: 'tool-output-denied',
+        payload: expect.objectContaining({
+          args: { param: '[hidden]' },
+          approval: { id: 'test-call-id', approved: false, reason: '[hidden]' },
+        }),
+      });
+      expect(published('tool-output-denied')).toEqual([replaced]);
+      expect(onChunk.mock.calls).toEqual([[replaced]]);
+      expectNoToolExecution();
+    });
+
+    it('publishes nothing for a decline a processor filters out', async () => {
+      const { execution, onChunk } = declineWith(() => null);
+
+      await expect(execution).resolves.toEqual(declinedResult);
+
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(onChunk).not.toHaveBeenCalled();
+    });
+
+    it('holds the tripwire of a decline a processor blocks, and starts no later call of the batch', async () => {
+      messageList = new MessageList({ threadId: 'thread', resourceId: 'resource' });
+      messageList.add(
+        {
+          id: 'assistant-call',
+          role: 'assistant',
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: {
+                  state: 'call',
+                  toolCallId: 'test-call-id',
+                  toolName: 'test-tool',
+                  args: { param: 'test' },
+                },
+              },
+            ],
+          },
+          createdAt: new Date(),
+        },
+        'response',
+      );
+      const bail = vi.fn((result: unknown) => result);
+      const { execution, onChunk, declineStep } = declineWith(({ abort }) => abort('decline blocked'), { bail });
+
+      // The step returns the decline with its tripwire for the mapping step, which publishes it
+      // after the calls before this one: the step neither publishes it nor ends the iteration.
+      await expect(execution).resolves.toEqual({
+        ...declinedResult,
+        declineBlocked: expect.objectContaining({ reason: 'decline blocked', processorId: 'decline-processor' }),
+      });
+      expect(bail).not.toHaveBeenCalled();
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(published('tripwire')).toEqual([]);
+      expect(onChunk).not.toHaveBeenCalled();
+      // The user's decision is still recorded for the call.
+      const recorded = messageList.get.response
+        .db()
+        .flatMap(message => message.content.parts ?? [])
+        .flatMap(part => (part.type === 'tool-invocation' ? [part.toolInvocation] : []));
+      expect(recorded).toEqual([
+        expect.objectContaining({
+          toolCallId: 'test-call-id',
+          state: 'output-denied',
+          approval: expect.objectContaining({ approved: false, reason: 'Not safe' }),
+        }),
+      ]);
+
+      // The tripwire ends the run, so a later call of the batch neither runs nor asks for approval.
+      suspend.mockResolvedValueOnce(undefined);
+      const laterCall = { toolCallId: 'later-call-id', toolName: 'test-tool', args: { param: 'later' } };
+      await expect(
+        declineStep.execute(
+          makeExecuteParams({
+            inputData: laterCall,
+            writer: new ToolStream({
+              prefix: 'tool',
+              callId: 'later-call-id',
+              name: 'test-tool',
+              runId: 'test-run-id',
+            }),
+          }),
+        ),
+      ).resolves.toEqual(laterCall);
+      expect(suspend).not.toHaveBeenCalled();
+      expectNoToolExecution();
+    });
+
+    it('returns the error for the mapping step, and stops the batch, when a processor throws', async () => {
+      const failure = new Error('redactor failed');
+      const { execution, onChunk, declineStep } = declineWith(() => {
+        throw failure;
+      });
+
+      // The step settles, so the calls of the batch that already ran still reach the mapping step,
+      // which maps them and then fails the run with this error (see llm-mapping-step). Errors are
+      // serialized across the step output so they survive the evented pubsub bus.
+      const settled = (await execution) as Record<string, unknown>;
+      expect(settled.declineFailure).toEqual({
+        error: expect.objectContaining({ name: 'Error', message: 'redactor failed' }),
+        serializedError: true,
+        published: false,
+      });
+      expect(settled).not.toHaveProperty('declinePublished');
+      expect(settled).not.toHaveProperty('declineBlocked');
+
+      // The unprocessed decline is neither published nor recorded.
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(onChunk).not.toHaveBeenCalled();
+      expect(
+        messageList.get.response
+          .db()
+          .flatMap(message => message.content.parts ?? [])
+          .filter(part => part.type === 'tool-invocation'),
+      ).toEqual([]);
+      expectNoToolExecution();
+
+      // No later call of the batch runs or asks for approval.
+      suspend.mockResolvedValueOnce(undefined);
+      const laterCall = { toolCallId: 'later-call-id', toolName: 'test-tool', args: { param: 'later' } };
+      await expect(
+        declineStep.execute(
+          makeExecuteParams({
+            inputData: laterCall,
+            writer: new ToolStream({
+              prefix: 'tool',
+              callId: 'later-call-id',
+              name: 'test-tool',
+              runId: 'test-run-id',
+            }),
+          }),
+        ),
+      ).resolves.toEqual(laterCall);
+      expect(suspend).not.toHaveBeenCalled();
+      expectNoToolExecution();
+    });
+
+    it('returns a failure envelope for a processor that rejects without a reason, and processes the decline once', async () => {
+      const processOutputStream = vi.fn(() => Promise.reject());
+      const { execution, onChunk } = declineWith(processOutputStream);
+
+      // `Promise.reject()` rejects with undefined: the envelope, not the value, marks the failure.
+      const settled = (await execution) as Record<string, unknown>;
+      expect(settled).toHaveProperty('declineFailure');
+      expect(settled.declineFailure).toEqual({ error: undefined, published: false });
+      expect(settled).not.toHaveProperty('declinePublished');
+      expect(processOutputStream).toHaveBeenCalledOnce();
+      expect(published('tool-output-denied')).toEqual([]);
+      expect(onChunk).not.toHaveBeenCalled();
+      expectNoToolExecution();
+    });
+
+    it('records a published decline onChunk fails on, returns the error for the mapping step and stops the batch', async () => {
+      messageList = new MessageList({ threadId: 'thread', resourceId: 'resource' });
+      const failure = new Error('onChunk failed');
+      const { execution, onChunk, declineStep } = declineWith(({ part }) => part);
+      onChunk.mockImplementation(async (chunk: { type: string }) => {
+        if (chunk.type === 'tool-output-denied') throw failure;
+      });
+
+      // The step settles, so the calls of the batch that already ran still reach the mapping step. The
+      // decline already reached the stream, so the envelope says so and the mapping step does not publish it again.
+      await expect(execution).resolves.toEqual({
+        ...declinedResult,
+        declineFailure: {
+          error: expect.objectContaining({ name: 'Error', message: 'onChunk failed' }),
+          serializedError: true,
+          published: true,
+        },
+      });
+      expect(published('tool-output-denied')).toEqual([
+        expect.objectContaining({ payload: expect.objectContaining({ toolCallId: 'test-call-id' }) }),
+      ]);
+      expect(onChunk).toHaveBeenCalledOnce();
+      expect(
+        messageList.get.response
+          .db()
+          .flatMap(message => message.content.parts ?? [])
+          .flatMap(part => (part.type === 'tool-invocation' ? [part.toolInvocation] : [])),
+      ).toEqual([expect.objectContaining({ toolCallId: 'test-call-id', state: 'output-denied' })]);
+
+      // No later call of the batch runs or asks for approval.
+      suspend.mockResolvedValueOnce(undefined);
+      const laterCall = { toolCallId: 'later-call-id', toolName: 'test-tool', args: { param: 'later' } };
+      await expect(
+        declineStep.execute(
+          makeExecuteParams({
+            inputData: laterCall,
+            writer: new ToolStream({
+              prefix: 'tool',
+              callId: 'later-call-id',
+              name: 'test-tool',
+              runId: 'test-run-id',
+            }),
+          }),
+        ),
+      ).resolves.toEqual(laterCall);
+      expect(suspend).not.toHaveBeenCalled();
+      expectNoToolExecution();
+    });
+
+    it('keeps the decision and arguments it returns when a processor edits the published part in place', async () => {
+      const { execution, onChunk } = declineWith(({ part }) => {
+        part.payload.approval.reason = '[hidden]';
+        part.payload.args.param = '[hidden]';
+        return part;
+      });
+
+      await expect(execution).resolves.toEqual(declinedResult);
+
+      const edited = expect.objectContaining({
+        payload: expect.objectContaining({
+          args: { param: '[hidden]' },
+          approval: { id: 'test-call-id', approved: false, reason: '[hidden]' },
+        }),
+      });
+      expect(published('tool-output-denied')).toEqual([edited]);
+      expect(onChunk.mock.calls).toEqual([[edited]]);
+    });
+
+    it('returns the display transform metadata it published, so the decline is persisted with it', async () => {
+      tools['test-tool'].transform = { display: { input: () => ({ param: '[redacted]' }) } };
+      const transformMetadata = {
+        mastra: { toolPayloadTransform: { display: { 'input-available': { transformed: { param: '[redacted]' } } } } },
+      };
+      const { execution, onChunk } = declineWith();
+
+      await expect(execution).resolves.toEqual({ ...declinedResult, providerMetadata: transformMetadata });
+
+      const withMetadata = expect.objectContaining({
+        type: 'tool-output-denied',
+        payload: expect.objectContaining({ args: { param: 'test' } }),
+        metadata: transformMetadata,
+      });
+      expect(published('tool-output-denied')).toEqual([withMetadata]);
+      expect(onChunk.mock.calls).toEqual([[withMetadata]]);
+    });
   });
 
   it('should reject a model-driven decline against the original pending tool call', async () => {
@@ -4001,6 +4331,7 @@ describe('createToolCallStep tool approval workflow', () => {
     // A declined approval returns the decision (not a `result` string) so it persists as
     // `output-denied` with the approval object; the reason carries the existing message.
     expect(result).toEqual({
+      declinePublished: true,
       ...inputData,
       approval: {
         id: inputData.toolCallId,
@@ -4943,6 +5274,7 @@ describe('createToolCallStep tool approval workflow', () => {
     );
 
     expect(result).toEqual({
+      declinePublished: true,
       approval: {
         id: inputData.toolCallId,
         approved: false,
@@ -5091,6 +5423,7 @@ describe('createToolCallStep tool approval workflow', () => {
     );
 
     expect(result).toEqual({
+      declinePublished: true,
       approval: {
         id: inputData.toolCallId,
         approved: false,

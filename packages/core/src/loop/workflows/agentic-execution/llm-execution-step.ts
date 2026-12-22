@@ -160,6 +160,7 @@ import {
   EAGER_TOOL_EXECUTION_MARKER,
   EagerToolExecutionNotRun,
   isEagerlyExecutableToolCall,
+  toolCallMayEndBatch,
 } from './eager-tool-execution';
 import type { EagerToolBailout, EagerToolExecutionCoordinator } from './eager-tool-execution';
 import { getToolResultInvocationState } from './provider-tool-result-state';
@@ -3039,6 +3040,9 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
 
         let toolResultTripwireFromStream: TripWire | null = null;
         const attemptChunks: CollectedChunk[] = [];
+        // Set once a call of this attempt that may end the batch (see toolCallMayEndBatch) is left
+        // to the foreach. The foreach runs the calls in model order, so no call after it starts early.
+        let eagerDispatchHeld = false;
         // Same build as the success path below, for a stream that throws before reaching it.
         materializeFailedAttempt = () => {
           for (const msg of buildMessagesFromChunks({
@@ -3107,7 +3111,8 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             onCompleteToolCall:
               eagerCoordinator && eagerToolCallStep
                 ? toolCall => {
-                    if (options?.abortSignal?.aborted) return;
+                    if (options?.abortSignal?.aborted || eagerDispatchHeld) return;
+                    const runToolApprovalPolicy = resolveRunToolApprovalPolicy(requireToolApproval, requestContext);
                     if (
                       !isEagerlyExecutableToolCall({
                         toolCall,
@@ -3118,7 +3123,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                         activeTools: readScoped(scopeCtx, STEP_ACTIVE_TOOLS_KEY, 'stepActiveTools') as
                           | string[]
                           | undefined,
-                        requireToolApproval: resolveRunToolApprovalPolicy(requireToolApproval, requestContext),
+                        requireToolApproval: runToolApprovalPolicy,
                         autoResumeSuspendedTools,
                         permissionPolicy: requestContext?.get(TOOL_PERMISSION_POLICY_KEY),
                         hasBeforeToolExecutionHook:
@@ -3171,6 +3176,14 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                         ),
                       })
                     ) {
+                      eagerDispatchHeld = toolCallMayEndBatch({
+                        toolCall,
+                        tool: currentStep.tools?.[toolCall.toolName],
+                        requireToolApproval: runToolApprovalPolicy,
+                        autoResumeSuspendedTools,
+                        getNeedsApprovalFn,
+                        permissionPolicy: requestContext?.get(TOOL_PERMISSION_POLICY_KEY),
+                      });
                       return;
                     }
 
@@ -3960,7 +3973,11 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         // them now — this is the one place a terminal error reaches processors.
         // A processor must never be able to swallow it: a blocked or missing
         // result falls back to the original chunk, and a throwing processor is
-        // logged and ignored.
+        // logged and ignored. The processors get a copy, so one that edits the
+        // chunk in place cannot change the original, and a result that is no
+        // longer an error chunk with an Error (a tool result made from it, say)
+        // falls back too, as the durable engine's does: readers fail the step
+        // from it.
         //
         // This pass runs before reportGenerationError on purpose. That call ends
         // the MODEL_STEP and MODEL_GENERATION spans and resets the current step,
@@ -3978,16 +3995,18 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
               processorStates,
             });
 
+            const offered = { ...errorChunk, payload: { ...errorChunk.payload } };
             const { part: processedErrorChunk } = await errorChunkRunner.processPart(
-              errorChunk as ChunkType,
+              offered as ChunkType,
               processorStates as Map<string, ProcessorState>,
               createObservabilityContext(modelSpanTracker?.getTracingContext() ?? tracingContext),
               requestContext,
               messageList,
             );
 
-            if (processedErrorChunk) {
-              errorChunk = processedErrorChunk as typeof errorChunk;
+            const processed = processedErrorChunk as typeof errorChunk | null | undefined;
+            if (processed?.type === 'error' && processed.payload?.error instanceof Error) {
+              errorChunk = processed;
             }
           } catch (processorError) {
             logger?.debug?.(`Output processor failed on deferred error chunk: ${processorError}`, { runId });

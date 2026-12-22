@@ -133,6 +133,7 @@ import type {
 import type { ObservationalMemorySourceWriteGuard } from '../../storage/types';
 import { ProviderResultCancelledError } from '../../stream/base/output';
 import type { MastraModelOutput, FullOutput } from '../../stream/base/output';
+import { misattributesToolTerminal } from '../../stream/base/tool-terminal-source';
 
 import {
   normalizeToolPayloadTransformPolicy,
@@ -1020,6 +1021,36 @@ export interface QueueBackpressureDrop {
   goalId?: string;
 }
 
+/**
+ * The run's output without the tool results, in `toolResults` and in each step's, that something changed after the
+ * run recorded them into another call's, another tool's or another outcome's terminal than the one they came from, or
+ * that name another call or tool at their top level than in their payload (see `misattributesToolTerminal`). Those
+ * records are read as evidence of what the run's tools did when no receipt names the call, before the output is
+ * stored, after which nothing can tell where they came from.
+ */
+function withoutMisattributedToolResults(full: FullOutput<unknown>): FullOutput<unknown> {
+  const tainted = (results: unknown): boolean => Array.isArray(results) && results.some(misattributesToolTerminal);
+  const clean = <T>(results: T[]): T[] => results.filter(result => !misattributesToolTerminal(result));
+  const steps = Array.isArray(full.steps) ? full.steps : [];
+  if (!tainted(full.toolResults) && !steps.some(step => tainted(step?.toolResults))) return full;
+  return {
+    ...full,
+    toolResults: tainted(full.toolResults) ? clean(full.toolResults) : full.toolResults,
+    steps: steps.map(step => (tainted(step?.toolResults) ? { ...step, toolResults: clean(step.toolResults) } : step)),
+  };
+}
+
+/**
+ * Whether a resume failed because the workflow store, read, holds no suspended run for `runId`: the agent's
+ * `AGENT_RESUME_NO_SNAPSHOT_FOUND` for that run with storage configured. A store that could not be read fails the
+ * resume with its own error instead.
+ */
+function findsNoSuspendedRun(err: unknown, runId: string): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const { id, details } = err as { id?: unknown; details?: { runId?: unknown; hasStorage?: unknown } };
+  return id === 'AGENT_RESUME_NO_SNAPSHOT_FOUND' && details?.runId === runId && details.hasStorage === true;
+}
+
 function isStorageAttachmentUnavailableError(err: unknown): err is HarnessStorageAttachmentUnavailableError {
   return (
     typeof err === 'object' &&
@@ -1112,6 +1143,14 @@ export interface ActiveToolState {
   startedAt: number;
   /** Set when this tool call came from a spawned subagent, not the parent. */
   subagentSessionId?: string;
+}
+
+/** A `tool-result`, `tool-error` or `tool-output-denied` chunk: the terminal that ends one tool call. */
+interface ToolTerminalChunk {
+  type: string;
+  payload?: unknown;
+  runId?: string;
+  metadata?: unknown;
 }
 
 /**
@@ -1208,6 +1247,8 @@ interface RunSpanIdentity {
 const MAX_HARNESS_RUN_TOOL_RECEIPTS = 256;
 const MAX_HARNESS_RUN_TOOL_RECEIPT_BYTES = 64 * 1024;
 const MAX_HARNESS_RUN_TOOL_RECEIPT_SETS = 64;
+/** Restored declines a session remembers having used (see `_usedRestoredDeclines`). */
+const MAX_USED_RESTORED_DECLINES = 1000;
 
 /**
  * Internal handle the Harness uses to construct + tear down a Session
@@ -1430,6 +1471,12 @@ export class Session {
   private readonly _operationEvidenceSignalIds = new Set<string>();
   private readonly _activeTools = new Map<string, ActiveToolState>();
   /**
+   * The run each `_activeTools` entry was started by. Ids are unique only within
+   * a run, so a terminal chunk settles an active entry only when it comes from
+   * that same run.
+   */
+  private readonly _activeToolRunIds = new WeakMap<ActiveToolState, string | undefined>();
+  /**
    * `${runId}:${toolCallId}` values whose `tool_end` reached the Harness event
    * emitter. Registration publication can fail after an in-process subscriber
    * already drained the resumed segment, so the publication result alone cannot
@@ -1438,6 +1485,18 @@ export class Session {
    * settles in a later resume that reuses the same run id.
    */
   private readonly _emittedToolTerminals = new Set<string>();
+  /**
+   * Restored declines (see `_isRestoredDecline`) this session has used or seen expire, keyed by
+   * `_toolTerminalKey`: each ends its call at most once, and never after the run starts a new
+   * occurrence of that call id. Bounded.
+   */
+  private readonly _usedRestoredDeclines = new Set<string>();
+  /**
+   * `_toolTerminalKey`s whose call had ended when, in the segment the current resume runs, a later call reused its
+   * id (which clears the key from `_emittedToolTerminals` for the new call). Should the segment's delivery fail, the
+   * terminals it carried for those calls end nothing again. Cleared as each resumed segment starts.
+   */
+  private readonly _toolTerminalsEndedBeforeReuseInResume = new Set<string>();
   /**
    * `${runId}:${toolCallId}` of tools for which a SYNTHETIC `tool_end` was
    * emitted (§10.2). A late real `tool-result`/`tool-error` chunk for the same
@@ -1623,6 +1682,9 @@ export class Session {
   private _threadSubscriptionAgent?: Agent;
   /** Handle to the running drain loop, awaited by `close()`. */
   private _threadSubscriptionDrain?: Promise<void>;
+  /** True once the current subscription's stream ended without the session closing it (a resumed segment that
+   *  failed to publish ends it): the next turn or answer subscribes again. */
+  private _threadSubscriptionEnded = false;
   /** True once the subscription has been torn down (by close or eviction).
    *  Guards re-opens and re-entrant teardown. */
   private _threadSubscriptionClosed = false;
@@ -2476,6 +2538,17 @@ export class Session {
     return this._emittedToolTerminals.has(this._toolTerminalKey(runId, toolCallId));
   }
 
+  /**
+   * Whether the call a resumed segment carried a terminal for has ended: under its key, or before a later call of
+   * the segment reused its id (see `_toolTerminalsEndedBeforeReuseInResume`).
+   */
+  private _hasEndedResumedToolCall(runId: string, toolCallId: string): boolean {
+    return (
+      this._hasEmittedToolTerminal(runId, toolCallId) ||
+      this._toolTerminalsEndedBeforeReuseInResume.has(this._toolTerminalKey(runId, toolCallId))
+    );
+  }
+
   private _rememberSyntheticToolTerminalTombstone(runId: string, toolCallId: string): void {
     // A synthetic terminal can race one already-buffered real result. Suppress
     // that late result once, while retaining the existing behavior for any
@@ -3224,46 +3297,92 @@ export class Session {
    * A resumed segment is broadcast only after its `run-registered` publication
    * succeeds. If that registration rejects, the provider can still finish and
    * return a concrete FullOutput, but subscribers never see the segment's
-   * `tool-result`. Project the consumed pending tool's real result directly so
-   * the `tool_start` emitted before suspension still has exactly one terminal.
+   * terminals: the parked call's, and those of the batch's other calls that
+   * settled in it (a call that ran before the batch parked, whose result the
+   * segment carried, or a decline an earlier version left unpublished, which
+   * the segment restored). End each call with the terminal the segment's
+   * stream carried for it (the thread subscription's `_resumedToolTerminals`:
+   * per id the first one in the run, after the run's output processors, none
+   * once a later `tool-call` reuses the id, and only for a call the segment's
+   * loop settled with a terminal of that type, as it recorded out of band, read
+   * whether or not the segment's publications went out), in the order the
+   * segment carried them. A call the
+   * segment carried no terminal for is not ended here, except the parked call
+   * (see `_emitUndeliveredResumedToolEnd`). The resume calls this before it
+   * materializes the run output, so the receipts are part of it.
    *
    * Other drain failures happen after registration and may already have
-   * delivered the result, so they must continue through the normal stream path
+   * delivered the results, so they must continue through the normal stream path
    * to avoid duplicate `tool_end` events.
    */
-  private _emitUndeliveredResumedToolEnd(
+  private _emitUndeliveredResumedToolEnds(
     pending: PendingResume,
-    full: FullOutput<unknown>,
-    error: AgentThreadOutputDrainError,
+    terminals: ReadonlyMap<string, ToolTerminalChunk> | undefined,
+    { endParkedCall = true }: { endParkedCall?: boolean } = {},
   ): void {
-    if (error.reason !== 'registration-publish-failed') return;
+    let parkedCallEnded = false;
+    for (const [toolCallId, terminal] of terminals ?? []) {
+      if (toolCallId === pending.toolCallId) {
+        this._emitUndeliveredResumedToolEnd(pending, terminal);
+        parkedCallEnded = true;
+      } else {
+        this._emitUndeliveredSettledToolEnd(pending.runId, terminal);
+      }
+    }
+    if (!parkedCallEnded && endParkedCall) this._emitUndeliveredResumedToolEnd(pending, undefined);
+  }
+
+  /**
+   * Another call of the parked batch, ended with the terminal the unregistered
+   * segment carried for it as a delivered chunk would end it: the chunk
+   * handler's own rules accept it (a decline ends a call only as a restored
+   * decline of this run, once), and it ends nothing a delivered copy already
+   * ended.
+   */
+  private _emitUndeliveredSettledToolEnd(runId: string, terminal: ToolTerminalChunk): void {
+    const toolCallId = (terminal.payload as { toolCallId: string }).toolCallId;
+    if (this._hasEndedResumedToolCall(runId, toolCallId)) return;
+    this._emitForChunk({ ...terminal, runId });
+    // A delivered copy that races this one is suppressed once, as for the parked call.
+    if (this._hasEmittedToolTerminal(runId, toolCallId)) {
+      this._rememberSyntheticToolTerminalTombstone(runId, toolCallId);
+    }
+  }
+
+  /**
+   * The parked call of an unregistered resumed segment (see
+   * `_emitUndeliveredResumedToolEnds`), ended with the same `_emitToolEnd` the
+   * subscription's chunk handler uses, so the `tool_start` emitted before
+   * suspension still has exactly one terminal with the same display and
+   * receipt as a delivered one. When the output processors withheld its
+   * terminal, the call ends with a placeholder that carries nothing of its
+   * outcome.
+   */
+  private _emitUndeliveredResumedToolEnd(pending: PendingResume, terminal: ToolTerminalChunk | undefined): void {
     // EventEmitter-style PubSub delivery is synchronous and can reach this
     // session before a later subscriber throws. In that partial-publication
     // case the subscription already emitted the real terminal even though the
     // registration promise rejects. Never synthesize a second one.
-    if (this._hasEmittedToolTerminal(pending.runId, pending.toolCallId)) return;
-    const resultChunk = full.toolResults.find(chunk => chunk.payload.toolCallId === pending.toolCallId);
-    const result = resultChunk?.payload;
-    const toolName = result?.toolName ?? pending.toolName;
-    if (toolName === undefined) return;
-
-    this._emitTurnEvent({
-      type: 'tool_end',
-      runId: pending.runId,
-      toolCallId: pending.toolCallId,
-      toolName,
-      output: projectToolEventPayloadForJson(
-        result !== undefined
-          ? harnessDisplayToolPayload(resultChunk?.metadata, 'output-available', result.result)
-          : {
-              unavailable: true,
-              reason: 'resumed tool result was unavailable after run registration failed',
-            },
-        'tool_end.output',
-        this._harness._internalMaxEventPayloadBytes,
-      ),
-      isError: result?.isError ?? result === undefined,
-    });
+    if (this._hasEndedResumedToolCall(pending.runId, pending.toolCallId)) return;
+    if (terminal !== undefined) {
+      const toolName = (terminal.payload as { toolName?: string }).toolName || pending.toolName;
+      if (toolName === undefined) return;
+      this._emitToolEnd(pending.runId, terminal, toolName);
+    } else {
+      if (pending.toolName === undefined) return;
+      this._emitTurnEvent({
+        type: 'tool_end',
+        runId: pending.runId,
+        toolCallId: pending.toolCallId,
+        toolName: pending.toolName,
+        output: projectToolEventPayloadForJson(
+          { unavailable: true, reason: 'resumed tool result was unavailable after run registration failed' },
+          'tool_end.output',
+          this._harness._internalMaxEventPayloadBytes,
+        ),
+        isError: true,
+      });
+    }
     // If the subscription drain races this fallback and delivers the already-
     // buffered real terminal afterwards, suppress that late copy once.
     this._rememberSyntheticToolTerminalTombstone(pending.runId, pending.toolCallId);
@@ -5703,12 +5822,13 @@ export class Session {
         'Session is closed; cannot re-open thread subscription.',
       );
     }
-    if (this._threadSubscription && this._threadSubscriptionAgent?.id === agent.id) {
+    if (this._threadSubscription && this._threadSubscriptionAgent?.id === agent.id && !this._threadSubscriptionEnded) {
       return this._threadSubscription;
     }
     if (this._threadSubscription) {
       // Cross-agent mode switch: tear down the old subscription so we don't
-      // mix chunks from two agents on the same thread.
+      // mix chunks from two agents on the same thread. A subscription whose
+      // stream ended delivers nothing more: replace it the same way.
       this._threadSubscription.unsubscribe();
       if (this._threadSubscriptionDrain) {
         await this._threadSubscriptionDrain.catch(() => {});
@@ -5716,6 +5836,7 @@ export class Session {
       this._threadSubscription = undefined;
       this._threadSubscriptionAgent = undefined;
       this._threadSubscriptionDrain = undefined;
+      this._threadSubscriptionEnded = false;
     }
     const sub = await agent.subscribeToThread({ resourceId: this.resourceId, threadId: this.threadId });
     if (this._threadSubscriptionClosed) {
@@ -5737,6 +5858,7 @@ export class Session {
     }
     this._threadSubscription = sub;
     this._threadSubscriptionAgent = agent;
+    this._threadSubscriptionEnded = false;
     this._threadSubscriptionDrain = this._drainSubscriptionStream(sub);
     // Surface drain rejections to outstanding awaiters; the drain loop itself
     // swallows them in its `finally` block.
@@ -5800,6 +5922,8 @@ export class Session {
   private async _watchRunCompletion(runId: string): Promise<void> {
     const agent = this._threadSubscriptionAgent;
     if (!agent) return;
+    // The subscription that carries the run: a later turn may have replaced it by the time the run ends.
+    const threadSubscription = this._threadSubscription;
     let out: MastraModelOutput<unknown> & { _waitUntilFinished?: () => Promise<void> };
     try {
       out = (await agent.waitForRunOutput(runId)) as MastraModelOutput<unknown> & {
@@ -5836,7 +5960,7 @@ export class Session {
     }
     this._modelTerminalRunsPendingEventDrain.add(runId);
     try {
-      const outputDrain = this._threadSubscription?._waitForOutputDrain?.(out);
+      const outputDrain = threadSubscription?._waitForOutputDrain?.(out);
       if (outputDrain) {
         try {
           await outputDrain;
@@ -5937,6 +6061,9 @@ export class Session {
     } catch (err) {
       this._rejectNonTerminalRunCompletions(err);
     } finally {
+      // This subscription delivers nothing more. While it is still the session's, the runs it carried keep
+      // reading it (their drain barriers, restored declines); the next turn or answer opens a new one.
+      if (this._threadSubscription === sub) this._threadSubscriptionEnded = true;
       // Stream ended normally — any caller still waiting for a runId whose
       // completion we never observed would hang forever otherwise.
       this._rejectNonTerminalRunCompletions(
@@ -6280,7 +6407,11 @@ export class Session {
     const receiptState = this._runToolReceipts.get(runId);
     const full = materializeHarnessTerminalText(
       withHarnessSubagentBudgetExhausted(
-        withHarnessSubagentToolReceipts(rawFull, receiptState?.receipts ?? [], receiptState?.overflow ?? false),
+        withHarnessSubagentToolReceipts(
+          withoutMisattributedToolResults(rawFull),
+          receiptState?.receipts ?? [],
+          receiptState?.overflow ?? false,
+        ),
         this._subagentBudget?.exhausted,
       ),
     );
@@ -6332,6 +6463,59 @@ export class Session {
    */
   private _answeredResumeCallExecuted(pending: PendingResume): boolean {
     return this._executedResumedCalls.delete(`${pending.runId}:${pending.toolCallId}`);
+  }
+
+  /**
+   * Whether a resume whose run failed left nothing to answer again: the agent
+   * started the resumed run (`output`), the run ended failed, and the run's
+   * `agentic-loop` row no longer holds a suspension. A failed run ends its
+   * workflow and deletes its snapshots (loop/workflows/stream.ts). A resume
+   * that failed before the run started, a run that did not fail, or a row
+   * that still holds a suspension stays answerable.
+   *
+   * A row that cannot be read, or a read the turn's interruption cuts short,
+   * keeps the answerable default, as of unknown consumption (`'unknown'`): the
+   * interaction is marked so on its record, with its retryable transition (see
+   * `PendingResume.failedResumeConsumptionUnknown`). A later answer to it, in
+   * this session or another over the same store, whose resume finds no
+   * suspended run for it (`AGENT_RESUME_NO_SNAPSHOT_FOUND`, before any run
+   * starts) settles it: the failed run consumed the suspension. A resume of
+   * a marked interaction that fails otherwise before its run starts leaves
+   * the mark.
+   */
+  private async _resumedRunConsumedSuspension(
+    pending: PendingResume,
+    output: { status?: unknown } | undefined,
+    error: unknown,
+    interrupted: Promise<unknown>,
+  ): Promise<'consumed' | 'answerable' | 'unknown'> {
+    if (output === undefined) {
+      if (pending.failedResumeConsumptionUnknown !== true) return 'answerable';
+      return findsNoSuspendedRun(error, pending.runId) ? 'consumed' : 'unknown';
+    }
+    if (output.status !== 'failed') return 'answerable';
+    const cutShort = Symbol('interrupted');
+    const interruptedRead = interrupted.then((): typeof cutShort => cutShort);
+    let consumed: boolean | undefined;
+    try {
+      const workflows = await Promise.race([this._harness.mastra.getStorage()?.getStore('workflows'), interruptedRead]);
+      if (workflows !== cutShort && typeof workflows?.getWorkflowRunById === 'function') {
+        const run = await Promise.race([
+          workflows.getWorkflowRunById({ workflowName: 'agentic-loop', runId: pending.runId }),
+          interruptedRead,
+        ]);
+        if (run !== cutShort) {
+          const status =
+            run != null && typeof run === 'object' && typeof (run as { snapshot?: unknown }).snapshot === 'object'
+              ? ((run as { snapshot: { status?: unknown } }).snapshot.status as string | undefined)
+              : undefined;
+          consumed = run == null || (status !== undefined && UNSUSPENDED_AGENTIC_LOOP_STATUSES.has(status));
+        }
+      }
+    } catch {
+      consumed = undefined;
+    }
+    return consumed === undefined ? 'unknown' : consumed ? 'consumed' : 'answerable';
   }
 
   /** Drop the mark of a resume that settled without the failure path. */
@@ -6424,10 +6608,160 @@ export class Session {
   }
 
   /**
+   * Remove and return the active entry a terminal chunk settles. Ids are unique
+   * only within a run, so the entry is the chunk's call only when the same run
+   * started it; another run's entry under the same id stays active.
+   */
+  private _takeActiveToolOfRun(toolCallId: string, runId: string | undefined): ActiveToolState | undefined {
+    const candidate = this._activeTools.get(toolCallId);
+    if (candidate === undefined || this._activeToolRunIds.get(candidate) !== runId) return undefined;
+    this._activeTools.delete(toolCallId);
+    return candidate;
+  }
+
+  /**
+   * Whether a terminal chunk names another tool than the call this run started
+   * under its id: an output processor or stream transform gave it another
+   * tool's name, so it is no outcome of that call. It ends nothing, and the
+   * call stays active. (A parked call has no active entry; the run's output
+   * checks its terminal against the tool the loop settled it for, see
+   * `MastraModelOutput._settledToolCall`.)
+   */
+  private _terminalNamesAnotherTool(runId: string | undefined, toolCallId: string, toolName: unknown): boolean {
+    if (typeof toolName !== 'string' || toolName === '') return false;
+    const candidate = this._activeTools.get(toolCallId);
+    return (
+      candidate !== undefined && this._activeToolRunIds.get(candidate) === runId && candidate.toolName !== toolName
+    );
+  }
+
+  /**
+   * End a call with its terminal chunk: record the run's receipt for the call
+   * and emit its `tool_end`. The caller has decided that the chunk settles the
+   * call.
+   */
+  private _emitToolEnd(runId: string, chunk: ToolTerminalChunk, toolName: string): void {
+    switch (chunk.type) {
+      case 'tool-output-denied': {
+        // Close a declined call with one `tool_end` whose output is the decline
+        // reason the model reads. The tool never ran, so the receipt is an
+        // error: delegated-run evidence cannot cite a declined call as a
+        // success.
+        const payload = chunk.payload as { toolCallId: string; approval?: { reason?: string } };
+        this._recordRunToolReceipt(runId, { toolCallId: payload.toolCallId, toolName, status: 'error' });
+        // The decline answered the resumed call, so a failure later in the
+        // segment closes that interaction instead of offering it again.
+        this._noteResumedCallExecuted(runId, payload.toolCallId);
+        this._emitTurnEvent({
+          type: 'tool_end',
+          runId,
+          toolCallId: payload.toolCallId,
+          toolName,
+          output: projectToolEventPayloadForJson(
+            payload.approval?.reason ?? DEFAULT_TOOL_DECLINE_REASON,
+            'tool_end.output',
+            this._harness._internalMaxEventPayloadBytes,
+          ),
+          isError: false,
+        });
+        return;
+      }
+      case 'tool-result': {
+        const payload = chunk.payload as {
+          toolCallId: string;
+          result: unknown;
+          isError?: boolean;
+          providerMetadata?: { mastra?: { resultStatus?: unknown; backgroundTask?: { status?: unknown } } };
+        };
+        // A tool may classify a failure it returned as data
+        // (`ToolAction.resultStatus`); the receipt records it as failed so
+        // subagent evidence cannot claim success for it. A running background
+        // placeholder is not the tool's result and records no receipt; the
+        // completion does. The tool_end event keeps the returned output and
+        // its own isError unchanged.
+        if (payload.providerMetadata?.mastra?.backgroundTask?.status !== 'running') {
+          this._recordRunToolReceipt(
+            runId,
+            {
+              toolCallId: payload.toolCallId,
+              toolName,
+              status:
+                payload.isError === true || payload.providerMetadata?.mastra?.resultStatus === 'error'
+                  ? 'error'
+                  : 'success',
+            },
+            'tool-result',
+          );
+          this._noteResumedCallExecuted(runId, payload.toolCallId);
+        }
+        // Project `output` at emit so live === replay (§10.2). Shared/aliased
+        // refs are split into copies, Date->ISO, Map/Set->{}, class->plain.
+        this._emitTurnEvent({
+          type: 'tool_end',
+          runId,
+          toolCallId: payload.toolCallId,
+          toolName,
+          output: projectToolEventPayloadForJson(
+            harnessDisplayToolPayload(chunk.metadata, 'output-available', payload.result),
+            'tool_end.output',
+            this._harness._internalMaxEventPayloadBytes,
+          ),
+          isError: payload.isError ?? false,
+        });
+        return;
+      }
+      case 'tool-error': {
+        const payload = chunk.payload as { toolCallId: string; error: unknown };
+        this._recordRunToolReceipt(runId, {
+          toolCallId: payload.toolCallId,
+          toolName,
+          status: 'error',
+        });
+        this._noteResumedCallExecuted(runId, payload.toolCallId);
+        // §13.3f.1: a tool's OWN error is faithfully preserved (the shared
+        // `harnessEventJsonReplacer` keeps name/code/message — NOT flattened
+        // into `harness.internal`), and projected at emit so the raw thrown
+        // Error (stack/cause/prototype) never reaches a live subscriber while
+        // replay sees only {name,code,message}.
+        this._emitTurnEvent({
+          type: 'tool_end',
+          runId,
+          toolCallId: payload.toolCallId,
+          toolName,
+          output: projectToolEventPayloadForJson(
+            harnessDisplayToolPayload(chunk.metadata, 'error', payload.error),
+            'tool_end.output',
+            this._harness._internalMaxEventPayloadBytes,
+          ),
+          isError: true,
+        });
+      }
+    }
+  }
+
+  /**
    * Translate a single fullStream chunk into the matching harness event(s).
    * Extracted from `_drainStreamToEvents` so the long-lived subscription
    * drain is the single consumer of chunks.
    */
+  /**
+   * Whether the run's latest segment published a decline for this call that an earlier version
+   * answered and left unpublished in the batch the segment restored. The loop records it on the
+   * segment's output, out of band, and the thread runtime keeps it from registration on.
+   */
+  private _isRestoredDecline(runId: string, toolCallId: string): boolean {
+    return this._threadSubscription?._hasRestoredDecline?.(runId, toolCallId) === true;
+  }
+
+  private _useRestoredDecline(runId: string, toolCallId: string): void {
+    const key = this._toolTerminalKey(runId, toolCallId);
+    this._usedRestoredDeclines.delete(key);
+    this._usedRestoredDeclines.add(key);
+    if (this._usedRestoredDeclines.size > MAX_USED_RESTORED_DECLINES) {
+      this._usedRestoredDeclines.delete(this._usedRestoredDeclines.values().next().value!);
+    }
+  }
+
   private _emitForChunk(chunk: {
     type: string;
     id?: string;
@@ -6560,15 +6894,30 @@ export class Session {
       }
       case 'tool-call': {
         const payload = chunk.payload as { toolCallId: string; toolName: string; args: unknown };
-        this._activeTools.set(payload.toolCallId, {
+        const activeTool: ActiveToolState = {
           toolCallId: payload.toolCallId,
           toolName: payload.toolName,
           args: payload.args,
           startedAt: Date.now(),
-        });
+        };
+        this._activeTools.set(payload.toolCallId, activeTool);
+        this._activeToolRunIds.set(activeTool, runId);
         this._toolInputBuffers.delete(payload.toolCallId);
         this._subagentAnswerDecoders.delete(payload.toolCallId);
         if (runId !== undefined) {
+          // A call reusing an earlier call's id is a new occurrence that has not settled. A restored
+          // decline the segment published for the earlier occurrence no longer ends anything.
+          const terminalKey = this._toolTerminalKey(runId, payload.toolCallId);
+          const pendingResume = this._record.pendingResume;
+          if (
+            pendingResume?.resumedAt !== undefined &&
+            pendingResume.runId === runId &&
+            this._emittedToolTerminals.has(terminalKey)
+          ) {
+            this._toolTerminalsEndedBeforeReuseInResume.add(terminalKey);
+          }
+          this._emittedToolTerminals.delete(terminalKey);
+          if (this._isRestoredDecline(runId, payload.toolCallId)) this._useRestoredDecline(runId, payload.toolCallId);
           // §10.2: project `input` to its JSON-safe replay shape AT EMIT so the
           // live subscriber and the durable/replayed row carry the identical
           // value (the raw `args` may hold Date/Map/Set/class/bigint/cycles).
@@ -6588,138 +6937,84 @@ export class Session {
       }
       case 'tool-output-denied': {
         // A declined approval ends its call with this chunk instead of a
-        // `tool-result`. Close the call with one `tool_end` whose output is the
-        // decline reason the model reads. The tool never ran, so the receipt is
-        // an error: delegated-run evidence cannot cite a declined call as a
-        // success.
-        const payload = chunk.payload as {
-          toolCallId: string;
-          toolName?: string;
-          approval?: { reason?: string };
-        };
-        const toolName = payload.toolName || this._activeTools.get(payload.toolCallId)?.toolName || '';
-        this._activeTools.delete(payload.toolCallId);
+        // `tool-result` (see `_emitToolEnd`).
+        const payload = chunk.payload as { toolCallId: string; toolName?: string };
+        if (this._terminalNamesAnotherTool(runId, payload.toolCallId, payload.toolName)) return;
+        // A stale decline from another run must leave that run's call active.
+        const activeTool = this._takeActiveToolOfRun(payload.toolCallId, runId);
+        const toolName = payload.toolName || activeTool?.toolName || '';
         // One-shot suppression of a late real terminal after a synthetic abort (S1).
         if (runId !== undefined && this._abortedToolTombstones.delete(`${runId}:${payload.toolCallId}`)) {
           return;
         }
         if (runId !== undefined) {
-          this._recordRunToolReceipt(runId, { toolCallId: payload.toolCallId, toolName, status: 'error' });
-          // The decline answered the resumed call, so a failure later in the
-          // segment closes that interaction instead of offering it again.
-          this._noteResumedCallExecuted(runId, payload.toolCallId);
-          this._emitTurnEvent({
-            type: 'tool_end',
-            runId,
-            toolCallId: payload.toolCallId,
-            toolName,
-            output: projectToolEventPayloadForJson(
-              payload.approval?.reason ?? DEFAULT_TOOL_DECLINE_REASON,
-              'tool_end.output',
-              this._harness._internalMaxEventPayloadBytes,
-            ),
-            isError: false,
-          });
+          // A decline settles one call occurrence: a call this run started, or the
+          // parked call an admitted resume answered (its active entry was cleared
+          // when the turn suspended). A replayed decline for a settled call, one
+          // for a call the run never started, or one that reaches a parked call
+          // before its resume was admitted ends nothing.
+          //
+          // A run that parked before declines were published (an earlier
+          // version) declined an earlier call of its batch without publishing
+          // it; the resumed run publishes that decline once and records the
+          // call on its output, out of band (see `_isRestoredDecline`). That
+          // record, not anything on the chunk, lets the decline end that call
+          // too, once, in the run the admitted resume continues. A processor
+          // may have replaced the chunk with one that carries no metadata.
+          const pending = this._record.pendingResume;
+          const continuesAdmittedResume =
+            pending !== undefined && pending.resumedAt !== undefined && pending.runId === runId;
+          const answersParkedCall = continuesAdmittedResume && pending.toolCallId === payload.toolCallId;
+          const restoredDecline =
+            continuesAdmittedResume &&
+            !answersParkedCall &&
+            this._isRestoredDecline(runId, payload.toolCallId) &&
+            !this._usedRestoredDeclines.has(this._toolTerminalKey(runId, payload.toolCallId));
+          const settles =
+            activeTool !== undefined ||
+            ((answersParkedCall || restoredDecline) && !this._hasEmittedToolTerminal(runId, payload.toolCallId));
+          if (!settles) return;
+          if (restoredDecline && activeTool === undefined) this._useRestoredDecline(runId, payload.toolCallId);
+          this._emitToolEnd(runId, chunk, toolName);
         }
         return;
       }
       case 'tool-result': {
-        const payload = chunk.payload as {
-          toolCallId: string;
-          toolName?: string;
-          result: unknown;
-          isError?: boolean;
-          providerMetadata?: { mastra?: { resultStatus?: unknown; backgroundTask?: { status?: unknown } } };
-        };
+        const payload = chunk.payload as { toolCallId: string; toolName?: string };
         // §10.4: the resume segment replays the approved tool's `tool-result`
         // WITHOUT a preceding `tool-call` in this segment, so `_activeTools` (seeded
         // only by `tool-call`) misses on resume and `tool_end.toolName` would be ''.
         // The chunk payload itself carries the required `toolName` (ToolResultPayload,
         // stream/types.ts) on BOTH the initial and resume paths, so prefer it; fall
-        // back to the `_activeTools` entry for any chunk shape that omits it.
-        const toolName = payload.toolName || this._activeTools.get(payload.toolCallId)?.toolName || '';
-        this._activeTools.delete(payload.toolCallId);
+        // back to the `_activeTools` entry for any chunk shape that omits it. A
+        // late result from another run must leave that run's call active, and a
+        // result naming another tool than its call ends nothing.
+        if (this._terminalNamesAnotherTool(runId, payload.toolCallId, payload.toolName)) return;
+        const activeTool = this._takeActiveToolOfRun(payload.toolCallId, runId);
+        const toolName = payload.toolName || activeTool?.toolName || '';
         // Suppress a real terminal that arrives AFTER a synthetic aborted tool_end
         // was already emitted for this (runId, toolCallId) — one-shot (S1).
         if (runId !== undefined && this._abortedToolTombstones.delete(`${runId}:${payload.toolCallId}`)) {
           return;
         }
-        if (runId !== undefined) {
-          // A tool may classify a failure it returned as data
-          // (`ToolAction.resultStatus`); the receipt records it as failed so
-          // subagent evidence cannot claim success for it. A running background
-          // placeholder is not the tool's result and records no receipt; the
-          // completion does. The tool_end event keeps the returned output and
-          // its own isError unchanged.
-          if (payload.providerMetadata?.mastra?.backgroundTask?.status !== 'running') {
-            this._recordRunToolReceipt(
-              runId,
-              {
-                toolCallId: payload.toolCallId,
-                toolName,
-                status:
-                  payload.isError === true || payload.providerMetadata?.mastra?.resultStatus === 'error'
-                    ? 'error'
-                    : 'success',
-              },
-              'tool-result',
-            );
-            this._noteResumedCallExecuted(runId, payload.toolCallId);
-          }
-          // Project `output` at emit so live === replay (§10.2). Shared/aliased
-          // refs are split into copies, Date->ISO, Map/Set->{}, class->plain.
-          this._emitTurnEvent({
-            type: 'tool_end',
-            runId,
-            toolCallId: payload.toolCallId,
-            toolName,
-            output: projectToolEventPayloadForJson(
-              harnessDisplayToolPayload(chunk.metadata, 'output-available', payload.result),
-              'tool_end.output',
-              this._harness._internalMaxEventPayloadBytes,
-            ),
-            isError: payload.isError ?? false,
-          });
-        }
+        if (runId !== undefined) this._emitToolEnd(runId, chunk, toolName);
         return;
       }
       case 'tool-error': {
-        const payload = chunk.payload as { toolCallId: string; toolName?: string; error: unknown };
+        const payload = chunk.payload as { toolCallId: string; toolName?: string };
         // Same resume gap as `tool-result`: prefer the payload's own `toolName`
         // (ToolErrorPayload, stream/types.ts) so a resumed/replayed `tool-error`
         // carries the real name; fall back to `_activeTools` for chunk shapes
-        // that omit it.
-        const toolName = payload.toolName || this._activeTools.get(payload.toolCallId)?.toolName || '';
-        this._activeTools.delete(payload.toolCallId);
+        // that omit it. A late error from another run must leave that run's call
+        // active, and an error naming another tool than its call ends nothing.
+        if (this._terminalNamesAnotherTool(runId, payload.toolCallId, payload.toolName)) return;
+        const activeTool = this._takeActiveToolOfRun(payload.toolCallId, runId);
+        const toolName = payload.toolName || activeTool?.toolName || '';
         // One-shot suppression of a late real terminal after a synthetic abort (S1).
         if (runId !== undefined && this._abortedToolTombstones.delete(`${runId}:${payload.toolCallId}`)) {
           return;
         }
-        if (runId !== undefined) {
-          this._recordRunToolReceipt(runId, {
-            toolCallId: payload.toolCallId,
-            toolName,
-            status: 'error',
-          });
-          this._noteResumedCallExecuted(runId, payload.toolCallId);
-          // §13.3f.1: a tool's OWN error is faithfully preserved (the shared
-          // `harnessEventJsonReplacer` keeps name/code/message — NOT flattened
-          // into `harness.internal`), and projected at emit so the raw thrown
-          // Error (stack/cause/prototype) never reaches a live subscriber while
-          // replay sees only {name,code,message}.
-          this._emitTurnEvent({
-            type: 'tool_end',
-            runId,
-            toolCallId: payload.toolCallId,
-            toolName,
-            output: projectToolEventPayloadForJson(
-              harnessDisplayToolPayload(chunk.metadata, 'error', payload.error),
-              'tool_end.output',
-              this._harness._internalMaxEventPayloadBytes,
-            ),
-            isError: true,
-          });
-        }
+        if (runId !== undefined) this._emitToolEnd(runId, chunk, toolName);
         break;
       }
       default: {
@@ -12806,12 +13101,21 @@ export class Session {
     }
     let full: FullOutput<unknown>;
     let outputDrainError: AgentThreadOutputDrainError | undefined;
+    // The tool terminals this resumed segment carried (the parked call's and
+    // those of the calls that settled with it), for the case that its
+    // subscription delivery fails.
+    let resumedToolTerminals: Promise<ReadonlyMap<string, ToolTerminalChunk>> | undefined;
     // The subscription drain of this resumed segment, kept for the failure
     // path: FullOutput can reject before the drain has turned earlier chunks
     // (the answered call's own result) into events.
     let resumedOutputDrain: Promise<unknown> | undefined;
+    // The resumed segment's output, once the agent started the resumed run: its
+    // status tells a run that failed after it consumed the suspension (see
+    // `_resumedRunConsumedSuspension`) from a resume that failed before.
+    let resumedRunOutput: { status?: unknown } | undefined;
     try {
       assertResumedTurnNotDeleted();
+      this._toolTerminalsEndedBeforeReuseInResume.clear();
       const threadSubscription = await Promise.race([this._ensureThreadSubscription(agent), activeTurnWaiter.promise]);
       // §4.2e / §6.1 — rebuild + pass the harness RequestContext on RESUME too, so
       // the resumed turn carries the 'harness' slot AND the per-tool permission gate
@@ -12861,6 +13165,7 @@ export class Session {
       });
       void resumeStream.catch(() => {});
       const out = await Promise.race([resumeStream, activeTurnWaiter.promise]);
+      resumedRunOutput = out;
       // §10.4 — the thread runtime removes a suspended run from its subscriber's
       // `seenRunIds`, so re-registering the same run id on resume queues the new
       // segment on the existing long-lived subscription. That subscription stays
@@ -12868,6 +13173,9 @@ export class Session {
       // every resumed tool/text chunk twice.
       const outputDrain = threadSubscription._waitForOutputDrain?.(out);
       resumedOutputDrain = outputDrain;
+      resumedToolTerminals = threadSubscription._resumedToolTerminals?.(out) as
+        | Promise<ReadonlyMap<string, ToolTerminalChunk>>
+        | undefined;
       // Registration can fail before the provider finishes producing FullOutput.
       // Observe the barrier immediately, then await it after FullOutput so the
       // durable completion-vs-retry decision still has the concrete model result.
@@ -12891,6 +13199,13 @@ export class Session {
             throw error;
           }
         }
+      }
+      // Before materializing: the undelivered terminal's receipt belongs in the output.
+      if (outputDrainError?.reason === 'registration-publish-failed') {
+        // The segment's stream is still read to its end, even though the registration (or a later
+        // publication) failed or stalls.
+        const terminals = await Promise.race([resumedToolTerminals, activeTurnWaiter.promise]);
+        this._emitUndeliveredResumedToolEnds(pending, terminals);
       }
       // Mirror ordinary-run finalization: a resumed segment can start a new
       // tool before it is aborted or otherwise terminates without a result.
@@ -12923,10 +13238,47 @@ export class Session {
       // Let the drain deliver the segment's chunks first (it settles, either
       // way, once the failed stream ends), so the answered call's own result
       // is observed before deciding.
+      let drainFailure: unknown;
       if (resumedOutputDrain) {
-        await Promise.race([resumedOutputDrain, activeTurnWaiter.promise]).catch(() => undefined);
+        await Promise.race([resumedOutputDrain, activeTurnWaiter.promise]).catch(error => {
+          drainFailure = error;
+        });
       }
-      if (this._answeredResumeCallExecuted(pending)) {
+      // A segment whose registration failed was not delivered here, or only
+      // in part: its calls end with the terminals its stream carried, as for a
+      // segment that completed (see `_emitUndeliveredResumedToolEnds`). Only
+      // what the stream carried: the run failed, so a parked call it carried no
+      // terminal for gets no placeholder, and nothing the processors withheld
+      // is recovered.
+      const undeliveredTerminals =
+        drainFailure instanceof AgentThreadOutputDrainError &&
+        drainFailure.reason === 'registration-publish-failed' &&
+        resumedToolTerminals
+          ? await Promise.race([resumedToolTerminals, activeTurnWaiter.promise]).catch(() => undefined)
+          : undefined;
+      // The answered call's own terminal, carried and not delivered, shows the
+      // run used the answer as a delivered one does: its call ends with it now.
+      if (undeliveredTerminals?.has(pending.toolCallId)) {
+        this._emitUndeliveredResumedToolEnds(pending, undeliveredTerminals, { endParkedCall: false });
+      }
+      // The same terminal applies when the resumed run itself failed: the run
+      // consumed the suspension and deleted its snapshots, so a second answer
+      // could only fail (no suspended run is left to resume) and a retryable
+      // pending would park the queue behind it. That happens whether or not the
+      // answered call produced a terminal (a decline an output processor failed
+      // on produces none). The calls of the batch that did settle keep their
+      // `tool_end` and receipts.
+      const consumption = this._answeredResumeCallExecuted(pending)
+        ? 'consumed'
+        : await this._resumedRunConsumedSuspension(pending, resumedRunOutput, err, activeTurnWaiter.promise);
+      // The other calls of the batch the failed run settled end with what its
+      // stream carried before the interaction closes, or stays open to an
+      // answer that finds its run consumed (`'unknown'`), which ends nothing.
+      if (undeliveredTerminals !== undefined && consumption !== 'answerable') {
+        this._emitUndeliveredResumedToolEnds(pending, undeliveredTerminals, { endParkedCall: false });
+        this._forgetResumedCallExecuted(pending);
+      }
+      if (consumption === 'consumed') {
         let thrown: unknown = err;
         let terminalized = false;
         try {
@@ -12961,7 +13313,7 @@ export class Session {
       let retryableAdmissionRestored = false;
       try {
         retryableAdmissionRestored = await Promise.race([
-          this._revertFailedResumeAdmission(pending, resumedAt, responseId, err),
+          this._revertFailedResumeAdmission(pending, resumedAt, responseId, err, consumption === 'unknown'),
           activeTurnWaiter.promise,
         ]);
       } catch (responseErr) {
@@ -13025,10 +13377,6 @@ export class Session {
       // terminalization paths below. A HarnessSessionDeletedError from the
       // response-failed write passes through unchanged.
       throw redactPublicBoundaryRejection(thrown);
-    }
-
-    if (outputDrainError) {
-      this._emitUndeliveredResumedToolEnd(pending, full, outputDrainError);
     }
 
     if (outputDrainError && full.finishReason === 'suspended') {
@@ -13772,6 +14120,7 @@ export class Session {
     resumedAt: number,
     responseId: string | undefined,
     error: unknown,
+    consumptionUnknown: boolean,
   ): Promise<boolean> {
     let reverted = false;
     const failedAt = Date.now();
@@ -13802,6 +14151,10 @@ export class Session {
       delete restored.resumedAt;
       delete restored.resumeRecoveryAt;
       delete restored.resumeRecoveryStartedAt;
+      // Whether the failed resume's run may have consumed the suspension goes
+      // with the interaction it answered (see `_resumedRunConsumedSuspension`).
+      if (consumptionUnknown) restored.failedResumeConsumptionUnknown = true;
+      else delete restored.failedResumeConsumptionUnknown;
       const next: SessionRecord = { ...prev, pendingResume: restored };
       if (receipt !== undefined) {
         next.inboxResponseReceipts = {

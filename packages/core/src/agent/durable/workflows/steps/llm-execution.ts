@@ -1618,6 +1618,8 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
                   requestContext,
                   messageList,
                   streamWriter: outputStreamWriter,
+                  // A hook wrote it, so a tool terminal in it is no occurrence of the run, as for plain's outputWriter.
+                  written: true,
                   // No tracing context, like plain's outputWriter: the hook that wrote the data owns the span.
                   emitChunk: async chunk => {
                     if (chunk.type === 'tripwire') writtenChunkBlocked = true;

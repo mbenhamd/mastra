@@ -70,6 +70,7 @@ import {
 } from '../processors/span-payload';
 import { ProcessorStepOutputSchema, ProcessorStepInputSchema } from '../processors/step-schema';
 import type { ProcessorStepInput, ProcessorStepOutput } from '../processors/step-schema';
+import { REPROCESS_PART_KEY } from '../processors/stream-reprocess';
 import { withoutLiveRequestKeys } from '../request-context';
 import { getRequestContextInputValues } from '../request-context/input-source';
 import {
@@ -84,6 +85,7 @@ import type { WorkflowsStorage } from '../storage/domains/workflows/base';
 import type { WorkflowRunHeader } from '../storage/domains/workflows/journal';
 import { coverNestedRun } from '../storage/run-fencing';
 import type { RunOwnershipRecord } from '../storage/run-fencing';
+import { carryToolTerminalSource } from '../stream/base/tool-terminal-source';
 import { WorkflowRunOutput } from '../stream/RunOutput';
 import type { ChunkType, LanguageModelUsage, ProviderMetadata } from '../stream/types';
 import { ChunkFrom } from '../stream/types';
@@ -1694,6 +1696,7 @@ export function createStepFromProcessor<TProcessorId extends string>(
               let result: ChunkType | null | undefined;
               try {
                 const hookStart = performance.now();
+                const stashedBefore = mutableState[REPROCESS_PART_KEY];
                 try {
                   result = await processor.processOutputStream({
                     ...baseContext,
@@ -1706,6 +1709,13 @@ export function createStepFromProcessor<TProcessorId extends string>(
                 } finally {
                   mutableState[hookDurationKey] = readHookDurationMs() + (performance.now() - hookStart);
                 }
+                // What this step returns, or stashes for reprocessing, in place of the part it was given stays bound to
+                // the tool terminal occurrence that part came from, in a workflow the caller made as in the agent's own
+                // (see `ProcessorRunner.processPart`): a step after it that copies a part an earlier step kept from
+                // another run copies that run's occurrence, not this one's.
+                carryToolTerminalSource(part, result);
+                const stashed = mutableState[REPROCESS_PART_KEY];
+                if (stashed !== stashedBefore) carryToolTerminalSource(part, stashed);
 
                 // Shared runtime state owns a span across chunks. Without it,
                 // this invocation owns the span and must end it directly.
@@ -6435,7 +6445,18 @@ export class Run<
       return inputData;
     }
 
-    return this.#validateSchema(this.inputSchema, inputData, 'input data');
+    const validated = await this.#validateSchema(this.inputSchema, inputData, 'input data');
+    if (
+      inputData &&
+      typeof inputData === 'object' &&
+      'part' in inputData &&
+      validated &&
+      typeof validated === 'object' &&
+      'part' in validated
+    ) {
+      carryToolTerminalSource((inputData as { part?: unknown }).part, (validated as { part?: unknown }).part);
+    }
+    return validated;
   }
 
   protected async _validateInitialState(initialState?: TState) {

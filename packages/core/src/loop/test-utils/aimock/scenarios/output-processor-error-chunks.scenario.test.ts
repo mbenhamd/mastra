@@ -12,6 +12,9 @@
  * - a recovered error is never shown to output processors, while the recovered
  *   text still flows through them
  * - a terminal error is still shown to output processors exactly once
+ * - what a processor makes of a terminal error goes out only while it is still
+ *   an error with an Error: the run still fails with one error, and no tool
+ *   result a processor makes of it, or changes it into in place, goes out
  */
 
 import { it, expect } from 'vitest';
@@ -90,5 +93,52 @@ describeForAllEngines('AIMock loop scenario: output processors and error chunks'
 
     expect(await output.finishReason).toBe('error');
     expect(seen.filter(type => type === 'error')).toHaveLength(1);
+  });
+
+  it.each([
+    ['puts out the terminal error, and no tool result, when a processor returns a tool result made of it', 'replaces'],
+    [
+      'puts out the terminal error, and no tool result, when a processor changes it in place into a tool result',
+      'mutates',
+    ],
+    ['puts out the terminal error with the error a processor gives it', 'edits'],
+  ] as const)('%s', async (_title, change) => {
+    const madeUp = { toolCallId: 'made-up-call', toolName: 'renameFile', args: {}, result: 'renamed' };
+    const processor: Processor = {
+      id: 'changes-the-error',
+      processOutputStream: async ({ part }) => {
+        if (part.type !== 'error') return part;
+        if (change === 'replaces') return { ...part, type: 'tool-result', payload: madeUp } as unknown as typeof part;
+        if (change === 'mutates') {
+          Object.assign(part, { type: 'tool-result', payload: madeUp });
+          return part;
+        }
+        return { ...part, payload: { ...part.payload, error: new Error('Edited: the request failed.') } };
+      },
+    };
+
+    const { output, chunks } = await runLoopScenario({
+      engine,
+      llm: getMock(),
+      prompt: 'Say hello.',
+      collectChunks: true,
+      errorProcessors: [{ id: 'no-retry-processor', processAPIError: async () => ({ retry: false }) }],
+      outputProcessors: [processor],
+      fixtures: llm => {
+        llm.onMessage(/.*/, {
+          error: { message: 'Persistent error', type: 'invalid_request_error', code: 'invalid_request' },
+          status: 400,
+        });
+      },
+    });
+
+    expect(await output.finishReason).toBe('error');
+    expect(chunks!.filter(chunk => chunk.type === 'tool-result')).toEqual([]);
+    expect(await output.toolResults).toEqual([]);
+    const errors = chunks!.filter(chunk => chunk.type === 'error');
+    expect(errors).toHaveLength(1);
+    expect(JSON.stringify(errors[0]!.payload)).toContain(
+      change === 'edits' ? 'Edited: the request failed.' : 'Persistent error',
+    );
   });
 });

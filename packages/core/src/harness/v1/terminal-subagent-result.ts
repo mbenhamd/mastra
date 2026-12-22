@@ -5,6 +5,7 @@ import {
   tryFormatTerminalToolResultForModel,
 } from '../../agent/message-list/terminal-tool-result';
 import type { HarnessRunToolReceipt } from '../../storage/domains/harness';
+import { misattributesToolReceipt } from '../../stream/base/tool-terminal-source';
 
 export const HARNESS_SUBAGENT_DIRECT_ANSWER_KIND = 'subagent-direct-answer' as const;
 export const HARNESS_SUBAGENT_OUTCOME_REPORT_KIND = 'subagent-outcome-report' as const;
@@ -353,37 +354,41 @@ function itemArray(value: unknown): unknown[] {
   return [];
 }
 
+const TOOL_TERMINAL_CHUNK_TYPES: ReadonlySet<unknown> = new Set(['tool-result', 'tool-error', 'tool-output-denied']);
+
+/** Fields of a stream chunk besides its type: an untyped record with any of them is a chunk whose type was removed. */
+const CHUNK_ENVELOPE_FIELDS = ['payload', 'runId', 'from'] as const;
+
+/**
+ * The receipt a record of a tool's run gives: a tool terminal chunk (the call its payload names, or, with no payload,
+ * the call it names itself), or a receipt of its own (an untyped record naming the call, as the session records them).
+ * A tool error or decline is no success. Nothing else is a receipt: a chunk of another type (a part a processor
+ * retyped), an untyped record with a chunk's other fields (a chunk whose type was removed), and a terminal that names
+ * another call or tool at its top level than in its payload, that has a payload naming no call, or that the run bound
+ * to another occurrence than it now names (see `misattributesToolReceipt`).
+ */
 function normalizeToolReceipt(value: unknown): HarnessSubagentToolReceipt | undefined {
-  if (!isRecord(value)) return undefined;
-  const payload = isRecord(value.payload) ? value.payload : undefined;
-  const toolCallId =
-    typeof value.toolCallId === 'string'
-      ? value.toolCallId
-      : typeof payload?.toolCallId === 'string'
-        ? payload.toolCallId
-        : undefined;
-  const toolName =
-    typeof value.toolName === 'string'
-      ? value.toolName
-      : typeof payload?.toolName === 'string'
-        ? payload.toolName
-        : undefined;
+  if (!isRecord(value) || misattributesToolReceipt(value)) return undefined;
+  if (value.type !== undefined) {
+    if (!TOOL_TERMINAL_CHUNK_TYPES.has(value.type)) return undefined;
+    const status = value.type === 'tool-result' ? undefined : 'error';
+    return receiptOf(isRecord(value.payload) ? value.payload : value, status);
+  }
+  if (CHUNK_ENVELOPE_FIELDS.some(field => value[field] !== undefined)) return undefined;
+  return receiptOf(value);
+}
+
+/** The receipt `value` records: the call and tool it names, and how the call ended (`status`, when given). */
+function receiptOf(value: Record<string, unknown>, status?: 'error'): HarnessSubagentToolReceipt | undefined {
+  const toolCallId = typeof value.toolCallId === 'string' ? value.toolCallId : undefined;
+  const toolName = typeof value.toolName === 'string' ? value.toolName : undefined;
   if (!toolCallId || !toolName || toolName === HARNESS_SUBAGENT_OUTCOME_REPORT_TOOL_ID) return undefined;
-  const explicitStatus = value.status === 'success' || value.status === 'error' ? value.status : undefined;
-  const isError =
-    typeof value.isError === 'boolean'
-      ? value.isError
-      : typeof payload?.isError === 'boolean'
-        ? payload.isError
-        : false;
+  const explicitStatus = status ?? (value.status === 'success' || value.status === 'error' ? value.status : undefined);
+  const isError = typeof value.isError === 'boolean' ? value.isError : false;
   // A tool's own classification of a returned failure (`ToolAction.resultStatus`)
   // marks the call failed here too, so fallback tool results agree with the
   // framework receipt for the same call.
-  const providerMetadata = isRecord(value.providerMetadata)
-    ? value.providerMetadata
-    : isRecord(payload?.providerMetadata)
-      ? payload.providerMetadata
-      : undefined;
+  const providerMetadata = isRecord(value.providerMetadata) ? value.providerMetadata : undefined;
   const mastraMetadata = isRecord(providerMetadata?.mastra) ? providerMetadata.mastra : undefined;
   // A running background placeholder is not the tool's result.
   if (isRecord(mastraMetadata?.backgroundTask) && mastraMetadata.backgroundTask.status === 'running') return undefined;

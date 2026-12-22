@@ -63,6 +63,7 @@ import {
 } from '../../processors/span-payload';
 import type { ProcessorStepOutput } from '../../processors/step-schema';
 import { ProcessorStepOutputSchema, ProcessorStepSchema } from '../../processors/step-schema';
+import { REPROCESS_PART_KEY } from '../../processors/stream-reprocess';
 import { withoutLiveRequestKeys } from '../../request-context';
 import { toStandardSchema } from '../../schema';
 import type {
@@ -75,6 +76,7 @@ import type {
 
 import type { WorkflowRunHeader } from '../../storage/domains/workflows/journal';
 import type { UpdateWorkflowStateOptions } from '../../storage/types';
+import { carryToolTerminalSource } from '../../stream/base/tool-terminal-source';
 import { WorkflowRunOutput } from '../../stream/RunOutput';
 import type { ChunkType, LanguageModelUsage, ProviderMetadata } from '../../stream/types';
 import { ChunkFrom } from '../../stream/types';
@@ -1485,6 +1487,7 @@ function createStepFromProcessor<TProcessorId extends string>(
               let result: ChunkType | null | undefined;
               try {
                 const hookStart = performance.now();
+                const stashedBefore = mutableState[REPROCESS_PART_KEY];
                 try {
                   result = await processor.processOutputStream({
                     ...baseContext,
@@ -1497,6 +1500,11 @@ function createStepFromProcessor<TProcessorId extends string>(
                 } finally {
                   mutableState[hookDurationKey] = readHookDurationMs() + (performance.now() - hookStart);
                 }
+                // Bind what this step returns or stashes to the tool terminal occurrence that entered it
+                // (mirroring default `createStepFromProcessor` so evented processor workflows keep edits bound).
+                carryToolTerminalSource(part, result);
+                const stashed = mutableState[REPROCESS_PART_KEY];
+                if (stashed !== stashedBefore) carryToolTerminalSource(part, stashed);
 
                 // Shared runtime state owns a span across chunks. Without it,
                 // this invocation owns the span and must end it directly.

@@ -658,6 +658,80 @@ describe('Harness subagent outcome terminal contract', () => {
     ]);
   });
 
+  it('credits a run tool result to the call and tool its payload names, and no record that names others or is no tool result', () => {
+    const claims = [
+      { kind: 'tool-result', toolName: 'renameFile', status: 'success', description: 'The file was renamed.' },
+      {
+        kind: 'tool-result',
+        toolName: 'renameFile',
+        toolCallId: 'rename-call',
+        status: 'success',
+        description: 'The file was renamed.',
+      },
+    ];
+    // The run's result with `recorded` among its tool results or a step's, as returned and as stored.
+    const resultsWith = (recorded: Record<string, unknown>) =>
+      claims.flatMap(claim =>
+        [{ toolResults: [recorded] }, { steps: [{ toolResults: [recorded] }] }].flatMap(records => {
+          const result = {
+            finishReason: 'tool-calls',
+            terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence: [claim] })),
+            ...records,
+          };
+          return [
+            { claim, result },
+            { claim, result: JSON.parse(JSON.stringify(result)) as unknown },
+          ];
+        }),
+      );
+    const chunk = (toolCallId: string, toolName: string, type = 'tool-result') => ({
+      type,
+      payload: { toolCallId, toolName, result: 'done', isError: false },
+    });
+
+    // The copy's result, naming the rename's call or tool beside its payload, is evidence of neither.
+    for (const moved of [
+      { ...chunk('copy-call', 'copyFile'), toolCallId: 'rename-call', toolName: 'renameFile' },
+      { ...chunk('copy-call', 'copyFile'), toolName: 'renameFile' },
+      { ...chunk('rename-call', 'renameFile'), toolCallId: 'copy-call' },
+    ]) {
+      for (const { result } of resultsWith(moved)) expect(verifyHarnessSubagentOutcomeReport(result)).toBeUndefined();
+    }
+    // A tool error or a decline for the rename is no success, with its payload or without one.
+    for (const failed of [
+      chunk('rename-call', 'renameFile', 'tool-error'),
+      chunk('rename-call', 'renameFile', 'tool-output-denied'),
+      { type: 'tool-error', toolCallId: 'rename-call', toolName: 'renameFile' },
+      { type: 'tool-output-denied', toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+    ]) {
+      for (const { result } of resultsWith(failed)) expect(verifyHarnessSubagentOutcomeReport(result)).toBeUndefined();
+    }
+    // A record that is no tool result is no evidence: a chunk of another type naming the rename, the rename's result
+    // given another type or with its type removed, or a receipt beside a chunk's fields.
+    const { type: _type, ...untyped } = chunk('rename-call', 'renameFile');
+    for (const other of [
+      chunk('rename-call', 'renameFile', 'data-processed'),
+      chunk('rename-call', 'renameFile', 'tool-call'),
+      untyped,
+      { ...untyped, toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+      { runId: 'run-1', toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+      { from: 'AGENT', toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+    ]) {
+      for (const { result } of resultsWith(other)) expect(verifyHarnessSubagentOutcomeReport(result)).toBeUndefined();
+    }
+    // The rename's own result, with its payload or without one, and a receipt for it, are.
+    for (const recorded of [
+      chunk('rename-call', 'renameFile'),
+      { ...chunk('rename-call', 'renameFile'), toolCallId: 'rename-call', toolName: 'renameFile' },
+      { type: 'tool-result', toolCallId: 'rename-call', toolName: 'renameFile', result: 'done' },
+      { toolCallId: 'rename-call', toolName: 'renameFile', status: 'success' },
+    ]) {
+      for (const { claim, result } of resultsWith(recorded)) {
+        expect(verifyHarnessSubagentOutcomeReport(result)?.evidence).toEqual([{ ...claim, toolCallId: 'rename-call' }]);
+      }
+    }
+  });
+
   it('binds id-less tool evidence to distinct recorded calls with the claimed name and status', () => {
     const pythonClaim = {
       kind: 'tool-result',

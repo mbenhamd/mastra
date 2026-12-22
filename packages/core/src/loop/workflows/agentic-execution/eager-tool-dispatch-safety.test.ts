@@ -11,6 +11,7 @@ import type { ToolCallConcurrency } from '../../types';
 import {
   EagerToolExecutionCoordinator,
   EagerToolExecutionNotRun,
+  eagerToolCallAlreadyAnnouncedInput,
   eagerToolCallDidNotExecute,
   eagerToolCallSuspensionIntent,
 } from './eager-tool-execution';
@@ -1681,6 +1682,115 @@ describe('EagerToolExecutionCoordinator', () => {
     expect(executed).toEqual(['a']);
   });
 
+  it.each([
+    ['before', false],
+    ['after', true],
+  ] as const)(
+    'starts no queued call once a running one hands back a suspension (%s its iteration takes it)',
+    async (_when, takenFirst) => {
+      const coordinator = new EagerToolExecutionCoordinator(() => 1);
+      const executed: string[] = [];
+      let suspendB!: () => void;
+      coordinator.start(
+        'call-b',
+        () =>
+          new Promise<never>((_resolve, reject) => {
+            executed.push('b');
+            suspendB = () =>
+              reject(new EagerToolExecutionNotRun('suspended', { suspension: { payload: {} } as never }));
+          }),
+      );
+      coordinator.start('call-c', async () => {
+        executed.push('c');
+        return 'c';
+      });
+      const takenB = takenFirst ? coordinator.take('call-b') : undefined;
+
+      suspendB();
+      await expect(takenB ?? coordinator.take('call-b')).rejects.toSatisfy(eagerToolCallDidNotExecute);
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      // B's released permit goes to nothing: C is left to its own iteration, as is any later call.
+      expect(executed).toEqual(['b']);
+      expect(coordinator.take('call-c')).toBeUndefined();
+      expect(coordinator.start('call-d', async () => 'd')).toBe(false);
+    },
+  );
+
+  it('waits out running work as a batch parks, and returns the settled work nothing adopted in call order', async () => {
+    const coordinator = new EagerToolExecutionCoordinator(() => 3);
+    let releaseC!: () => void;
+    coordinator.start('call-a', async () => ({ result: 'a' }) as never, { toolName: 'tool-a', args: {} });
+    coordinator.start(
+      'call-c',
+      () => new Promise<never>(resolve => (releaseC = () => resolve({ result: 'c' } as never))),
+      { toolName: 'tool-c', args: {} },
+    );
+    coordinator.start('call-d', async () => ({ error: 'd failed' }) as never, { toolName: 'tool-d', args: {} });
+    // A's iteration adopts it, so the parked batch does not carry it.
+    await expect(coordinator.take('call-a')).resolves.toEqual({ result: 'a' });
+
+    let carried: unknown;
+    const parking = coordinator.settledForSuspension().then(settled => (carried = settled));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(carried).toBeUndefined();
+
+    releaseC();
+    await parking;
+    expect(carried).toEqual([
+      { toolCallId: 'call-c', kind: 'output', output: { result: 'c' } },
+      { toolCallId: 'call-d', kind: 'output', output: { error: 'd failed' } },
+    ]);
+    expect(coordinator.start('call-e', async () => 'e')).toBe(false);
+  });
+
+  it('carries the suspension a running call asked for when the batch parks before its iteration takes it', async () => {
+    const coordinator = new EagerToolExecutionCoordinator(() => 2);
+    const suspension = { suspendPayload: { reason: 'c too' }, options: { requireToolApproval: true } };
+    coordinator.start('call-b', async () => ({ result: 'b' }) as never, { toolName: 'tool-b', args: {} });
+    coordinator.start(
+      'call-c',
+      async () => {
+        throw new EagerToolExecutionNotRun('"tool-c" requested suspension', { inputAvailableCalled: true, suspension });
+      },
+      { toolName: 'tool-c', args: {} },
+    );
+
+    await expect(coordinator.settledForSuspension()).resolves.toEqual([
+      { toolCallId: 'call-b', kind: 'output', output: { result: 'b' } },
+      { toolCallId: 'call-c', kind: 'suspension', suspension, inputAvailableCalled: true },
+    ]);
+    // Taken by its iteration, it is no longer carried.
+    await expect(coordinator.take('call-c')).rejects.toSatisfy(eagerToolCallDidNotExecute);
+    await expect(coordinator.settledForSuspension()).resolves.toEqual([
+      { toolCallId: 'call-b', kind: 'output', output: { result: 'b' } },
+    ]);
+  });
+
+  it('hands carried work to the iterations of a resumed batch, and carries what they do not adopt again', async () => {
+    const restored = new EagerToolExecutionCoordinator(() => 1);
+    const suspension = { suspendPayload: { reason: 'e too' }, options: { requireToolApproval: true } };
+    restored.restoreSettled([
+      { toolCallId: 'call-c', kind: 'output', output: { result: 'c' } },
+      { toolCallId: 'call-d', kind: 'output', output: { result: 'd' } },
+      { toolCallId: 'call-e', kind: 'suspension', suspension, inputAvailableCalled: true },
+      { toolCallId: 'call-f', kind: 'suspension', suspension, inputAvailableCalled: false },
+    ]);
+
+    await expect(restored.take('call-c')).resolves.toEqual({ result: 'c' });
+    expect(restored.take('call-c')).toBeUndefined();
+    // A carried suspension rejects as the eager attempt did, with what the iteration needs to raise it.
+    const takenE = restored.take('call-e')!.catch(error => error);
+    const error = await takenE;
+    expect(eagerToolCallDidNotExecute(error)).toBe(true);
+    expect(eagerToolCallSuspensionIntent(error)).toEqual(suspension);
+    expect(eagerToolCallAlreadyAnnouncedInput(error)).toBe(true);
+    await expect(restored.settledForSuspension()).resolves.toEqual([
+      { toolCallId: 'call-d', kind: 'output', output: { result: 'd' } },
+      { toolCallId: 'call-f', kind: 'suspension', suspension, inputAvailableCalled: false },
+    ]);
+  });
+
   it('takes carried work back when the message it was committed under is removed', () => {
     // A processor retry deletes the rejected attempt's messages by id. If a previous
     // discard had committed finished eager work under that same id, the delete would take
@@ -2225,4 +2335,376 @@ describe('eager tool dispatch — runtime suspension handback', () => {
     expect(types).toContain('tool-call-approval');
     expect(types).not.toContain('tool-call-suspended');
   }, 30000);
+});
+
+describe('eager tool dispatch — calls behind an approval', () => {
+  // A and B need approval, so the foreach runs them; C is an ordinary eligible tool. The foreach
+  // runs the batch in model order and B's decline can end it, so C must wait for A and B rather
+  // than start while the model is still streaming: work it did then would be dropped with the
+  // rest of the batch.
+  it.each(['blocks', 'throws'] as const)(
+    'does not start a later call early when an earlier one needs approval (decline processor %s)',
+    async outcome => {
+      const storage = new InMemoryStore();
+      const { record } = createRecorder();
+      const executions = { a: 0, b: 0, c: 0 };
+      const tool = (id: 'a' | 'b' | 'c', requireApproval: boolean) =>
+        createTool({
+          id: `tool-${id}`,
+          description: `Tool ${id}`,
+          inputSchema: z.object({ value: z.string() }),
+          outputSchema: z.object({ value: z.string() }),
+          requireApproval,
+          execute: async ({ value }) => {
+            executions[id] += 1;
+            return { value };
+          },
+        });
+      const agent = new Agent({
+        id: `eager-behind-approval-agent-${outcome}`,
+        name: 'Eager behind approval agent',
+        instructions: 'Call the tools.',
+        model: createOneShotToolCallModel(
+          [
+            { toolCallId: 'call-a', toolName: 'tool-a', input: { value: 'a' } },
+            { toolCallId: 'call-b', toolName: 'tool-b', input: { value: 'b' } },
+            { toolCallId: 'call-c', toolName: 'tool-c', input: { value: 'c' } },
+          ],
+          record,
+        ),
+        tools: { 'tool-a': tool('a', true), 'tool-b': tool('b', true), 'tool-c': tool('c', false) },
+      });
+      new Mastra({ agents: { agent }, logger: false, storage });
+      const outputProcessors = [
+        {
+          id: 'decline-guard',
+          processOutputStream: async ({ part, abort }: any) => {
+            if (part.type !== 'tool-output-denied') return part;
+            if (outcome === 'throws') throw new Error('decline guard failed');
+            abort('decline blocked');
+          },
+        },
+      ];
+      const options = { maxSteps: 1, eagerToolExecution: true, outputProcessors } as const;
+
+      const stream = await agent.stream('go', options);
+      const first = await drain(stream);
+      expect(first.filter(chunk => chunk.type === 'tool-call-approval').map(chunk => chunk.payload.toolCallId)).toEqual(
+        ['call-a'],
+      );
+      expect(executions).toEqual({ a: 0, b: 0, c: 0 });
+
+      const second = await drain(
+        await agent.resumeStream({ approved: true }, { runId: stream.runId, toolCallId: 'call-a', ...options }),
+      );
+      expect(
+        second.filter(chunk => chunk.type === 'tool-call-approval').map(chunk => chunk.payload.toolCallId),
+      ).toEqual(['call-b']);
+      expect(executions).toEqual({ a: 1, b: 0, c: 0 });
+
+      const third = await drain(
+        await agent.resumeStream(
+          { approved: false, reason: 'not now' },
+          { runId: stream.runId, toolCallId: 'call-b', ...options },
+        ),
+      );
+      expect(executions).toEqual({ a: 1, b: 0, c: 0 });
+      expect(third.filter(chunk => chunk.type === 'tool-output-denied')).toEqual([]);
+      // A ran before the decline: its result is mapped once, as the batch ends.
+      expect(third.filter(chunk => chunk.type === 'tool-result').map(chunk => chunk.payload.toolCallId)).toEqual([
+        'call-a',
+      ]);
+      if (outcome === 'blocks') {
+        expect(third.filter(chunk => chunk.type === 'tripwire').map(chunk => chunk.payload.reason)).toEqual([
+          'decline blocked',
+        ]);
+      } else {
+        expect(
+          third.filter(chunk => chunk.type === 'error').map(chunk => String(chunk.payload?.error?.message ?? '')),
+        ).toEqual([expect.stringContaining('decline guard failed')]);
+      }
+    },
+    30000,
+  );
+});
+
+describe('eager tool dispatch — a call that asks for approval as it runs', () => {
+  // B declares no approval, so it may run early. Its body asks for approval with
+  // `agent.suspend(..., { requireToolApproval: true })`, which parks the batch on B. C is an
+  // ordinary call after it. Whatever C did is done once and reported once, whether the batch resumes
+  // in the process that parked it or in another one (a new Agent and Mastra on the same storage).
+  const hosts = ['same', 'fresh'] as const;
+  const answers = ['approves', 'declines', 'blocks', 'throws'] as const;
+  const cases = hosts.flatMap(host => answers.map(answer => ({ host, answer })));
+  type Answer = (typeof answers)[number];
+  type Chunks = Awaited<ReturnType<typeof drain>>;
+
+  async function runBatch({
+    host,
+    answer,
+    concurrency,
+    calls,
+    cAsks = false,
+  }: {
+    host: (typeof hosts)[number];
+    answer: Answer;
+    concurrency: number;
+    calls: ReadonlyArray<'b' | 'c' | 'd'>;
+    /** C asks for approval from its own body too, after its work. */
+    cAsks?: boolean;
+  }) {
+    const storage = new InMemoryStore();
+    const { record } = createRecorder();
+    const executions = { c: 0, d: 0 };
+    let markCStarted!: () => void;
+    const cStarted = new Promise<void>(resolve => (markCStarted = resolve));
+    const valueTool = (id: string, description: string, execute: (value: string, options?: any) => Promise<void>) =>
+      createTool({
+        id: `tool-${id}`,
+        description,
+        inputSchema: z.object({ value: z.string() }),
+        outputSchema: z.object({ value: z.string() }),
+        execute: async ({ value }, options?: any) => {
+          await execute(value, options);
+          return { value };
+        },
+      });
+    const tools = {
+      'tool-b': valueTool('b', 'Asks for approval as it runs', async (_value, options) => {
+        if (options?.agent?.resumeData) return;
+        // With a permit to spare, C is running before B asks.
+        if (concurrency > 1) await Promise.race([cStarted, new Promise(resolve => setTimeout(resolve, 1000))]);
+        await options?.agent?.suspend?.({ reason: 'needs approval' }, { requireToolApproval: true });
+      }),
+      'tool-c': valueTool('c', 'An ordinary call', async (_value, options) => {
+        executions.c += 1;
+        markCStarted();
+        if (cAsks && !options?.agent?.resumeData) {
+          await options?.agent?.suspend?.({ reason: 'c too' }, { requireToolApproval: true });
+        }
+      }),
+      // Its `_background` field keeps it out of eager dispatch without holding the calls after it, and
+      // with no background tasks configured it runs inline, in its foreach iteration.
+      'tool-d': valueTool('d', 'A slow call that runs only in the foreach', async () => {
+        executions.d += 1;
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }),
+    };
+    const makeAgent = (model: MockLanguageModelV2) =>
+      new Agent({
+        id: 'eager-runtime-approval-agent',
+        name: 'Eager runtime approval agent',
+        instructions: 'Call the tools.',
+        model,
+        tools,
+      });
+    const outputProcessors = [
+      {
+        id: 'result-marker-and-decline-guard',
+        processOutputStream: async ({ part, abort }: any) => {
+          // Marks the results the output processors handled.
+          if (part.type === 'tool-result') {
+            return {
+              ...part,
+              payload: { ...part.payload, result: { value: `processed ${part.payload.result?.value}` } },
+            };
+          }
+          if (part.type !== 'tool-output-denied') return part;
+          if (answer === 'throws') throw new Error('decline guard failed');
+          if (answer === 'blocks') abort('decline blocked');
+          return part;
+        },
+      },
+    ];
+    const options = {
+      maxSteps: 1,
+      eagerToolExecution: true,
+      toolCallConcurrency: concurrency,
+      outputProcessors,
+    } as const;
+
+    const agent = makeAgent(
+      createOneShotToolCallModel(
+        calls.map(id => ({
+          toolCallId: `call-${id}`,
+          toolName: `tool-${id}`,
+          input: id === 'd' ? { value: id, _background: true } : { value: id },
+        })),
+        record,
+      ),
+    );
+    new Mastra({ agents: { agent }, logger: false, storage });
+    const stream = await agent.stream('go', options);
+    const first = await drain(stream);
+    const firstExecutions = { ...executions };
+
+    let resumingAgent = agent;
+    if (host === 'fresh') {
+      resumingAgent = makeAgent(createToolCallModel([], record));
+      new Mastra({ agents: { agent: resumingAgent }, logger: false, storage });
+    }
+    const resumedStream = await resumingAgent.resumeStream(
+      answer === 'approves' ? { approved: true } : { approved: false, reason: 'not now' },
+      {
+        runId: stream.runId,
+        toolCallId: 'call-b',
+        ...options,
+      },
+    );
+    const resumed = await drain(resumedStream);
+    // Whatever the batch carries stays inside the run's snapshot, out of the chunks and payloads callers see.
+    // A resumed run that fails rejects its payload: there is nothing to show then.
+    const publicPayloads = JSON.stringify([
+      first,
+      resumed,
+      await stream.suspendPayload,
+      await Promise.resolve(resumedStream.suspendPayload).catch(() => undefined),
+    ]);
+    const resumedExecutions = { ...executions };
+
+    /** Answer C's own approval, in another fresh process when the batch resumed in one. */
+    const answerC = async (approved: boolean) => {
+      const answeringAgent = host === 'fresh' ? makeAgent(createToolCallModel([], record)) : agent;
+      if (host === 'fresh') new Mastra({ agents: { agent: answeringAgent }, logger: false, storage });
+      const answered = await answeringAgent.resumeStream(approved ? { approved: true } : { approved: false }, {
+        runId: stream.runId,
+        toolCallId: 'call-c',
+        ...options,
+      });
+      return drain(answered);
+    };
+    return { first, firstExecutions, resumed, resumedExecutions, executions, publicPayloads, answerC };
+  }
+
+  const approvalsIn = (chunks: Chunks) =>
+    chunks.filter(chunk => chunk.type === 'tool-call-approval').map(chunk => chunk.payload.toolCallId);
+  const resultsOf = (chunks: Chunks, toolCallId: string) =>
+    chunks
+      .filter(chunk => chunk.type === 'tool-result' && chunk.payload?.toolCallId === toolCallId)
+      .map(chunk => chunk.payload.result);
+  /** A blocked decline ends the run with its tripwire, a failed one with its error, after `before` reports. */
+  function expectEnding(chunks: Chunks, answer: Answer, before: string[] = []) {
+    const ending = chunks.findIndex(chunk => chunk.type === 'tripwire' || chunk.type === 'error');
+    if (answer === 'blocks') {
+      expect(chunks.filter(chunk => chunk.type === 'tripwire').map(chunk => chunk.payload.reason)).toEqual([
+        'decline blocked',
+      ]);
+    } else if (answer === 'throws') {
+      expect(
+        chunks.filter(chunk => chunk.type === 'error').map(chunk => String(chunk.payload?.error?.message ?? '')),
+      ).toEqual([expect.stringContaining('decline guard failed')]);
+    } else {
+      expect(ending).toBe(-1);
+      return;
+    }
+    for (const toolCallId of before) {
+      const reported = chunks.findIndex(
+        chunk => chunk.type === 'tool-result' && chunk.payload?.toolCallId === toolCallId,
+      );
+      expect(reported).toBeGreaterThan(-1);
+      expect(reported).toBeLessThan(ending);
+    }
+  }
+
+  it.each(cases)(
+    'starts a call queued behind it only when the batch resumes past it ($host host, the answer $answer)',
+    async ({ host, answer }) => {
+      const { first, firstExecutions, resumed, executions } = await runBatch({
+        host,
+        answer,
+        concurrency: 1,
+        calls: ['b', 'c'],
+      });
+
+      expect(approvalsIn(first)).toEqual(['call-b']);
+      // With one permit C waits behind B, and B asking leaves C to its own iteration.
+      expect(firstExecutions.c).toBe(0);
+      const goesOn = answer === 'approves' || answer === 'declines';
+      expect(executions.c).toBe(goesOn ? 1 : 0);
+      expect(resultsOf(resumed, 'call-c')).toEqual(goesOn ? [{ value: 'processed c' }] : []);
+      expectEnding(resumed, answer);
+    },
+    30000,
+  );
+
+  it.each(cases)(
+    'reports a call that ran beside it once and never runs it again ($host host, the answer $answer)',
+    async ({ host, answer }) => {
+      const { first, firstExecutions, resumed, executions } = await runBatch({
+        host,
+        answer,
+        concurrency: 2,
+        calls: ['b', 'c'],
+      });
+
+      expect(approvalsIn(first)).toEqual(['call-b']);
+      expect(firstExecutions.c).toBe(1);
+      expect(executions.c).toBe(1);
+      expect(resultsOf(first, 'call-c')).toEqual([]);
+      expect(resultsOf(resumed, 'call-c')).toEqual([{ value: 'processed c' }]);
+      expectEnding(resumed, answer, ['call-c']);
+    },
+    30000,
+  );
+
+  // D runs only in its foreach iteration and outlasts B's, so the batch parks before C's iteration
+  // starts: C's eager work is settled, and nothing in the parked batch has adopted it.
+  it.each(cases)(
+    'carries a call that ran beside it, whose iteration had not started when the batch parked ($host host, the answer $answer)',
+    async ({ host, answer }) => {
+      const { first, firstExecutions, resumed, executions } = await runBatch({
+        host,
+        answer,
+        concurrency: 2,
+        calls: ['b', 'd', 'c'],
+      });
+
+      expect(approvalsIn(first)).toEqual(['call-b']);
+      expect(firstExecutions).toEqual({ c: 1, d: 1 });
+      expect(executions).toEqual({ c: 1, d: 1 });
+      expect(resultsOf(first, 'call-c')).toEqual([]);
+      expect(resultsOf(resumed, 'call-c')).toEqual([{ value: 'processed c' }]);
+      expect(resultsOf(resumed, 'call-d')).toEqual([{ value: 'processed d' }]);
+      expectEnding(resumed, answer, ['call-d', 'call-c']);
+    },
+    30000,
+  );
+
+  // C asks for approval from its own body too, after doing its work. B parks the batch first and D holds
+  // C's iteration back, so C's request is settled and nothing in the parked batch has taken it. Wherever
+  // the batch resumes, C's iteration asks C's question without running C's body a second time.
+  it.each(
+    hosts.flatMap(host =>
+      (['approves', 'declines'] as const).flatMap(answer =>
+        (['approved', 'declined'] as const).map(cAnswer => ({ host, answer, cAnswer })),
+      ),
+    ),
+  )(
+    'asks for the approval a call that ran beside it asked for, without running it again ($host host, B $answer, C $cAnswer)',
+    async ({ host, answer, cAnswer }) => {
+      const { first, firstExecutions, resumed, resumedExecutions, publicPayloads, answerC, executions } =
+        await runBatch({ host, answer, concurrency: 2, calls: ['b', 'd', 'c'], cAsks: true });
+
+      expect(approvalsIn(first)).toEqual(['call-b']);
+      expect(firstExecutions).toEqual({ c: 1, d: 1 });
+      // Answering B reaches C's own question, with C's work done once.
+      expect(approvalsIn(resumed)).toEqual(['call-c']);
+      expect(resumedExecutions).toEqual({ c: 1, d: 1 });
+      expect(resultsOf(resumed, 'call-c')).toEqual([]);
+      expect(publicPayloads).not.toContain('__settledEagerCalls');
+
+      const answered = await answerC(cAnswer === 'approved');
+      // An approval runs C's body once more, with its answer, as a call that asks for approval as it runs
+      // does without eager dispatch. A decline does not run it.
+      expect(executions).toEqual({ c: cAnswer === 'approved' ? 2 : 1, d: 1 });
+      expect(approvalsIn(answered)).toEqual([]);
+      expect(resultsOf(answered, 'call-c')).toEqual(cAnswer === 'approved' ? [{ value: 'processed c' }] : []);
+      expect(
+        answered.filter(chunk => chunk.type === 'tool-output-denied').map(chunk => chunk.payload.toolCallId),
+      ).toEqual(cAnswer === 'approved' ? [] : ['call-c']);
+      expect(resultsOf(answered, 'call-d')).toEqual([{ value: 'processed d' }]);
+      expect(JSON.stringify(answered)).not.toContain('__settledEagerCalls');
+    },
+    30000,
+  );
 });

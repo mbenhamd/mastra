@@ -24,7 +24,9 @@ import { sanitizeToolArguments } from '../../../background-tasks/resolve-config'
 import type { BackgroundTaskProgressChunk, ToolBackgroundConfig } from '../../../background-tasks/types';
 import { BackgroundTaskWaitAbortedError } from '../../../background-tasks/wait-aborted-error';
 import type { MastraDBMessage } from '../../../memory';
+import { createObservabilityContext } from '../../../observability';
 import { BACKGROUND_WORK_CONTEXT, notifyBackgroundWorkTerminal } from '../../../processors/background-work-signals';
+import { ProcessorRunner, outputProcessorsSupportStream } from '../../../processors/runner';
 import { RequestContext } from '../../../request-context';
 import {
   toStandardSchema,
@@ -35,7 +37,7 @@ import {
 import { safeEnqueue } from '../../../stream/base';
 import { toPendingStepUsage } from '../../../stream/pending-step-usage';
 import { ChunkFrom } from '../../../stream/types';
-import type { ChunkType, ProviderMetadata } from '../../../stream/types';
+import type { ChunkType, ProviderMetadata, TripwirePayload } from '../../../stream/types';
 import { resolveToolApprovalRequirement } from '../../../tools/approval';
 import {
   getTransformedToolPayload,
@@ -113,6 +115,8 @@ import {
   eagerToolCallSuspensionIntent,
 } from './eager-tool-execution';
 import type { EagerSuspensionIntent, EagerToolBailout } from './eager-tool-execution';
+import { persistDeniedApproval } from './persist-denied-approval';
+import { processAndEnqueueOutputChunk } from './process-output-chunk';
 import { resolveRunToolApprovalPolicy, runBeforeApprovalChecks } from './tool-approval-verdict';
 import { notifyToolDenied, TOOL_DENIED_CALLBACK_KEY } from './tool-permission-notify';
 import type { ToolDeniedCallback } from './tool-permission-notify';
@@ -214,6 +218,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
   actor,
   mcp,
   agent,
+  outputProcessors,
+  processorStates,
 }: OuterLLMRun<Tools, OUTPUT>) {
   // Function-valued requestContext entries do not survive `RequestContext.toJSON()`
   // across the evented engine's event bus. The factory closure captured the live
@@ -231,11 +237,51 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
     | undefined;
   // Shared by every suspension of the run, so parallel suspends verify recalled messages once.
   const memoryMessageRefs = new MemoryMessageRefs();
+  // A declined approval's terminal chunk is published by this step (see publishDeclinedApproval),
+  // so it gets the output stream processing the mapping step gives tool results: the same
+  // processors and shared per-run processor states.
+  const declineProcessorRunner =
+    outputProcessorsSupportStream(outputProcessors) && logger
+      ? new ProcessorRunner({
+          inputProcessors: [],
+          outputProcessors,
+          logger,
+          agentName: 'ToolCallStep',
+          processorStates,
+          agent,
+        })
+      : undefined;
+  const declineObservabilityContext = createObservabilityContext(modelSpanTracker?.getTracingContext());
+  const declineStreamWriter = outputWriter
+    ? { custom: async (data: { type: string }) => outputWriter(data as ChunkType<OUTPUT>) }
+    : undefined;
+  // Set when an output processor blocks a decline, or fails on it (see publishDeclinedApproval).
+  // That tripwire or error ends the run once the mapping step has mapped the calls of the batch that
+  // settled, so no later call of the batch may start.
+  let batchStoppedAtDecline = false;
   return createStep({
     id: 'toolCallStep',
     inputSchema: toolCallInputSchema,
     outputSchema: toolCallOutputSchema,
     execute: async executionContext => {
+      // A later call of a batch stopped at a decline neither runs nor asks for approval. Work the LLM
+      // step already started for it eagerly is not dropped: it is adopted, so the mapping step
+      // records what it did.
+      if (batchStoppedAtDecline) {
+        const startedEagerly = readScoped(
+          { mastra, runId, _internal },
+          EAGER_TOOL_EXECUTION_KEY,
+          'eagerToolExecutionCoordinator',
+        )?.take(executionContext.inputData.toolCallId);
+        if (!startedEagerly || (executionContext as any)[EAGER_TOOL_EXECUTION_MARKER])
+          return executionContext.inputData;
+        try {
+          return (await startedEagerly) as any;
+        } catch (error) {
+          if (!eagerToolCallDidNotExecute(error)) throw error;
+          return executionContext.inputData;
+        }
+      }
       const { suspend, resumeData: workflowResumeData, requestContext } = executionContext;
       let inputData = executionContext.inputData;
       // Eager dispatch invokes this step with its own signal, chained to the run's, so a
@@ -622,6 +668,123 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         safeEnqueue(controller, resumedChunk);
       };
 
+      // A decline settles its call here, with no tool result. Publish the call's terminal
+      // `tool-output-denied` chunk now: the mapping step runs only after the whole batch, and
+      // another call of the batch can park the run before then, leaving this call open. The
+      // chunk goes through the run's output stream processors like the mapping step's tool
+      // results. The mapping step persists the decline with the transform metadata returned here,
+      // and does not publish it again.
+      //
+      // A processor that blocks the decline ends the run with a tripwire, as a blocked tool
+      // result does. The step records the decline, holds the tripwire and returns it with the
+      // decline, and stops the batch: no later call starts. The mapping step maps the calls of the
+      // batch that settled, which are published and recorded as usual, then publishes the tripwire.
+      // A processor that fails on the decline stops the batch the same way, with the raw part
+      // neither published nor recorded: the mapping step maps the settled calls, then fails the run
+      // with the processor's error.
+      const publishDeclinedApproval = async <
+        Declined extends {
+          toolCallId: string;
+          toolName: string;
+          args?: Record<string, unknown>;
+          providerMetadata?: Record<string, unknown>;
+          approval: { id: string; approved: false; reason?: string };
+        },
+      >(
+        declined: Declined,
+      ): Promise<Declined> => {
+        // The published part carries its own copy of the decision and arguments: a processor or
+        // consumer that edits it in place must not change what is persisted or sent to the model.
+        const deniedChunk = await transformChunk(
+          {
+            type: 'tool-output-denied',
+            runId,
+            from: ChunkFrom.AGENT,
+            payload: {
+              toolCallId: declined.toolCallId,
+              toolName: declined.toolName,
+              args: structuredClone(declined.args),
+              approval: { ...declined.approval },
+            },
+          },
+          'input-available',
+        );
+        // The transform saved for the call is detached from the published part's metadata too.
+        const providerMetadata = withToolPayloadTransformProviderMetadata(
+          declined.providerMetadata,
+          structuredClone(deniedChunk.metadata),
+        );
+        let blocked = undefined as TripwirePayload | undefined;
+        let processed: ChunkType<OUTPUT> | null;
+        // The call settles with this decline, whatever the processors make of the chunk: the run's output
+        // records it first, out of band (see `MastraModelOutput._recordSettledToolCall`).
+        streamState.recordSettledToolCall?.(declined.toolCallId, declined.toolName, 'tool-output-denied');
+        try {
+          processed = await processAndEnqueueOutputChunk(deniedChunk, {
+            runner: declineProcessorRunner,
+            processorStates,
+            observabilityContext: declineObservabilityContext,
+            requestContext: factoryRequestContext,
+            messageList,
+            streamWriter: declineStreamWriter,
+            controller,
+            onBlocked: tripwire => {
+              blocked = tripwire;
+            },
+            holdTripwire: true,
+          });
+        } catch (error) {
+          // The processor failed rather than blocked (a block reaches onBlocked). The unprocessed
+          // decline stays unpublished and unrecorded, and the batch stops here. Calls of the batch
+          // that already ran are not lost with it: the error goes to the mapping step, which maps
+          // them and then fails the run with it. The envelope marks the failure whatever was thrown,
+          // `undefined` included.
+          batchStoppedAtDecline = true;
+          return {
+            ...declined,
+            declineFailure:
+              error instanceof Error
+                ? { error: serializeToolError(error), serializedError: true as const, published: false }
+                : { error, published: false },
+          } as Declined;
+        }
+        const settled = {
+          ...declined,
+          ...(providerMetadata === undefined ? {} : { providerMetadata }),
+          declinePublished: true,
+        } as Declined;
+        const record = () =>
+          persistDeniedApproval(
+            messageList,
+            settled as z.infer<typeof toolCallOutputSchema>,
+            providerMetadata as ProviderMetadata | undefined,
+            () => _internal?.generateId?.() ?? crypto.randomUUID(),
+          );
+        if (processed) {
+          try {
+            await options?.onChunk?.(processed);
+          } catch (error) {
+            // The caller's callback failed on a decline the stream already carries. It is recorded as
+            // published, so the mapping step neither publishes it again nor drops the calls of the
+            // batch that settled before it: it maps them, then fails the run with this error.
+            record();
+            batchStoppedAtDecline = true;
+            return {
+              ...settled,
+              declineFailure:
+                error instanceof Error
+                  ? { error: serializeToolError(error), serializedError: true as const, published: true }
+                  : { error, published: true },
+            };
+          }
+        }
+        if (!blocked) return settled;
+
+        record();
+        batchStoppedAtDecline = true;
+        return { ...settled, declineBlocked: blocked };
+      };
+
       // Helper function to flush messages before suspension. Returns false when the flush
       // failed: the caller then skips publishing the suspension chunk, because a consumer
       // reacting to it would look for a parked call that memory never received. The run must
@@ -717,6 +880,18 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             : undefined,
           logger,
         );
+      // Calls of the batch that ran eagerly and settled while nothing adopted them: the suspension
+      // carries what the step resolved for each, so a resume in a process without this run's
+      // coordinator hands them to their iterations instead of running them again (see
+      // `EagerToolExecutionCoordinator.settledForSuspension`).
+      const settledEagerCallsForSuspend = async () => {
+        const settled = await readScoped(
+          scopeCtx,
+          EAGER_TOOL_EXECUTION_KEY,
+          'eagerToolExecutionCoordinator',
+        )?.settledForSuspension(abortSignal);
+        return settled?.length ? { __settledEagerCalls: settled } : {};
+      };
 
       // Provider-executed tools are handled entirely by the stream path
       // (tool-call and tool-result chunks in llm-execution-step), so skip client execution.
@@ -1392,7 +1567,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         if (isApprovalResumeData && approvalDecision.approved === false) {
           await removeToolMetadata({ toolCallId: metadataToolCallId, toolName: inputData.toolName }, 'approval');
 
-          return {
+          return publishDeclinedApproval({
             ...inputData,
             args: identityArgs,
             // Keep the provider's current call ID so its invocation receives a result, and carry
@@ -1401,10 +1576,10 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             ...(verifiedApprovedArgs ? { approvedArgs: structuredClone(verifiedApprovedArgs) } : {}),
             approval: {
               id: metadataToolCallId,
-              approved: false,
+              approved: false as const,
               reason: approvalDeclineReason,
             },
-          };
+          });
         }
 
         const validateInput = (
@@ -1850,6 +2025,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               }
             }
 
+            const settledEagerCalls = await settledEagerCallsForSuspend();
+            const streamState = await serializeStreamStateForSuspend();
             return suspend(
               {
                 // Top-level type marker (upstream contract): delegated-approval
@@ -1868,7 +2045,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                   toolName: approvalToolName,
                   args: approvalArgs,
                 },
-                __streamState: await serializeStreamStateForSuspend(),
+                __streamState: streamState,
+                ...settledEagerCalls,
                 __agentId: agentId,
                 ...(agentVersionId ? { __agentVersionId: agentVersionId } : {}),
                 // Persisted unconditionally — [] included — so absence marks a pre-upgrade snapshot,
@@ -1941,6 +2119,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             safeEnqueue(controller, suspensionChunk);
           }
 
+          const settledEagerCalls = await settledEagerCallsForSuspend();
+          const streamState = await serializeStreamStateForSuspend();
           return await suspend(
             {
               toolCallResume: {
@@ -1950,7 +2130,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                 ...(approvalGrant ?? {}),
               },
               toolCallSuspended: suspendPayload,
-              __streamState: await serializeStreamStateForSuspend(),
+              __streamState: streamState,
+              ...settledEagerCalls,
               __agentId: agentId,
               ...(agentVersionId ? { __agentVersionId: agentVersionId } : {}),
               // Persisted unconditionally — [] included — so absence marks a pre-upgrade snapshot,
@@ -2077,6 +2258,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               }
             }
 
+            const settledEagerCalls = await settledEagerCallsForSuspend();
+            const streamState = await serializeStreamStateForSuspend();
             return suspend(
               {
                 toolCallResume: {
@@ -2091,7 +2274,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                   args: inputData.args,
                   ...(approvalReasons.length > 0 ? { approvalReasons } : {}),
                 },
-                __streamState: await serializeStreamStateForSuspend(),
+                __streamState: streamState,
+                ...settledEagerCalls,
                 __agentId: agentId,
                 ...(agentVersionId ? { __agentVersionId: agentVersionId } : {}),
                 // Persisted unconditionally — [] included — so absence marks a pre-upgrade snapshot,
@@ -2121,16 +2305,16 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             // caller-supplied reason when one was provided, otherwise the default string
             // so downstream consumers/UI keep the same message.
             if (!hasApprovalResumeShape || approvalDecision.approved === false) {
-              return {
+              return publishDeclinedApproval({
                 ...inputData,
                 args: identityArgs,
                 ...(metadataToolCallId !== inputData.toolCallId ? { resumeTargetToolCallId: metadataToolCallId } : {}),
                 approval: {
                   id: metadataToolCallId,
-                  approved: false,
+                  approved: false as const,
                   reason: approvalDeclineReason,
                 },
-              };
+              });
             }
           }
         }

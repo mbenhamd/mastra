@@ -17,6 +17,8 @@ import type { TracingContext, TracingPolicy } from '../../observability';
 import { EntityType, SpanType, createObservabilityContext } from '../../observability';
 import { withSpanErrorAttempt } from '../../observability/context-storage';
 import { executeWithContext } from '../../observability/utils';
+import { REPROCESS_PART_KEY } from '../../processors/stream-reprocess';
+import { carryToolTerminalSource } from '../../stream/base/tool-terminal-source';
 import { ToolStream } from '../../tools/stream';
 import type { StepExecutionParentWorkflow } from '../../worker/types';
 import { PUBSUB_SYMBOL, STREAM_FORMAT_SYMBOL } from '../constants';
@@ -193,11 +195,23 @@ export class StepExecutor extends MastraBase {
     let suspended: { payload: any } | undefined;
     let bailed: { payload: any } | undefined;
     const startedAt = Date.now();
+    const rawInput = typeof params.foreachIdx === 'number' ? params.input?.[params.foreachIdx] : params.input;
     const { inputData, validationError } = await validateStepInput({
-      prevOutput: typeof params.foreachIdx === 'number' ? params.input?.[params.foreachIdx] : params.input,
+      prevOutput: rawInput,
       step: schemas,
       validateInputs: params.validateInputs ?? true,
     });
+    // When inputSchema transforms or rebuilds `part`, preserve the tool terminal occurrence from the raw input.
+    if (
+      rawInput &&
+      typeof rawInput === 'object' &&
+      'part' in rawInput &&
+      inputData &&
+      typeof inputData === 'object' &&
+      'part' in inputData
+    ) {
+      carryToolTerminalSource((rawInput as { part?: unknown }).part, (inputData as { part?: unknown }).part);
+    }
 
     let stepInfo: {
       startedAt: number;
@@ -323,7 +337,7 @@ export class StepExecutor extends MastraBase {
       const stepOutput = await executeWithContext({
         span: stepTracingContext.currentSpan,
         fn: () =>
-          withSpanErrorAttempt(errorAttemptId, () => {
+          withSpanErrorAttempt(errorAttemptId, async () => {
             const executionContext = createDeprecationProxy(
               defineStateAccessors(
                 {
@@ -424,18 +438,47 @@ export class StepExecutor extends MastraBase {
                 logger: this.logger,
               },
             );
+            const stepInput = (executionContext as { inputData?: unknown }).inputData;
+            const inputPart =
+              stepInput && typeof stepInput === 'object' && 'part' in stepInput
+                ? (stepInput as { part?: unknown }).part
+                : undefined;
+            const inputState =
+              stepInput && typeof stepInput === 'object' && 'state' in stepInput
+                ? (stepInput as { state?: unknown }).state
+                : undefined;
+            const stashedBefore =
+              inputState && typeof inputState === 'object'
+                ? (inputState as Record<string, unknown>)[REPROCESS_PART_KEY]
+                : undefined;
+            let result: unknown;
             switch (entry.type) {
               case 'step':
-                return entry.step.execute(executionContext);
+                result = await entry.step.execute(executionContext);
+                break;
               case 'agent':
-                return runAgentEntry(entry, executionContext, this.mastra);
+                result = await runAgentEntry(entry, executionContext, this.mastra);
+                break;
               case 'tool':
-                return runToolEntry(entry, executionContext, this.mastra);
+                result = await runToolEntry(entry, executionContext, this.mastra);
+                break;
               case 'classifier':
-                return runClassifierEntry(entry, executionContext);
+                result = await runClassifierEntry(entry, executionContext);
+                break;
               case 'mapping':
-                return runMappingEntry(entry, executionContext);
+                result = await runMappingEntry(entry, executionContext);
+                break;
             }
+            if (inputPart !== undefined) {
+              if (result && typeof result === 'object' && 'part' in result) {
+                carryToolTerminalSource(inputPart, (result as { part?: unknown }).part);
+              }
+              if (inputState && typeof inputState === 'object') {
+                const stashed = (inputState as Record<string, unknown>)[REPROCESS_PART_KEY];
+                if (stashed !== stashedBefore) carryToolTerminalSource(inputPart, stashed);
+              }
+            }
+            return result;
           }),
       });
 

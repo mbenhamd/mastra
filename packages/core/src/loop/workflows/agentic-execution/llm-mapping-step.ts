@@ -3,7 +3,6 @@ import { z } from 'zod/v4';
 import { sanitizeToolName } from '../../../agent/message-list/utils/tool-name';
 import { TripWire } from '../../../agent/trip-wire';
 import { createObservabilityContext } from '../../../observability';
-import type { ProcessorState } from '../../../processors';
 import {
   ProcessorRunner,
   outputProcessorsSupportStream,
@@ -11,7 +10,7 @@ import {
 } from '../../../processors/runner';
 import { DefaultStepResult } from '../../../stream/aisdk/v5/output-helpers';
 import { safeEnqueue } from '../../../stream/base';
-import type { ChunkType, ProviderMetadata } from '../../../stream/types';
+import type { ChunkType, ProviderMetadata, TripwirePayload } from '../../../stream/types';
 import { ChunkFrom } from '../../../stream/types';
 import {
   toolPayloadTransformAllowsTerminalToolResult,
@@ -48,6 +47,8 @@ import { takeEndRunAfterStep } from '../../shared/tool-ended-run';
 import type { OuterLLMRun } from '../../types';
 import { deserializeToolError, getSubAgentErrorResult } from '../errors';
 import { llmIterationOutputSchema, toolCallOutputSchema } from '../schema';
+import { persistDeniedApproval } from './persist-denied-approval';
+import { processAndEnqueueOutputChunk } from './process-output-chunk';
 
 export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = undefined>(
   { models, _internal, ...rest }: OuterLLMRun<Tools, OUTPUT>,
@@ -95,80 +96,45 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
   const streamWriter = rest.outputWriter
     ? { custom: async (data: { type: string }) => rest.outputWriter(data as ChunkType<OUTPUT>) }
     : undefined;
+  // Set when this step publishes a tripwire or aborts the run, which ends the run's stream (see endAtStoppedBatch).
+  let publishedTripwire = false;
+  let abortedRun = false;
+  // The first failure publishing a decline restored from an earlier version's snapshot (an output
+  // processor or `onChunk` failed on it; see processDeniedApproval). The step maps the batch's other
+  // settled calls first, then fails the run with it. An envelope, so a reasonless rejection counts.
+  let restoredDeclineFailure: { error: unknown } | undefined;
+  // The tripwire of the first decline restored from an earlier version's snapshot that an output
+  // processor blocked (see processDeniedApproval). Held, not published, while the batch's other settled
+  // calls are mapped; then the run ends with it (see endAtHeldRestoredDeclineTripwire).
+  let heldRestoredDeclineTripwire: TripwirePayload | undefined;
   // Helper function to process a chunk through output processors and enqueue it.
   // Returns the processed chunk, or null if the chunk was blocked by a processor.
+  // With `holdTripwire`, a block hands its tripwire to that callback instead of publishing it.
   async function processAndEnqueueChunk(
     chunk: ChunkType<OUTPUT>,
     terminalResolutionState: { toolResultBlocked: boolean },
+    holdTripwire?: (tripwire: TripwirePayload) => void,
   ): Promise<ChunkType<OUTPUT> | null> {
-    if (processorRunner && processorsSupportStream && rest.processorStates) {
-      const {
-        part: processed,
-        blocked,
-        reason,
-        tripwireOptions,
-        processorId,
-      } = await processorRunner.processPart(
-        chunk,
-        rest.processorStates as Map<string, ProcessorState<OUTPUT>>,
-        observabilityContext,
-        rest.requestContext,
-        rest.messageList,
-        0,
-        streamWriter,
-      );
-
-      const enqueueTripwire = (r?: string, opts?: { retry?: boolean; metadata?: unknown }, pid?: string) => {
-        safeEnqueue(rest.controller, {
-          type: 'tripwire',
-          payload: {
-            reason: r || 'Output processor blocked content',
-            retry: opts?.retry,
-            metadata: opts?.metadata,
-            processorId: pid,
-          },
-        } as ChunkType<OUTPUT>);
-      };
-
-      if (blocked) {
-        // Emit a tripwire chunk so downstream knows about the abort
-        terminalResolutionState.toolResultBlocked = true;
-        enqueueTripwire(reason, tripwireOptions, processorId);
-        return null;
-      }
-
-      if (processed) {
-        safeEnqueue(rest.controller, processed as ChunkType<OUTPUT>);
-      }
-
-      // Emit any parts a processor stashed for reprocessing (e.g. the non-text
-      // part that triggered a BatchPartsProcessor flush), pushing each back
-      // through the whole chain so it gets downstream processing.
-      const reprocessed = await processorRunner.drainReprocessParts(
-        rest.processorStates as Map<string, ProcessorState<OUTPUT>>,
-        observabilityContext,
-        rest.requestContext,
-        rest.messageList,
-        0,
-        streamWriter,
-      );
-      for (const r of reprocessed) {
-        if (r.blocked) {
-          terminalResolutionState.toolResultBlocked = true;
-          enqueueTripwire(r.reason, r.tripwireOptions, r.processorId);
-          return processed ? (processed as ChunkType<OUTPUT>) : null;
-        }
-        if (r.part != null) {
-          safeEnqueue(rest.controller, r.part as ChunkType<OUTPUT>);
-        }
-      }
-
-      return processed ? (processed as ChunkType<OUTPUT>) : null;
+    // The call settles with this terminal, whatever the processors make of the chunk: the run's output
+    // records it first, out of band (see `MastraModelOutput._recordSettledToolCall`).
+    if (chunk.type === 'tool-result' || chunk.type === 'tool-error' || chunk.type === 'tool-output-denied') {
+      rest.streamState?.recordSettledToolCall?.(chunk.payload.toolCallId, chunk.payload.toolName, chunk.type);
     }
-      // No processor runner, just enqueue the chunk directly
-      safeEnqueue(rest.controller, chunk);
-      return chunk;
-
+    return processAndEnqueueOutputChunk(chunk, {
+      runner: processorsSupportStream ? processorRunner : undefined,
+      processorStates: rest.processorStates,
+      observabilityContext,
+      requestContext: rest.requestContext,
+      messageList: rest.messageList,
+      streamWriter,
+      controller: rest.controller,
+      onBlocked: tripwire => {
+        terminalResolutionState.toolResultBlocked = true;
+        if (holdTripwire) holdTripwire(tripwire);
+        else publishedTripwire = true;
+      },
+      holdTripwire: holdTripwire !== undefined,
+    });
   }
 
   /**
@@ -232,6 +198,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
    * step result. Mirrors the tripwire emission in processAndEnqueueChunk.
    */
   function emitTripwireChunk(tripwire: TripWire): void {
+    publishedTripwire = true;
     safeEnqueue(rest.controller, {
       type: 'tripwire',
       payload: {
@@ -490,86 +457,39 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       // pending HITL/deferred tool call (which would otherwise suspend or stall the loop).
       const isDeniedApproval = (toolCall: { approval?: { approved?: boolean } }) =>
         toolCall?.approval?.approved === false;
-      const persistDeniedApproval = (
-        toolCall: z.infer<typeof toolCallOutputSchema>,
-        providerMetadata?: ProviderMetadata,
-      ) => {
-        const deniedToolCallId = toolCall.resumeTargetToolCallId ?? toolCall.toolCallId;
-        const hasVerifiedApprovedArgs = toolCall.approvedArgs !== undefined;
-        const deniedPart = {
-          type: 'tool-invocation' as const,
-          toolInvocation: {
-            state: 'output-denied' as const,
-            toolCallId: deniedToolCallId,
-            toolName: sanitizeToolName(toolCall.toolName),
-            args: hasVerifiedApprovedArgs ? toolCall.approvedArgs : toolCall.args,
-            approval: {
-              id: toolCall.approval!.id,
-              approved: false,
-              reason: toolCall.approval!.reason,
-            },
-          },
-          ...(providerMetadata !== undefined ? { providerMetadata } : {}),
-        };
-
-        const updated = hasVerifiedApprovedArgs
-          ? rest.messageList.updateToolInvocation(deniedPart, undefined, { replaceArgs: true })
-          : rest.messageList.updateToolInvocation(deniedPart);
-        if (!updated) {
-          // A recalled or provider-shaped history can be missing the original call part. Retain
-          // the resolved denial as a response instead of silently dropping the user decision.
-          rest.messageList.add(
-            {
-              id: _internal?.generateId?.() ?? crypto.randomUUID(),
-              role: 'assistant',
-              content: { format: 2, parts: [deniedPart] },
-              createdAt: new Date(),
-            },
-            'response',
-          );
-        }
-
-        if (deniedToolCallId !== toolCall.toolCallId) {
-          // The model created a new provider call to communicate the decision. Resolve that
-          // technical invocation too; otherwise the next provider request contains an orphan call.
-          const syntheticResultPart = {
-            type: 'tool-invocation',
-            toolInvocation: {
-              state: 'result' as const,
-              toolCallId: toolCall.toolCallId,
-              toolName: sanitizeToolName(toolCall.toolName),
-              args: toolCall.args,
-              result: toolCall.approval?.reason ?? 'Tool call was not approved by the user',
-            },
-            ...(providerMetadata !== undefined ? { providerMetadata } : {}),
-          } as const;
-          if (!rest.messageList.updateToolInvocation(syntheticResultPart)) {
-            // Normalized/provider-shaped history may omit the current invocation too. Store a
-            // complete resolved part so the next model prompt never contains an unmatched call.
-            rest.messageList.add(
-              {
-                id: _internal?.generateId?.() ?? crypto.randomUUID(),
-                role: 'assistant',
-                content: { format: 2, parts: [syntheticResultPart] },
-                createdAt: new Date(),
-              },
-              'response',
-            );
-          }
-        }
-      };
+      // A declined approval has no `result`: persist it as `output-denied` with the approval
+      // decision. The tool-call step published the terminal `tool-output-denied` chunk when it
+      // resolved the decline (#20880), and returned the input transform metadata it computed in
+      // the call's `providerMetadata`. Persist that as is: the transform does not run again here,
+      // where a resume after the rest of the batch parked may no longer have the same policy.
+      // Never invoke toModelOutput or output-phase transforms that expect the tool's output schema.
+      const generateMessageId = () => _internal?.generateId?.() ?? crypto.randomUUID();
       const processDeniedApproval = async (toolCall: z.infer<typeof toolCallOutputSchema>) => {
-        const approval = {
-          id: toolCall.approval!.id,
-          approved: false as const,
-          reason: toolCall.approval!.reason,
-        };
-        // A declined approval has no `result`: persist it as `output-denied` with the approval
-        // decision and enqueue a terminal `tool-output-denied` chunk so live stream clients
-        // resolve the pending tool call (#20880). Do not invoke toModelOutput or output-phase
-        // transforms that legitimately expect the tool's output schema; run input-only
-        // transforms first so the same transcript redaction metadata is persisted on both
-        // denial parts before either the chunk is enqueued or the step bails.
+        if (toolCall.declinePublished) {
+          persistDeniedApproval(
+            rest.messageList,
+            toolCall,
+            toolCall.providerMetadata as ProviderMetadata | undefined,
+            generateMessageId,
+          );
+          return;
+        }
+        // A decline without the mark comes from a batch that suspended before the tool-call step
+        // published declines, and is restored from that snapshot without running the step again.
+        // Nothing published it: transform, publish and persist it here, once. The run's output
+        // records the call first, out of band (`recordRestoredDecline`), so a consumer that tracks the
+        // run's calls can end a call that the run's earlier segment answered without publishing. The
+        // record is not on the chunk: a processor or stream transform may replace or drop the chunk,
+        // and cannot add the record to another call.
+        //
+        // An output processor that fails on the decline leaves it unpublished and unrecorded, like a
+        // fresh decline (see the tool-call step's publishDeclinedApproval). The batch's other settled
+        // calls are still mapped, published and recorded once; then the run fails with the error
+        // (`restoredDeclineFailure`). An `onChunk` that fails on the published decline fails the run
+        // the same way, after the decline is recorded. One that blocks the decline keeps it private and
+        // holds its tripwire, as the tool-call step does for a fresh decline: the other settled calls are
+        // mapped, then the run ends with that tripwire (`heldRestoredDeclineTripwire`), so no later
+        // model step or tool runs.
         const chunk = await transformToolChunk(
           {
             type: 'tool-output-denied',
@@ -578,8 +498,8 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
             payload: {
               toolCallId: toolCall.toolCallId,
               toolName: toolCall.toolName,
-              args: toolCall.args,
-              approval,
+              args: structuredClone(toolCall.args),
+              approval: { id: toolCall.approval!.id, approved: false as const, reason: toolCall.approval!.reason },
             },
           },
           toolCall,
@@ -587,12 +507,25 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         );
         const providerMetadata = withToolPayloadTransformProviderMetadata(
           toolCall.providerMetadata as ProviderMetadata | undefined,
-          chunk.metadata,
+          structuredClone(chunk.metadata),
         ) as ProviderMetadata | undefined;
-        persistDeniedApproval(toolCall, providerMetadata);
-
-        const processed = await processAndEnqueueChunk(chunk, terminalResolutionState);
-        if (processed) await rest.options?.onChunk?.(processed);
+        rest.streamState?.recordRestoredDecline?.(toolCall.toolCallId);
+        let processed: ChunkType<OUTPUT> | null;
+        try {
+          processed = await processAndEnqueueChunk(chunk, terminalResolutionState, tripwire => {
+            heldRestoredDeclineTripwire ??= tripwire;
+          });
+        } catch (error) {
+          restoredDeclineFailure ??= { error };
+          return;
+        }
+        persistDeniedApproval(rest.messageList, toolCall, providerMetadata, generateMessageId);
+        if (!processed) return;
+        try {
+          await rest.options?.onChunk?.(processed);
+        } catch (error) {
+          restoredDeclineFailure ??= { error };
+        }
       };
       const persistResolvedToolCall = (
         toolCall: z.infer<typeof toolCallOutputSchema>,
@@ -641,6 +574,28 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
             },
           });
         }
+      };
+
+      // A restored decline an output processor blocked ends the run once the batch's other settled calls are
+      // mapped, as a fresh decline that was blocked does (see endAtStoppedBatch): with its held tripwire,
+      // unless a settled call's own processing already ended the stream with one. The iteration stops there,
+      // so no later model step or tool runs.
+      const endAtHeldRestoredDeclineTripwire = (tripwire: TripwirePayload) => {
+        if (!publishedTripwire) {
+          publishedTripwire = true;
+          safeEnqueue(rest.controller, { type: 'tripwire', payload: tripwire } as ChunkType<OUTPUT>);
+        }
+        initialResult.stepResult.reason = 'tripwire';
+        initialResult.stepResult.isContinued = false;
+        refreshLatestStepResult();
+        return bail({
+          ...initialResult,
+          messages: {
+            all: rest.messageList.get.all.aiV5.model(),
+            user: rest.messageList.get.input.aiV5.model(),
+            nonUser: rest.messageList.get.response.aiV5.model(),
+          },
+        });
       };
 
       if (
@@ -854,6 +809,10 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
 
         const hasAbortedRequestTool =
           Boolean(rest.options?.abortSignal?.aborted) && inputData.some(toolCall => toolCall.aborted);
+        // A request abort keeps its own ending below.
+        if (heldRestoredDeclineTripwire && !hasAbortedRequestTool) {
+          return endAtHeldRestoredDeclineTripwire(heldRestoredDeclineTripwire);
+        }
         const recoversFromToolErrors = errorResults?.length > 0 && !hasPendingHITL && !hasAbortedRequestTool;
 
         // A delegation hook may bail on a failed delegation (e.g. the sub-agent threw). Consume
@@ -900,6 +859,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
 
         // A cancellation notice records the outcome without making the aborted run continue.
         if (rest.options?.abortSignal?.aborted && inputData.some(tc => tc.aborted)) {
+          abortedRun = true;
           initialResult.stepResult.reason = 'abort';
           initialResult.stepResult.isContinued = false;
           await rest.options?.onAbort?.({ steps: initialResult.output?.steps ?? [], text: '' });
@@ -922,8 +882,8 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         const stepNumberForToolResults = (initialResult?.output?.steps?.length ?? 0) as number;
         const stepsForToolResults = (initialResult?.output?.steps ?? []) as Array<StepResult<ToolSet>>;
         for (const toolCall of inputData) {
-          // A declined approval has no step `result`: persist it as `output-denied` while still
-          // emitting the denial result expected by the public stream/toolResults contract.
+          // A declined approval has no step `result`: persist it as `output-denied`. The
+          // tool-call step already published its terminal `tool-output-denied` chunk.
           if (isDeniedApproval(toolCall)) {
             await processDeniedApproval(toolCall);
             continue;
@@ -1022,6 +982,8 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           if (cause) rest.tracingScope?.set(DELEGATION_FAILURE_KEY, cause);
         }
 
+        if (heldRestoredDeclineTripwire) return endAtHeldRestoredDeclineTripwire(heldRestoredDeclineTripwire);
+
         if (toolEndedRun) initialResult.stepResult.isContinued = false;
 
         const stepTools = readScoped(scopeCtx, STEP_TOOLS_KEY, 'stepTools') as ToolSet | undefined;
@@ -1067,13 +1029,110 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     },
   });
 
+  type MappingStepParams = Parameters<typeof mappingStep.execute>[0];
+  type MappedIteration = z.infer<typeof llmIterationOutputSchema>;
+
+  /**
+   * An output processor blocked a decline of this batch, or failed on it, and the tool-call step
+   * stopped the batch there (see its publishDeclinedApproval). The calls of the batch that settled
+   * are mapped as usual, so one that ran is published, processed and recorded once: the calls
+   * before the decline, and any after it that had already started (work the LLM step started
+   * eagerly, which the tool-call step adopts). A call after it that never started is not mapped.
+   * Then the run ends with the decline's tripwire, or fails with the error of its failed publication
+   * (`declineFailure`: a processor's, which left the decline unpublished, or the caller's `onChunk`, on
+   * a decline already published). The decline itself is not mapped again. A settled call whose own
+   * processing already ended the run, or a request abort, keeps that ending.
+   */
+  async function endAtStoppedBatch(
+    params: MappingStepParams,
+    stoppedAt: number,
+  ): Promise<{ ended: Awaited<ReturnType<MappingStepParams['bail']>> } | { failed: { error: unknown } }> {
+    const stoppedBy = params.inputData[stoppedAt]!;
+    const settled = params.inputData.filter(
+      (toolCall, index) =>
+        index < stoppedAt ||
+        (index > stoppedAt && ('result' in toolCall || toolCall.error !== undefined || toolCall.aborted === true)),
+    );
+    const rawFailure = stoppedBy.declineFailure;
+    const failure =
+      rawFailure === undefined
+        ? undefined
+        : {
+            ...rawFailure,
+            error: rawFailure.serializedError ? deserializeToolError(rawFailure.error) : rawFailure.error,
+          };
+    if (failure !== undefined && settled.length === 0) return { failed: failure };
+    let bailedWith: MappedIteration | undefined;
+    const mapped = await mappingStep.execute({
+      ...params,
+      inputData: settled,
+      bail: (result: MappedIteration) => {
+        bailedWith = result;
+        return undefined as unknown as ReturnType<MappingStepParams['bail']>;
+      },
+    });
+    const iteration = (bailedWith ?? mapped) as MappedIteration;
+    const endedBy = iteration.stepResult.reason;
+    if (endedBy === 'tripwire' || endedBy === 'abort') return { ended: params.bail(iteration) };
+    if (failure !== undefined) {
+      if (!publishedTripwire) return { failed: failure };
+      // A settled call's own processing already ended the stream with its tripwire; the
+      // run keeps that ending, and the decline's failure is logged rather than lost.
+      logLateDeclineFailure(stoppedBy.toolCallId, failure.error);
+    }
+    if (!publishedTripwire) {
+      safeEnqueue(rest.controller, { type: 'tripwire', payload: stoppedBy.declineBlocked! } as ChunkType<OUTPUT>);
+    }
+    const { terminalToolResult: _terminalToolResult, ...ended } = iteration;
+    return {
+      ended: params.bail({
+        ...ended,
+        stepResult: { ...iteration.stepResult, reason: 'tripwire', isContinued: false },
+        messages: {
+          all: rest.messageList.get.all.aiV5.model(),
+          user: rest.messageList.get.input.aiV5.model(),
+          nonUser: rest.messageList.get.response.aiV5.model(),
+        },
+      }),
+    };
+  }
+
+  function logLateDeclineFailure(toolCallId: string | undefined, error: unknown) {
+    rest.logger?.error?.('Publishing a declined tool call failed after the run had already ended or failed', {
+      runId: rest.runId,
+      toolCallId,
+      error,
+    });
+  }
+
   return {
     ...mappingStep,
-    execute: async (params: Parameters<typeof mappingStep.execute>[0]) => {
-      const result = await mappingStep.execute(params);
+    execute: async (params: MappingStepParams) => {
+      publishedTripwire = false;
+      abortedRun = false;
+      restoredDeclineFailure = undefined;
+      heldRestoredDeclineTripwire = undefined;
+      const stoppedAt =
+        params.inputData?.findIndex(
+          toolCall => toolCall.declineBlocked !== undefined || toolCall.declineFailure !== undefined,
+        ) ?? -1;
+      const stopped = stoppedAt < 0 ? undefined : await endAtStoppedBatch(params, stoppedAt);
+      const result =
+        stopped === undefined ? await mappingStep.execute(params) : 'ended' in stopped ? stopped.ended : undefined;
       // The iteration has written its tool results; what follows belongs to the next one.
       const located = readScoped(scopeCtx, STEP_CONTENT_KEY, 'stepContent');
       if (located) rest.messageList.closeStepContent(located.location);
+      // A failed decline publication fails the run once the batch's settled calls are mapped: the
+      // stopped batch's own failure first, else a restored decline's. A tripwire a settled call's
+      // processing published already ended the run; a restored decline's failure is then logged.
+      const failure = stopped && 'failed' in stopped ? stopped.failed : undefined;
+      // Written by the mapping awaited above (processDeniedApproval), not by this function.
+      const restoredFailure = restoredDeclineFailure as { error: unknown } | undefined;
+      if (restoredFailure !== undefined) {
+        if (failure === undefined && !publishedTripwire && !abortedRun) throw restoredFailure.error;
+        logLateDeclineFailure(undefined, restoredFailure.error);
+      }
+      if (failure !== undefined) throw failure.error;
       return result;
     },
   };

@@ -96,7 +96,12 @@ function encodeActiveSubagent(subagent: ActiveSubagentState): HarnessDisplayActi
 
 function encodePending(pending: SessionDisplayPending | null): HarnessDisplayPendingSnapshotV1 | null {
   if (!pending) return null;
-  const { payload: _payload, ...pendingWithoutPayload } = pending;
+  // A pending projected from a stored record can still carry the storage-only consumption mark; it is never public.
+  const {
+    payload: _payload,
+    failedResumeConsumptionUnknown: _failedResumeConsumptionUnknown,
+    ...pendingWithoutPayload
+  } = pending as SessionDisplayPending & { failedResumeConsumptionUnknown?: boolean };
   const encoded: HarnessDisplayPendingSnapshotV1 = pendingWithoutPayload;
   if (pending.payload !== undefined) encoded.payload = toHarnessDisplayJsonValue(pending.payload);
   return encoded;

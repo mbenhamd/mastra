@@ -4,6 +4,11 @@ import type { ObservabilityContext } from '../../../observability';
 import type { ProcessorState, ProcessorStreamWriter } from '../../../processors';
 import type { ProcessorRunner } from '../../../processors/runner';
 import type { RequestContext } from '../../../request-context';
+import {
+  bindToolTerminalSource,
+  claimProcessorOutput,
+  toolTerminalIdentity,
+} from '../../../stream/base/tool-terminal-source';
 import type { ChunkType } from '../../../stream/types';
 
 export interface ProcessChunkDeps<OUTPUT = undefined> {
@@ -41,6 +46,14 @@ export interface ProcessChunkDeps<OUTPUT = undefined> {
    * the inner stream pipeline that shares the same processor states.
    */
   endSpansAfterProcessing?: boolean;
+  /**
+   * The chunk was written to a stream writer (a processor hook's or a
+   * processor-injected tool's `writer.custom` / `writer.write`), not produced
+   * by the run. A tool terminal in it is no occurrence of the run, so it is not
+   * bound: what the processors put out for it is withheld, as the regular
+   * loop's output writer withholds it.
+   */
+  written?: boolean;
 }
 
 /**
@@ -50,14 +63,25 @@ export interface ProcessChunkDeps<OUTPUT = undefined> {
  * stashed for reprocessing (e.g. the non-text part that triggered a
  * BatchPartsProcessor flush), pushing each back through the whole chain.
  *
- * Returns the processed chunk, or `null` if it was blocked by a processor
- * (a tripwire chunk is emitted instead).
+ * Returns the processed chunk, or `null` if a processor blocked it (a
+ * tripwire chunk is emitted instead), dropped it, or put out a part in its
+ * place that was withheld (see the last adjudication).
  *
  * Adjudications:
  * - `drainReprocessParts` (previously main-only, added a month after the
  *   durable engine forked): stashed parts were silently dropped on the
  *   durable engine; both engines now drain.
  * - Error policy stays per-engine via `onProcessorError` (see the hook doc).
+ * - A tool result, tool error or decline is bound to the call it came from
+ *   before the processors see it, as an occurrence of their run (the run's
+ *   processor state map), as `processAndEnqueueOutputChunk` binds the regular
+ *   loop's: the part a processor returns, and each part it reprocesses, goes
+ *   out only once it is claimed for that occurrence (see
+ *   `claimProcessorOutput`). A part naming another call, tool or outcome, one
+ *   made up or kept from another run, and a second part for one occurrence are
+ *   withheld, as if the processor had dropped them. A chunk `written` to a
+ *   stream writer is not bound. With no processors the chunk goes out as the
+ *   producer made it.
  */
 export async function processAndEmitChunk<OUTPUT = undefined>(
   chunk: ChunkType<OUTPUT>,
@@ -69,6 +93,9 @@ export async function processAndEmitChunk<OUTPUT = undefined>(
     await deps.emitChunk(chunk);
     return chunk;
   }
+
+  const identity = deps.written ? undefined : toolTerminalIdentity(chunk);
+  if (identity) bindToolTerminalSource(chunk, identity, processorStates);
 
   const emitTripwire = async (reason?: string, opts?: TripWireOptions<unknown>, processorId?: string) => {
     await deps.emitChunk({
@@ -115,7 +142,7 @@ export async function processAndEmitChunk<OUTPUT = undefined>(
       return null;
     }
 
-    if (processed) {
+    if (processed && claimProcessorOutput(processed, processorStates)) {
       await deps.emitChunk(processed);
       emitted = processed;
     }
@@ -136,7 +163,7 @@ export async function processAndEmitChunk<OUTPUT = undefined>(
         await emitTripwire(r.reason, r.tripwireOptions, r.processorId);
         return emitted;
       }
-      if (r.part != null) {
+      if (r.part != null && claimProcessorOutput(r.part, processorStates)) {
         await deps.emitChunk(r.part);
       }
     }

@@ -38,6 +38,7 @@ import { executeWithContext } from '../observability/utils';
 import { RequestContext } from '../request-context';
 import type { ChunkType } from '../stream';
 import type { MastraModelOutput } from '../stream/base/output';
+import { carryToolTerminalSource } from '../stream/base/tool-terminal-source';
 import type { LanguageModelUsage, ProviderMetadata } from '../stream/types';
 import { deepEqual } from '../utils';
 import { PROCESSOR_EXECUTION_SYMBOL } from '../workflows/constants';
@@ -915,6 +916,24 @@ function buildProcessInputStepSpanOutput(args: {
   return output;
 }
 
+/**
+ * Binds what an output processor made from a part (see `ProcessorRunner.processPart`) to the tool terminal occurrence
+ * `part`, the part that processor was given (not the part the chain was given: an earlier processor may have released
+ * a part it held, or returned another), came from: the part it returned, and a part it stashed for reprocessing (see
+ * `REPROCESS_PART_KEY`) in place of `stashedBefore`, which re-enters the chain with no other record of where it came
+ * from. A part a processor keeps and puts out later is then bound as well. A part already bound keeps its binding.
+ */
+function carryToolTerminalSourceThrough(
+  part: unknown,
+  returned: unknown,
+  state: { customState: Record<string, unknown> },
+  stashedBefore: unknown,
+): void {
+  carryToolTerminalSource(part, returned);
+  const stashed = state.customState[REPROCESS_PART_KEY];
+  if (stashed !== stashedBefore) carryToolTerminalSource(part, stashed);
+}
+
 export class ProcessorRunner {
   public readonly inputProcessors: ProcessorOrWorkflow[];
   public readonly outputProcessors: ProcessorOrWorkflow[];
@@ -1048,12 +1067,25 @@ export class ProcessorRunner {
   ): ChunkType<OUTPUT> | undefined {
     for (const { processorOrWorkflow } of this.outputStreamProcessors) {
       const state = processorStates.get(processorOrWorkflow.id);
-      if (!state) continue;
-      const custom = state.customState as Record<string, unknown>;
-      const stashed = custom[REPROCESS_PART_KEY];
-      if (stashed) {
-        delete custom[REPROCESS_PART_KEY];
-        return stashed as ChunkType<OUTPUT>;
+      if (state) {
+        const custom = state.customState as Record<string, unknown>;
+        const stashed = custom[REPROCESS_PART_KEY];
+        if (stashed) {
+          delete custom[REPROCESS_PART_KEY];
+          return stashed as ChunkType<OUTPUT>;
+        }
+      }
+      if (isProcessorWorkflow(processorOrWorkflow)) {
+        // Steps inside a processor workflow keep their per-processor customState on
+        // `this.processorStates` (not on the workflow's own ProcessorState entry).
+        for (const stepState of this.processorStates.values()) {
+          const custom = stepState.customState as Record<string, unknown>;
+          const stashed = custom[REPROCESS_PART_KEY];
+          if (stashed) {
+            delete custom[REPROCESS_PART_KEY];
+            return stashed as ChunkType<OUTPUT>;
+          }
+        }
       }
     }
     return undefined;
@@ -1702,7 +1734,10 @@ export class ProcessorRunner {
               abortSignal,
             );
 
-            // Extract the processed part from the result if it exists
+            // Extract the processed part from the result if it exists. Each of the workflow's steps binds what it
+            // returns or stashes to the part it was given (see `carryToolTerminalSource` in the workflow's processor
+            // step), so the part the workflow was given lends its occurrence to nothing here: a part one step kept from
+            // another run, or made from one, stays that run's.
             if ('part' in result) {
               processedPart = result.part as ChunkType<OUTPUT> | null | undefined;
             }
@@ -1763,6 +1798,8 @@ export class ProcessorRunner {
 
             // Timed in a finally so a tripwire or error still reports the time spent so far.
             const hookStart = performance.now();
+            const stepInput = processedPart;
+            const stashed = state.customState[REPROCESS_PART_KEY];
             let result: ChunkType | null | undefined;
             try {
               result = await processor.processOutputStream!({
@@ -1794,6 +1831,7 @@ export class ProcessorRunner {
 
             // Track output chunk and update processedPart
             processedPart = result as ChunkType<OUTPUT> | null | undefined;
+            carryToolTerminalSourceThrough(stepInput, processedPart, state, stashed);
             state.addOutputPart(processedPart);
           }
         } catch (error) {
@@ -1878,7 +1916,9 @@ export class ProcessorRunner {
    * (so it receives downstream processing) and emit the results in order.
    *
    * Returns the processed results in emission order. Reprocessing can itself
-   * stash more parts, so this drains until none remain.
+   * stash more parts, so this drains until none remain. A result made in place of
+   * a tool terminal is bound to the call that terminal came from (see
+   * `tool-terminal-source`).
    */
   async drainReprocessParts<OUTPUT>(
     processorStates: Map<string, ProcessorState<OUTPUT>>,
@@ -2907,7 +2947,11 @@ export class ProcessorRunner {
     const resourceId = args.resourceId ?? memoryContext?.resourceId;
     if (!args.memory || !threadId || !resourceId) return undefined;
     // The batch flush cannot forward an observational memory source write guard.
-    if (memoryContext?.observationalMemorySourceWriteGuard ?? args.messageList.serialize().memoryInfo?.observationalMemorySourceWriteGuard) return undefined;
+    if (
+      memoryContext?.observationalMemorySourceWriteGuard ??
+      args.messageList.serialize().memoryInfo?.observationalMemorySourceWriteGuard
+    )
+      return undefined;
 
     return new StateSignalStepBatch({
       memory: args.memory,

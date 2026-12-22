@@ -251,6 +251,30 @@ export const toolCallOutputSchema = toolCallInputSchema.extend({
     .optional(),
   /** Verified untransformed arguments explicitly accepted through edited approval. */
   approvedArgs: z.record(z.string(), z.any()).optional(),
+  // Set on a decline the tool-call step resolved and published (or its output processors
+  // withheld). A decline restored from a run that suspended before the step published declines
+  // has no mark: the mapping step publishes that one.
+  declinePublished: z.literal(true).optional(),
+  // Set on a decline whose published chunk an output processor blocked: the tripwire that ends the
+  // run. The mapping step publishes it once it has mapped the calls before this one; the calls
+  // after it never start.
+  declineBlocked: z
+    .object({
+      reason: z.string(),
+      retry: z.boolean().optional(),
+      metadata: z.unknown().optional(),
+      processorId: z.string().optional(),
+    })
+    .optional(),
+  // Set on a decline whose publication failed: an output processor failed on its chunk (an
+  // ordinary error, not a tripwire), or the caller's `onChunk` failed on the published chunk. The
+  // envelope, not the error value, marks the failure, so a reasonless rejection (`undefined`) is a
+  // failure too. `published` says whether the chunk reached the stream: a decline a processor
+  // failed on is neither published nor recorded, one `onChunk` failed on was both. The calls after
+  // it never start. The mapping step maps the calls of the batch that settled, then throws `error`.
+  declineFailure: z
+    .object({ error: z.any(), serializedError: z.literal(true).optional(), published: z.boolean() })
+    .optional(),
   // Preserve general suspension provenance through workflow serialization so
   // a resumed result can never be mistaken for an uninterrupted terminal tool.
   resumedFromSuspension: z.literal(true).optional(),

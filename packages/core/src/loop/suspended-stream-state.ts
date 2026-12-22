@@ -7,6 +7,7 @@ import type { DehydratedMessageListState } from '../agent/message-list/memory-me
 import type { SerializedMessageListState } from '../agent/message-list/state';
 import type { IMastraLogger } from '../logger';
 import type { MastraMemory } from '../memory/memory';
+import type { CarriedEagerCall } from './workflows/agentic-execution/eager-tool-execution';
 
 type StreamState = { messageList?: SerializedMessageListState | DehydratedMessageListState } & Record<string, unknown>;
 
@@ -22,6 +23,29 @@ export function findSuspendedStreamState(snapshot: any): { stepId: string; strea
     }
   }
   return undefined;
+}
+
+/**
+ * How calls of the parked batch settled that ran eagerly before their iterations adopted them (see
+ * `EagerToolExecutionCoordinator.settledForSuspension`): what the step resolved for each, or the
+ * suspension its body asked for, as the suspension the resumed run restores from carried them.
+ */
+export function findSuspendedEagerCalls(snapshot: any): CarriedEagerCall[] {
+  const suspended = findSuspendedStreamState(snapshot);
+  const settled: unknown = suspended && snapshot.context[suspended.stepId].suspendPayload.__settledEagerCalls;
+  if (!Array.isArray(settled)) return [];
+  return settled.filter((entry): entry is CarriedEagerCall => {
+    if (typeof entry?.toolCallId !== 'string') return false;
+    if (entry.kind === 'output') return 'output' in entry;
+    return (
+      entry.kind === 'suspension' &&
+      typeof entry.suspension === 'object' &&
+      entry.suspension !== null &&
+      typeof entry.suspension.options === 'object' &&
+      entry.suspension.options !== null &&
+      typeof entry.inputAvailableCalled === 'boolean'
+    );
+  });
 }
 
 /**

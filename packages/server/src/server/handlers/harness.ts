@@ -71,7 +71,12 @@ type SessionLifecycleStatus = 'active' | 'closing' | 'closed';
 type PendingInboxKind = 'tool-approval' | 'tool-suspension' | 'question' | 'plan-approval' | 'sandbox-access';
 type PublicPendingResume = Omit<
   NonNullable<SessionRecord['pendingResume']>,
-  'runtimeDependencies' | 'requestContext' | 'toolSurfaceFence' | 'toolSurfaceCallToolNames' | 'subagentBudgetSpent'
+  | 'runtimeDependencies'
+  | 'requestContext'
+  | 'toolSurfaceFence'
+  | 'toolSurfaceCallToolNames'
+  | 'subagentBudgetSpent'
+  | 'failedResumeConsumptionUnknown'
 >;
 type ParsedHarnessEventId = { epoch: string; sequence: number };
 type UrlAttachmentInput = {
@@ -1834,15 +1839,16 @@ function displayStateFromRecord(record: SessionRecord): SessionDisplayState {
 
 function pendingResumeForDisplay(pending: SessionRecord['pendingResume']): PublicPendingResume | null {
   if (!pending) return null;
-  // Strip storage-internal recovery fields (runtimeDependencies and
-  // toolSurfaceFence) and the caller app bag (requestContext) — restored on
-  // resume, never surfaced publicly.
+  // Strip storage-internal recovery fields (runtimeDependencies,
+  // toolSurfaceFence and failedResumeConsumptionUnknown) and the caller app bag
+  // (requestContext) — restored on resume, never surfaced publicly.
   const {
     runtimeDependencies: _runtimeDependencies,
     requestContext: _requestContext,
     toolSurfaceFence: _toolSurfaceFence,
     toolSurfaceCallToolNames: _toolSurfaceCallToolNames,
     subagentBudgetSpent: _subagentBudgetSpent,
+    failedResumeConsumptionUnknown: _failedResumeConsumptionUnknown,
     ...displayPending
   } = pending;
   return displayPending;

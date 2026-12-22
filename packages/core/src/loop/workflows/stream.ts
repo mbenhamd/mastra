@@ -13,6 +13,7 @@ import type { ProcessorState } from '../../processors/runner';
 import { RequestContext } from '../../request-context';
 import { safeClose, safeEnqueue } from '../../stream/base';
 import { getChunkProducedAt, stampChunkProducedAt } from '../../stream/base/produced-at';
+import { claimProcessorOutput } from '../../stream/base/tool-terminal-source';
 import type { ChunkType } from '../../stream/types';
 import { ChunkFrom, isDataChunk } from '../../stream/types';
 import { retainToolHookBinding } from '../../tools/tool-hooks';
@@ -20,12 +21,19 @@ import type { CoreTool } from '../../tools/types';
 import { refreshStepToolsForCaller } from '../../utils';
 import { hydrateRunScopeFromInternal } from '../hydrate-run-scope';
 import { readScoped, writeScoped } from '../run-scope-access';
-import { CONTINUATION_STOP_CAUSE_KEY, STEP_TOOLS_KEY, STEP_USAGE_KEY } from '../run-scope-keys';
+import {
+  CONTINUATION_STOP_CAUSE_KEY,
+  EAGER_TOOL_EXECUTION_KEY,
+  STEP_TOOLS_KEY,
+  STEP_USAGE_KEY,
+} from '../run-scope-keys';
 import { createTerminalToolResultPartId, materializeTerminalToolResult } from '../shared/terminal-tool-result';
 import { TOOL_ABORT_GRACE_MS, TOOL_SETTLE_MARGIN_MS } from '../shared/tool-abort-grace';
+import { findSuspendedEagerCalls } from '../suspended-stream-state';
 import { createTimeoutAbortSignal, isMastraTimeoutError, settledOrElapsed } from '../timeout';
 import type { LoopRun } from '../types';
 import { AGENTIC_EXECUTION_WORKFLOW_ID } from './agentic-execution';
+import { EagerToolExecutionCoordinator } from './agentic-execution/eager-tool-execution';
 import { REQUIRE_TOOL_APPROVAL_FALLBACK_KEY } from './agentic-execution/tool-approval-verdict';
 import { createAgenticLoopWorkflow } from './agentic-loop';
 
@@ -229,6 +237,12 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
           } as ChunkType<OUTPUT>);
         };
 
+        // Whether a part the processors put out here goes out: a tool terminal only once, for an occurrence of the
+        // run that entered these processors (shared with the run's other output paths), so one a processor kept
+        // from another run, made up, or already put out does not (see `claimProcessorOutput`). This writer binds no
+        // part it is given: a tool terminal written to it is no occurrence of the run.
+        const claims = (part: ChunkType<OUTPUT>) => claimProcessorOutput(part, dataChunkProcessorStates!);
+
         // Emit parts a processor stashed for reprocessing (e.g. the non-text part
         // that triggered a BatchPartsProcessor flush). Leaving them stashed lets
         // them leak into the next step — after a retried mid-stream error that
@@ -249,6 +263,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             }
             if (r.part == null) continue;
             const part = r.part as ChunkType<OUTPUT>;
+            if (!claims(part)) continue;
             if (isDataChunk(part)) {
               await dataChunkStreamWriter.custom(part as { type: string; data?: unknown; transient?: boolean });
             } else {
@@ -290,7 +305,7 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
               return;
             }
 
-            if (processed) {
+            if (processed && claims(processed as ChunkType<OUTPUT>)) {
               processedChunk = processed as ChunkType<OUTPUT>;
             } else {
               await drainReprocessed();
@@ -376,7 +391,8 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             return;
           }
 
-          if (processed) safeEnqueue(controller, processed as ChunkType<OUTPUT>);
+          if (processed && claims(processed as ChunkType<OUTPUT>))
+            safeEnqueue(controller, processed as ChunkType<OUTPUT>);
           await drainReprocessed();
           return;
         }
@@ -469,6 +485,18 @@ export function workflowLoopStream<Tools extends ToolSet = ToolSet, OUTPUT = und
             ) as unknown as (typeof stepTools)[string];
           }
           runScope!.set(STEP_TOOLS_KEY, stepTools);
+        }
+        // A batch that parked carries how its calls that ran eagerly settled before their iterations
+        // adopted them: an output, or the suspension a body asked for. A process that does not hold the
+        // coordinator that ran them (a resume on another host) hands these to the iterations, so the
+        // calls do not run again.
+        if (resumeContext && runScope && runScope.get(EAGER_TOOL_EXECUTION_KEY) === undefined) {
+          const settled = findSuspendedEagerCalls(resumeContext.snapshot);
+          if (settled.length > 0) {
+            const restored = new EagerToolExecutionCoordinator(() => 1);
+            restored.restoreSettled(settled);
+            runScope.set(EAGER_TOOL_EXECUTION_KEY, restored);
+          }
         }
       }
 

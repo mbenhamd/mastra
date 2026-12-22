@@ -1522,6 +1522,311 @@ describe('Session synthetic tool_end on unsettled tools (§10.2)', () => {
     }
   });
 
+  describe('declined calls', () => {
+    const decline = (toolCallId: string, reason = 'Not now.') => ({
+      type: 'tool-output-denied',
+      payload: { toolCallId, toolName: 'lookup', approval: { id: toolCallId, approved: false, reason } },
+    });
+    const toolEndsFor = (events: HarnessEvent[], toolCallId: string) =>
+      events.filter(e => e.type === 'tool_end' && (e as { toolCallId?: string }).toolCallId === toolCallId);
+    const toolRollupOf = (events: HarnessEvent[]) =>
+      (events.find(e => e.type === 'run_completed') as { toolRollup?: { count: number; errors: number } } | undefined)
+        ?.toolRollup;
+
+    it('ends a declined call once when its decline is delivered twice', async () => {
+      const { harness, agent } = setup();
+      agent.chunks = [
+        { type: 'tool-call', payload: { toolCallId: 'tc-d', toolName: 'lookup', args: {} } },
+        decline('tc-d'),
+        decline('tc-d'),
+      ];
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        const result = (await session.message({ content: 'hi' })) as any;
+
+        expect(toolEndsFor(events, 'tc-d')).toEqual([
+          expect.objectContaining({ toolName: 'lookup', output: 'Not now.', isError: false }),
+        ]);
+        expect(result.harnessToolReceipts).toEqual([{ toolCallId: 'tc-d', toolName: 'lookup', status: 'error' }]);
+        expect(toolRollupOf(events)).toMatchObject({ count: 1, perTool: { lookup: { count: 1 } } });
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    it('ends nothing for a decline of a call the run never started', async () => {
+      const { harness, agent } = setup();
+      agent.chunks = [decline('tc-unknown')];
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        const result = (await session.message({ content: 'hi' })) as any;
+
+        expect(events.filter(e => e.type === 'tool_end')).toEqual([]);
+        expect(result.harnessToolReceipts).toBeUndefined();
+        expect(toolRollupOf(events)).toMatchObject({ count: 0 });
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    it('ends nothing for a decline that only its own metadata calls restored', async () => {
+      // A restored decline is known from the loop's record on the run's output, never from the chunk:
+      // a processor or stream transform can write any metadata.
+      const { harness, agent } = setup();
+      agent.chunks = [{ ...decline('tc-unknown'), metadata: { mastra: { restoredDecline: true } } }];
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        const result = (await session.message({ content: 'hi' })) as any;
+
+        expect(events.filter(e => e.type === 'tool_end')).toEqual([]);
+        expect(result.harnessToolReceipts).toBeUndefined();
+        expect(toolRollupOf(events)).toMatchObject({ count: 0 });
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    it('keeps suppressing a decline delivered again after the aborted terminal', async () => {
+      const { harness } = setup();
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        // A tool was active on run-x when the turn ended → synthetic abort.
+        (session as any)._currentRunId = 'run-x';
+        (session as any)._activeTools.set('tc-d', {
+          toolCallId: 'tc-d',
+          toolName: 'lookup',
+          args: {},
+          startedAt: Date.now(),
+        });
+        (session as any)._emitAbortedToolEnds();
+
+        (session as any)._emitForChunk({ ...decline('tc-d'), runId: 'run-x' });
+        (session as any)._emitForChunk({ ...decline('tc-d'), runId: 'run-x' });
+
+        expect(toolEndsFor(events, 'tc-d')).toEqual([
+          expect.objectContaining({ isError: true, output: expect.objectContaining({ aborted: true }) }),
+        ]);
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    it('ends a later call that reuses a declined call id', async () => {
+      const { harness, agent } = setup();
+      agent.chunks = [
+        { type: 'tool-call', payload: { toolCallId: 'tc-r', toolName: 'lookup', args: {} } },
+        decline('tc-r', 'First no.'),
+        { type: 'tool-call', payload: { toolCallId: 'tc-r', toolName: 'lookup', args: {} } },
+        decline('tc-r', 'Second no.'),
+      ];
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        await session.message({ content: 'hi' });
+
+        expect(
+          events
+            .filter(e => (e.type === 'tool_start' || e.type === 'tool_end') && (e as any).toolCallId === 'tc-r')
+            .map(e => (e.type === 'tool_end' ? `end:${(e as any).output}` : 'start')),
+        ).toEqual(['start', 'end:First no.', 'start', 'end:Second no.']);
+        expect(toolRollupOf(events)).toMatchObject({ count: 2 });
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    it('ends the parked call a resume declines once, even when the decline is delivered twice', async () => {
+      const { harness, agent } = setup();
+      agent.chunks = [{ type: 'tool-call', payload: { toolCallId: 'tc-p', toolName: 'lookup', args: {} } }];
+      agent.fullOutput = {
+        ...agent.fullOutput,
+        finishReason: 'suspended',
+        suspendPayload: { toolCallId: 'tc-p', toolName: 'lookup', args: {} },
+      };
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        await session.message({ content: 'hi' });
+        const runId = session.getRecord().pendingResume!.runId;
+        expect(toolEndsFor(events, 'tc-p')).toEqual([]);
+
+        agent.chunks = [decline('tc-p'), decline('tc-p')];
+        agent.fullOutput = { ...agent.fullOutput, finishReason: 'stop', suspendPayload: undefined };
+        const resumed = (await session.respondToToolApproval({ approved: false, reason: 'Not now.' })) as any;
+
+        expect(toolEndsFor(events, 'tc-p')).toEqual([
+          expect.objectContaining({ runId, toolName: 'lookup', output: 'Not now.', isError: false }),
+        ]);
+        expect(resumed.harnessToolReceipts).toEqual([{ toolCallId: 'tc-p', toolName: 'lookup', status: 'error' }]);
+        expect(session.getRecord().pendingResume).toBeUndefined();
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    const endsOf = (events: HarnessEvent[], toolCallId: string) =>
+      toolEndsFor(events, toolCallId).map(e => [(e as { runId?: string }).runId, (e as { output?: unknown }).output]);
+
+    it("leaves another run's call with the same id active when a stale decline arrives", async () => {
+      const { harness } = setup();
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        (session as any)._emitForChunk({
+          type: 'tool-call',
+          payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+          runId: 'run-b',
+        });
+
+        (session as any)._emitForChunk({ ...decline('tc-x', 'Stale no.'), runId: 'run-a' });
+        expect(endsOf(events, 'tc-x')).toEqual([]);
+
+        (session as any)._emitForChunk({ ...decline('tc-x', 'Run B no.'), runId: 'run-b' });
+        expect(endsOf(events, 'tc-x')).toEqual([['run-b', 'Run B no.']]);
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    it("leaves another run's call with the same id active when a stale decline meets its own abort tombstone", async () => {
+      const { harness } = setup();
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        // Run A's call was active when its turn ended → synthetic abort and a tombstone.
+        (session as any)._currentRunId = 'run-a';
+        (session as any)._emitForChunk({
+          type: 'tool-call',
+          payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+          runId: 'run-a',
+        });
+        (session as any)._emitAbortedToolEnds();
+        // Run B starts a call under the same id.
+        (session as any)._emitForChunk({
+          type: 'tool-call',
+          payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+          runId: 'run-b',
+        });
+
+        (session as any)._emitForChunk({ ...decline('tc-x', 'Stale no.'), runId: 'run-a' });
+        (session as any)._emitForChunk({ ...decline('tc-x', 'Run B no.'), runId: 'run-b' });
+
+        expect(endsOf(events, 'tc-x')).toEqual([
+          ['run-a', expect.objectContaining({ aborted: true })],
+          ['run-b', 'Run B no.'],
+        ]);
+      } finally {
+        await harness.shutdown();
+      }
+    });
+
+    const lateTerminal = (type: 'tool-result' | 'tool-error', toolCallId: string, runId: string) =>
+      type === 'tool-result'
+        ? { type, payload: { toolCallId, toolName: 'lookup', result: 'Stale result.' }, runId }
+        : { type, payload: { toolCallId, toolName: 'lookup', error: new Error('Stale error.') }, runId };
+
+    it.each(['tool-result', 'tool-error'] as const)(
+      "leaves another run's call with the same id active when an aborted run's late %s arrives",
+      async type => {
+        const { harness } = setup();
+        const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+        try {
+          const events: HarnessEvent[] = [];
+          session.subscribe(e => events.push(e));
+          // Run A's call was active when its turn ended → synthetic abort and a tombstone.
+          (session as any)._currentRunId = 'run-a';
+          (session as any)._emitForChunk({
+            type: 'tool-call',
+            payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+            runId: 'run-a',
+          });
+          (session as any)._emitAbortedToolEnds();
+          // Run B starts a call under the same id.
+          (session as any)._emitForChunk({
+            type: 'tool-call',
+            payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+            runId: 'run-b',
+          });
+
+          (session as any)._emitForChunk(lateTerminal(type, 'tc-x', 'run-a'));
+          (session as any)._emitForChunk({ ...decline('tc-x', 'Run B no.'), runId: 'run-b' });
+
+          expect(endsOf(events, 'tc-x')).toEqual([
+            ['run-a', expect.objectContaining({ aborted: true })],
+            ['run-b', 'Run B no.'],
+          ]);
+        } finally {
+          await harness.shutdown();
+        }
+      },
+    );
+
+    it.each(['tool-result', 'tool-error'] as const)(
+      "leaves another run's call with the same id active when another run's %s arrives",
+      async type => {
+        const { harness } = setup();
+        const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+        try {
+          const events: HarnessEvent[] = [];
+          session.subscribe(e => events.push(e));
+          (session as any)._emitForChunk({
+            type: 'tool-call',
+            payload: { toolCallId: 'tc-x', toolName: 'lookup', args: {} },
+            runId: 'run-b',
+          });
+
+          (session as any)._emitForChunk(lateTerminal(type, 'tc-x', 'run-a'));
+          (session as any)._emitForChunk({ ...decline('tc-x', 'Run B no.'), runId: 'run-b' });
+
+          expect(endsOf(events, 'tc-x').filter(([endRunId]) => endRunId === 'run-b')).toEqual([['run-b', 'Run B no.']]);
+        } finally {
+          await harness.shutdown();
+        }
+      },
+    );
+
+    it('ends a parked call only with the decline of the resume that answers it', async () => {
+      const { harness, agent } = setup();
+      agent.chunks = [{ type: 'tool-call', payload: { toolCallId: 'tc-p', toolName: 'lookup', args: {} } }];
+      agent.fullOutput = {
+        ...agent.fullOutput,
+        finishReason: 'suspended',
+        suspendPayload: { toolCallId: 'tc-p', toolName: 'lookup', args: {} },
+      };
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        const events: HarnessEvent[] = [];
+        session.subscribe(e => events.push(e));
+        await session.message({ content: 'hi' });
+        const runId = session.getRecord().pendingResume!.runId;
+
+        // A decline for the parked call before any resume was admitted answers nothing.
+        (session as any)._emitForChunk({ ...decline('tc-p', 'Early no.'), runId });
+        expect(endsOf(events, 'tc-p')).toEqual([]);
+
+        agent.chunks = [decline('tc-p')];
+        agent.fullOutput = { ...agent.fullOutput, finishReason: 'stop', suspendPayload: undefined };
+        await session.respondToToolApproval({ approved: false, reason: 'Not now.' });
+
+        expect(endsOf(events, 'tc-p')).toEqual([[runId, 'Not now.']]);
+      } finally {
+        await harness.shutdown();
+      }
+    });
+  });
+
   it('does NOT synthesize a tool_end when the tool settled normally (no duplicate)', async () => {
     const { harness, agent } = setup();
     agent.chunks = [
