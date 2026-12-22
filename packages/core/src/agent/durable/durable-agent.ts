@@ -20,7 +20,14 @@ import {
 } from '../../loop/timeout';
 import type { Mastra } from '../../mastra';
 import { DEFAULT_RESTART_CONCURRENCY, runWithConcurrency } from '../../mastra/run-with-concurrency';
-import { createObservabilityContext, getOrCreateSpan, SpanType, EntityType } from '../../observability';
+import {
+  createObservabilityContext,
+  getOrCreateSpan,
+  getResumeTracingContext,
+  getWorkflowResumeTracingContext,
+  SpanType,
+  EntityType,
+} from '../../observability';
 import type { AIModelGenerationSpan, ExportedSpan, Span } from '../../observability';
 import { unwrapMastraTracingProxy } from '../../observability/context';
 import {
@@ -108,6 +115,7 @@ import {
   DurableStepIds,
   markErrorForStreamRejection,
   shouldRejectStream,
+  RECOVER_CHECKPOINT_NOT_AVAILABLE_ERROR_ID,
 } from './constants';
 import {
   DURABLE_STREAM_UNTIL_IDLE_HANDOFF,
@@ -156,6 +164,7 @@ import {
   registerGlobalRunRegistryEntry,
   unpinGlobalRunRegistryEntry,
   markResumeInFlight,
+  deleteRunRegistryEntry,
 } from './run-registry';
 import type { ExtendedRunRegistry } from './run-registry';
 import {
@@ -287,6 +296,7 @@ function shouldReportRecoveryFailure(error: unknown): boolean {
   const errorId = (error as { id?: unknown })?.id;
   return (
     errorId !== RECOVER_SNAPSHOT_NOT_FOUND_ERROR_ID &&
+    errorId !== RECOVER_CHECKPOINT_NOT_AVAILABLE_ERROR_ID &&
     errorId !== RECOVER_RUN_SUSPENDED_ERROR_ID &&
     errorId !== RECOVER_RUN_NOT_ACTIVE_ERROR_ID &&
     errorId !== RECOVER_SHUTDOWN_ERROR_ID
@@ -402,13 +412,6 @@ function mergeRegisteredRunRequestContext(
   }
   return merged;
 }
-
-/**
- * How many candidate `running` rows `listActiveRuns()` fetches from storage
- * per batch. Bounds peak memory to one batch of hydrated snapshots instead of
- * every matching row's snapshot at once (#21501).
- */
-const LIST_ACTIVE_RUNS_STORAGE_BATCH_SIZE = 100;
 
 /**
  * Copy of the context a run is registered with, for a resume that passes no context of its own. The
@@ -773,12 +776,6 @@ export class DurableAgent<
   /** The durable workflow for agent execution */
   #workflow: ReturnType<typeof createDurableAgenticWorkflow> | null = null;
 
-  /**
-   * The engine the workflow instance actually runs on, resolved on first use
-   * (see {@link DurableAgent.resolveWorkflowEngine}). `null` until resolved.
-   */
-  #resolvedWorkflowEngine: 'default' | 'evented' | null = null;
-
   /** Maximum steps for the agentic loop */
   readonly #maxSteps?: number;
 
@@ -992,23 +989,6 @@ export class DurableAgent<
   }
 
   /**
-   * Whether the run's persisted snapshot is still `running`. Without storage,
-   * or with an unreadable snapshot, answers true so `recover()` reports why.
-   */
-  async #isRunningSnapshot(runId: string): Promise<boolean> {
-    const workflowsStore = await this.#mastra?.getStorage()?.getStore('workflows');
-    if (!workflowsStore) return true;
-    const persisted = await workflowsStore.getWorkflowRunById({ runId, workflowName: DurableStepIds.AGENTIC_LOOP });
-    if (!persisted) return false;
-    if (typeof persisted.snapshot !== 'string') return persisted.snapshot?.status === 'running';
-    try {
-      return (JSON.parse(persisted.snapshot) as WorkflowRunState)?.status === 'running';
-    } catch {
-      return true;
-    }
-  }
-
-  /**
    * The transcript as of the crash. The loop snapshot's input only has the one the run
    * started with; later steps keep it in the nested execution workflow's state.
    */
@@ -1066,6 +1046,21 @@ export class DurableAgent<
       typeof persisted.snapshot === 'string'
         ? (JSON.parse(persisted.snapshot) as WorkflowRunState)
         : persisted.snapshot;
+    if (
+      snapshot?.status === 'pending' &&
+      snapshot.context != null &&
+      typeof snapshot.context === 'object' &&
+      !Array.isArray(snapshot.context) &&
+      !Object.prototype.hasOwnProperty.call(snapshot.context, 'input')
+    ) {
+      throw new MastraError({
+        id: RECOVER_CHECKPOINT_NOT_AVAILABLE_ERROR_ID,
+        domain: ErrorDomain.AGENT,
+        category: ErrorCategory.USER,
+        text: `DurableAgent "${this.name}" recover(${runId}): no restartable checkpoint has been persisted yet. Enable recovery: { durableAgents: 'auto' } or a shouldPersistSnapshot policy that includes "running" before starting the run.`,
+        details: { agentName: this.name, runId, snapshotStatus: snapshot.status },
+      });
+    }
     const workflowInput = snapshot?.context?.input as DurableAgenticWorkflowInput | undefined;
     if (!workflowInput || workflowInput.__workflowKind !== 'durable-agent') {
       throw new MastraError({
@@ -1262,6 +1257,7 @@ export class DurableAgent<
       await this.#attachStreamPublisher(runId, { threadId, resourceId });
 
       // Persistent backends may retain chunks from the pre-crash segment.
+      const recoveredDefaults = (await this.#wrappedAgent.getDefaultOptions({ requestContext })) as any;
       const recoverOffset = await this.#getPubsubOffset(runId);
       this.#assertRecoveryActive();
       executionFence.throwIfLost();
@@ -1283,14 +1279,19 @@ export class DurableAgent<
         onChunk: options?.onChunk,
         experimentalTransform: options?.experimentalTransform,
         onStepFinish: options?.onStepFinish,
-        onFinish: options?.onFinish,
+        onFinish: async (result: any) => {
+          await recoveredDefaults?.onFinish?.(result);
+          await options?.onFinish?.(result);
+        },
         onStreamFinished: scheduleAutoCleanup,
         onError: async error => {
+          await recoveredDefaults?.onError?.(error);
           await options?.onError?.(error);
           scheduleAutoCleanup();
         },
         onAbort: async data => {
           try {
+            await recoveredDefaults?.onAbort?.(data);
             await options?.onAbort?.(data);
           } finally {
             scheduleAutoCleanup();
@@ -1778,8 +1779,7 @@ export class DurableAgent<
             ...(resolvedVersionId ? { entityVersionId: resolvedVersionId } : {}),
           },
           tracingPolicy: agentTracingPolicy,
-          tracingOptions: origAgentSpanData?.traceId ? { traceId: origAgentSpanData.traceId } : undefined,
-          ...(origAgentSpanData?.id ? { resumedFromSpanId: origAgentSpanData.id } : {}),
+          resumeFrom: getResumeTracingContext(origAgentSpanData),
           requestContext,
           mastra: this.#mastra,
         });
@@ -2606,34 +2606,7 @@ export class DurableAgent<
    * @internal
    */
   protected resolveWorkflowEngine(): 'default' | 'evented' {
-    if (this.#resolvedWorkflowEngine) return this.#resolvedWorkflowEngine;
-    let engine = this.workflowEngine;
-    if (engine === 'evented' && !this.#mastra) {
-      engine = 'default';
-      this.logger.warn(
-        `EventedAgent '${this.id}' has no Mastra host; running on the default in-process engine. ` +
-          `Register the agent on a Mastra instance (with storage) to get evented execution.`,
-      );
-    } else if (engine === 'evented') {
-      // Read `stores` directly rather than `await getStore('workflows')`: engine
-      // resolution is synchronous (`getWorkflow()` is), and `getStore()` is only
-      // async by signature — it returns `this.stores?.[name]` without awaiting
-      // init, so this sees exactly what the engine's own gate sees.
-      const storage = this.#mastra?.getStorage();
-      const workflowsStore = storage?.stores?.workflows;
-      if (workflowsStore && !(workflowsStore.supportsConcurrentUpdates?.() ?? false)) {
-        engine = 'default';
-        this.logger.warn(
-          `EventedAgent '${this.id}' is registered with ${storage?.name ?? 'a'} storage, which does not apply concurrent ` +
-            `workflow updates atomically (\`supportsConcurrentUpdates()\`); running the durable loop on the default ` +
-            `in-process engine instead. In-flight runs will not resume on their own after a process restart. Use a ` +
-            `storage adapter that supports atomic concurrent updates (for example @mastra/libsql, @mastra/pg or ` +
-            `@mastra/mysql) to get evented execution.`,
-        );
-      }
-    }
-    this.#resolvedWorkflowEngine = engine;
-    return engine;
+    return this.executionEngine.resolveWorkflowEngine(this.logger);
   }
 
   /**
@@ -2644,9 +2617,7 @@ export class DurableAgent<
    * @internal
    */
   protected async ensureEngineWorkersStarted(): Promise<void> {
-    if (this.resolveWorkflowEngine() === 'evented') {
-      await this.#mastra?.__ensureExecutionWorkersStarted();
-    }
+    await this.executionEngine.ensureEngineWorkersStarted(this.logger);
   }
 
   private async persistInitialInput(runId: string, workflowInput: DurableAgenticWorkflowInput): Promise<void> {
@@ -2709,7 +2680,7 @@ export class DurableAgent<
         Object.keys(context).length === 1 &&
         Object.hasOwn(context, 'input')
       ) {
-        await this.deleteTerminalRunSnapshots(runId);
+        await this.deleteRunSnapshots(runId);
       }
     } catch (error) {
       this.logger.warn(`Failed to delete the start snapshot of failed run ${runId}`, { runId, error });
@@ -3191,7 +3162,7 @@ export class DurableAgent<
       if (error) await reportError(error);
       if (!finished) return;
       try {
-        await this.deleteTerminalRunSnapshots(runId);
+        await this.deleteRunSnapshots(runId);
       } catch (deleteError) {
         // Fork (PF-1875): terminal cleanup is best-effort. Storage adapters
         // fail closed inside deleteTerminalRunSnapshots(), but an override or
@@ -3450,19 +3421,7 @@ export class DurableAgent<
    * @internal
    */
   protected async deleteRunSnapshots(runId: string): Promise<void> {
-    try {
-      const workflow = this.getWorkflow();
-      await workflow.deleteWorkflowRunById(runId);
-      const workflowsStore = await this.#mastra?.getStorage()?.getStore('workflows');
-      await workflowsStore?.deleteWorkflowRunById({
-        runId,
-        workflowName: DurableStepIds.AGENTIC_EXECUTION,
-      });
-    } catch (error) {
-      this.#mastra
-        ?.getLogger?.()
-        ?.warn?.(`[DurableAgent] Failed to delete workflow snapshot rows after terminal state`, { runId, error });
-    }
+    await this.deleteTerminalRunSnapshots(runId);
   }
 
   #throwRunIdConflict(runId: string): never {
@@ -5424,7 +5383,11 @@ export class DurableAgent<
         abort,
       };
     } finally {
-      if (!streamWorkflowOwnsDetach) detachExternalAbort();
+      if (!streamWorkflowOwnsDetach) {
+        detachExternalAbort();
+        // The workflow never started: drop the claim, or the run ID stays claimed by this process.
+        await executionFence.settle(async () => {});
+      }
     }
   }
 
@@ -5817,7 +5780,17 @@ export class DurableAgent<
       // authoritative status/ownership/pair reads below. Cold resumes read
       // storage as the authority with no wait.
     }
-    const resolvedResumeLabel = await this.#resolveDurableResumeLabel(runId, options?.toolCallId);
+    let resolvedResumeLabel: { label?: string; persisted: boolean };
+    try {
+      resolvedResumeLabel = await this.#resolveDurableResumeLabel(runId, options?.toolCallId);
+    } catch (error) {
+      // Drop what this call rebuilt, unless another resume of the run has claimed it since.
+      if (coldSnapshot && entry && !entry.workflowExecution && !entry.executionFence) {
+        this.executionRunRegistry.cleanup(runId);
+        deleteRunRegistryEntry(runId, this.#mastra);
+      }
+      throw error;
+    }
     if (!entry || !this.#activeRegistryPairIsValid(runId, entry)) await rehydrate();
     if (!entry || !this.#activeRegistryPairIsValid(runId, entry)) {
       throw new MastraError({
@@ -5957,6 +5930,12 @@ export class DurableAgent<
           details: { agentName: this.name, runId },
         });
       }
+      // A cold resume that is refused leaves no rebuilt state behind for the next caller.
+      const dropUnexecuted = () => {
+        if (priorExecution) return;
+        this.executionRunRegistry.cleanup(runId);
+        deleteRunRegistryEntry(runId, this.#mastra);
+      };
       // Upstream #26686, #31588, #31705: a warm resume holds tools built for an
       // earlier request, which close over its request context, delegation hooks,
       // and tool hooks (#25960). Rebuild them for this approving caller every time
@@ -6015,6 +5994,27 @@ export class DurableAgent<
             if (!reg) continue;
             rebuiltTools.set(reg, refreshStepToolsForCaller(reg.tools ?? {}, requestTools, toolBuildContext));
           }
+        }
+      }
+      if (current) {
+        const registered = getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra) ?? entry;
+        try {
+          await this.__validateToolResumeData({
+            snapshot: current,
+            toolCallId: options?.toolCallId,
+            resumeData,
+            requestContext: resumeRequestContext,
+            executableTools: (pinnedReplacementSurface ??
+              rebuiltTools.get(registered) ??
+              registered.tools ??
+              entry.tools ??
+              {}) as Record<string, unknown>,
+            runId,
+            method: 'resume',
+          });
+        } catch (error) {
+          dropUnexecuted();
+          throw error;
         }
       }
       await this.#coverMemory(executionFence, resumeRequestContext ?? new RequestContext(), false, {
@@ -6209,9 +6209,10 @@ export class DurableAgent<
               ...(origSpanId ? { resumedFromSpanId: origSpanId } : {}),
               ...(resolvedVersionId ? { entityVersionId: resolvedVersionId } : {}),
             },
-            ...(origSpanId ? { resumedFromSpanId: origSpanId } : {}),
+            resumeFrom: getWorkflowResumeTracingContext(entry.agentSpan),
             tracingPolicy: agentTracingPolicy,
             tracingOptions: { traceId: origTraceId },
+            samplingDecision: entry.agentSpan?.isValid,
             requestContext: resolvedOptions.requestContext,
             mastra: this.#mastra,
           });
@@ -6774,6 +6775,8 @@ export class DurableAgent<
         recoveryState;
       const runtimeBindingId = registryEntry.runtimeBindingId;
       if (executionFence.generation !== undefined) {
+        // Before the first await below: the budget is already armed, so its deadline can fire during the announcement.
+        this.#deadlineSaveInputs.set(executionFence, { input: workflowInput, entry: registryEntry });
         const supersededFrom = await this.#recoverySupersededFrom(workflowsStore, runId, claimedSnapshot);
         // Readers of the run's stream, including the superseded execution's own
         // caller, drop what that execution still publishes from here on.
@@ -6786,7 +6789,6 @@ export class DurableAgent<
       }
       setExecutionClaim(requestContext, runId, executionFence.claim);
       registryEntry.executionFence = executionFence;
-      this.#deadlineSaveInputs.set(executionFence, { input: workflowInput, entry: registryEntry });
 
       // 3. Cleanup plumbing (mirrors stream()/resume()).
       let cleanedUp = false;
@@ -6983,7 +6985,7 @@ export class DurableAgent<
             const finished =
               !!result?.status && !['running', 'suspended', 'waiting', 'pending', 'paused'].includes(result.status);
             const settlement = await executionFence.settle(async () => {
-              if (finished) await this.deleteTerminalRunSnapshots(runId);
+              if (finished) await this.deleteRunSnapshots(runId);
             });
             // Fork (PF): a renewal still in flight when restart settled owns the
             // success decision. A recovery that could not prove it still owned the
@@ -7520,109 +7522,7 @@ export class DurableAgent<
    * ```
    */
   async listActiveRuns(options: DurableAgentListActiveRunsOptions = {}): Promise<DurableAgentListActiveRunsResult> {
-    const { threadId, resourceId, fromDate, toDate, perPage, page } = options;
-
-    if (perPage !== undefined && (!Number.isInteger(perPage) || perPage <= 0)) {
-      throw new MastraError({
-        id: 'DURABLE_AGENT_LIST_ACTIVE_RUNS_INVALID_PER_PAGE',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.USER,
-        text: `DurableAgent "${this.name}" listActiveRuns() requires perPage to be a positive integer.`,
-        details: { agentName: this.name, perPage },
-      });
-    }
-    if (page !== undefined && (!Number.isInteger(page) || page < 0)) {
-      throw new MastraError({
-        id: 'DURABLE_AGENT_LIST_ACTIVE_RUNS_INVALID_PAGE',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.USER,
-        text: `DurableAgent "${this.name}" listActiveRuns() requires page to be a non-negative integer.`,
-        details: { agentName: this.name, page },
-      });
-    }
-
-    const workflowsStore = await this.#mastra?.getStorage()?.getStore('workflows');
-
-    if (!workflowsStore) {
-      throw new MastraError({
-        id: 'DURABLE_AGENT_LIST_ACTIVE_RUNS_NO_STORAGE',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.USER,
-        text:
-          `DurableAgent "${this.name}" listActiveRuns() requires storage to discover running runs. ` +
-          `Register the agent on a Mastra instance with persistent storage (e.g. PostgreSQL, LibSQL).`,
-        details: { agentName: this.name },
-      });
-    }
-
-    // Filtering by agentId/threadId happens in application code because those
-    // fields only exist inside each row's `snapshot` JSON — storage adapters
-    // have no predicate for them. Fetch candidates in bounded batches so peak
-    // memory is O(batch size) hydrated snapshots instead of every `running`
-    // row's full snapshot at once (#21501). Only the small per-run summary is
-    // retained across batches; each batch's snapshots are discarded before the
-    // next fetch.
-    const matchedRuns: DurableAgentActiveRun[] = [];
-    for (let storagePage = 0; ; storagePage++) {
-      const { runs, total: storageTotal } = await workflowsStore.listWorkflowRuns({
-        workflowName: DurableStepIds.AGENTIC_LOOP,
-        status: 'running',
-        resourceId,
-        fromDate,
-        toDate,
-        perPage: LIST_ACTIVE_RUNS_STORAGE_BATCH_SIZE,
-        page: storagePage,
-      });
-
-      for (const run of runs) {
-        let snapshot = run.snapshot;
-        if (typeof snapshot === 'string') {
-          try {
-            snapshot = JSON.parse(snapshot) as WorkflowRunState;
-          } catch {
-            continue;
-          }
-        }
-        if (snapshot?.status !== 'running') continue;
-
-        // The persisted workflow input carries the owning agentId. Default-deny:
-        // a snapshot without an input or whose agentId does not match this agent
-        // is skipped so runs cannot leak across agents sharing the same storage.
-        const input = snapshot.context?.input as
-          | { agentId?: string; messageListState?: { memoryInfo?: { threadId?: string; resourceId?: string } } }
-          | undefined;
-        const runAgentId = input?.agentId;
-        if (runAgentId !== this.id) continue;
-
-        const memoryInfo = input?.messageListState?.memoryInfo;
-        const runThreadId = memoryInfo?.threadId;
-        const runResourceId = run.resourceId ?? memoryInfo?.resourceId;
-        if (threadId && runThreadId !== threadId) continue;
-        if (resourceId && runResourceId !== resourceId) continue;
-
-        matchedRuns.push({
-          runId: run.runId,
-          status: 'running',
-          threadId: runThreadId,
-          resourceId: runResourceId,
-          updatedAt: run.updatedAt,
-        });
-      }
-
-      // A short batch means the last page. A batch larger than requested means
-      // the adapter ignored pagination and returned everything in one call —
-      // continuing would refetch the same rows forever.
-      if (runs.length !== LIST_ACTIVE_RUNS_STORAGE_BATCH_SIZE) break;
-      if ((storagePage + 1) * LIST_ACTIVE_RUNS_STORAGE_BATCH_SIZE >= storageTotal) break;
-    }
-
-    const total = matchedRuns.length;
-    const paginatedRuns =
-      perPage !== undefined && page !== undefined
-        ? matchedRuns.slice(page * perPage, (page + 1) * perPage)
-        : matchedRuns;
-
-    return { runs: paginatedRuns, total };
+    return this.executionEngine.listActiveRuns(this.id, this.name, options);
   }
 
   /**
@@ -7680,7 +7580,7 @@ export class DurableAgent<
       // Like discovery, an explicit run is only recovered while its snapshot is
       // `running`: a finished run has nothing to recover, and a suspended one
       // waits for resume().
-      targetRunIds = (await this.#isRunningSnapshot(runId)) ? [runId] : [];
+      targetRunIds = (await this.executionEngine.isRunningSnapshot(runId)) ? [runId] : [];
     } else {
       const { runs } = await this.listActiveRuns(discoveryOptions);
       targetRunIds = runs.map(r => r.runId);
@@ -7759,7 +7659,13 @@ export class DurableAgent<
             }
             if (!started) {
               // The run finished or suspended between discovery and its recovery.
-              if (errorId === RECOVER_SNAPSHOT_NOT_FOUND_ERROR_ID || errorId === RECOVER_RUN_SUSPENDED_ERROR_ID) return;
+              if (
+                errorId === RECOVER_SNAPSHOT_NOT_FOUND_ERROR_ID ||
+                errorId === RECOVER_CHECKPOINT_NOT_AVAILABLE_ERROR_ID ||
+                errorId === RECOVER_RUN_SUSPENDED_ERROR_ID
+              ) {
+                return;
+              }
               const skipped = recoverySkip(error);
               if (skipped) {
                 if (skipped.reason === 'transient-error') {
@@ -8758,6 +8664,7 @@ export class DurableAgent<
   getWorkflow() {
     if (!this.#workflow) {
       this.warnOnRiskyPersistencePolicy();
+      this.#warnOnUnsupportedStorageVersion();
       this.#workflow = this.createWorkflow();
       // Register mastra on the workflow so execution steps can access agents/tools.
       // DurableAgent goes through the normal Agent registration path (not the durable wrapper
@@ -8786,6 +8693,19 @@ export class DurableAgent<
       }
     }
     return this.#workflow;
+  }
+
+  /** Tell an agent that asks for storage version 2 when its store can only keep version 1 runs. */
+  #warnOnUnsupportedStorageVersion(): void {
+    if (this.#storageVersion !== 2) return;
+    // Workflow creation is synchronous; inspect the registered store without initializing it.
+    const storage = this.#mastra?.getStorage();
+    const workflowsStore = storage?.stores?.workflows;
+    if (!workflowsStore || workflowsStore.supportsRunJournal()) return;
+    this.guardrailLogger?.warn(
+      `DurableAgent '${this.id}' sets storageVersion: 2, which ${storage?.name ?? 'the configured'} storage ` +
+        `doesn't support yet; storing new runs as version 1.`,
+    );
   }
 
   /**

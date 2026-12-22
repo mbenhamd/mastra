@@ -78,7 +78,7 @@ describe('DurableAgent storage v2 retention', () => {
     const workflows = await storage.getStore('workflows');
     const loopEntries = () =>
       [...(workflows as any).db.workflowRunEntries.entries()]
-        .filter(([key]) => key.startsWith(DurableStepIds.AGENTIC_LOOP))
+        .filter(([key]) => JSON.parse(key)[0] === DurableStepIds.AGENTIC_LOOP)
         .flatMap(([, entries]) => entries as { kind: string }[]);
     const count = (kind: string) => loopEntries().filter(entry => entry.kind === kind).length;
 

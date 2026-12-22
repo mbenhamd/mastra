@@ -119,13 +119,14 @@ const RUNS_ON_WRAPPER = new Set([
   'titleUiMessages',
   'updateObjectiveOptions',
   'updateThreadPeerAdvertisement',
-  // Fork-only Agent members (PF-11637 sync): the fork DurableAgent has always inherited these, and they read
+  // Fork-only Agent members (PF-11637 sync): the fork DurableAgent inherits these, and they read
   // configuration through members it forwards. The fork DurableAgent overrides its run entry points (stream,
   // generate, resume, approvals, recovery) itself, so those are not listed here.
   '__assertAgentResumePreflight',
   '__fixedMemory',
   '__getAgenticLoopEditedApprovalResume',
   '__hasEffectiveMemory',
+  '__validateToolResumeData',
   '_internalRegisterStreamRun',
   'getResolvedConfiguredProcessors',
   'getRunOutput',

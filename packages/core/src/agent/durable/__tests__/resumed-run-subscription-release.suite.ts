@@ -97,7 +97,8 @@ function trackSubscriptions(pubsub: ClosablePubSub) {
   });
   return (runId: string) => ({
     stream: live.get(AGENT_STREAM_TOPIC(runId)) ?? 0,
-    control: live.get(AGENT_CONTROL_TOPIC(runId)) ?? 0,
+    // Fork abort topics are bound to one execution: AGENT_CONTROL_TOPIC(runId, runtimeBindingId).
+    control: [...live].filter(([topic]) => topic.startsWith(AGENT_CONTROL_TOPIC(runId))).reduce((n, [, c]) => n + c, 0),
   });
 }
 

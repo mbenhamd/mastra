@@ -153,10 +153,14 @@ describe('DurableAgent resume claim loser (#27365)', () => {
     }).writeSnapshot(snapshot, row?.resourceId);
   }
 
-  async function suspend(durableAgent: ReturnType<typeof setup>['durableAgent']) {
+  // A cold resume must prove the run's thread and resource (PF-1875).
+  const owner = { thread: 'loser-thread', resource: 'loser-resource' };
+
+  async function suspend(durableAgent: ReturnType<typeof setup>['durableAgent'], memory?: typeof owner) {
     let suspended = false;
     const started = await durableAgent.stream('Archive a', {
       requireToolApproval: true,
+      ...(memory ? { memory } : {}),
       onSuspended: () => {
         suspended = true;
       },
@@ -429,12 +433,12 @@ describe('DurableAgent resume claim loser (#27365)', () => {
         undefined,
         from,
       );
-      const runId = await suspend(durableAgent);
+      const runId = await suspend(durableAgent, owner);
       globalRunRegistry.delete(runId);
       const coldAgent = createDurableAgent({ agent: durableAgent.agent, pubsub, storageVersion: to });
       new Mastra({ agents: { 'loser-agent': coldAgent }, logger: false, storage, pubsub });
 
-      const resumed = await coldAgent.resume(runId, { approved: true });
+      const resumed = await coldAgent.resume(runId, { approved: true }, { memory: owner });
       const chunks = await drain(resumed.fullStream);
       resumed.cleanup();
 

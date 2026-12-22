@@ -10986,6 +10986,19 @@ export class Agent<
     return this.#getAgenticLoopSnapshotMemoryInfo(existingSnapshot);
   }
 
+  /** The check below, for a durable resume to run before it publishes or starts anything. */
+  protected __validateToolResumeData(args: {
+    snapshot: WorkflowRunState;
+    toolCallId: string | undefined;
+    resumeData: unknown;
+    requestContext: RequestContext | undefined;
+    executableTools?: Record<string, unknown>;
+    runId: string;
+    method: string;
+  }): Promise<void> {
+    return this.#validateToolResumeData(args);
+  }
+
   /**
    * Rejects resume data that fails the suspended tool's `resumeSchema` while the run is
    * still suspended. Otherwise the tool-call step hands the validation error to the model,
