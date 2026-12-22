@@ -39,6 +39,7 @@ import {
   workflowLifecycleEventsAreSuppressed,
 } from '../lifecycle-events';
 import type { WorkflowLifecycleEvent } from '../lifecycle-events';
+import { isPlainObject } from '../nested-state';
 import { buildStepResultAccessors } from '../run-journal';
 import type { ParentStateLink } from '../run-journal';
 import type { Step, SuspendOptions } from '../step';
@@ -55,6 +56,7 @@ import type {
 } from '../types';
 import {
   applyStateDelta,
+  applyStateMutations,
   validateStepInput,
   createDeprecationProxy,
   defineLazyWriter,
@@ -69,12 +71,6 @@ import {
 import { prepareStepSnapshot } from './entry';
 import type { PersistStepUpdateParams } from './entry';
 import { omitForeachProgress } from './foreach-progress';
-
-function isRecordState(value: unknown): value is Record<string, any> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
 
 export interface ExecuteStepParams extends ObservabilityContext {
   workflowId: string;
@@ -104,6 +100,12 @@ export interface ExecuteStepParams extends ObservabilityContext {
   perStep?: boolean;
   /** @internal Let foreach release its queue slot before awaiting canonical result delivery. */
   deferLifecycleResult?: (emission: Promise<void>) => void;
+  /**
+   * @internal Set by a foreach that checkpoints its items itself. The step hands over the canonical
+   * events of its result instead of writing the result, and the foreach publishes them once its
+   * checkpoint is stored.
+   */
+  deferStepResult?: (lifecycleEvents: WorkflowLifecycleEvent[]) => void;
   /** Authored graph entry description to attach to the step span (e.g. mapping steps) */
   entryDescription?: string;
   /** Authored graph entry metadata to attach to the step span (e.g. mapping steps) */
@@ -136,6 +138,7 @@ export async function executeStep(
     iterationCount,
     perStep,
     deferLifecycleResult,
+    deferStepResult,
     entryDescription,
     entryMetadata,
     ...rest
@@ -272,7 +275,8 @@ export async function executeStep(
   // Whether this start write may overwrite the stored `suspended` snapshot with `running`.
   // A foreach iteration keeps the existing per-iteration handling, so the exception never applies
   // there (a resume carrying data still must not overwrite the suspended step record early).
-  const recordResumedStepStartException = (isResume || isPayloadFreeResumeTarget) && !isForeachIteration;
+  const recordResumedStepStartException =
+    ((isResume && resumeDataToUse !== undefined) || isPayloadFreeResumeTarget) && !isForeachIteration;
 
   // Extract suspend data if this step was previously suspended. A payload-free resume of a
   // step stored as `running` must keep reading its `suspendPayload`, exactly as a resume with
@@ -356,39 +360,42 @@ export async function executeStep(
   // per item (#26214). Engines that replay durable operations (Inngest) keep the write.
   const skipStartWrite = executionContext.foreachIndex !== undefined && !engine.requiresDurableContextSerialization();
 
-  if (!executionContext.transientExecution && !skipStartWrite) {
-    // Ordinary branches share progress until the serialized write boundary.
-    // Foreach iterations retain separate results because they share a step id.
-    const startStepResults =
-      executionContext.foreachIndex === undefined ? stepResults : { ...stepResults, [step.id]: stepInfo };
-    if (executionContext.foreachIndex === undefined) {
-      stepResults[step.id] = stepInfo as StepResult<any, any, any, any>;
+  if (!executionContext.transientExecution) {
+    let startPersist: PersistWorkflowStepUpdateResult | void = undefined;
+    if (!skipStartWrite) {
+      // Ordinary branches share progress until the serialized write boundary.
+      // Foreach iterations retain separate results because they share a step id.
+      const startStepResults =
+        executionContext.foreachIndex === undefined ? stepResults : { ...stepResults, [step.id]: stepInfo };
+      if (executionContext.foreachIndex === undefined) {
+        stepResults[step.id] = stepInfo as StepResult<any, any, any, any>;
+      }
+      startPersist = await engine.persistStepUpdate({
+        workflowId,
+        runId,
+        resourceId,
+        serializedStepGraph,
+        stepResults: startStepResults as Record<string, StepResult<any, any, any, any>>,
+        executionContext,
+        workflowStatus: 'running',
+        requestContext,
+        phase: 'start',
+        // Upstream #27127 persists the resumed step's start. Adopted on storage v2 only: a storage v1
+        // run keeps the suspended record as its durable resume artifact until the resumed step
+        // settles, and a restart replays the step from its resume claim.
+        recordResumedStepStart: recordResumedStepStartException && engine.getRunJournal(runId) !== undefined,
+        // A foreach's iterations all run this step, so their writes would name the same step at the
+        // same time. Its result is written when the foreach ends. A loop runs one iteration at a time
+        // and can't be a parallel or branch arm, so nothing else of the run is in flight here: the
+        // write is a boundary write and stores the state each iteration starts from, as v1 does.
+        stepIds:
+          executionContext.foreachIndex !== undefined ? [] : iterationCount !== undefined ? undefined : [step.id],
+      });
     }
-    const startPersist = await engine.persistStepUpdate({
-      workflowId,
-      runId,
-      resourceId,
-      serializedStepGraph,
-      stepResults: startStepResults as Record<string, StepResult<any, any, any, any>>,
-      executionContext,
-      workflowStatus: 'running',
-      requestContext,
-      phase: 'start',
-      recordResumedStepStart: recordResumedStepStartException,
-      // A foreach's iterations all run this step, so their writes would name the same step at the
-      // same time. Its result is written when the foreach ends. A loop runs one iteration at a time
-      // and can't be a parallel or branch arm, so nothing else of the run is in flight here: the
-      // write is a boundary write and stores the state each iteration starts from, as v1 does.
-      stepIds: executionContext.foreachIndex !== undefined ? [] : iterationCount !== undefined ? undefined : [step.id],
-      // Upstream #27127 persists the resumed step's start (`recordResumedStepStart`). Not adopted:
-      // fork storage admits only result statuses for an ordinary resume (a `running` write over
-      // the suspended row is `protected_state`, storage/domains/workflows/resume.ts), so the
-      // suspended record stays the durable resume artifact until the resumed step settles.
-    });
-    // A start write can be acknowledged after another worker cancels the run.
-    // Recheck before emitting the start event or entering user step code. A
-    // durable cancel request for this lineage stops here too, so loop
-    // iterations and later steps honour it before running user code.
+    // A start write can be acknowledged after another worker cancels the run, and a foreach item
+    // that skips its start write has no other check. Recheck before emitting the start event or
+    // entering user step code. A durable cancel request for this lineage stops here too, so loop
+    // and foreach iterations and later steps honour it before running user code.
     let startDisposition: WorkflowRunStatus | 'superseded' | undefined;
     let cancelRequest: WorkflowCancelRequestV1 | undefined;
     if (startPersist && startPersist.status !== 'persisted' && startPersist.status !== 'protected_state') {
@@ -487,7 +494,7 @@ export async function executeStep(
 
     // If executeWorkflowStep returns a result, wrap it in StepExecutionResult
     if (workflowResult !== null) {
-      if (isRecordState(sharedState) && isRecordState(executionContext.state)) {
+      if (isPlainObject(sharedState) && isPlainObject(executionContext.state)) {
         // Platform hooks may replace the branch state with the nested result's
         // state. Merge it into the shared root before the completed result is
         // persisted, so a sibling cannot observe completion with stale state.
@@ -1035,25 +1042,19 @@ export async function executeStep(
     }
   }
 
-  if (stepRetryResult.ok && stepRetryResult.result.contextMutations.stateUpdate != null) {
-    const stateUpdate = stepRetryResult.result.contextMutations.stateUpdate;
-    if (executionContext.foreachIndex === undefined) {
-      // Parallel branches share the engine-owned state object. Merge the
-      // update in place before the result enters the persistence queue so a
-      // sibling cannot snapshot stale state alongside newer step results.
-      if (isRecordState(executionContext.state) && isRecordState(stateUpdate)) {
-        Object.assign(executionContext.state, stateUpdate);
-      } else {
-        executionContext.state = stateUpdate;
-      }
-    } else {
-      // Foreach iterations retain their isolated state update until the
-      // iteration result is applied by the parent control-flow handler.
-      executionContext.state =
-        isRecordState(executionContext.state) && isRecordState(stateUpdate)
-          ? { ...executionContext.state, ...stateUpdate }
-          : stateUpdate;
-    }
+  // The state the step's changes apply to. A foreach iteration's changes are applied to it by the
+  // foreach, so its result returns them unapplied.
+  const sharedState = executionContext.state;
+  const stateMutations = stepRetryResult.ok ? stepRetryResult.result.contextMutations : undefined;
+  if (stateMutations && (stateMutations.stateUpdate != null || stateMutations.stateDelta)) {
+    // Parallel branches share the engine-owned state object. Merge the update in place before the
+    // result enters the persistence queue so a sibling cannot snapshot stale state alongside newer
+    // step results. Foreach iterations retain their isolated state update until the iteration
+    // result is applied by the parent control-flow handler.
+    executionContext.state = applyStateMutations(
+      executionContext.foreachIndex !== undefined && isPlainObject(sharedState) ? { ...sharedState } : sharedState,
+      stateMutations,
+    );
   }
 
   delete executionContext.activeStepsPath[step.id];
@@ -1109,6 +1110,7 @@ export async function executeStep(
     suppressLifecycleEvents,
     emitLegacy: !skipEmits,
     deferLifecycleResult,
+    deferStepResult,
     iterationCount,
     phase: 'step-result',
   });
@@ -1133,24 +1135,26 @@ export async function executeStep(
     });
   }
 
-  const stepResult = {
-    ...omitPriorCompletionFields(stepInfo),
-    ...execResults,
-  } as StepResult<any, any, any, any>;
+  // Return the object the fence write stored: storage v2 writes a step result again when its
+  // reference changes.
+  const stepResult = publicationBlocked
+    ? ({ ...stepResultForFence, ...execResults } as StepResult<any, any, any, any>)
+    : stepResultForFence;
 
   return {
     result: stepResult,
     stepResults: { [step.id]: stepResult },
-    mutableContext: {
-      ...engine.buildMutableContext({
-        ...executionContext,
-        state: stepRetryResult.ok
-          ? (stepRetryResult.result.contextMutations.stateUpdate ?? executionContext.state)
-          : executionContext.state,
-      }),
-      stateBase: stepRetryResult.ok ? stepRetryResult.result.contextMutations.stateBase : undefined,
-      stateDelta: stepRetryResult.ok ? stepRetryResult.result.contextMutations.stateDelta : undefined,
-    },
+    mutableContext:
+      executionContext.foreachIndex === undefined
+        ? engine.buildMutableContext(executionContext)
+        : {
+            ...engine.buildMutableContext({
+              ...executionContext,
+              state: stateMutations?.stateUpdate ?? sharedState,
+            }),
+            stateBase: stateMutations?.stateBase,
+            stateDelta: stateMutations?.stateDelta,
+          },
     // Serialize requestContext only for engines that restore it from
     // serialized results (Inngest memoization); the default engine keeps
     // the original reference and never reads this field, so serializing
@@ -1443,6 +1447,37 @@ function iterationWriteView(params: {
   };
 }
 
+/**
+ * Whether a step result's canonical events may be published after its write settled with `outcome`.
+ * `canonicalEvents` is unset when storage did not narrow them, so all of the result's own apply.
+ */
+export async function admitStepResultPublication(
+  engine: DefaultExecutionEngine,
+  write: PersistStepUpdateParams,
+  outcome: PersistWorkflowStepUpdateResult | void,
+): Promise<{ blocked: true } | { blocked: false; canonicalEvents?: WorkflowLifecycleEvent[] }> {
+  const { workflowId, runId, executionContext, workflowStatus } = write;
+  if (executionContext.transientExecution) return { blocked: false };
+  const isProtectedIntermediateWrite = outcome?.status === 'protected_state' && workflowStatus === 'running';
+  // An accepted write can be acknowledged after a remote cancellation has
+  // already published its terminal event. Keep the publication-time check
+  // until storage and delivery share an ordered lifecycle authority.
+  if (!outcome || outcome.status === 'persisted' || isProtectedIntermediateWrite) {
+    const executionGeneration = requireWorkflowExecutionGeneration(
+      executionContext.executionGeneration,
+      `Workflow step result ${workflowId}/${runId}/${write.phase}`,
+    );
+    const disposition = await engine.getAuthoritativeExecutionDisposition({ workflowId, runId, executionGeneration });
+    if (disposition) return { blocked: true };
+  }
+  if (outcome && outcome.status !== 'persisted' && !isProtectedIntermediateWrite) return { blocked: true };
+  if (outcome?.status === 'persisted') return { blocked: false, canonicalEvents: outcome.acceptedEvents ?? [] };
+  if (engine.options?.pruneSnapshot) {
+    return { blocked: false, canonicalEvents: prepareStepSnapshot(engine, write).prunedLifecycleEvents ?? [] };
+  }
+  return { blocked: false };
+}
+
 async function persistThenPublishStepResult(params: {
   engine: DefaultExecutionEngine;
   workflowId: string;
@@ -1465,6 +1500,7 @@ async function persistThenPublishStepResult(params: {
   suppressLifecycleEvents: boolean;
   emitLegacy: boolean;
   deferLifecycleResult?: (emission: Promise<void>) => void;
+  deferStepResult?: (lifecycleEvents: WorkflowLifecycleEvent[]) => void;
   /** Set when this step is the body of a loop iteration. */
   iterationCount?: number;
   phase: string;
@@ -1476,6 +1512,10 @@ async function persistThenPublishStepResult(params: {
     params.stepResults[params.stepId] = params.execResults;
   }
   const lifecycleEvents = collectStepResultLifecycleEvents(params);
+  if (params.deferStepResult) {
+    params.deferStepResult(lifecycleEvents);
+    return false;
+  }
   let canonicalEventsForPublication: WorkflowLifecycleEvent[] | undefined;
   const isCompositeChild =
     params.executionContext.foreachIndex !== undefined || params.executionContext.executionPath.length > 1;
@@ -1498,34 +1538,9 @@ async function persistThenPublishStepResult(params: {
       phase: params.phase,
     };
     const outcome: PersistWorkflowStepUpdateResult | void = await params.engine.persistStepUpdate(persistenceParams);
-    // An accepted write can be acknowledged after a remote cancellation has
-    // already published its terminal event. Keep the publication-time check
-    // until storage and delivery share an ordered lifecycle authority.
-    const needsAuthorityFallback =
-      !outcome ||
-      outcome.status === 'persisted' ||
-      (outcome.status === 'protected_state' && workflowStatus === 'running');
-    if (needsAuthorityFallback) {
-      const executionGeneration = requireWorkflowExecutionGeneration(
-        params.executionContext.executionGeneration,
-        `Workflow step result ${params.workflowId}/${params.runId}/${params.stepId}`,
-      );
-      const disposition = await params.engine.getAuthoritativeExecutionDisposition({
-        workflowId: params.workflowId,
-        runId: params.runId,
-        executionGeneration,
-      });
-      if (disposition) return true;
-    }
-    const isProtectedIntermediateWrite = outcome?.status === 'protected_state' && workflowStatus === 'running';
-    if (outcome && outcome.status !== 'persisted' && !isProtectedIntermediateWrite) {
-      return true;
-    }
-    if (outcome?.status === 'persisted') {
-      canonicalEventsForPublication = outcome.acceptedEvents ?? [];
-    } else if (params.engine.options?.pruneSnapshot) {
-      canonicalEventsForPublication = prepareStepSnapshot(params.engine, persistenceParams).prunedLifecycleEvents ?? [];
-    }
+    const publication = await admitStepResultPublication(params.engine, persistenceParams, outcome);
+    if (publication.blocked) return true;
+    canonicalEventsForPublication = publication.canonicalEvents;
   }
 
   if (params.suppressLifecycleEvents) {

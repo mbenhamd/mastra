@@ -13,7 +13,12 @@ import { PUBSUB_SYMBOL, STREAM_FORMAT_SYMBOL, WORKFLOW_CANCELLED_SYMBOL } from '
 import type { DefaultExecutionEngine } from '../default';
 import { workflowChildTermination as workflowTermination } from '../execution-outcome';
 import { isFrameworkCondition } from '../framework-condition';
-import { workflowLifecycleEventsAreSuppressed } from '../lifecycle-events';
+import {
+  publishWorkflowLifecycleEvent,
+  requireWorkflowExecutionGeneration,
+  workflowLifecycleEventsAreSuppressed,
+} from '../lifecycle-events';
+import type { WorkflowLifecycleEvent } from '../lifecycle-events';
 import { buildStepResultAccessors } from '../run-journal';
 import { isOwnRunFenceConflict } from '../run-ownership';
 import type { ConditionFunction, InnerOutput, LoopConditionFunction } from '../step';
@@ -44,9 +49,10 @@ import {
   resolveForeachConcurrency,
 } from '../utils';
 import { isWorkflowRunCanceled } from './entry';
+import type { PersistStepUpdateParams } from './entry';
 import { getForeachProgress, omitForeachProgress } from './foreach-progress';
 import type { ForeachProgress } from './foreach-progress';
-import { emitStepResultEvents } from './step';
+import { admitStepResultPublication, emitStepResultEvents } from './step';
 import type { ExecuteStepParams } from './step';
 
 /**
@@ -1252,6 +1258,8 @@ export async function executeForeach(
     ({ ...runningFields, metadata: { ...stepInfo.metadata, foreachProgress } }) as StepResult<any, any, any, any>;
   /** Items finished since the latest progress write started. */
   let unsentItems: number[] = [];
+  /** Canonical events of the items that ended since then, published once a write is stored. */
+  let unpublishedEvents: WorkflowLifecycleEvent[] = [];
 
   // Finished items are checkpointed on one serialized chain per foreach: at most one
   // write in flight, and items that finish meanwhile are folded into the next write,
@@ -1271,8 +1279,10 @@ export async function executeForeach(
         executionContext.activeStepsPath[stepId] = executionContext.executionPath;
         const indices = unsentItems;
         unsentItems = [];
+        const lifecycleEvents = unpublishedEvents;
+        unpublishedEvents = [];
         try {
-          await engine.persistStepUpdate({
+          const write: PersistStepUpdateParams = {
             workflowId,
             runId,
             resourceId,
@@ -1282,8 +1292,23 @@ export async function executeForeach(
             executionContext,
             workflowStatus: 'running',
             requestContext,
+            lifecycleEvents,
             phase: `foreach-progress.${checkpointCount++}`,
-          });
+          };
+          const outcome = await engine.persistStepUpdate(write);
+          if (lifecycleEvents.length === 0) continue;
+          // Fork (PF-3750): an item's canonical events follow the write that stores its result.
+          const publication = await admitStepResultPublication(engine, write, outcome);
+          if (publication.blocked) {
+            // Another owner settled the run and published its terminal event: start no more
+            // items, and append nothing after it.
+            canceledResult ??= { ...stepInfo, status: 'canceled', output: results, endedAt: Date.now() };
+            checkpointClosed = true;
+            killQueue();
+            if (inFlight === 0) resolveCompletion?.();
+          } else {
+            publishItemEvents(publication.canonicalEvents ?? lifecycleEvents);
+          }
         } catch (err) {
           checkpointError = err instanceof Error ? err : new Error(String(err));
           // A refused checkpoint means another process took the run over; its claim logged that.
@@ -1310,10 +1335,14 @@ export async function executeForeach(
     checkpointChain ??= runCheckpointChain();
   };
 
-  /** Stops scheduling checkpoints and waits for the write in flight, if any. */
+  /**
+   * Stops scheduling checkpoints and waits for the write in flight, if any. The entry's own write
+   * stores the items that ended since, unless their events still wait for a write.
+   */
   const drainCheckpoints = async () => {
-    checkpointClosed = true;
+    if (unpublishedEvents.length === 0) checkpointClosed = true;
     await checkpointChain;
+    checkpointClosed = true;
   };
 
   // Use a fastq callback-based queue for fluid concurrency.
@@ -1328,6 +1357,28 @@ export async function executeForeach(
   let resolveCompletion: (() => void) | undefined;
   const lifecycleResultEmissions: Promise<void>[] = [];
   const lifecycleResultEmissionErrors: unknown[] = [];
+
+  /** Publishes in the background, so a slow subscriber holds neither a queue slot nor a write. */
+  const trackLifecycleResultEmission = (emission: Promise<void>) => {
+    lifecycleResultEmissions.push(
+      emission.catch(error => {
+        lifecycleResultEmissionErrors.push(error);
+      }),
+    );
+  };
+  const publishItemEvents = (events: WorkflowLifecycleEvent[]) => {
+    const executionGeneration = requireWorkflowExecutionGeneration(
+      executionContext.executionGeneration,
+      `Workflow run ${workflowId}/${runId}`,
+    );
+    trackLifecycleResultEmission(
+      (async () => {
+        for (const event of events) {
+          await publishWorkflowLifecycleEvent({ pubsub, workflowId, runId, executionGeneration, event });
+        }
+      })(),
+    );
+  };
 
   /** Publish a workflow-step-progress event for a single foreach iteration. */
   const emitIterationProgress = (
@@ -1360,7 +1411,12 @@ export async function executeForeach(
   };
 
   /** Execute a single foreach iteration and return its result. */
-  const executeForeachIteration = (item: any, k: number, resumeToUse: typeof resume) =>
+  const executeForeachIteration = (
+    item: any,
+    k: number,
+    resumeToUse: typeof resume,
+    deferStepResult: ExecuteStepParams['deferStepResult'],
+  ) =>
     executeChildEntry(engine, step, {
       workflowId,
       runId,
@@ -1381,13 +1437,9 @@ export async function executeForeach(
       disableScorers,
       serializedStepGraph,
       perStep,
-      deferLifecycleResult: emission => {
-        lifecycleResultEmissions.push(
-          emission.catch(error => {
-            lifecycleResultEmissionErrors.push(error);
-          }),
-        );
-      },
+      deferLifecycleResult: trackLifecycleResultEmission,
+      // The progress checkpoint stores each item's result, state and events in one write.
+      ...(checkpointProgress ? { deferStepResult } : {}),
     });
 
   /** Handle a non-success result (suspended or failed). Kills the queue so remaining items are skipped. */
@@ -1455,7 +1507,10 @@ export async function executeForeach(
         return;
       }
 
-      const stepExecResult = await executeForeachIteration(item, k, resumeToUse);
+      let itemEvents: WorkflowLifecycleEvent[] = [];
+      const stepExecResult = await executeForeachIteration(item, k, resumeToUse, events => {
+        itemEvents = events;
+      });
       const result = stepExecResult.result as ForeachStepResult;
 
       // No await until the item is recorded: a write that carries the item's state
@@ -1486,6 +1541,9 @@ export async function executeForeach(
         };
         unsentItems.push(k);
         stepResults[stepId] = runningWithProgress();
+      }
+      if (checkpointProgress && (result.status === 'success' || itemEvents.length > 0)) {
+        unpublishedEvents.push(...itemEvents);
         // Not awaited: holding the queue slot for the write would change which
         // items start before a sibling suspends and stops the queue.
         scheduleCheckpoint();
@@ -1580,9 +1638,9 @@ export async function executeForeach(
       resolveCompletion = resolve;
     });
   }
+  await drainCheckpoints();
   await Promise.all(lifecycleResultEmissions);
   if (lifecycleResultEmissionErrors.length > 0) throw lifecycleResultEmissionErrors[0];
-  await drainCheckpoints();
   // The progress checkpoints mark the foreach as active; it is not once every item has ended.
   delete executionContext.activeStepsPath[stepId];
   if (checkpointError && !errorResult && !canceledResult) {

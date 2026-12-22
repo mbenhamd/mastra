@@ -218,3 +218,21 @@ export function currentRunGeneration(runId: string): number | undefined {
 export function resolveRunFence(store: object, fence: RunFence | undefined, runId?: string): RunFence | undefined {
   return fence ?? getRunFenceContext()?.current()?.fenceFor(store, runId);
 }
+
+/**
+ * Throws {@link RunFenceConflictError} when the durable run execution this is called from no longer
+ * holds the run's current claim, as a write to `runId` would. For an execution that learns from a
+ * read that its run went on without it, and so has nothing left to write.
+ *
+ * @internal
+ */
+export async function assertRunFenceHeld(
+  store: { getRunOwnership(args: { runId: string }): Promise<RunOwnershipRecord | null> },
+  runId: string,
+  operation: string,
+): Promise<void> {
+  const fence = resolveRunFence(store, undefined, runId);
+  if (fence && !matchesRunFence(await store.getRunOwnership({ runId: fence.runId }), fence)) {
+    throw new RunFenceConflictError(fence, operation);
+  }
+}

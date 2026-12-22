@@ -309,6 +309,15 @@ function lifecyclePayloadEquals(left: unknown, right: unknown, seen: WeakMap<obj
   );
 }
 
+/**
+ * A canonical step event without its payload. A storage v2 run calls `pruneSnapshot` only once it
+ * finished, so a payload published before that would carry what the hook may remove.
+ */
+function omitLifecyclePayload(event: WorkflowLifecycleEvent): WorkflowLifecycleEvent {
+  const payloadKey = lifecyclePayloadKey(event);
+  return payloadKey ? ({ ...event, [payloadKey]: undefined } as WorkflowLifecycleEvent) : event;
+}
+
 function getPrunedLifecycleEvents(
   snapshot: WorkflowRunState,
   baseline: LifecyclePayloadBaseline[],
@@ -566,7 +575,8 @@ export async function isWorkflowRunCanceled(
   }
 }
 
-export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: PersistStepUpdateParams) {
+/** The run snapshot a step update stores, before `pruneSnapshot`. */
+function buildStepSnapshot(engine: DefaultExecutionEngine, params: PersistStepUpdateParams): WorkflowRunState {
   const {
     runId,
     executionContext,
@@ -585,7 +595,7 @@ export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: Pers
   const serializedRequestContext = engine.serializeRequestContext(requestContext);
   const requestContextObj = bound ? bound(serializedRequestContext) : serializedRequestContext;
 
-  const snapshot: WorkflowRunState = {
+  return {
     runId,
     parentWorkflow: executionContext.parentWorkflow,
     executionGeneration: executionContext.executionGeneration,
@@ -609,6 +619,11 @@ export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: Pers
     tracingContext,
     ...(lifecycleEvents && lifecycleEvents.length > 0 ? { lifecycleOutbox: lifecycleEvents } : {}),
   };
+}
+
+export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: PersistStepUpdateParams) {
+  const { workflowStatus, lifecycleEvents } = params;
+  const snapshot = buildStepSnapshot(engine, params);
 
   const lifecyclePayloadBaseline = engine.options?.pruneSnapshot ? captureLifecyclePayloadBaseline(snapshot) : [];
   const snapshotToPersist = engine.options?.pruneSnapshot
@@ -730,7 +745,8 @@ export async function persistStepUpdate(
       // The hook reads every result, so the evicted ones are loaded first. A pruned copy of a stub
       // isn't a stub, and writing it would replace the stored result with its summary.
       if (prune) await journal.hydrate(stepResults);
-      const { snapshot } = prepareStepSnapshot(engine, params);
+      // The step entries of this write are its durable evidence, so it stores no lifecycle outbox.
+      const snapshot = buildStepSnapshot(engine, { ...params, lifecycleEvents: undefined });
       const written = await journal.write({
         resourceId,
         snapshot: prune ? prune({ snapshot, workflowStatus }) : snapshot,
@@ -738,12 +754,20 @@ export async function persistStepUpdate(
         foreachItems,
         ...(guardCancellation ? { expectedStatus: NOT_CANCELED_STATUSES } : {}),
       });
-      if (!written) {
-        engine.setLastPersistedStatus(runId, 'canceled');
-        return;
-      }
+      // Not recorded as this engine's last persisted status: another owner wrote `canceled`, and
+      // `readExecutionAuthority` must keep telling that apart from this engine's own write.
+      if (!written) return { status: 'finalized', disposition: 'canceled' };
       engine.setLastPersistedStatus(runId, workflowStatus);
-      return;
+      return {
+        status: 'persisted',
+        ...(lifecycleEvents?.length
+          ? {
+              acceptedEvents: engine.options?.pruneSnapshot
+                ? lifecycleEvents.map(omitLifecyclePayload)
+                : lifecycleEvents,
+            }
+          : {}),
+      };
     }
     const { snapshot, snapshotForPersistence, prunedLifecycleEvents } = prepareStepSnapshot(engine, params);
     const workflowsStore = await engine.mastra?.getStorage()?.getStore('workflows');
@@ -816,7 +840,6 @@ export async function persistStepUpdate(
         },
       });
       if (atomicGuard && written === false) {
-        engine.setLastPersistedStatus(runId, 'canceled');
         return { status: 'finalized', disposition: 'canceled' };
       }
       engine.setLastPersistedStatus(runId, workflowStatus);

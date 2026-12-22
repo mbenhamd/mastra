@@ -254,12 +254,15 @@ async function measureRun(
       return original(args);
     };
   };
-  wrap('persistWorkflowSnapshot', args => ({
-    serialized: JSON.stringify(args.snapshot ?? {}),
-    status: args.snapshot?.status,
-    stepRecords: countStepRecords(args.snapshot),
-    v2: false,
-  }));
+  // Fork (PF-2007): v1 step writes go through the lineage-fenced `persistWorkflowStepUpdate`.
+  for (const method of ['persistWorkflowSnapshot', 'persistWorkflowStepUpdate']) {
+    wrap(method, args => ({
+      serialized: JSON.stringify(args.snapshot ?? {}),
+      status: args.snapshot?.status,
+      stepRecords: countStepRecords(args.snapshot),
+      v2: false,
+    }));
+  }
   wrap('updateWorkflowState', args => ({
     serialized: JSON.stringify(args.opts ?? {}),
     status: args.opts?.status,
