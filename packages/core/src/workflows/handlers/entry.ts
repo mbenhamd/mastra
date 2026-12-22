@@ -803,13 +803,22 @@ export async function persistStepUpdate(
           : {}),
       };
     }
+    const endsLoopIteration =
+      executionContext.parentWorkflow?.iterationCount !== undefined && isNestedResultStatus(workflowStatus);
+    // The row of an ended iteration stays `running`, so a policy that declines `running` doesn't get
+    // it either. A run that needs its result stored has an override.
+    if (
+      endsLoopIteration &&
+      !runPersistenceOverride &&
+      !persistencePredicate?.({ stepResults: predicateStepResults, workflowStatus: 'running' })
+    ) {
+      return;
+    }
     const {
       snapshot,
       snapshotForPersistence: preparedSnapshot,
       prunedLifecycleEvents,
     } = prepareStepSnapshot(engine, params);
-    const endsLoopIteration =
-      executionContext.parentWorkflow?.iterationCount !== undefined && isNestedResultStatus(workflowStatus);
     const snapshotForPersistence: WorkflowRunState = endsLoopIteration
       ? {
           ...preparedSnapshot,

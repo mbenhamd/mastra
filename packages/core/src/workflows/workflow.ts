@@ -4564,17 +4564,22 @@ export class Workflow<
     // This also keeps the in-memory run map from reusing a terminal handle for
     // the next logical nested invocation.
     const terminalStatus = isNestedResultStatus(res.status);
+    const isStored = async () => {
+      const { shouldPersistSnapshot } = this.#options;
+      const stepResults = residentStepResults(res.steps) ?? (await loadStepResults(res.steps));
+      return (
+        shouldPersistSnapshot({ workflowStatus: res.status, stepResults }) &&
+        // On storage v1 the row of an ended iteration stays `running` (see `endedIteration`).
+        (loopIteration === undefined ||
+          run.storageVersion === 2 ||
+          shouldPersistSnapshot({ workflowStatus: 'running', stepResults }))
+      );
+    };
     if (terminalStatus && run.transientExecution) {
       this.#runs.delete(run.runId);
     } else if (terminalStatus && keepsResult) {
       this.forgetRun(run.runId);
-    } else if (
-      terminalStatus &&
-      !this.#options.shouldPersistSnapshot({
-        workflowStatus: res.status,
-        stepResults: residentStepResults(res.steps) ?? (await loadStepResults(res.steps)),
-      })
-    ) {
+    } else if (terminalStatus && !(await isStored())) {
       try {
         await this.deleteWorkflowRunById(run.runId);
       } catch (error) {

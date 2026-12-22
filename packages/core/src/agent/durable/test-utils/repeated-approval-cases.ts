@@ -10,6 +10,7 @@ import { z } from 'zod/v4';
 import { Mastra } from '../../../mastra';
 import type { MastraCompositeStore } from '../../../storage';
 import { createTool } from '../../../tools';
+import type { ShouldPersistSnapshotFn } from '../../../workflows/types';
 import { Agent } from '../../agent';
 import { createDurableAgent } from '../create-durable-agent';
 import { createEventedAgent } from '../create-evented-agent';
@@ -38,7 +39,7 @@ export function describeRepeatedApprovalCases({
     { kind: 'evented', storageVersion: 1 },
     { kind: 'evented', storageVersion: 2 },
   ] as const)('$kind agent on storage v$storageVersion', ({ kind, storageVersion }) => {
-    it('runs a call approved in each iteration once, also when the run id is used again', async () => {
+    async function setup(shouldPersistSnapshot?: ShouldPersistSnapshotFn) {
       const executed: string[] = [];
       const agent = new Agent({
         id: 'paying-agent',
@@ -79,23 +80,43 @@ export function describeRepeatedApprovalCases({
         agent,
         storageVersion,
         cleanupTimeoutMs: 10,
+        ...(shouldPersistSnapshot ? { shouldPersistSnapshot } : {}),
       });
       const mastra = new Mastra({ logger: false, storage: await createStorage(), agents: { agent: durable as any } });
       onTestFinished(() => mastra.shutdown());
       if (kind === 'evented') await mastra.startWorkers();
 
-      const runId = `repeated-approval-${kind}-${storageVersion}`;
-      for (const _use of ['first', 'second']) {
-        // The id is refused until the run that used it before is cleaned up.
+      return async (runId: string) => {
+        // An id is refused until the run that used it before is cleaned up.
         const started = await vi.waitFor(() => durable.stream('Pay', { runId }), { timeout: 10_000 });
         const seen = [await read(started.fullStream as AsyncIterable<any>)];
         for (const toolCallId of calls) {
           const approved = await durable.approveToolCall({ runId, toolCallId });
           seen.push(await read(approved.fullStream as AsyncIterable<any>));
         }
-        expect(seen).toEqual(['asks for a', 'asks for b', 'asks for c', 'done']);
-        expect(executed.splice(0)).toEqual(calls);
-      }
+        return { seen, executed: executed.splice(0) };
+      };
+    }
+    const once = { seen: ['asks for a', 'asks for b', 'asks for c', 'done'], executed: calls };
+
+    it('runs a call approved in each iteration once, also when the run id is used again', async () => {
+      const payAll = await setup();
+      const runId = `repeated-approval-${kind}-${storageVersion}`;
+      expect(await payAll(runId)).toEqual(once);
+      expect(await payAll(runId)).toEqual(once);
     }, 60_000);
+
+    // Evented agents ignore the policy.
+    it.runIf(kind === 'durable').each<[string, ShouldPersistSnapshotFn]>([
+      ['every status', () => true],
+      ['every status but running', ({ workflowStatus }) => workflowStatus !== 'running'],
+    ])(
+      'runs a call approved in each iteration once when the policy stores %s',
+      async (name, policy) => {
+        const payAll = await setup(policy);
+        expect(await payAll(`repeated-approval-${name.replaceAll(' ', '-')}-${storageVersion}`)).toEqual(once);
+      },
+      60_000,
+    );
   });
 }
