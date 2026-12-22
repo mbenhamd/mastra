@@ -1522,7 +1522,8 @@ describe('Agent signals: drain and lease handoff', () => {
     const stream = vi.fn();
     const agent = { id: 'lease-failure-observation-agent', stream } as unknown as Agent<any, any, any, any>;
     const counts: number[] = [];
-    const transferLease = vi.spyOn(pubsub, 'transferLease').mockRejectedValue(new Error('lease backend unavailable'));
+    pubsub.owners.set(`${resourceId}\u0000${threadId}`, activeRunId);
+    vi.spyOn(pubsub, 'transferLease').mockRejectedValue(new Error('lease backend unavailable'));
 
     runtime.registerRun(
       agent,
@@ -1543,16 +1544,8 @@ describe('Agent signals: drain and lease handoff', () => {
 
     await waitForCondition(() => counts.at(-1) === 0);
     expect(counts).toEqual([0, 1, 0]);
-    // Fork: a failed transfer may still have gone through, so nothing starts on the strength of it and the message is
-    // not queued again. Its failure is published instead, and the sender's retry runs.
-    await waitForCondition(() => pubsub.owners.size === 0);
-    expect(pubsub.publishedData).toContainEqual(
-      expect.objectContaining({ type: 'run-failed', error: 'lease backend unavailable' }),
-    );
-    expect(stream).not.toHaveBeenCalled();
-
-    transferLease.mockRestore();
-    runtime.queueMessage(agent, 'lease failure', { resourceId, threadId, queueOwnerId }, pubsub);
+    // The handoff fails, so the message is forwarded to the run that still holds the lease, which has already
+    // ended; it was never admitted there, so it runs once that run's lease is released instead of being lost.
     await waitForCondition(() => stream.mock.calls.length > 0);
     expect(stream).toHaveBeenCalledTimes(1);
     expect(stream.mock.calls[0]![0]).toMatchObject({ contents: 'lease failure' });
