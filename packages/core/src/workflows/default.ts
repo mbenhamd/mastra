@@ -12,6 +12,7 @@ import { withSpanErrorAttempt } from '../observability/context-storage';
 import { getSpanErrorOrigin, setSpanErrorOrigin } from '../observability/error-count';
 import { MASTRA_AUTH_ORGANIZATION_KEY, MASTRA_AUTH_TOKEN_KEY } from '../request-context';
 import { getStoragePersistenceFailure } from '../storage/persistence-failure';
+import { assertRunFenceHeld } from '../storage/run-fencing';
 import type { PersistWorkflowStepUpdateResult } from '../storage/types';
 import { deepEqual } from '../utils/deep-equal';
 import {
@@ -52,7 +53,7 @@ import {
   requireWorkflowExecutionGeneration,
   workflowLifecycleEventsAreSuppressed,
 } from './lifecycle-events';
-import { rebaseNestedState, withoutNestedRunStartState } from './nested-state';
+import { withoutNestedRunStartState } from './nested-state';
 import { lazyStepResults, RunJournal } from './run-journal';
 import type { StateBase } from './run-journal';
 import { isOwnRunFenceConflict } from './run-ownership';
@@ -84,7 +85,7 @@ import type {
 // to build a runnable step from a declarative entry.
 import {
   abortableSleep,
-  applyStateDelta,
+  applyStateMutations,
   getRestartStartIndex,
   getSingleStepEntryId,
   omitPriorCompletionFields,
@@ -260,8 +261,14 @@ export class DefaultExecutionEngine extends ExecutionEngine {
       workflowName: params.workflowId,
       runId: params.runId,
     });
-    if (!executionState) return { disposition: undefined };
-    if (executionState.executionGeneration !== params.executionGeneration) return { disposition: 'superseded' };
+    if (!workflowsStore || !executionState) return { disposition: undefined };
+    // Another owner settled or replaced this lineage, so nothing is left to write here. An execution
+    // that lost its run claim still ends like one whose save the store refused.
+    const settledBy = async (disposition: WorkflowRunStatus | 'superseded') => {
+      await assertRunFenceHeld(workflowsStore, params.runId, 'readExecutionAuthority');
+      return { disposition };
+    };
+    if (executionState.executionGeneration !== params.executionGeneration) return settledBy('superseded');
     if (isTerminalWorkflowRunStatus(executionState.status)) {
       // executeEntry persists this execution's own step result before control
       // returns here. Do not mistake that local write for an independently
@@ -270,7 +277,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
       // remains distinguishable because it did not update this engine-local
       // persisted-status marker.
       if (this.getLastPersistedStatus(params.runId) === executionState.status) return { disposition: undefined };
-      return { disposition: executionState.status };
+      return settledBy(executionState.status);
     }
     if (params.lifecycleResumeAttempt === undefined) {
       return { disposition: undefined, status: executionState.status };
@@ -342,11 +349,6 @@ export class DefaultExecutionEngine extends ExecutionEngine {
   /** Whether stored `canceled` status should stop this run's execution. */
   honorsStoredCancellation(runId: string): boolean {
     return this.lastPersistedStatusByRun.get(runId)?.replayingCanceled !== true;
-  }
-
-  /** True when the store refused a non-canceled write because the run was canceled meanwhile. */
-  private writeRejectedByCancellation(runId: string, attemptedStatus: WorkflowRunStatus): boolean {
-    return attemptedStatus !== 'canceled' && this.getLastPersistedStatus(runId) === 'canceled';
   }
 
   /** Tail of each run's snapshot-write chain; see `serializeSnapshotWrite`. */
@@ -1055,15 +1057,11 @@ export class DefaultExecutionEngine extends ExecutionEngine {
    * Apply mutable context changes back to the execution context.
    */
   applyMutableContext(executionContext: ExecutionContext, mutableContext: MutableContext): void {
-    // A nested run's changes are rebased here, not when it finishes: steps running alongside it
-    // may change the state in between.
-    Object.assign(
-      executionContext.state,
-      mutableContext.stateBase
-        ? rebaseNestedState(executionContext.state, mutableContext.stateBase, mutableContext.state)
-        : mutableContext.state,
-    );
-    if (mutableContext.stateDelta) applyStateDelta(executionContext.state, mutableContext.stateDelta);
+    executionContext.state = applyStateMutations(executionContext.state, {
+      stateUpdate: mutableContext.state,
+      stateBase: mutableContext.stateBase,
+      stateDelta: mutableContext.stateDelta,
+    });
     Object.assign(executionContext.suspendedPaths, mutableContext.suspendedPaths);
     Object.assign(executionContext.resumeLabels, mutableContext.resumeLabels);
   }
@@ -1348,7 +1346,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
           terminalWrite?.status === 'finalized'
             ? ((await params.isCancellationAdmitted?.(executionGeneration, lifecycleResumeAttempt)) ?? false)
             : false,
-          { pubsub: params.pubsub, includeState: params.outputOptions?.includeState },
+          { pubsub: params.pubsub, includeState: params.outputOptions?.includeState, journal },
         );
         if (rejected) {
           workflowSpan?.end({ ...workflowTermination(rejected), attributes: { status: rejected.status } });
@@ -1463,7 +1461,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
           waitingWrite,
           { workflowId, runId, executionGeneration, lifecycleResumeAttempt },
           false,
-          { pubsub: params.pubsub, includeState: params.outputOptions?.includeState },
+          { pubsub: params.pubsub, includeState: params.outputOptions?.includeState, journal },
         );
         if (rejected) {
           workflowSpan?.end({ ...workflowTermination(rejected), attributes: { status: rejected.status } });
@@ -1609,13 +1607,10 @@ export class DefaultExecutionEngine extends ExecutionEngine {
             lifecycleResumeAttempt,
           }));
         }
-        if (
-          authoritativeDisposition &&
-          !(
-            authoritativeDisposition === 'canceled' &&
-            (await params.isCancellationAdmitted?.(executionGeneration, lifecycleResumeAttempt))
-          )
-        ) {
+        const canceledByThisRun =
+          authoritativeDisposition === 'canceled' &&
+          (await params.isCancellationAdmitted?.(executionGeneration, lifecycleResumeAttempt));
+        if (authoritativeDisposition && !canceledByThisRun) {
           // A terminal transition (or a newer generation) completed while user
           // code was still awaiting. The owner already published its terminal
           // lifecycle sequence, so return the durable outcome without appending
@@ -1624,7 +1619,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
             persistOutcome && persistOutcome.status !== 'persisted' ? persistOutcome : { status: 'stale_execution' },
             executionContext,
             false,
-            { pubsub: params.pubsub, includeState: params.outputOptions?.includeState },
+            { pubsub: params.pubsub, includeState: params.outputOptions?.includeState, journal },
           );
           if (authoritativeTerminal) {
             const authoritativeStatus = authoritativeTerminal.status;
@@ -1647,6 +1642,23 @@ export class DefaultExecutionEngine extends ExecutionEngine {
               runId,
             } as unknown as TOutput;
           }
+        }
+
+        // The entry leaves this event to the owner whose cancellation refused its write. Here that
+        // is this run's own `cancel()`, which leaves its events to the engine.
+        if (
+          canceledByThisRun &&
+          persistOutcome &&
+          persistOutcome.status !== 'persisted' &&
+          lastOutput.result.status === 'canceled' &&
+          this.options.emitStepEvents !== false &&
+          !suppressLifecycleEvents
+        ) {
+          await params.pubsub.publish(`workflow.events.v2.${runId}`, {
+            type: 'watch',
+            runId,
+            data: { type: 'workflow-canceled', payload: {} },
+          });
         }
 
         // A durable cancel request for this lineage stops the run at this entry
@@ -1688,9 +1700,27 @@ export class DefaultExecutionEngine extends ExecutionEngine {
         // if step result is not success, stop and return
         if (lastOutput.result.status !== 'success') {
           if (lastOutput.result.status === 'bailed') {
-            lastOutput.result.status = 'success';
+            if (journal) {
+              // Replace rather than mutate: the bailed result is also this entry's stepResults
+              // value, and storage v2 only rewrites step results whose reference changed.
+              const bailed = lastOutput.result;
+              const succeeded = { ...bailed, status: 'success' } as typeof bailed;
+              for (const id in stepResults) {
+                if (stepResults[id] === bailed) stepResults[id] = succeeded;
+              }
+              lastOutput.result = succeeded;
+            } else {
+              lastOutput.result.status = 'success';
+            }
           }
 
+          // The result keeps the unpruned step results, as on storage v1. The persistence
+          // predicate keeps the stub view it is documented to see, from before the hydration.
+          let predicateStepResults: Record<string, StepResult<any, any, any, any>> | undefined;
+          if (this.prunesLastWrite(journal, lastOutput.result.status)) {
+            predicateStepResults = { ...lastOutput.stepResults };
+            await journal.hydrate(stepResults);
+          }
           let result = (await this.#fmtResult(
             journal,
             params.pubsub,
@@ -1729,6 +1759,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
               tracingContext: persistTracingContext,
               phase: 'workflow-terminal',
               lastWrite: true,
+              predicateStepResults,
             });
             const rejected =
               result.status === 'suspended' || result.status === 'paused'
@@ -1739,7 +1770,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
                     terminalWrite?.status === 'finalized'
                       ? ((await params.isCancellationAdmitted?.(executionGeneration, lifecycleResumeAttempt)) ?? false)
                       : false,
-                    { pubsub: params.pubsub, includeState: params.outputOptions?.includeState },
+                    { pubsub: params.pubsub, includeState: params.outputOptions?.includeState, journal },
                   );
             if (rejected) {
               workflowSpan?.end({ ...workflowTermination(rejected), attributes: { status: rejected.status } });
@@ -1752,7 +1783,6 @@ export class DefaultExecutionEngine extends ExecutionEngine {
             !params.transientExecution &&
             (terminalWrite?.status !== 'persisted' || (await this.shouldReconcilePersistedTerminal()));
           if (
-            this.writeRejectedByCancellation(runId, result.status) ||
             isRunCancelAbort() ||
             (shouldCheckTerminalAuthority &&
               (await this.isAuthoritativelyCanceled({ workflowId, runId, executionGeneration })))
@@ -1812,6 +1842,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
                 ? await this.resolveRejectedTerminalWrite({ status: 'stale_execution' }, executionContext, false, {
                     pubsub: params.pubsub,
                     includeState: params.outputOptions?.includeState,
+                    journal,
                   })
                 : undefined;
             if (durableOutcome) {
@@ -1944,7 +1975,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
             stepExecutionPath,
           )) as any;
           if (!lastExecutionContext.transientExecution) {
-            await this.persistStepUpdate({
+            const pausedWrite = await this.persistStepUpdate({
               journal,
               workflowId,
               runId,
@@ -1956,6 +1987,26 @@ export class DefaultExecutionEngine extends ExecutionEngine {
               requestContext: currentRequestContext,
               phase: 'workflow-paused',
             });
+            // The store refused the pause because the run was settled meanwhile. A cancellation this
+            // handle admitted leaves its terminal sequence to this engine; any other owner already
+            // published one, so return its durable outcome.
+            if (
+              pausedWrite &&
+              pausedWrite.status !== 'persisted' &&
+              (await params.isCancellationAdmitted?.(executionGeneration, lifecycleResumeAttempt))
+            ) {
+              return await commitCanceledExecution(lastExecutionContext);
+            }
+            const rejected = await this.resolveRejectedTerminalWrite(pausedWrite, lastExecutionContext, false, {
+              pubsub: params.pubsub,
+              includeState: params.outputOptions?.includeState,
+              journal,
+            });
+            if (rejected) {
+              workflowSpan?.end({ ...workflowTermination(rejected), attributes: { status: rejected.status } });
+              this.clearLastPersistedStatus(runId);
+              return { ...rejected, runId } as unknown as TOutput;
+            }
           }
 
           if (!suppressLifecycleEvents) {
@@ -2027,8 +2078,14 @@ export class DefaultExecutionEngine extends ExecutionEngine {
         };
       }
 
-      if (this.prunesLastWrite(journal, lastOutput.result.status)) await journal.hydrate(stepResults);
       // after all steps are successful, return result
+      // The result keeps the unpruned step results, as on storage v1. The persistence
+      // predicate keeps the stub view it is documented to see, from before the hydration.
+      let predicateStepResults: Record<string, StepResult<any, any, any, any>> | undefined;
+      if (this.prunesLastWrite(journal, lastOutput.result.status)) {
+        predicateStepResults = { ...lastOutput.stepResults };
+        await journal.hydrate(stepResults);
+      }
       let result = (await this.#fmtResult(
         journal,
         params.pubsub,
@@ -2053,6 +2110,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
           requestContext: currentRequestContext,
           phase: 'workflow-terminal',
           lastWrite: true,
+          predicateStepResults,
         });
         const rejected = await this.resolveRejectedTerminalWrite(
           terminalWrite,
@@ -2060,7 +2118,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
           terminalWrite?.status === 'finalized'
             ? ((await params.isCancellationAdmitted?.(executionGeneration, lifecycleResumeAttempt)) ?? false)
             : false,
-          { pubsub: params.pubsub, includeState: params.outputOptions?.includeState },
+          { pubsub: params.pubsub, includeState: params.outputOptions?.includeState, journal },
         );
         if (rejected) {
           workflowSpan?.end({ ...workflowTermination(rejected), attributes: { status: rejected.status } });
@@ -2073,7 +2131,6 @@ export class DefaultExecutionEngine extends ExecutionEngine {
         !params.transientExecution &&
         (terminalWrite?.status !== 'persisted' || (await this.shouldReconcilePersistedTerminal()));
       if (
-        this.writeRejectedByCancellation(runId, result.status) ||
         isRunCancelAbort() ||
         (shouldCheckTerminalAuthority &&
           (await this.isAuthoritativelyCanceled({ workflowId, runId, executionGeneration })))
@@ -2325,12 +2382,14 @@ export class DefaultExecutionEngine extends ExecutionEngine {
     outcome: PersistWorkflowStepUpdateResult | void,
     context: Pick<ExecutionContext, 'workflowId' | 'runId' | 'executionGeneration' | 'lifecycleResumeAttempt'>,
     cancellationAdmitted: boolean,
-    options: { pubsub: PubSub; includeState?: boolean },
+    options: { pubsub: PubSub; includeState?: boolean; journal?: RunJournal },
   ): Promise<
     | (Omit<FormattedWorkflowResult, 'status'> & { status: WorkflowRunStatus; state?: WorkflowRunState['value'] })
     | undefined
   > {
     if (!outcome || outcome.status === 'persisted') return;
+    // A storage v2 result loads its step results through `steps()`.
+    const toSteps = (steps: Record<string, any>): any => (options.journal ? async () => steps : steps);
     const store = await this.mastra?.getStorage()?.getStore('workflows');
     const snapshot = await store?.loadWorkflowSnapshot({ workflowName: context.workflowId, runId: context.runId });
     if (
@@ -2338,7 +2397,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
       snapshot.executionGeneration !== context.executionGeneration ||
       (snapshot.lifecycleResumeAttempt ?? 0) !== context.lifecycleResumeAttempt
     ) {
-      return { status: 'canceled', steps: {}, input: undefined, stepExecutionPath: [] };
+      return { status: 'canceled', steps: toSteps({}), input: undefined, stepExecutionPath: [] };
     }
     const terminal = ['success', 'failed', 'canceled', 'tripwire', 'bailed', 'skipped'].includes(snapshot.status);
     // A previous step write can have committed this execution's own terminal
@@ -2351,7 +2410,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
     ) {
       return;
     }
-    if (!terminal) return { status: 'canceled', steps: {}, input: undefined, stepExecutionPath: [] };
+    if (!terminal) return { status: 'canceled', steps: toSteps({}), input: undefined, stepExecutionPath: [] };
     const lastStepId = snapshot.stepExecutionPath?.at(-1);
     const lastStep = lastStepId ? snapshot.context[lastStepId] : undefined;
     const formatted = await this.fmtReturnValue<FormattedWorkflowResult>(
@@ -2368,6 +2427,7 @@ export class DefaultExecutionEngine extends ExecutionEngine {
     );
     return {
       ...formatted,
+      steps: toSteps(formatted.steps),
       status: snapshot.status,
       result: snapshot.result,
       error: snapshot.error,

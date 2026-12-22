@@ -85,6 +85,7 @@ import type { WorkflowsStorage } from '../storage/domains/workflows/base';
 import type { WorkflowRunHeader } from '../storage/domains/workflows/journal';
 import { coverNestedRun } from '../storage/run-fencing';
 import type { RunOwnershipRecord } from '../storage/run-fencing';
+import { WorkflowStaleSnapshotPersistError } from '../storage/workflow-snapshot-handoff';
 import { carryToolTerminalSource } from '../stream/base/tool-terminal-source';
 import { WorkflowRunOutput } from '../stream/RunOutput';
 import type { ChunkType, LanguageModelUsage, ProviderMetadata } from '../stream/types';
@@ -108,9 +109,11 @@ import {
   PARENT_STATE_SYMBOL,
   PROCESSOR_EXECUTION_SYMBOL,
   PUBSUB_SYMBOL,
+  RECORDED_SUSPENSION_SYMBOL,
   TRANSIENT_EXECUTION_SYMBOL,
   WORKFLOW_CANCELLED_SYMBOL,
 } from './constants';
+import type { RecordedSuspension } from './constants';
 import { DefaultExecutionEngine } from './default';
 import { getAdmittedJsonSchema } from './dynamic/admitted-schema-source';
 import type { ClassifierStepOutput } from './entry-executors';
@@ -139,6 +142,7 @@ import { validateTemplate } from './mapping-template';
 import {
   cancelNestedRun,
   createNestedRunParentStatusLookup,
+  isNestedResultStatus,
   nestedRunParentOf,
   nestedRunRecoveryAction,
   nestedRunStatusOf,
@@ -153,7 +157,7 @@ import {
   getRestartableWorkflowResumeIntent,
   resumeAnswerIsPersistable,
 } from './resume-claim';
-import { loadedStepResults, loadStepResults, residentStepResults } from './run-journal';
+import { loadedStepResults, loadStepResults, residentStepResults, stubSuccessfulStepResults } from './run-journal';
 import type { ParentStateLink, StateBase } from './run-journal';
 import {
   claimWorkflowRunOwnership,
@@ -504,7 +508,11 @@ async function loadRunForCancel(
     }
     if (storageVersion === 2) return null;
   }
-  const snapshot = await store.loadWorkflowSnapshot({ ...run, storageVersion: 1 });
+  // Storage v1 keeps the run in one record, so the header read or written there is the whole snapshot.
+  const snapshot =
+    storageVersion === 1 && header
+      ? (header as WorkflowRunState)
+      : await store.loadWorkflowSnapshot({ ...run, storageVersion: 1 });
   return snapshot && { header: snapshot, storageVersion: 1, loadSteps: async () => snapshot.context };
 }
 
@@ -2249,6 +2257,8 @@ export class Workflow<
      * when it wasn't stored before. Unset on a resume.
      */
     start?: { input: TInput; state: TState; inheritedState?: StateBase };
+    /** The ended run stored under the same id, which this new run's first snapshot replaces. */
+    replaces?: WorkflowRunHeader;
     /** Set by createRun() when it saved the run's first snapshot: the run wasn't stored before. */
     inserted?: boolean;
   };
@@ -2465,6 +2475,7 @@ export class Workflow<
       shouldPersistSnapshot: options.shouldPersistSnapshot ?? (this.type === 'processor' ? () => false : () => true),
       evaluatePersistencePredicateBeforeDurableOperation: options.evaluatePersistencePredicateBeforeDurableOperation,
       allowUnclaimedResumes: options.allowUnclaimedResumes,
+      parentRetiresResumedRun: options.parentRetiresResumedRun,
       persistResumeClaim: options.persistResumeClaim,
       localCancellationOnly: options.localCancellationOnly,
       isOwnershipLostError: options.isOwnershipLostError,
@@ -3764,7 +3775,7 @@ export class Workflow<
           if (header) storageVersion = 2;
         }
         stored = {
-          status: existingRun.status as WorkflowRunStatus,
+          status: header?.status ?? (existingRun.status as WorkflowRunStatus),
           parentWorkflow: header?.parentWorkflow,
           executionGeneration: header?.executionGeneration,
           lifecycleResumeAttempt: header?.lifecycleResumeAttempt,
@@ -3921,19 +3932,22 @@ export class Workflow<
 
     const open = async () => {
       const cachedRun = this.liveRun(runIdToUse);
+      // A run that replaces an ended one writes over its row whatever the policy says: that row
+      // would otherwise refuse this run's admission.
       const shouldPersistSnapshot =
         !transientExecution &&
-        (options?.shouldPersistSnapshot ?? this.#options.shouldPersistSnapshot)({
-          workflowStatus: cachedRun?.workflowRunStatus ?? 'pending',
-          stepResults: {},
-        });
+        (!!nestedRun?.replaces ||
+          (options?.shouldPersistSnapshot ?? this.#options.shouldPersistSnapshot)({
+            workflowStatus: cachedRun?.workflowRunStatus ?? 'pending',
+            stepResults: {},
+          }));
       // A freshly-minted run for a workflow that never persists a snapshot (e.g. the
       // transient processor workflows from #17344) cannot have a stored row, so this
       // existence read would be a guaranteed miss. Skipping it removes one storage
       // round trip per streamed chunk on the agent output-processor hot path (#19015).
       const lookUpStoredRun =
         !transientExecution && (shouldPersistSnapshot || !!options?.runId || usesCustomGeneratedRunId);
-      const { storageVersion, existsInStorage, stored } = transientExecution
+      const resolved = transientExecution
         ? { storageVersion: 1 as const, existsInStorage: false, stored: undefined }
         : await this.resolveRunStorage({
             runId: runIdToUse,
@@ -3942,6 +3956,11 @@ export class Workflow<
             nestedRun,
             lookUpStoredRun,
           });
+      const { storageVersion } = resolved;
+      // A run this one replaces isn't reopened: the first snapshot below is written over it.
+      const replaces = nestedRun?.replaces;
+      const existsInStorage = resolved.existsInStorage && !replaces;
+      const stored = replaces ? undefined : resolved.stored;
 
       // Read again after the storage await: a held instance may have been evicted meanwhile.
       if (!this.liveRun(runIdToUse) && this.#evictedRuns.delete(runIdToUse)) {
@@ -3971,8 +3990,9 @@ export class Workflow<
           requestContextSchema: this.requestContextSchema,
           runId: runIdToUse,
           parentWorkflow: options?.parentWorkflow,
-          // A reopen without a resourceId keeps the one the run was stored under.
-          resourceId: options?.resourceId ?? stored?.resourceId,
+          // A reopen without a resourceId keeps the one the run was stored under. SQL stores read a
+          // missing one back as `null`, which the first save of a nested run started from here refuses.
+          resourceId: options?.resourceId ?? resolved.stored?.resourceId ?? undefined,
           isInternalWorkflow: this.isInternal,
           executionEngine: this.executionEngine,
           executionGraph: this.executionGraph,
@@ -4042,7 +4062,7 @@ export class Workflow<
           error: undefined,
           timestamp: Date.now(),
         };
-        await run.runStorage.writeSnapshot(
+        const written = await run.runStorage.writeSnapshot(
           // Storage v2 doesn't prune; a nested workflow with the hook can still run as v2 under a v2 parent.
           this.#options.pruneSnapshot && storageVersion === 1
             ? {
@@ -4052,8 +4072,9 @@ export class Workflow<
             : initialSnapshot,
           options?.resourceId,
           // The nested run starts from exactly that version of the parent's state.
-          { stateBase: nestedRunStart?.inheritedState?.ref },
+          { stateBase: nestedRunStart?.inheritedState?.ref, replaces },
         );
+        if (!written) throw new WorkflowStaleSnapshotPersistError({ workflowName: this.id, runId: runIdToUse });
         if (nestedRun) nestedRun.inserted = true;
       }
 
@@ -4118,6 +4139,7 @@ export class Workflow<
     [TRANSIENT_EXECUTION_SYMBOL]: inheritedTransientExecution,
     [PARENT_STATE_SYMBOL]: parentState,
     [HAND_BACK_STATE_SYMBOL]: handBackState,
+    [RECORDED_SUSPENSION_SYMBOL]: recordedSuspension,
     mastra,
     requestContext,
     abort,
@@ -4160,6 +4182,7 @@ export class Workflow<
     [TRANSIENT_EXECUTION_SYMBOL]?: boolean;
     [PARENT_STATE_SYMBOL]?: ParentStateLink;
     [HAND_BACK_STATE_SYMBOL]?: (state: TState, base: Record<string, unknown>) => Promise<void>;
+    [RECORDED_SUSPENSION_SYMBOL]?: RecordedSuspension;
     mastra: Mastra;
     requestContext?: RequestContext<TRequestContext>;
     engine: DefaultEngineType;
@@ -4249,31 +4272,79 @@ export class Workflow<
     if (parentWorkflow && nestedRunId) {
       coverNestedWorkflowRun(parentWorkflow.runId, nestedRunId);
       // Fork (PF): default-engine loop iterations > 1 allocate `${runId}:iter:${iterationCount}`
-      // for nested workflows; cover it on enclosing durable-agent fences as well.
+      // for nested workflows (not the agent loops' own, see `parentRetiresResumedRun`); cover it on enclosing durable-agent fences as well.
       coverNestedRun(parentWorkflow.runId, nestedRunId);
     }
-    // Nothing may await between this and createRun(), which takes it synchronously.
-    this.#nestedRun = {
-      storageVersion: parentState ? 2 : 1,
-      start: !isResume ? { input: inputData, state: startState, inheritedState } : undefined,
-    };
     // createRun() takes it off the instance, and records on it whether it saved the run.
-    const nestedRunHandoff = this.#nestedRun;
-    const run = isResume
-      ? await this.createRun({
-          runId: resume.runId,
-          resourceId,
-          pubsub: nestedPubsub,
-          parentWorkflow,
-          ...inheritedTransientOptions,
-        })
-      : await this.createRun({
-          runId: nestedRunId,
-          resourceId,
-          pubsub: nestedPubsub,
-          parentWorkflow,
-          ...inheritedTransientOptions,
-        });
+    const nestedRunHandoff: { inserted?: boolean } = {};
+    const openNestedRun = (openedRunId: string | undefined, replaces?: WorkflowRunHeader) => {
+      // Nothing may await between this and createRun(), which takes it synchronously.
+      this.#nestedRun = Object.assign(nestedRunHandoff, {
+        storageVersion: parentState ? (2 as const) : (1 as const),
+        start: !isResume ? { input: inputData, state: startState, inheritedState } : undefined,
+        replaces,
+      });
+      return this.createRun({
+        runId: openedRunId,
+        resourceId,
+        pubsub: nestedPubsub,
+        parentWorkflow,
+        ...inheritedTransientOptions,
+      });
+    };
+    let run = await openNestedRun(nestedRunId);
+    const existingNestedRunIsTerminal =
+      run.workflowRunStatus === 'success' ||
+      run.workflowRunStatus === 'failed' ||
+      run.workflowRunStatus === 'canceled' ||
+      run.workflowRunStatus === 'tripwire' ||
+      run.workflowRunStatus === 'bailed';
+    // Restart reuses terminal child snapshots via the _restart() terminal guard
+    // (issue #20225): a parent's activeStepsPath can lag behind a child's
+    // durable completion after a crash, and resetting the row here would turn
+    // the child's restart into "was not active" and fail the parent.
+    // Fork (PF-2007): an agent loop keeps one row for all its iterations (`parentRetiresResumedRun`),
+    // so a restart can also find the ended iteration before the one it restarts. That one is replaced.
+    const loopIteration = isTimeTravel ? undefined : parentWorkflow?.iterationCount;
+    const existingNestedRunIsEarlierIteration =
+      loopIteration !== undefined && (run.parentWorkflow?.iterationCount ?? 0) < loopIteration;
+    // From a resume or restart on, that row also stores the result of an iteration that ended:
+    // the parent's own row can still be at the suspension (storage v1), and storage readers must
+    // find a resumed agent run until its final reply is saved (#27445). The next iteration replaces
+    // it, and the parent deletes it once it has settled.
+    let keepsResult = loopIteration !== undefined && (isResume || !!restart);
+    // Time travel re-enters the stored run and claims its new lineage itself.
+    if (
+      !isResume &&
+      !isTimeTravel &&
+      existingNestedRunIsTerminal &&
+      (!restart || existingNestedRunIsEarlierIteration)
+    ) {
+      // Loop and foreach iterations and step retries intentionally invoke a nested
+      // workflow repeatedly under the parent run id. Replace the previous terminal row
+      // with a fresh pending lineage before starting the next logical
+      // invocation; otherwise lifecycle admission correctly rejects the stale
+      // terminal generation loaded by createRun().
+      // An agent loop's row is replaced in one write, not deleted first: its parent can only
+      // recover from that row, so a crash must never leave the loop without one.
+      const replaced = loopIteration !== undefined ? await run.runStorage.loadHeader() : null;
+      if (run.transientExecution) {
+        this.#runs.delete(run.runId);
+      } else if (replaced) {
+        this.forgetRun(run.runId);
+        keepsResult = true;
+      } else {
+        await this.deleteWorkflowRunById(run.runId);
+      }
+      run = await openNestedRun(run.runId, replaced ?? undefined);
+    }
+    if (keepsResult && !run.transientExecution) {
+      const { shouldPersistSnapshot } = this.#options;
+      this.executionEngine.setRunPersistenceOverride(
+        run.runId,
+        params => isNestedResultStatus(params.workflowStatus) || shouldPersistSnapshot(params),
+      );
+    }
     const nestedAbortCb = () => {
       abort();
     };
@@ -4329,9 +4400,25 @@ export class Workflow<
       let restartNested = !!restart;
       let resumeNested = isResume;
       let storedPending = false;
+      let parkedAgain: WorkflowRunState | null = null;
       if ((restart || isResume) && !isTimeTravel) {
-        const nestedSnapshot = await run.runStorage.loadHeader();
+        const recordedStepId = recordedSuspension?.path?.[0];
+        const nestedSnapshot = recordedStepId
+          ? await run.runStorage.loadStep(recordedStepId)
+          : await run.runStorage.loadHeader();
         let nestedStatus = nestedSnapshot?.status;
+        // The parent's resume data answers the suspension it recorded. An agent loop's row can have
+        // parked on another one since (a later tool call), which only its own answer may resume.
+        if (loopIteration !== undefined && nestedSnapshot && nestedStatus === 'suspended') {
+          const recordedAt = recordedSuspension?.suspendedAt;
+          const parkedAt = recordedStepId
+            ? (nestedSnapshot as { context?: Record<string, { suspendedAt?: number }> }).context?.[recordedStepId]
+                ?.suspendedAt
+            : undefined;
+          if (recordedAt !== undefined ? parkedAt !== recordedAt : !isResume && !recordedSuspension) {
+            parkedAgain = await run.runStorage.loadForResume({ wait: false });
+          }
+        }
         // A crash between the nested run's resume claim and its resumed step starting leaves a
         // `running` snapshot that still only has suspended steps. Restarting it would drop the
         // resume data, so hand it back to `suspended` and resume it with the parent's saved data.
@@ -4358,6 +4445,15 @@ export class Workflow<
           }
         }
         if (isResume && (nestedStatus === 'running' || nestedStatus === 'waiting')) {
+          restartNested = true;
+        } else if (
+          loopIteration !== undefined &&
+          isResume &&
+          nestedStatus &&
+          (isNestedResultStatus(nestedStatus) || (nestedStatus === 'pending' && !nestedRunHandoff.inserted))
+        ) {
+          // The loop went on after the suspension the parent recorded: a later iteration was about
+          // to start, or ended. A restart starts the first and returns the stored result of the second.
           restartNested = true;
         } else if (restart && nestedStatus === 'suspended') {
           restartNested = false;
@@ -4388,6 +4484,16 @@ export class Workflow<
           perStep,
         });
         handBackBase = startedFrom;
+      } else if (parkedAgain) {
+        // The parent records the suspension this run is parked on now, and waits for its answer.
+        handBackBase = await run.runStorage.loadDriveStartState();
+        const { input: _input, ...steps } = parkedAgain.context;
+        res = {
+          status: 'suspended',
+          steps,
+          state: parkedAgain.value,
+          resumeLabels: parkedAgain.resumeLabels,
+        } as unknown as typeof res;
       } else if (restartNested) {
         // The changes since the drive started are the ones the parent hasn't received: from a fresh
         // start, none of them; from a resume, those after the suspension the parent took in.
@@ -4461,16 +4567,23 @@ export class Workflow<
     // `suspended` row and either resumes stale work or fails lifecycle admission.
     // This also keeps the in-memory run map from reusing a terminal handle for
     // the next logical nested invocation.
-    const terminalStatus = res.status === 'success' || res.status === 'failed' || res.status === 'tripwire';
+    const terminalStatus = isNestedResultStatus(res.status);
+    const isStored = async () => {
+      const { shouldPersistSnapshot } = this.#options;
+      const stepResults = residentStepResults(res.steps) ?? (await loadStepResults(res.steps));
+      return (
+        shouldPersistSnapshot({ workflowStatus: res.status, stepResults }) &&
+        // On storage v1 the row of an ended iteration stays `running` (see `endedIteration`).
+        (loopIteration === undefined ||
+          run.storageVersion === 2 ||
+          shouldPersistSnapshot({ workflowStatus: 'running', stepResults }))
+      );
+    };
     if (terminalStatus && run.transientExecution) {
       this.#runs.delete(run.runId);
-    } else if (
-      terminalStatus &&
-      !this.#options.shouldPersistSnapshot({
-        workflowStatus: res.status,
-        stepResults: residentStepResults(res.steps) ?? (await loadStepResults(res.steps)),
-      })
-    ) {
+    } else if (terminalStatus && keepsResult) {
+      this.forgetRun(run.runId);
+    } else if (terminalStatus && !(await isStored())) {
       try {
         await this.deleteWorkflowRunById(run.runId);
       } catch (error) {
@@ -4517,6 +4630,8 @@ export class Workflow<
               // the parent's current state with this base, so keys a sibling changed meanwhile are
               // not overwritten and nothing this nested run already handed back is applied twice.
               ...(handedBack ? { startState: handedBack } : {}),
+              // Which suspension the parent recorded, so its resume data never answers a later one.
+              ...(loopIteration !== undefined ? { suspendedAt: (stepResult as any).suspendedAt } : {}),
               runId: run.runId,
               path: suspendPath,
             },
@@ -5517,7 +5632,7 @@ export class Run<
   }
 
   /** @internal Hydrate lifecycle identity without advancing the resume counter. */
-  protected hydrateLifecycleExecution(snapshot: WorkflowRunState): {
+  protected hydrateLifecycleExecution(snapshot: WorkflowRunHeader): {
     executionGeneration: WorkflowExecutionGeneration;
     lifecycleResumeAttempt: number;
     lifecycleStepStates: WorkflowStepLifecycleStateMap;
@@ -5574,11 +5689,7 @@ export class Run<
         topic: getWorkflowLifecycleTopic({ workflowId: this.workflowId, runId: this.runId, executionGeneration }),
       };
     }
-    const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
-    const snapshot = await workflowsStore?.loadWorkflowSnapshot({
-      workflowName: this.workflowId,
-      runId: this.runId,
-    });
+    const snapshot = await this.runStorage.loadHeader();
 
     let executionGeneration: string;
     if (snapshot) {
@@ -5643,18 +5754,14 @@ export class Run<
     this.#restartableStartGeneration = executionGeneration;
   }
 
-  /** @internal Fail closed when another fresh-run creator owns the durable lineage. */
+  /** @internal Fail closed when another fresh-run creator owns the durable lineage. Returns the admitted row, if any. */
   protected async assertLifecycleExecutionAdmission(lifecycleExecution: {
     executionGeneration: WorkflowExecutionGeneration;
     lifecycleResumeAttempt: number;
     lifecycleStepStates: WorkflowStepLifecycleStateMap;
-  }): Promise<void> {
-    const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
-    const snapshot = await workflowsStore?.loadWorkflowSnapshot({
-      workflowName: this.workflowId,
-      runId: this.runId,
-    });
-    if (!snapshot) return;
+  }): Promise<WorkflowRunHeader | null> {
+    const snapshot = await this.runStorage.loadHeader();
+    if (!snapshot) return null;
 
     const persistedStates = Object.entries(snapshot.lifecycleStepStates ?? {});
     const suppliedStateKeys = Object.keys(lifecycleExecution.lifecycleStepStates);
@@ -5680,6 +5787,7 @@ export class Run<
       throw new Error(`Workflow run ${this.workflowId}/${this.runId} lifecycle execution admission is stale`);
     }
     this.#restartableStartGeneration = undefined;
+    return snapshot;
   }
 
   /**
@@ -5705,16 +5813,12 @@ export class Run<
       this.executionEngine.getRunPersistenceOverride(this.runId) ?? this.executionEngine.options.shouldPersistSnapshot;
     if (!shouldPersistSnapshot({ workflowStatus: 'pending', stepResults: {} })) return;
     // A row admitted by another handle is judged by assertLifecycleExecutionAdmission().
-    // Stores with `createIfAbsentVersion: 1` insert atomically, so this admission can never
-    // overwrite a row another creator wrote (and may already be running) after an absence
-    // check; other stores keep the read-then-write fallback and its residual window.
-    const createIfAbsent = workflowsStore.getWorkflowResumeCapabilities().createIfAbsentVersion === 1;
-    if (
-      !createIfAbsent &&
-      (await workflowsStore.loadWorkflowSnapshot({ workflowName: this.workflowId, runId: this.runId }))
-    ) {
-      return;
-    }
+    // Storage v2 and stores with `createIfAbsentVersion: 1` insert atomically, so this admission
+    // can never overwrite a row another creator wrote (and may already be running) after an absence
+    // check; other v1 stores keep the read-then-write fallback and its residual window.
+    const createIfAbsent =
+      this.storageVersion === 2 || workflowsStore.getWorkflowResumeCapabilities().createIfAbsentVersion === 1;
+    if (!createIfAbsent && (await this.runStorage.loadHeader())) return;
 
     const initialSnapshot: WorkflowRunState = {
       runId: this.runId,
@@ -5732,6 +5836,12 @@ export class Run<
       error: undefined,
       timestamp: Date.now(),
     };
+    if (this.storageVersion === 2) {
+      await this.runStorage.writeSnapshot({ ...initialSnapshot, ...lifecycleExecution }, this.resourceId, {
+        ifAbsent: true,
+      });
+      return;
+    }
     const admission = {
       workflowName: this.workflowId,
       runId: this.runId,
@@ -5817,7 +5927,7 @@ export class Run<
 
   /**
    * Cancels a canceled run's suspended nested runs. Running nested runs are canceled through the abort signal.
-   * `header` is the storage v2 header the cancel just stored, so it isn't read again.
+   * `header` is what the cancel just read or stored, so it isn't read again.
    * @throws When reading this run, or reading or updating a nested run, fails.
    */
   protected async cancelSuspendedNestedRuns(header?: WorkflowRunHeader): Promise<void> {
@@ -5827,7 +5937,7 @@ export class Run<
       workflowsStore,
       { workflowName: this.workflowId, runId: this.runId },
       this.storageVersion,
-      this.storageVersion === 2 ? header : undefined,
+      header,
     );
     if (run?.header.status === 'canceled') await cancelSuspendedNestedRuns(workflowsStore, run);
   }
@@ -5838,7 +5948,11 @@ export class Run<
    * workflow status to 'canceled' in storage.
    */
   async cancel() {
-    if (this.restoreCommittedTerminalStatus()) return;
+    if (this.restoreCommittedTerminalStatus()) {
+      // An earlier cancel can have stopped between this run and its nested runs, so a retry finishes them.
+      if (this.workflowRunStatus === 'canceled' && !this.transientExecution) await this.cancelSuspendedNestedRuns();
+      return;
+    }
 
     const workflowsStore = this.transientExecution ? undefined : await this.mastra?.getStorage()?.getStore('workflows');
     if (this.restoreCommittedTerminalStatus()) return;
@@ -5854,12 +5968,9 @@ export class Run<
     ) {
       return;
     }
-    let snapshot: WorkflowRunState | null | undefined;
+    let snapshot: WorkflowRunHeader | null | undefined;
     try {
-      snapshot = await workflowsStore?.loadWorkflowSnapshot({
-        workflowName: this.workflowId,
-        runId: this.runId,
-      });
+      snapshot = workflowsStore && (await this.runStorage.loadHeader());
     } catch {
       snapshot = undefined;
     }
@@ -5875,6 +5986,7 @@ export class Run<
         snapshot.status === 'skipped')
     ) {
       this.workflowRunStatus = snapshot.status;
+      if (snapshot.status === 'canceled') await this.cancelSuspendedNestedRuns(snapshot);
       return;
     }
 
@@ -5897,6 +6009,8 @@ export class Run<
       this.#executionGeneration === localGeneration &&
       this.#lifecycleResumeAttempt === localResumeAttempt;
 
+    let canceled: WorkflowRunHeader | null = null;
+    let hasStoredRun = !!workflowsStore;
     if (workflowsStore) {
       const concurrentCas = workflowsStore.supportsConcurrentUpdates();
       let settleCancellation = () => {};
@@ -5909,7 +6023,6 @@ export class Run<
       };
       if (concurrentCas) this.#pendingCancellations.add(pendingCancellation);
       try {
-        let canceled: WorkflowRunHeader | null = null;
         try {
           canceled = await this.runStorage.updateHeader({
             status: 'canceled',
@@ -5954,12 +6067,14 @@ export class Run<
           return;
         }
         if (concurrentCas && !canceled) {
-          const current = await workflowsStore.loadWorkflowSnapshot({
-            workflowName: this.workflowId,
-            runId: this.runId,
-          });
-          if (current && isCurrentExecution()) this.workflowRunStatus = current.status;
-          return;
+          const current = await this.runStorage.loadHeader();
+          if (current || snapshot) {
+            if (current && isCurrentExecution()) this.workflowRunStatus = current.status;
+            return;
+          }
+          // This run was never stored, so no other owner can settle it: it is canceled here, as
+          // without storage.
+          hasStoredRun = false;
         }
         if (concurrentCas && canceled?.executionGeneration) {
           this.#admittedCancellation = {
@@ -5975,19 +6090,19 @@ export class Run<
 
     // Durable cancellation already won its storage transition. Without storage,
     // the engine's synchronous terminal commit remains the ownership boundary.
-    if (!workflowsStore && this.restoreCommittedTerminalStatus()) return;
+    if (!hasStoredRun && this.restoreCommittedTerminalStatus()) return;
 
     // Abort any running execution and update in-memory status
     cancellationController.abort(WORKFLOW_CANCELLED_SYMBOL);
     // A cancel request may have aborted this execution first; the durable
     // cancellation committed above now owns the outcome.
-    if (workflowsStore) markDurableCancelCommitted(cancellationController.signal);
+    if (hasStoredRun) markDurableCancelCommitted(cancellationController.signal);
     this.markCanceled();
 
     // A step may ignore abortSignal and never unwind through the engine, so
     // cancellation closes the entire workflow span tree eagerly.
     cancellationSpan?.endTree({ outcome: 'abort', stopReason: 'caller_cancelled', attributes: { status: 'canceled' } });
-    if (!this.transientExecution) await this.cancelSuspendedNestedRuns();
+    if (hasStoredRun) await this.cancelSuspendedNestedRuns(canceled ?? undefined);
 
     const executionGeneration = reservedExecutionGeneration ?? this.#executionGeneration;
     const resumeAttempt = snapshot?.lifecycleResumeAttempt ?? this.#lifecycleResumeAttempt;
@@ -6626,9 +6741,12 @@ export class Run<
       let preflightExecutionGeneration: WorkflowExecutionGeneration | undefined;
       // execute() owns the success/error terminalization once it starts. Any
       // validation, admission, or onStart rejection must end the span here.
-      const { inputDataToUse, initialStateToUse, lifecycleExecution } = await (async () => {
+      const { inputDataToUse, initialStateToUse, startedFromSnapshot, lifecycleExecution } = await (async () => {
         const validatedInput = await this._validateInput(inputData);
         const validatedState = await this._validateInitialState(initialState ?? ({} as TState));
+        // Capture the nested hand-back baseline after stateSchema validation and before
+        // `onStart`, so in-place state mutations performed by `onStart` propagate to the parent.
+        const preOnStartState = this.parentWorkflow ? toJsonState(validatedState) : undefined;
         await this._validateRequestContext(requestContext as RequestContext);
 
         if (this.workflowRunStatus !== 'pending') {
@@ -6662,6 +6780,7 @@ export class Run<
         return {
           inputDataToUse: validatedInput,
           initialStateToUse: validatedState,
+          startedFromSnapshot: preOnStartState,
           lifecycleExecution: admittedLifecycleExecution,
         };
       })().catch(error => {
@@ -6675,6 +6794,8 @@ export class Run<
         workflowSpan?.error({ error: error as Error });
         throw error;
       });
+
+      if (this.parentWorkflow) this.startedFromState = startedFromSnapshot;
 
       // Upstream #24673: startAsync() resolves only once dispatch is durable. The admitted
       // `pending` row carries no input (createRun writes `context: {}` for a top-level run), so a
@@ -6721,7 +6842,7 @@ export class Run<
               const ownership = 'release' in held ? held : UNCLAIMED_WORKFLOW_RUN;
               await ownership.run(this.runId, async () => {
                 if (this.storageVersion === 2) {
-                  await this.runStorage.writeSnapshot(dispatchSnapshot, this.resourceId);
+                  await this.runStorage.writeSnapshot({ ...dispatchSnapshot, ...lifecycleExecution }, this.resourceId);
                 } else if (workflowsStore?.getWorkflowResumeCapabilities()?.fencedStepUpdateVersion === 1) {
                   // Fenced like every other write of this lineage: a cancellation (or a newer
                   // generation) that committed while onStart ran is never overwritten.
@@ -7520,7 +7641,11 @@ export class Run<
       stepId,
       resumePayload,
       persistence: {
-        options: this.executionEngine.options,
+        // Storage v2 prunes only a finished run, so its step writes keep the data as it is.
+        options:
+          this.storageVersion === 2
+            ? { ...this.executionEngine.options, pruneSnapshot: undefined }
+            : this.executionEngine.options,
         persistenceOverride: this.executionEngine.getRunPersistenceOverride(this.runId),
       },
     });
@@ -7695,11 +7820,12 @@ export class Run<
    * workflows, so a run that persists neither is never swept. Internal workflows aren't registered,
    * so persisting `waiting` alone doesn't make their runs claim.
    *
-   * A claim without `force` is a restart's, which backs off from a lease that lapsed.
+   * A claim without `force` is a restart's, which backs off from a lease that lapsed, unless `backOff`
+   * says otherwise.
    */
   async #claimOwnership(
     force: boolean,
-    { nested = false }: { nested?: boolean } = {},
+    { nested = false, backOff = !force }: { nested?: boolean; backOff?: boolean } = {},
   ): Promise<WorkflowRunOwnership | { owner: RunOwnershipRecord | null }> {
     const shouldPersistSnapshot =
       this.executionEngine.getRunPersistenceOverride(this.runId) ?? this.executionEngine.options.shouldPersistSnapshot;
@@ -7716,16 +7842,17 @@ export class Run<
       force,
       logger: this.#mastra?.getLogger(),
       leaseMs: this.#leaseTtlMs,
-      backOff: !force,
+      backOff,
     });
   }
 
   /**
-   * Takes the boot-recovery ownership lease, or returns `undefined` when another live process
-   * holds it (`force: false`). Runs that are never swept get a no-op lease.
+   * Takes the boot-recovery ownership lease for a resume, or returns `undefined` when another live
+   * process holds it and `force` is off. A resume continues a run that stopped on its own, so it
+   * takes the base lease. Runs that are never swept get a no-op lease.
    */
-  async #takeOwnershipLease(force: boolean): Promise<WorkflowRunOwnership | undefined> {
-    const ownership = await this.#claimOwnership(force);
+  async #takeResumeLease({ nested = false, force = false } = {}): Promise<WorkflowRunOwnership | undefined> {
+    const ownership = await this.#claimOwnership(force, { nested, backOff: false });
     return 'release' in ownership ? ownership : undefined;
   }
 
@@ -8140,7 +8267,24 @@ export class Run<
     // claimed `running` row skips it instead of continuing the same answer. A lease another live
     // process still holds is not displaced here: this caller has not yet proven it owns the
     // suspension, so it takes the lease only after winning the claim, as before.
-    const resumeLease = params.claimedSnapshot ? params.ownershipLease : await this.#takeOwnershipLease(false);
+    //
+    // A nested run resumed directly runs under its parent's lease (below). On a store without
+    // compare-and-set the parent can't be claimed and stays `suspended`, so recovery would restart
+    // this run on its own: it holds its own lease instead, or fails the resume when it can't.
+    const claimsParent =
+      !!this.parentWorkflow && !params.skipParentWorkflowClaim && !!workflowsStore?.supportsConcurrentUpdates();
+    const takesNestedLease =
+      !params.claimedSnapshot &&
+      !!this.parentWorkflow &&
+      !params.skipParentWorkflowClaim &&
+      !!workflowsStore &&
+      !claimsParent;
+    const resumeLease = params.claimedSnapshot
+      ? params.ownershipLease
+      : await this.#takeResumeLease({ nested: takesNestedLease, force: takesNestedLease });
+    if (takesNestedLease && !resumeLease) {
+      throw new Error(`Failed to claim the lease of nested workflow run ${this.runId}`);
+    }
     let claimedParent:
       | {
           run: Run<any, any, any, any, any, any>;
@@ -8158,11 +8302,11 @@ export class Run<
 
     // A nested child resumed directly also claims its parent (below). Both claims store the
     // answer, or neither does: the parent is read before this run's claim so its check is known.
-    const claimsParent =
-      !!this.parentWorkflow && !params.skipParentWorkflowClaim && !!workflowsStore?.supportsConcurrentUpdates();
+    //
     // The parent row is `running` from its claim until its continuation runs in this process,
-    // and nested runs take no lease of their own, so this resume takes the parent's lease before
-    // the parent claim (never displacing a live owner) and hands it to the parent's continuation.
+    // so this resume takes the parent's lease before the parent claim (never displacing a live
+    // owner) and hands it to the parent's continuation. A parent that is itself nested needs the
+    // lease too, as its own parent stays suspended.
     // A sweep on another host then skips the parent and defers the child to it. Without that
     // lease the answer is stored on neither row, so a sweep behaves as on base.
     let parentForClaim:
@@ -8179,10 +8323,22 @@ export class Run<
       try {
         const parentWorkflow = this.#getParentWorkflow(this.parentWorkflow);
         if (!parentWorkflow) throw new Error(`Parent workflow ${this.parentWorkflow.workflowId} is not registered`);
-        const parentSnapshot = await workflowsStore.loadWorkflowSnapshot({
-          workflowName: this.parentWorkflow.workflowId,
-          runId: this.parentWorkflow.runId,
-        });
+        // This load seeds the parent's resume (`claimedSnapshot`), so it loads the way the parent's own
+        // resume would: in the version the parent run is stored with. That is this run's version for
+        // runs that inherited it; older runs nested a different version, so the other table is probed
+        // on a miss. The parent `Run` can't load it itself: creating it first would write a pending snapshot.
+        const parent = this.parentWorkflow;
+        const loadParentSnapshot = (storageVersion: 1 | 2) =>
+          createRunStorage({
+            storageVersion,
+            workflowName: parent.workflowId,
+            runId: parent.runId,
+            getStore: async () => workflowsStore,
+          }).loadForResume({ wait: false });
+        let parentSnapshot = await loadParentSnapshot(this.storageVersion);
+        if (!parentSnapshot && workflowsStore.supportsRunJournal()) {
+          parentSnapshot = await loadParentSnapshot(this.storageVersion === 2 ? 1 : 2);
+        }
         if (!parentSnapshot) {
           throw new Error(`No snapshot found for parent workflow run: ${this.parentWorkflow.runId}`);
         }
@@ -8196,7 +8352,7 @@ export class Run<
           run: parentRun,
           snapshot: parentSnapshot,
           generation: parentGeneration,
-          lease: await parentRun.#takeOwnershipLease(false),
+          lease: await parentRun.#takeResumeLease({ nested: true }),
         };
       } catch (error) {
         parentForClaim = { ok: false, error };
@@ -8251,30 +8407,26 @@ export class Run<
     // fork's lineage compare-and-set (suspended@N -> running@N+1); a released claim returns the row
     // to `suspended` and keeps the advanced attempt, so attempts never rewind.
     const releaseResumeClaim = async (
-      run: { workflowId: string; runId: string },
+      run: Pick<Run<any, any, any, any, any, any>, 'workflowId' | 'runId' | 'runStorage'>,
       claimed: WorkflowRunState,
       generation: string,
+      lease: WorkflowRunOwnership = UNCLAIMED_WORKFLOW_RUN,
     ) => {
       if (!workflowsStore?.supportsConcurrentUpdates()) return;
       try {
-        const targetRunStorage =
-          run.workflowId === this.workflowId && run.runId === this.runId
-            ? this.runStorage
-            : createRunStorage({
-                storageVersion: this.storageVersion,
-                workflowName: run.workflowId,
-                runId: run.runId,
-                getStore: async () => workflowsStore,
-              });
-        await targetRunStorage.updateHeader({
-          status: 'suspended',
-          // A released claim keeps no stored answer.
-          resumeIntent: undefined,
-          expectedStatus: 'running',
-          expectedExecutionGeneration: generation,
-          expectedLifecycleResumeAttempt: (claimed.lifecycleResumeAttempt ?? 0) + 1,
-        });
+        await lease.run(run.runId, () =>
+          run.runStorage.updateHeader({
+            status: 'suspended',
+            // A released claim keeps no stored answer.
+            resumeIntent: undefined,
+            expectedStatus: 'running',
+            expectedExecutionGeneration: generation,
+            expectedLifecycleResumeAttempt: (claimed.lifecycleResumeAttempt ?? 0) + 1,
+          }),
+        );
       } catch (releaseError) {
+        // A refused write leaves the run to the process that took it over, as intended.
+        if (runFenceConflictOf(releaseError)?.runId === run.runId) return;
         this.#mastra
           ?.getLogger()
           ?.warn(
@@ -8285,9 +8437,7 @@ export class Run<
     };
     if (claimsParent && this.parentWorkflow && workflowsStore && parentForClaim) {
       const releaseOwnClaimIfUnused = () =>
-        params.claimedSnapshot
-          ? Promise.resolve()
-          : releaseResumeClaim({ workflowId: this.workflowId, runId: this.runId }, snapshot, loadedExecutionGeneration);
+        params.claimedSnapshot ? Promise.resolve() : releaseResumeClaim(this, snapshot, loadedExecutionGeneration);
       try {
         if (!parentForClaim.ok) throw parentForClaim.error;
         const { run: parentRun, snapshot: parentSnapshot, generation: parentGeneration, lease } = parentForClaim;
@@ -8319,8 +8469,9 @@ export class Run<
     }
     const releaseParentClaim = async () => {
       if (!claimedParent || !this.parentWorkflow) return;
-      await releaseResumeClaim(this.parentWorkflow, claimedParent.snapshot, claimedParent.generation);
-      await claimedParent.lease?.release();
+      const { run, snapshot: parentSnapshot, generation, lease } = claimedParent;
+      await releaseResumeClaim(run, parentSnapshot, generation, lease);
+      await lease?.release();
     };
 
     const restored = (() => {
@@ -8395,6 +8546,8 @@ export class Run<
             isCancellationAdmitted: this.isCancellationAdmitted,
           }),
         resumeLease,
+        // A nested run resumed on its own saves under the lease of the parent it claimed.
+        { fencedBy: claimedParent?.lease },
       ),
     ).then(
       async result => {
@@ -8405,7 +8558,14 @@ export class Run<
               persistencePredicate,
               result: {
                 status: result.status,
-                steps: residentStepResults(result.steps) ?? (await loadStepResults(result.steps)),
+                // On storage v2 `shouldPersistSnapshot` sees successful steps without their output,
+                // also when the last write loaded them for `pruneSnapshot`.
+                steps:
+                  typeof result.steps === 'function'
+                    ? stubSuccessfulStepResults(
+                        residentStepResults(result.steps) ?? (await loadStepResults(result.steps)),
+                      )
+                    : result.steps,
               },
               resumedStepId: steps[0]!,
               executionGeneration,
@@ -8428,6 +8588,7 @@ export class Run<
         if (claimedParent && this.parentWorkflow) {
           if (result.status === 'success') {
             let parentExecutionStarted = false;
+            const parentRunId = claimedParent.run.runId;
             void claimedParent.run
               .resumeClaimed({
                 step: this.parentWorkflow.stepId,
@@ -8443,6 +8604,8 @@ export class Run<
               })
               .catch(async error => {
                 if (!parentExecutionStarted) await releaseParentClaim();
+                // Another process took the parent's run over; the parent's claim already logged that.
+                if (runFenceConflictOf(error)?.runId === parentRunId) return;
                 this.#mastra
                   ?.getLogger()
                   ?.error('Failed to resume parent workflow after nested child completion.', error);
@@ -8785,6 +8948,7 @@ export class Run<
                     stepExecutionPath: snapshot.stepExecutionPath,
                     forEachIndex: resumeIntent.forEachIndex,
                     label: resumeIntent.label,
+                    replayedByRestart: true,
                   },
                 }
               : { restart: restartData }),
@@ -9093,11 +9257,10 @@ export class Run<
       }
     };
 
-    let result: WorkflowResult<TState, TInput, TOutput, TSteps, TStorageVersion>;
-    try {
-      result = await this.#withActiveExecution(lifecycleExecution.executionGeneration, () =>
-        // Upstream #25579: hold the boot-recovery ownership lease while this process drives the run.
-        this.#executeOwned(() =>
+    const result = await this.#withActiveExecution(lifecycleExecution.executionGeneration, () =>
+      // Upstream #25579: hold the boot-recovery ownership lease while this process drives the run.
+      this.#executeOwned(
+        () =>
           this.executionEngine.execute<
             TState,
             TInput,
@@ -9131,12 +9294,10 @@ export class Run<
               ),
             isCancellationAdmitted: this.isCancellationAdmitted,
           }),
-        ),
-      );
-    } catch (error) {
-      await releaseTimeTravelClaimIfUnused();
-      throw error;
-    }
+        undefined,
+        { onFailure: releaseTimeTravelClaimIfUnused },
+      ),
+    );
 
     if (
       result.status !== 'suspended' &&

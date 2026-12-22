@@ -154,7 +154,9 @@ describe('workflow recovery rule (#28712)', () => {
       scheduled,
     });
     await mastra.startWorkers();
-    await persistActiveRun(storage, runId);
+    await persistActiveRun(storage, runId, {
+      serializedStepGraph: mastra.getWorkflow('recovered-wf').serializedStepGraph,
+    });
     const listings = vi.spyOn(store, 'listWorkflowRuns');
     const leaseReads = vi.spyOn(store, 'getRunOwnerships');
     const snapshotReads = vi.spyOn(store, 'getWorkflowRunById');
@@ -190,7 +192,9 @@ describe('workflow recovery rule (#28712)', () => {
       const pubsub = sharedBroker({ redeliversUnacked: redelivers }).connect();
       const mastra = startReplica(storage, engine, 'B', executions, { pubsub });
       await mastra.startWorkers();
-      await persistActiveRun(storage, 'stopped');
+      await persistActiveRun(storage, 'stopped', {
+        serializedStepGraph: mastra.getWorkflow('recovered-wf').serializedStepGraph,
+      });
       const warn = vi.spyOn(mastra.getLogger(), 'warn');
 
       await (await mastra.getWorkflow('recovered-wf').createRun({ runId: 'stopped' })).restart();

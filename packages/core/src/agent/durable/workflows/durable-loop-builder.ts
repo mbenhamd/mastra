@@ -712,6 +712,8 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
           // acknowledge unclaimed resumes. Harmless when `running` is persisted:
           // claims still land and de-dup still works.
           allowUnclaimedResumes: true,
+          // The durable agent deletes this row with the loop's row, after the final save.
+          parentRetiresResumedRun: true,
           // A superseded execution must leave the stored run to its new owner
           // (the evented engine otherwise merges, marks failed, or deletes it).
           isOwnershipLostError: isExecutionFenceError,

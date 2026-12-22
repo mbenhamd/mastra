@@ -17,6 +17,8 @@ import type { AnyWorkflow } from '../workflow';
 
 const WRITE_METHODS = [
   'persistWorkflowSnapshot',
+  // Fork (PF-2007): a storage v1 run's step writes are lineage-fenced through this method.
+  'persistWorkflowStepUpdate',
   'updateWorkflowResults',
   'updateWorkflowState',
   'updateWorkflowRunHeader',
@@ -426,6 +428,8 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
 
       const run = await workflow.createRun();
       const done = run.start({ inputData: [{ n: 1 }, { n: 2 }, { n: 3 }] });
+      // When item 2 did not start, the run rejects before the assertion below observes it.
+      done.catch(() => {});
       await vi.waitFor(() => expect(ran).toEqual([1]));
       await takeOverAndFinish(store, id, run.runId);
       const afterTakeover = writes.length;
@@ -702,9 +706,72 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
       },
     );
 
-    // A resumed run that suspends again leaves the cache like a started one. A later resume's rollback
-    // of its unused claim runs under its lease, so after a takeover it is refused like any other save.
-    it('releases a re-suspended run, and refuses its rollback after a takeover', async () => {
+    // The parent deletes the row of a nested run that ended: before it retries the step, or once it
+    // ended when the nested workflow doesn't keep finished runs. The new owner drives its nested runs
+    // under the same run ID, so a delete the old parent sends late would remove a run it doesn't own.
+    it.each(['before a retry', 'once it ended'] as const)(
+      'keeps the nested run the new owner took over when the stalled parent deletes it %s',
+      async when => {
+        let childId = '';
+        const { store, workflow, id } = await setup(({ id, options }) => {
+          childId = `${id}-child`;
+          const child = createWorkflow({
+            id: childId,
+            inputSchema: empty,
+            outputSchema: empty,
+            options: {
+              storageVersion,
+              ...(when === 'once it ended' && {
+                shouldPersistSnapshot: ({ workflowStatus }: { workflowStatus: string }) => workflowStatus !== 'success',
+              }),
+            },
+          })
+            .then(
+              createStep({
+                id: 'c1',
+                inputSchema: empty,
+                outputSchema: empty,
+                execute: async () => {
+                  if (when === 'before a retry') throw new Error('c1 failed');
+                  return {};
+                },
+              }),
+            )
+            .commit();
+          return createWorkflow({
+            id,
+            inputSchema: empty,
+            outputSchema: empty,
+            options,
+            retryConfig: { attempts: 1 },
+          })
+            .then(child)
+            .commit();
+        });
+        const deleteRun = store.deleteWorkflowRunById.bind(store);
+        const refusals: unknown[] = [];
+        vi.spyOn(store, 'deleteWorkflowRunById').mockImplementation(async args => {
+          if (args.workflowName !== childId || refusals.length > 0) return deleteRun(args);
+          await takeOver(store, run.runId);
+          await deleteRun(args).catch(error => {
+            refusals.push(error);
+            throw error;
+          });
+        });
+
+        const run = await workflow.createRun();
+        await expect(run.start({ inputData: {} })).rejects.toMatchObject(conflict);
+
+        expect(refusals).toEqual([expect.objectContaining(conflict)]);
+        expect(await loadStatus(store, childId, run.runId)).toBe(when === 'before a retry' ? 'failed' : 'running');
+        expect(await loadStatus(store, id, run.runId)).toBe('running');
+      },
+    );
+
+    // A resumed run that suspends again leaves the cache like a started one. A later resume whose first
+    // save is refused after a takeover writes nothing else.
+    // Fork (PF-2007): a failed execution keeps its resume claim consumed, so there is no rollback save.
+    it('releases a re-suspended run, and stops a later resume at its first save after a takeover', async () => {
       const { store, workflow, id, holdNext, writes } = await setup(({ id, options }) =>
         createWorkflow({ id, inputSchema: empty, outputSchema: empty, options })
           .then(
@@ -740,11 +807,8 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
       firstSave.release();
 
       await expect(resumed).rejects.toMatchObject(conflict);
-      // The held save, then the rollback of the unused claim, both refused.
-      expect(writes.slice(afterTakeover)).toEqual([
-        expect.objectContaining({ fenced: true, refused: true }),
-        expect.objectContaining({ fenced: true, refused: true }),
-      ]);
+      // Only the held save, refused.
+      expect(writes.slice(afterTakeover)).toEqual([expect.objectContaining({ fenced: true, refused: true })]);
       expect(await loadStatus(store, id, run.runId)).toBe('running');
       await vi.waitFor(() => expect(workflow.runs.has(run.runId)).toBe(false));
     });

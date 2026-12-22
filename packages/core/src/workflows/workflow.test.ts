@@ -2051,7 +2051,7 @@ describe('concurrent stream close', () => {
 
 // PF-5928: a handle created before its workflow was registered admits its pending row at
 // start. That admission must never overwrite a row another creator wrote meanwhile.
-describe('late-bound pending admission', () => {
+describe.each([1, 2] as const)('late-bound pending admission (storage v%s)', storageVersion => {
   it('never overwrites a run another creator admitted and started meanwhile', async () => {
     let effects = 0;
     let releaseEffect!: () => void;
@@ -2069,7 +2069,12 @@ describe('late-bound pending admission', () => {
           return {};
         },
       });
-      return createWorkflow({ id: 'late-bound-admission', inputSchema: z.object({}), outputSchema: z.object({}) })
+      return createWorkflow({
+        id: 'late-bound-admission',
+        inputSchema: z.object({}),
+        outputSchema: z.object({}),
+        options: { storageVersion },
+      })
         .then(step)
         .commit();
     };
@@ -2093,7 +2098,11 @@ describe('late-bound pending admission', () => {
       otherStart = other.start({ inputData: {} });
       await vi.waitFor(() => expect(effects).toBe(1));
     };
-    for (const method of ['persistWorkflowSnapshot', 'createWorkflowSnapshotIfAbsent'] as const) {
+    for (const method of [
+      'persistWorkflowSnapshot',
+      'createWorkflowSnapshotIfAbsent',
+      'writeWorkflowRunCheckpoint',
+    ] as const) {
       const original = store[method].bind(store);
       vi.spyOn(store, method).mockImplementation(async (args: any) => {
         await admitOther();

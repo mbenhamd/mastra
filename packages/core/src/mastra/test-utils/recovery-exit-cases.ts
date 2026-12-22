@@ -110,7 +110,11 @@ export function describeRecoveryExitCases({
         const connectPubsub = pubsubs[pubsub]();
         const executions: string[] = [];
         const a = await startInstance('A', connectPubsub(), executions, step => step === 'first');
-        const run = await a.mastra.getWorkflow('exit-wf').createRun();
+        // Fork (PF-2007): a finished run ID can't be started again. The cases share one store and the test
+        // setup generates the same IDs for each of them, so each case names its own run.
+        const run = await a.mastra
+          .getWorkflow('exit-wf')
+          .createRun({ runId: `${pubsub} ${exit}`.replaceAll(' ', '-') });
         // Never settles: the step hangs until the instance is gone.
         void run.start({ inputData: {} });
         await vi.waitFor(() => expect(executions).toEqual(['A:first']));

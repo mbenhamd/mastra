@@ -857,16 +857,25 @@ export function loadedStepResults(
   stepResults: StepResults,
   format: (stepResults: StepResults) => StepResults,
 ): () => Promise<StepResults> {
+  return storedStepResults(
+    { store, workflowName, runId, lastSeq: Promise.resolve(lastSeq), runToken: Promise.resolve(runToken) },
+    stubSuccessfulStepResults(stepResults),
+    format,
+  );
+}
+
+/**
+ * `stepResults` with every successful result but `input` as a stub, without its output.
+ *
+ * @internal
+ */
+export function stubSuccessfulStepResults(stepResults: StepResults): StepResults {
   const results: StepResults = {};
   for (const [stepId, result] of Object.entries(stepResults)) {
     results[stepId] =
       stepId !== 'input' && result?.status === 'success' && !isStepResultStub(result) ? stubStepResult(result) : result;
   }
-  return storedStepResults(
-    { store, workflowName, runId, lastSeq: Promise.resolve(lastSeq), runToken: Promise.resolve(runToken) },
-    results,
-    format,
-  );
+  return results;
 }
 
 /**

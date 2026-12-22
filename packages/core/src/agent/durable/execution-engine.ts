@@ -931,17 +931,10 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     getLogger: () => IMastraLogger,
   ): Promise<number | undefined> {
     try {
-      const nestedMetadata = parentSnapshot.context?.[DurableStepIds.AGENTIC_EXECUTION]?.metadata as
-        | { nestedRunId?: unknown; iterationCount?: unknown }
-        | undefined;
-      const nestedRunId =
-        typeof nestedMetadata?.nestedRunId === 'string'
-          ? nestedMetadata.nestedRunId
-          : typeof nestedMetadata?.iterationCount === 'number' && nestedMetadata.iterationCount > 1
-            ? `${runId}:iter:${nestedMetadata.iterationCount}`
-            : runId;
+      // Evented iterations have their own run id; the parent records the active one.
+      const nestedRunId = parentSnapshot.context?.[DurableStepIds.AGENTIC_EXECUTION]?.metadata?.nestedRunId;
       const nested = await workflowsStore.getWorkflowRunById({
-        runId: nestedRunId,
+        runId: typeof nestedRunId === 'string' ? nestedRunId : runId,
         workflowName: DurableStepIds.AGENTIC_EXECUTION,
       });
       const snapshot = typeof nested?.snapshot === 'string' ? JSON.parse(nested.snapshot) : nested?.snapshot;

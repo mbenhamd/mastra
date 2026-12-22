@@ -110,6 +110,16 @@ describe.each([1, 2] as const)(
         .then(createStep({ id: 'step', inputSchema: z.object({}), outputSchema: z.object({}), execute }))
         .commit();
 
+    // Fork (PF-2007): a finished run keeps its lineage, so its ID starts again only once the stored
+    // run is deleted.
+    const retireCanceledRun = async (mastra: Mastra, runId: string) => {
+      const workflow = mastra.getWorkflow(workflowId);
+      await expect((await workflow.createRun({ runId })).start({ inputData: {} })).rejects.toThrow(
+        'lifecycle execution admission is stale',
+      );
+      await workflow.deleteWorkflowRunById(runId);
+    };
+
     it.each([
       ['guarded writes', 'the same instance', true, false],
       ['guarded writes', 'another instance', true, true],
@@ -148,6 +158,7 @@ describe.each([1, 2] as const)(
         const restarter = fromOtherInstance
           ? new Mastra({ workflows: { [workflowId]: buildWorkflow(execute) }, storage, logger: false })
           : owner;
+        await retireCanceledRun(restarter, runId);
         const freshRun = await restarter.getWorkflow(workflowId).createRun({ runId });
         const result = await freshRun.start({ inputData: {} });
 
@@ -180,6 +191,7 @@ describe.each([1, 2] as const)(
       expect((await canceledResult).status).toBe('canceled');
 
       started = new Promise<void>(resolve => (markStarted = resolve));
+      await retireCanceledRun(owner, runId);
       const freshRun = await owner.getWorkflow(workflowId).createRun({ runId });
       const freshResult = freshRun.start({ inputData: {} });
       await Promise.race([started, freshResult]);
@@ -317,12 +329,17 @@ describe.each([1, 2] as const)('cancellation of runs that store no snapshot (sto
       const statusReads = vi.spyOn(store!, 'loadWorkflowRunStatus');
 
       const run = await workflow.createRun();
-      if (when === 'before start') await run.cancel();
-      const pending = run.start({ inputData: {} });
-      if (when === 'during the first step') {
-        await started.promise;
+      if (when === 'before start') {
         await run.cancel();
+        // Fork (PF-2007): a canceled run refuses its start instead of resolving canceled.
+        await expect(run.start({ inputData: {} })).rejects.toThrow('lifecycle execution admission is stale');
+        expect(secondRan).toBe(false);
+        expect(statusReads).not.toHaveBeenCalled();
+        return;
       }
+      const pending = run.start({ inputData: {} });
+      await started.promise;
+      await run.cancel();
       blocked.release();
 
       expect((await pending).status).toBe('canceled');

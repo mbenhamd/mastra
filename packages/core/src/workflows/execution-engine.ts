@@ -271,6 +271,8 @@ export abstract class ExecutionEngine extends MastraBase {
       stepExecutionPath?: string[];
       forEachIndex?: number;
       label?: string;
+      /** Set only by `Run._restart` when replaying an accepted resume (PF-7806). @internal */
+      replayedByRestart?: boolean;
     };
     pubsub: PubSub;
     requestContext: RequestContext;

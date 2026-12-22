@@ -436,19 +436,21 @@ describe('restarting a nested run whose process died', () => {
     /** Writes of `outer` after `inner`'s success write never finish, as if the process died there. */
     function dieAfterNestedSuccess(storage: InstanceType<typeof MockStore>) {
       const store = storage.stores.workflows!;
-      const write = store.persistWorkflowSnapshot.bind(store);
+      // Fork (PF-2007): v1 step writes go through the lineage-fenced `persistWorkflowStepUpdate`.
+      const write = store.persistWorkflowStepUpdate.bind(store);
       let innerDone = false;
       let dying = true;
       let died!: () => void;
       const dead = new Promise<void>(resolve => (died = resolve));
-      store.persistWorkflowSnapshot = async args => {
+      store.persistWorkflowStepUpdate = async args => {
         if (dying && innerDone && args.workflowName === 'outer') {
           died();
           return new Promise(() => {});
         }
         // Storage keeps the snapshot object itself; copy it so later in-place edits don't show up stored.
-        await write({ ...args, snapshot: structuredClone(args.snapshot) });
+        const written = await write({ ...args, snapshot: structuredClone(args.snapshot) });
         if (args.workflowName === 'inner' && args.snapshot.status === 'success') innerDone = true;
+        return written;
       };
       return dead.then(async () => {
         dying = false;
