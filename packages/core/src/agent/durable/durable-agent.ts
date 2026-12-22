@@ -1255,6 +1255,7 @@ export class DurableAgent<
       this.#assertRecoveryActive();
       executionFence.throwIfLost();
       const stream = createDurableAgentStream<TOutput>({
+        agent: this.#wrappedAgent as Agent<any, any, any, any>,
         pubsub: this.pubsub,
         runId,
         minGeneration: executionFence.generation,
@@ -2066,6 +2067,16 @@ export class DurableAgent<
 
   override __pausePreparationScope(requestContext: any) {
     return this.#wrappedAgent.__pausePreparationScope(requestContext);
+  }
+
+  override __resolveExecutionModels(...args: Parameters<Agent<TAgentId, TTools, TOutput>['__resolveExecutionModels']>) {
+    return this.#wrappedAgent.__resolveExecutionModels(...args);
+  }
+
+  override __resolveExecutionProcessors(
+    ...args: Parameters<Agent<TAgentId, TTools, TOutput>['__resolveExecutionProcessors']>
+  ) {
+    return this.#wrappedAgent.__resolveExecutionProcessors(...args);
   }
 
   override __hasFixedMemory(): boolean {
@@ -5157,6 +5168,7 @@ export class DurableAgent<
         waitForEventDelivery,
         ready,
       } = createDurableAgentStream<TOutput>({
+        agent: this.#wrappedAgent as Agent<any, any, any, any>,
         pubsub: this.pubsub,
         runId,
         minGeneration: executionFence.generation,
@@ -6230,6 +6242,7 @@ export class DurableAgent<
         waitForEventDelivery,
         ready,
       } = createDurableAgentStream<TOutput>({
+        agent: this.#wrappedAgent as Agent<any, any, any, any>,
         pubsub: this.pubsub,
         runId,
         minGeneration: executionFence.generation,
@@ -7285,6 +7298,7 @@ export class DurableAgent<
         cleanup: streamCleanup,
         ready,
       } = createDurableAgentStream<TOutput>({
+        agent: this.#wrappedAgent as Agent<any, any, any, any>,
         pubsub: this.pubsub,
         runId,
         minGeneration: executionFence.generation,
@@ -8245,6 +8259,7 @@ export class DurableAgent<
 
     const observedAgentSpan = observedEntry?.resumeAgentSpan ?? observedEntry?.agentSpan;
     let structuredOutput = observedEntry?.structuredOutput;
+    let observedAgent = (observedEntry?.agent ?? this.#wrappedAgent) as Agent<any, any, any, any>;
     let outputProcessors = observedEntry?.outputProcessors;
     const processorStates = observedEntry?.processorStates;
     let returnScorerData = observedEntry?.returnScorerData;
@@ -8384,6 +8399,12 @@ export class DurableAgent<
       }
 
       try {
+        observedAgent = (processorAgent instanceof DurableAgent ? processorAgent.agent : processorAgent) as Agent<
+          any,
+          any,
+          any,
+          any
+        >;
         outputProcessors = (await processorAgent.listOutputProcessors(requestContext)) ?? [];
       } catch (error) {
         outputProcessors = [];
@@ -8456,6 +8477,7 @@ export class DurableAgent<
     const replayFloor = await this.#readReplayFloor(runId, options?.offset, options?.closeOnSuspend);
 
     const stream = createDurableAgentStream<TOutput>({
+      agent: observedAgent,
       pubsub: this.pubsub,
       runId,
       messageId: crypto.randomUUID(),

@@ -126,8 +126,6 @@ const RUNS_ON_WRAPPER = new Set([
   '__fixedMemory',
   '__getAgenticLoopEditedApprovalResume',
   '__hasEffectiveMemory',
-  '__resolveExecutionModels',
-  '__resolveExecutionProcessors',
   '_internalRegisterStreamRun',
   'getResolvedConfiguredProcessors',
   'getRunOutput',

@@ -49,10 +49,10 @@ function createTextModel() {
 // (with a fresh context) are not counted.
 const PROBE_KEY = 'preparation-probe';
 
-// Workspace factory calls of two overlapping preparations with the memo off: 6 per preparation.
+// Workspace factory calls of two overlapping preparations with the memo off: 4 per preparation.
 // Before preparation scopes it was 7; tool assembly has since resolved the workspace once
 // instead of once per source that uses it.
-const OVERLAPPING_FACTORY_CALLS_ON_MAIN = 12;
+const OVERLAPPING_FACTORY_CALLS_ON_MAIN = 8;
 
 function deferred() {
   let resolve!: () => void;
@@ -260,7 +260,7 @@ describe('durable preparation', () => {
       // memory resolve before preparation sets `MastraMemory`, after it, and after input
       // processors; the input-processor callback first runs after `MastraMemory` is set, and
       // once more after input processors.
-      expect(setup.calls).toEqual({ workspace: 3, memory: 3, inputProcessors: 2 });
+      expect(setup.calls).toEqual({ workspace: 3, memory: 2, inputProcessors: 1 });
     },
   );
 
@@ -270,13 +270,13 @@ describe('durable preparation', () => {
     {
       agentShape: 'without memory',
       options: { withMemory: false },
-      expected: { workspace: 2, memory: 0, inputProcessors: 2 },
+      expected: { workspace: 2, memory: 0, inputProcessors: 1 },
     },
     // Tool assembly resolves each function again after input processors, whether or not they wrote.
     {
       agentShape: 'with an input processor that writes the context',
       options: { processorWritesContext: true },
-      expected: { workspace: 3, memory: 3, inputProcessors: 2 },
+      expected: { workspace: 3, memory: 2, inputProcessors: 1 },
     },
   ])('counts the resolver calls of one preparation for an agent $agentShape', async ({ options, expected }) => {
     const setup = createDynamicAgent(options);
@@ -306,7 +306,7 @@ describe('durable preparation', () => {
     });
 
     expect(registryEntry.memory).toBe(setup.memory);
-    expect(setup.calls).toEqual({ workspace: 3, memory: 3, inputProcessors: 2 });
+    expect(setup.calls).toEqual({ workspace: 3, memory: 2, inputProcessors: 1 });
   });
 
   it('gives the input and the LLM-request lanes the same instances of the configured processors', async () => {
@@ -1279,7 +1279,8 @@ describe('durable preparation', () => {
     const requestContext = new RequestContext();
     requestContext.set('tenant', 'a');
 
-    const { registryEntry } = await durableAgent.prepare('Hello', { requestContext });
+    const { runId } = await durableAgent.prepare('Hello', { requestContext });
+    const registryEntry = durableAgent.runRegistry.get(runId)!;
 
     expect(Object.keys(registryEntry.tools)).toContain('browser_a_navigate');
     expect(Object.keys(registryEntry.tools)).not.toContain('browser_b_navigate');
@@ -1805,7 +1806,7 @@ describe('durable preparation', () => {
 
     // The plain path keeps its own resolution; preparation scopes do not reach it. Tool assembly
     // resolves each once (before: workspace 9, memory 15, from one call per tool source).
-    expect(calls).toEqual({ workspace: 8, memory: 12, inputProcessors: 4 });
+    expect(calls).toEqual({ workspace: 8, memory: 1, inputProcessors: 4 });
   });
 
   it('keeps the resolver calls of a plain stream() call', async () => {
@@ -1822,7 +1823,7 @@ describe('durable preparation', () => {
       const { messages } = await memory.recall({ threadId: 'thread-1' });
       expect(messages.map(message => message.role)).toEqual(['user', 'assistant']);
     });
-    expect(calls).toEqual({ workspace: 8, memory: 12, inputProcessors: 4 });
+    expect(calls).toEqual({ workspace: 8, memory: 1, inputProcessors: 4 });
   });
 
   // Callers outside a preparation may depend on when these getters settle relative to other

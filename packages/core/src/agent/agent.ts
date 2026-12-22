@@ -2236,14 +2236,33 @@ export class Agent<
     hasNonDefaultErrorProcessors: boolean;
   }> {
     const ctx = requestContext ?? new RequestContext();
-    const configuredInputProcessors = this.#inputProcessors ? await this.#resolveConfiguredInputProcessors(ctx) : [];
-    const resolvedInputProcessors = await this.resolveInputProcessors(ctx, configuredInputProcessors, resolvedMemory);
+    const inputLane = async () => {
+      const configured = this.#inputProcessors ? await this.#resolveConfiguredInputProcessors(ctx) : [];
+      return { configured, resolved: await this.resolveInputProcessors(ctx, configured, resolvedMemory) };
+    };
     // Upstream (#26029): error-phase processors also receive processLLMRequest.
     // Fork (single resolution): resolve a dynamic error-processor list once per execution and share
     // that one list with the processLLMRequest lane and the configured-flag check.
-    const configuredErrorProcessors = errorProcessorOverrides ?? (await this.#resolveConfiguredErrorProcessors(ctx));
-    const baseErrorProcessors = errorProcessorOverrides ?? this.#withErrorProcessorDefaults(configuredErrorProcessors);
-    const errorProcessors = await this.#withMemoryErrorProcessors(baseErrorProcessors, ctx, resolvedMemory);
+    const errorLane = async () => {
+      const configured = errorProcessorOverrides ?? (await this.#resolveConfiguredErrorProcessors(ctx));
+      const base = errorProcessorOverrides ?? this.#withErrorProcessorDefaults(configured);
+      return { configured, base, resolved: await this.#withMemoryErrorProcessors(base, ctx, resolvedMemory) };
+    };
+    // Each lane is resolved once; the lanes don't depend on each other (upstream #32447). Every lane
+    // finishes before a failure is thrown, and the first lane's failure wins.
+    const lanes = await Promise.allSettled([
+      inputLane(),
+      this.listResolvedOutputProcessors(ctx, outputProcessorOverrides, resolvedMemory),
+      errorLane(),
+    ]);
+    for (const lane of lanes) if (lane.status === 'rejected') throw lane.reason;
+    const [input, output, error] = lanes as [
+      PromiseFulfilledResult<Awaited<ReturnType<typeof inputLane>>>,
+      PromiseFulfilledResult<OutputProcessorOrWorkflow[]>,
+      PromiseFulfilledResult<Awaited<ReturnType<typeof errorLane>>>,
+    ];
+    const { configured: configuredInputProcessors, resolved: resolvedInputProcessors } = input.value;
+    const { configured: configuredErrorProcessors, base: baseErrorProcessors, resolved: errorProcessors } = error.value;
     const hasConfiguredErrorProcessors = (configuredErrorProcessors?.length ?? 0) > 0;
     const hasNonDefaultErrorProcessors =
       hasConfiguredErrorProcessors || errorProcessors.length > baseErrorProcessors.length;
@@ -2259,7 +2278,7 @@ export class Agent<
         `${this.id}-input-processor`,
       ) as InputProcessorOrWorkflow[],
       llmRequestInputProcessors,
-      outputProcessors: await this.listResolvedOutputProcessors(ctx, outputProcessorOverrides, resolvedMemory),
+      outputProcessors: output.value,
       errorProcessors,
       hasConfiguredErrorProcessors,
       hasNonDefaultErrorProcessors,
@@ -9509,9 +9528,11 @@ export class Agent<
     resolvedModel ??= model;
     let mastraProxy = undefined;
     const logger = this.logger;
-    // Execution callers pass their already-resolved instance; standalone tool
-    // assembly still resolves once here and shares it across every tool source.
-    const memory = resolvedMemory ? resolvedMemory.value : await this.getMemory({ requestContext });
+    // Execution callers pass their already-resolved instance; standalone tool assembly resolves it once, at
+    // first use, so the agent's `tools` function runs first and its context writes are seen.
+    let memorySnapshot: Promise<MastraMemory | undefined> | undefined;
+    const getAssemblyMemory = () =>
+      (memorySnapshot ??= resolvedMemory ? Promise.resolve(resolvedMemory.value) : this.getMemory({ requestContext }));
 
     if (this.#mastra) {
       mastraProxy = createMastraProxy({ mastra: this.#mastra, logger });
@@ -9563,7 +9584,7 @@ export class Agent<
         resourceId,
         threadId,
         requestContext,
-        getMemory: async () => memory,
+        getMemory: getAssemblyMemory,
         resolvedModel,
         getModel: getResolvedModel,
         ...observabilityContext,
@@ -9587,7 +9608,7 @@ export class Agent<
           resourceId,
           threadId,
           requestContext,
-          memory,
+          memory: await getAssemblyMemory(),
           ...observabilityContext,
           mastraProxy,
           autoResumeSuspendedTools,
@@ -9621,13 +9642,11 @@ export class Agent<
       return materializeToolSurfaceFence(fence) as Record<string, CoreTool>;
     }
 
-    // Workspace and memory follow the same rule: resolved at first use, where the sources resolved
-    // them before, and shared by every later source of this assembly even if the request context
+    // The workspace follows the same rule: resolved at first use, where the sources resolved
+    // it before, and shared by every later source of this assembly even if the request context
     // changes in between. The first call returns the getter's own promise.
     let workspaceSnapshot: Promise<AnyWorkspace | undefined> | undefined;
     const getAssemblyWorkspace = () => (workspaceSnapshot ??= this.getWorkspace({ requestContext }));
-    let memorySnapshot: Promise<MastraMemory | undefined> | undefined;
-    const getAssemblyMemory = () => (memorySnapshot ??= Promise.resolve(memory));
 
     // Tool sources resolve before the first model call; name the slow ones so a trace shows what held the run up.
     // Tracing must not fail or change tool assembly, which a durable cold rebuild depends on, so every call
@@ -9940,7 +9959,7 @@ export class Agent<
           resourceId,
           threadId,
           requestContext,
-          memory,
+          memory: await getAssemblyMemory(),
           ...observabilityContext,
           mastraProxy,
           autoResumeSuspendedTools,

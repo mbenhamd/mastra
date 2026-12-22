@@ -44,6 +44,7 @@ describe('cross-process registry agent identity', () => {
       input: {
         messageListState: new MessageList().serialize(),
         state: { threadId: undefined, resourceId: undefined },
+        toolsMetadata: [],
         options: {},
         modelConfig: { provider: 'mock', modelId: 'mock' },
       } as any,
@@ -59,6 +60,7 @@ describe('cross-process registry agent identity', () => {
       runId: RUN_ID,
       agentId: 'identity-agent',
       state: { threadId: undefined, resourceId: undefined } as any,
+      toolsMetadata: [],
       options: {} as any,
     });
 
@@ -91,6 +93,7 @@ describe('cross-process rebuild of a stored agent', () => {
       input: {
         messageListState: new MessageList().serialize(),
         state: { threadId: undefined, resourceId: undefined },
+        toolsMetadata: [],
         options: {},
         modelConfig: { provider: 'mock', modelId: 'mock' },
       } as any,
@@ -106,6 +109,7 @@ describe('cross-process rebuild of a stored agent', () => {
       runId: RUN_ID,
       agentId: 'stored-agent',
       state: { threadId: undefined, resourceId: undefined } as any,
+      toolsMetadata: [],
       options: {} as any,
     });
 
@@ -144,6 +148,7 @@ describe('cross-process rebuild of a stored agent', () => {
           input: {
             messageListState: new MessageList().serialize(),
             state,
+            toolsMetadata: [],
             options: {},
             modelConfig: { provider: 'mock', modelId: 'mock' },
             ...version,
@@ -151,7 +156,7 @@ describe('cross-process rebuild of a stored agent', () => {
         });
         expect(runtime.model.modelId).toBe('pinned-model');
       } else {
-        await rebuildRunToolsFromMastra({ mastra, runId: RUN_ID, agentId, state, ...version });
+        await rebuildRunToolsFromMastra({ mastra, runId: RUN_ID, agentId, state, toolsMetadata: [], ...version });
         expect((await getRunRegistryEntry(RUN_ID, mastra)?.agent?.getModel())?.modelId).toBe('pinned-model');
       }
     },
