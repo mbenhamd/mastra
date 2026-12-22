@@ -385,6 +385,82 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
     }
   });
 
+  // A store without run fencing hands out claims with no generation; the deadline save must not depend on one.
+  it.each([true, false])(
+    'saves the turn of a recovered run at its total deadline (store supports run fencing: %s)',
+    async fenced => {
+      const storage = new InMemoryStore();
+      if (!fenced) {
+        for (const domain of ['workflows', 'memory'] as const) {
+          vi.spyOn((await storage.getStore(domain))!, 'supportsRunFencing').mockReturnValue(false);
+        }
+      }
+      // Recovery refuses memory that contributes processors (PF-1875).
+      const memory = new MockMemory({ storage, enableMessageHistory: false });
+      // Recovery compares the memory's runtime fingerprint. The in-memory store keeps its rows in its own fields,
+      // so hide it from that fingerprint: a real store's rows are elsewhere.
+      for (const [key, value] of Object.entries(memory)) {
+        if (value === storage || /storage/i.test(key)) Object.defineProperty(memory, key, { enumerable: false });
+      }
+      let secondStepStarted = false;
+      const startProcess = () => {
+        const firstStep = toolCallingModel('lookup');
+        const agent = createDurableAgent({
+          agent: new Agent({
+            id: 'timeout-recovered',
+            name: 'Timeout recovered',
+            instructions: 'Look up the city.',
+            memory,
+            model: new MockLanguageModelV2({
+              doStream: async options => {
+                if (!options.prompt.some(message => message.role === 'tool')) return firstStep.doStream(options);
+                secondStepStarted = true;
+                return new Promise<never>(() => {});
+              },
+            }),
+            tools: {
+              lookup: createTool({
+                id: 'lookup',
+                description: 'Looks up the city',
+                inputSchema: z.object({ city: z.string() }),
+                execute: async () => 'Found NYC',
+              }),
+            },
+          }),
+          pubsub,
+        });
+        new Mastra({ agents: { agent }, storage, pubsub, logger: false, recovery: { durableAgents: 'auto' } });
+        return agent;
+      };
+      const threadId = 'timeout-recovered-thread';
+      const { runId } = await startProcess().stream('hello', {
+        memory: { thread: threadId, resource: 'timeout-resource' },
+        savePerStep: false,
+        modelSettings: { timeout: { totalMs: 2000 } },
+      });
+      await vi.waitFor(() => expect(secondStepStarted).toBe(true), { timeout: 5_000 });
+
+      // The process dies before the deadline: only its storage survives.
+      globalRunRegistry.clear();
+      __resetExecutionFencesForTests();
+      await pubsub.close();
+      pubsub = new EventEmitterPubSub();
+      expect(JSON.stringify((await memory.recall({ threadId })).messages)).not.toContain('Found NYC');
+
+      const recovered = await startProcess().recover(runId, { force: true, onError: () => {} });
+      try {
+        expect(findTimeoutErrorChunk(await drain(recovered.fullStream))).toBeDefined();
+        await vi.waitFor(async () => {
+          const { messages } = await memory.recall({ threadId });
+          expect(messages.at(-1)?.role).toBe('assistant');
+          expect(JSON.stringify(messages.at(-1))).toContain('Found NYC');
+        });
+      } finally {
+        recovered.cleanup();
+      }
+    },
+  );
+
   it('keeps a slow deadline save when the caller retries right away', async () => {
     const storage = new InMemoryStore();
     const memory = new MockMemory({ storage });

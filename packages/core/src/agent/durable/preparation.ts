@@ -868,26 +868,14 @@ async function prepareInScope<OUTPUT>(
     if (memory && memoryConfig?.observationalMemory !== undefined) {
       memory.getMergedThreadConfig(memoryConfig);
     }
+    if (!memory || !threadId || !resourceId) return { memory };
     // Authorize the run's memory read before any thread or OM record lookup.
-    if (memory && threadId && resourceId) {
-      await authorizeMemory(MastraFGAPermissions.MEMORY_READ);
-    }
-    // Capture the source-write fence before any guarded thread lookup/create.
-    // A resumed execution already carries its original token; fresh execution
-    // must bind the token before admission and reuse it for thread creation.
-    let sourceWriteGuard = execOptions.observationalMemorySourceWriteGuard;
-    if (!sourceWriteGuard && memory && threadId) {
-      sourceWriteGuard = await memory.prepareObservationalMemorySourceWriteGuard(threadId, resourceId);
-    }
-    if (sourceWriteGuard && memory) {
-      assertObservationalMemorySourceWriteGuardSupported(await memory.storage.getStore('memory'));
-    }
-    if (!memory || !threadId || !resourceId) return { memory, sourceWriteGuard };
+    await authorizeMemory(MastraFGAPermissions.MEMORY_READ);
     const existingThread = await memory.getThreadById({ threadId });
     if (existingThread) {
       assertThreadOwnedByResource({ thread: existingThread, resourceId, agentName: publicAgentName });
     }
-    return { memory, sourceWriteGuard, existingThread };
+    return { memory, existingThread };
   };
   // The workspace and the memory wait for the model and the instructions because a request-context
   // key they write may select them. Nothing is written until the whole group succeeded (upstream #32447).
@@ -952,10 +940,27 @@ async function prepareInScope<OUTPUT>(
   // saved by the update-working-memory tool but never read back into the prompt.
   // Setting the context first keeps read (inject) and write (tool) in sync.
   try {
-    const { memory, sourceWriteGuard: observationalMemorySourceWriteGuard } = memoryResolution;
+    const { memory } = memoryResolution;
     // Tracked so a failed replacement-mode preparation below can roll back a
     // thread this preparation created (never a pre-existing one).
     processorMemory = memory;
+    let existingThread = memoryResolution.existingThread;
+    // A resumed execution already carries its original source-write fence; a fresh one captures its
+    // fence here and reuses it for thread creation. Capturing can create the OM record, so it waits
+    // until the whole group succeeded.
+    let observationalMemorySourceWriteGuard = execOptions.observationalMemorySourceWriteGuard;
+    if (!observationalMemorySourceWriteGuard && memory && threadId) {
+      observationalMemorySourceWriteGuard = await memory.prepareObservationalMemorySourceWriteGuard(
+        threadId,
+        resourceId,
+      );
+      // The fence only covers what is read after it: a thread deleted since the group read it must
+      // not be used under a fence captured after the deletion.
+      if (observationalMemorySourceWriteGuard) existingThread = undefined;
+    }
+    if (observationalMemorySourceWriteGuard && memory) {
+      assertObservationalMemorySourceWriteGuardSupported(await memory.storage.getStore('memory'));
+    }
     if (observationalMemorySourceWriteGuard && !execOptions.observationalMemorySourceWriteGuard) {
       messageList.setObservationalMemorySourceWriteGuard(observationalMemorySourceWriteGuard);
       execOptions.observationalMemorySourceWriteGuard = observationalMemorySourceWriteGuard;
@@ -963,7 +968,7 @@ async function prepareInScope<OUTPUT>(
     if (memory && threadId && resourceId) {
       // Another writer may have created the thread while the group resolved, so read it again
       // right before deciding to create it.
-      const existingThread = memoryResolution.existingThread ?? (await memory.getThreadById({ threadId }));
+      existingThread ??= (await memory.getThreadById({ threadId })) ?? undefined;
       if (existingThread) {
         assertThreadOwnedByResource({ thread: existingThread, resourceId, agentName: publicAgentName });
         threadObject = existingThread;

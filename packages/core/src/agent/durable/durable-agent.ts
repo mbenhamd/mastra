@@ -213,15 +213,31 @@ import { hydrateMessageListState, loadMessageListStateForResume } from './workfl
 
 /** Exact recovery execution owned by a returned handle; never resolved again through a reusable run ID. */
 const RECOVERY_WORKFLOW_EXECUTION = Symbol('mastra.durable.recoveryWorkflowExecution');
-const pendingRunIdsByInstance = new WeakMap<object, Set<string>>();
+const pendingRuns = new Map<string, Set<object>>();
 const NO_MASTRA = {};
 
-/** Run IDs being prepared under `mastra`; another instance may use the same ID, as its registry entries do. */
-function pendingRunIds(mastra: Mastra | undefined): Set<string> {
-  const instance = mastra ? unwrapMastraTracingProxy(mastra) : NO_MASTRA;
-  let pending = pendingRunIdsByInstance.get(instance);
-  if (!pending) pendingRunIdsByInstance.set(instance, (pending = new Set()));
-  return pending;
+/**
+ * Run IDs being prepared under `mastra`. A pending ID is held by the instance and by the store its row will
+ * live in, so instances that share a store refuse it and separate ones may use it at the same time, as
+ * `isRunIdTaken` decides for registered runs. The owners are fixed here: keep the handle that added an ID
+ * to delete it, because the agent can be registered with another instance in between.
+ */
+function pendingRunIds(mastra: Mastra | undefined) {
+  const store = mastra?.getStorage()?.stores?.workflows;
+  const owners: object[] = [mastra ? unwrapMastraTracingProxy(mastra) : NO_MASTRA, ...(store ? [store] : [])];
+  return {
+    has: (runId: string) => owners.some(owner => pendingRuns.get(runId)?.has(owner)),
+    add: (runId: string) => {
+      const held = pendingRuns.get(runId) ?? new Set<object>();
+      for (const owner of owners) held.add(owner);
+      pendingRuns.set(runId, held);
+    },
+    delete: (runId: string) => {
+      const held = pendingRuns.get(runId);
+      for (const owner of owners) held?.delete(owner);
+      if (held?.size === 0) pendingRuns.delete(runId);
+    },
+  };
 }
 const RESOLVED_EXECUTION_OPTIONS = Symbol('mastra.durable.resolvedExecutionOptions');
 /**
@@ -414,9 +430,10 @@ function mergeRegisteredRunRequestContext(
 }
 
 /**
- * Copy of the context a run is registered with, for a resume that passes no context of its own. The
- * starting request's token and signed-in user are left out: those come only from the resuming request, so
- * a resume without them can neither be authorized nor run as the user who started the run.
+ * Copy of the context a run is registered with, for a resume that passes no context of its own. The keys
+ * the server auth middleware set for the starting request (its token and signed-in user, see
+ * `withoutLiveRequestKeys`) are left out: those come only from the resuming request, so a resume without
+ * them is neither authorized nor run as that user. A bare `user` key the app set itself is carried over.
  */
 function carriedRunRequestContext(registered: RequestContext | undefined): RequestContext | undefined {
   if (!registered) return undefined;
@@ -810,6 +827,12 @@ export class DurableAgent<
     string,
     { requestFingerprint: string; integrityFingerprint: string; preparation: PreparationResult<TOutput> }
   >();
+
+  /**
+   * `resume()` calls still setting up on each registry entry. Several can share one, because a resume finds the
+   * entry another one rebuilt from storage; `refused` leaves removing it to the last of them.
+   */
+  readonly #resumeSetups = new WeakMap<RunRegistryEntry, { resumes: number; refused: boolean }>();
 
   /** Explicit application context allowlist for durable serialization. */
   readonly #durableRequestContextKeys: readonly string[];
@@ -3161,7 +3184,13 @@ export class DurableAgent<
       // The observable deadline must not wait for snapshot I/O.
       if (error) await reportError(error);
       if (!finished) return;
-      await releaseRemoteAbortListener(runId, this.#mastra);
+      try {
+        await releaseRemoteAbortListener(runId, this.#mastra);
+      } catch (releaseError) {
+        // Best-effort, like the snapshot cleanup below: a failed unsubscribe must neither fail a finished run
+        // nor leave its snapshots behind.
+        this.logger.warn(`Failed to release the abort listener for run ${runId}`, { runId, error: releaseError });
+      }
       try {
         await this.deleteRunSnapshots(runId);
       } catch (deleteError) {
@@ -3835,15 +3864,16 @@ export class DurableAgent<
     runId: string,
     reusablePreparedOwner?: Pick<RunRegistryEntry, 'agentId' | 'threadId' | 'resourceId'>,
   ): Promise<() => void> {
-    if (pendingRunIds(this.#mastra).has(runId)) this.#throwRunIdConflict(runId);
-    pendingRunIds(this.#mastra).add(runId);
+    const pending = pendingRunIds(this.#mastra);
+    if (pending.has(runId)) this.#throwRunIdConflict(runId);
+    pending.add(runId);
     try {
       await this.#assertRunIdAvailable(runId, true, reusablePreparedOwner);
     } catch (error) {
-      pendingRunIds(this.#mastra).delete(runId);
+      pending.delete(runId);
       throw error;
     }
-    return () => pendingRunIds(this.#mastra).delete(runId);
+    return () => pending.delete(runId);
   }
 
   #getDurableWorkflowInput(snapshot: any): DurableAgenticWorkflowInput | undefined {
@@ -5421,12 +5451,42 @@ export class DurableAgent<
       }
       releaseResumeMarker = release;
     }
+    const heldEntries = new Set<RunRegistryEntry>();
+    const holdEntry = (entry: RunRegistryEntry) => {
+      if (heldEntries.has(entry)) return;
+      heldEntries.add(entry);
+      const setup = this.#resumeSetups.get(entry) ?? { resumes: 0, refused: false };
+      setup.resumes++;
+      this.#resumeSetups.set(entry, setup);
+    };
     try {
-      return await this.#resumeRun(runId, resumeData, options, releaseResumeMarker);
+      return await this.#resumeRun(runId, resumeData, options, releaseResumeMarker, holdEntry);
     } catch (error) {
       releaseResumeMarker();
       throw error;
+    } finally {
+      for (const entry of heldEntries) this.#releaseResumeSetup(runId, entry);
     }
+  }
+
+  /** Marks the state a cold resume rebuilt for removal, once no resume is setting up on it. */
+  #refuseResumeSetup(entry: RunRegistryEntry): void {
+    const setup = this.#resumeSetups.get(entry);
+    if (setup) setup.refused = true;
+  }
+
+  /**
+   * Ends one resume's use of `entry`. The last one removes an entry that a refused cold resume left behind, so
+   * the next caller is cold again. An entry that has been executed, or that an unsettled execution holds, stays,
+   * and so does an entry that has taken the run ID since.
+   */
+  #releaseResumeSetup(runId: string, entry: RunRegistryEntry): void {
+    const setup = this.#resumeSetups.get(entry);
+    if (!setup || --setup.resumes > 0) return;
+    this.#resumeSetups.delete(entry);
+    if (!setup.refused || entry.workflowExecution || entry.executionFence?.isSettled() === false) return;
+    if (this.executionRunRegistry.get(runId) === entry) this.executionRunRegistry.cleanup(runId);
+    if (getGlobalRunRegistryEntry(runId, this.#mastra) === entry) deleteRunRegistryEntry(runId, this.#mastra);
   }
 
   async #resumeRun(
@@ -5434,6 +5494,7 @@ export class DurableAgent<
     resumeData: unknown,
     options: DurableAgentResumeOptions<TOutput> | undefined,
     releaseResumeMarker: () => void,
+    holdEntry: (entry: RunRegistryEntry) => void,
   ): Promise<DurableAgentStreamResult<TOutput>> {
     if (
       typeof (options as DurableAgentStreamOptions<TOutput> | undefined)?.hooks?.beforeToolCall === 'function' ||
@@ -5587,8 +5648,11 @@ export class DurableAgent<
     validateModelTimeoutSettings(resolvedOptions.modelSettings?.timeout);
 
     // Warm resumes with no explicit caller context authorize against the values
-    // carried over from the registered request context, never as the user who
-    // started the run. Cold resumes with no explicit caller context fall back to
+    // carried over from the registered request context, without the starting
+    // request's token and the user keys the server auth middleware set
+    // (`withoutLiveRequestKeys`). A bare `user` key an app set itself, with no
+    // `mastra__user` next to it, is application data: it is carried over, and
+    // authorization still reads it. Cold resumes with no explicit caller context fall back to
     // the context the resolved dynamic defaults just supplied — the same context
     // the execution options carry — instead of authorizing against an empty
     // context. The reserved owner ids above still come exclusively from the caller's own explicit
@@ -5770,6 +5834,7 @@ export class DurableAgent<
       entry = this.executionRunRegistry.get(runId);
     };
     if (!entry) await rehydrate();
+    if (entry) holdEntry(entry);
     priorExecution ??= entry?.workflowExecution;
     if (priorExecution) {
       await priorExecution.catch(() => {
@@ -5785,11 +5850,8 @@ export class DurableAgent<
     try {
       resolvedResumeLabel = await this.#resolveDurableResumeLabel(runId, options?.toolCallId);
     } catch (error) {
-      // Drop what this call rebuilt, unless another resume of the run has claimed it since.
-      if (coldSnapshot && entry && !entry.workflowExecution && !entry.executionFence) {
-        this.executionRunRegistry.cleanup(runId);
-        deleteRunRegistryEntry(runId, this.#mastra);
-      }
+      // Drop what this call rebuilt, unless another resume of the run is using it.
+      if (coldSnapshot && entry) this.#refuseResumeSetup(entry);
       throw error;
     }
     if (!entry || !this.#activeRegistryPairIsValid(runId, entry)) await rehydrate();
@@ -5802,6 +5864,7 @@ export class DurableAgent<
         details: { agentName: this.name, runId },
       });
     }
+    holdEntry(entry);
     const runtimeBindingId = entry.runtimeBindingId;
     const prevalidatedResumeLabel = resolvedResumeLabel.persisted ? resolvedResumeLabel.label : undefined;
     const memoryInfo = this.executionRunRegistry.getMemoryInfo(runId);
@@ -5931,12 +5994,6 @@ export class DurableAgent<
           details: { agentName: this.name, runId },
         });
       }
-      // A cold resume that is refused leaves no rebuilt state behind for the next caller.
-      const dropUnexecuted = () => {
-        if (priorExecution) return;
-        this.executionRunRegistry.cleanup(runId);
-        deleteRunRegistryEntry(runId, this.#mastra);
-      };
       // Upstream #26686, #31588, #31705: a warm resume holds tools built for an
       // earlier request, which close over its request context, delegation hooks,
       // and tool hooks (#25960). Rebuild them for this approving caller every time
@@ -6014,7 +6071,8 @@ export class DurableAgent<
             method: 'resume',
           });
         } catch (error) {
-          dropUnexecuted();
+          // A cold resume that is refused leaves no rebuilt state behind for the next caller.
+          if (!priorExecution) this.#refuseResumeSetup(entry);
           throw error;
         }
       }
@@ -6775,9 +6833,10 @@ export class DurableAgent<
       const { requestContext, threadId, resourceId, messageList, recoverAgentSpan, recoverModelSpan, registryEntry } =
         recoveryState;
       const runtimeBindingId = registryEntry.runtimeBindingId;
+      // Before the first await below: the budget is already armed, so its deadline can fire during the announcement.
+      // Every recovery needs it, including one on a store without run fencing, which has no generation to announce.
+      this.#deadlineSaveInputs.set(executionFence, { input: workflowInput, entry: registryEntry });
       if (executionFence.generation !== undefined) {
-        // Before the first await below: the budget is already armed, so its deadline can fire during the announcement.
-        this.#deadlineSaveInputs.set(executionFence, { input: workflowInput, entry: registryEntry });
         const supersededFrom = await this.#recoverySupersededFrom(workflowsStore, runId, claimedSnapshot);
         // Readers of the run's stream, including the superseded execution's own
         // caller, drop what that execution still publishes from here on.

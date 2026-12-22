@@ -54,6 +54,22 @@ const PROBE_KEY = 'preparation-probe';
 // instead of once per source that uses it.
 const OVERLAPPING_FACTORY_CALLS_ON_MAIN = 8;
 
+/** MockMemory that behaves like a Memory instance with `sourceWriteFencing: 'required'`. */
+class FencedMockMemory extends MockMemory {
+  capturedGuards = 0;
+  beforeCapture?: () => Promise<void>;
+
+  override async prepareObservationalMemorySourceWriteGuard(threadId: string, resourceId?: string) {
+    await this.beforeCapture?.();
+    this.capturedGuards++;
+    const store = (await this.storage.getStore('memory'))!;
+    const record =
+      (await store.getObservationalMemory(threadId, resourceId!)) ??
+      (await store.initializeObservationalMemory({ threadId, resourceId: resourceId!, scope: 'thread', config: {} }));
+    return { recordId: record.id, threadId, resourceId: resourceId! };
+  }
+}
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => (resolve = done));
@@ -1444,6 +1460,70 @@ describe('durable preparation', () => {
       ).rejects.toThrow('workspace unavailable');
 
       expect(await memory.getThreadById({ threadId: memoryOptions.thread })).toBeNull();
+    });
+
+    describe('with a memory that requires a source-write fence', () => {
+      it.each(['workspace', 'workspace instructions'] as const)(
+        'captures no fence and creates no observational memory record when the %s cannot be resolved',
+        async failing => {
+          const memory = new FencedMockMemory();
+          const threadRead = deferred();
+          const readThread = memory.getThreadById.bind(memory);
+          memory.getThreadById = async args => {
+            const thread = await readThread(args);
+            threadRead.resolve();
+            return thread;
+          };
+          const workspace = new Workspace({ id: 'fenced-workspace', filesystem: new LocalFilesystem({ basePath }) });
+          vi.spyOn(workspace, 'getInstructionsAsync').mockRejectedValue(
+            new Error('workspace instructions unavailable'),
+          );
+          const agent = new Agent({
+            id: 'fenced-agent',
+            name: 'Fenced Agent',
+            instructions: 'You are a helpful assistant.',
+            model: createTextModel() as LanguageModelV2,
+            // Settles only after the memory branch looked the thread up.
+            workspace: async () => {
+              await threadRead.promise;
+              await drainPendingPromises();
+              if (failing === 'workspace') throw new Error('workspace unavailable');
+              return workspace;
+            },
+            memory,
+          });
+
+          await expect(
+            prepareForDurableExecution({ agent, messages: 'Hello', options: { memory: memoryOptions } }),
+          ).rejects.toThrow(`${failing} unavailable`);
+
+          const store = (await memory.storage.getStore('memory'))!;
+          expect(memory.capturedGuards).toBe(0);
+          expect(await store.getObservationalMemory(memoryOptions.thread, memoryOptions.resource)).toBeNull();
+          expect(await store.getThreadById({ threadId: memoryOptions.thread })).toBeNull();
+        },
+      );
+
+      it('creates the thread again when it was deleted before the fence was captured', async () => {
+        const memory = new FencedMockMemory();
+        await memory.createThread({ threadId: memoryOptions.thread, resourceId: memoryOptions.resource });
+        memory.beforeCapture = () => memory.deleteThread(memoryOptions.thread);
+        const agent = new Agent({
+          id: 'fenced-agent',
+          name: 'Fenced Agent',
+          instructions: 'You are a helpful assistant.',
+          model: createTextModel() as LanguageModelV2,
+          memory,
+        });
+
+        await prepareForDurableExecution({ agent, messages: 'Hello', options: { memory: memoryOptions } });
+
+        expect(memory.capturedGuards).toBe(1);
+        expect(await memory.getThreadById({ threadId: memoryOptions.thread })).toMatchObject({
+          id: memoryOptions.thread,
+          resourceId: memoryOptions.resource,
+        });
+      });
     });
 
     describe('on an existing thread that keeps its signals in storage', () => {
