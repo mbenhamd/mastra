@@ -22,6 +22,7 @@ import type { Mastra } from '../../mastra';
 import { DEFAULT_RESTART_CONCURRENCY, runWithConcurrency } from '../../mastra/run-with-concurrency';
 import { createObservabilityContext, getOrCreateSpan, SpanType, EntityType } from '../../observability';
 import type { AIModelGenerationSpan, ExportedSpan, Span } from '../../observability';
+import { unwrapMastraTracingProxy } from '../../observability/context';
 import {
   MASTRA_AUTH_TOKEN_KEY,
   MASTRA_RESOURCE_ID_KEY,
@@ -146,6 +147,7 @@ import {
   endRunSpansWithError,
   getBoundRunRegistryEntry,
   isRunIdReboundFrom,
+  isRunIdTaken,
   getGlobalRunRegistryEntry,
   getRunRegistryEntry,
   globalRunRegistry,
@@ -201,7 +203,16 @@ import { hydrateMessageListState, loadMessageListStateForResume } from './workfl
 
 /** Exact recovery execution owned by a returned handle; never resolved again through a reusable run ID. */
 const RECOVERY_WORKFLOW_EXECUTION = Symbol('mastra.durable.recoveryWorkflowExecution');
-const pendingDurableRunIds = new Set<string>();
+const pendingRunIdsByInstance = new WeakMap<object, Set<string>>();
+const NO_MASTRA = {};
+
+/** Run IDs being prepared under `mastra`; another instance may use the same ID, as its registry entries do. */
+function pendingRunIds(mastra: Mastra | undefined): Set<string> {
+  const instance = mastra ? unwrapMastraTracingProxy(mastra) : NO_MASTRA;
+  let pending = pendingRunIdsByInstance.get(instance);
+  if (!pending) pendingRunIdsByInstance.set(instance, (pending = new Set()));
+  return pending;
+}
 const RESOLVED_EXECUTION_OPTIONS = Symbol('mastra.durable.resolvedExecutionOptions');
 /**
  * Marker stamped by `resume({ untilIdle })` onto the resolved-defaults object
@@ -1235,7 +1246,7 @@ export class DurableAgent<
       // this try's catch. `registerGlobalRunRegistryEntry` still throws on a
       // collision as a last-resort backstop; it cannot fire here because the
       // fence and this registration run in the same synchronous turn.
-      registerGlobalRunRegistryEntry(runId, registryEntry);
+      registerGlobalRunRegistryEntry(runId, registryEntry, this.#mastra);
       this.executionRunRegistry.registerWithMessageList(runId, registryEntry, messageList, { threadId, resourceId });
       await this.#attachStreamPublisher(runId, { threadId, resourceId });
 
@@ -1354,8 +1365,8 @@ export class DurableAgent<
       if (this.executionRunRegistry.get(runId) === registryEntry) {
         this.executionRunRegistry.cleanupBound(runId, registryEntry.runtimeBindingId);
       }
-      if (getGlobalRunRegistryEntry(runId) === registryEntry) {
-        clearPinnedRunRegistryEntry(runId);
+      if (getGlobalRunRegistryEntry(runId, this.#mastra) === registryEntry) {
+        clearPinnedRunRegistryEntry(runId, registryEntry);
         deleteBoundRunRegistryEntry(runId, registryEntry.runtimeBindingId);
       }
       if (settlement !== 'superseded') {
@@ -2701,7 +2712,7 @@ export class DurableAgent<
   ): Promise<{ status?: string } | void> {
     const workflow = this.getWorkflow();
     const entry = getBoundRunRegistryEntry(runId, workflowInput.runtimeBindingId, this.#mastra);
-    const pinnedEntry = pinGlobalRunRegistryEntry(runId);
+    const pinnedEntry = pinGlobalRunRegistryEntry(runId, this.#mastra);
     if (pinnedEntry !== entry) this.#throwRunIdConflict(runId);
     const requestContext = entry?.requestContext;
     // Captured now: a later resume() replaces the registry's fence.
@@ -3273,7 +3284,7 @@ export class DurableAgent<
    */
   #releaseParkedRunOfBinding(runId: string, runtimeBindingId: string | undefined): void {
     if (!agentThreadStreamRuntime.isRunParked(runId, this.getPubSub())) return;
-    if (isRunIdReboundFrom(runId, runtimeBindingId)) return;
+    if (isRunIdReboundFrom(runId, runtimeBindingId, this.#mastra)) return;
     super.abortRunStream(runId);
   }
 
@@ -3698,7 +3709,7 @@ export class DurableAgent<
   #getPreparedExecution(runId: string, requestFingerprint: string) {
     const prepared = this.#preparedExecutions.get(runId);
     const localEntry = this.executionRunRegistry.get(runId);
-    const globalEntry = getGlobalRunRegistryEntry(runId);
+    const globalEntry = getGlobalRunRegistryEntry(runId, this.#mastra);
     const messageList = this.executionRunRegistry.getMessageList(runId);
     if (!prepared) {
       if (localEntry || globalEntry || messageList) this.#throwRunIdConflict(runId);
@@ -3737,8 +3748,8 @@ export class DurableAgent<
         if (this.executionRunRegistry.get(runId) === entry) {
           this.executionRunRegistry.cleanupBound(runId, entry.runtimeBindingId);
         }
-        if (getGlobalRunRegistryEntry(runId) === entry) {
-          clearPinnedRunRegistryEntry(runId);
+        if (getGlobalRunRegistryEntry(runId, this.#mastra) === entry) {
+          clearPinnedRunRegistryEntry(runId, entry);
           deleteBoundRunRegistryEntry(runId, entry.runtimeBindingId);
         }
         existingCleanup?.();
@@ -3750,7 +3761,7 @@ export class DurableAgent<
 
   #activeRegistryPairIsValid(runId: string, expectedEntry: RunRegistryEntry): boolean {
     const localEntry = this.executionRunRegistry.get(runId);
-    const globalEntry = getGlobalRunRegistryEntry(runId);
+    const globalEntry = getGlobalRunRegistryEntry(runId, this.#mastra);
     const messageList = this.executionRunRegistry.getMessageList(runId);
     if (!localEntry && !globalEntry && !messageList) return false;
     if (
@@ -3791,7 +3802,7 @@ export class DurableAgent<
   ): boolean {
     if (!expectedOwner) return false;
     if (!this.#preparedExecutions.has(runId)) return false;
-    const entries = [this.executionRunRegistry.get(runId), getGlobalRunRegistryEntry(runId)];
+    const entries = [this.executionRunRegistry.get(runId), getGlobalRunRegistryEntry(runId, this.#mastra)];
     return entries.every(
       entry =>
         entry !== undefined &&
@@ -3810,8 +3821,8 @@ export class DurableAgent<
   ): void {
     const canReusePreparedEntry = this.#isReusablePreparedEntry(runId, reusablePreparedOwner);
     if (
-      (!ignorePending && pendingDurableRunIds.has(runId)) ||
-      ((this.executionRunRegistry.has(runId) || getGlobalRunRegistryEntry(runId)) && !canReusePreparedEntry)
+      (!ignorePending && pendingRunIds(this.#mastra).has(runId)) ||
+      ((this.executionRunRegistry.has(runId) || isRunIdTaken(runId, this.#mastra)) && !canReusePreparedEntry)
     ) {
       this.#throwRunIdConflict(runId);
     }
@@ -3842,15 +3853,15 @@ export class DurableAgent<
     runId: string,
     reusablePreparedOwner?: Pick<RunRegistryEntry, 'agentId' | 'threadId' | 'resourceId'>,
   ): Promise<() => void> {
-    if (pendingDurableRunIds.has(runId)) this.#throwRunIdConflict(runId);
-    pendingDurableRunIds.add(runId);
+    if (pendingRunIds(this.#mastra).has(runId)) this.#throwRunIdConflict(runId);
+    pendingRunIds(this.#mastra).add(runId);
     try {
       await this.#assertRunIdAvailable(runId, true, reusablePreparedOwner);
     } catch (error) {
-      pendingDurableRunIds.delete(runId);
+      pendingRunIds(this.#mastra).delete(runId);
       throw error;
     }
-    return () => pendingDurableRunIds.delete(runId);
+    return () => pendingRunIds(this.#mastra).delete(runId);
   }
 
   #getDurableWorkflowInput(snapshot: any): DurableAgenticWorkflowInput | undefined {
@@ -4537,7 +4548,7 @@ export class DurableAgent<
     this.#coordinateRegistryCleanup(runId, registryEntry);
     this.#assertNoRegistryCollision(runId);
     this.executionRunRegistry.registerWithMessageList(runId, registryEntry, messageList, { threadId, resourceId });
-    registerGlobalRunRegistryEntry(runId, registryEntry);
+    registerGlobalRunRegistryEntry(runId, registryEntry, this.#mastra);
     return {
       requestContext,
       defaultOptions: resolvedDefaultOptions as unknown as AgentExecutionOptions<TOutput>,
@@ -5037,7 +5048,7 @@ export class DurableAgent<
         registryEntry.agentId = this.id;
         registryEntry.messageList = messageList;
         this.#coordinateRegistryCleanup(runId, registryEntry);
-        registerGlobalRunRegistryEntry(runId, registryEntry);
+        registerGlobalRunRegistryEntry(runId, registryEntry, this.#mastra);
         this.executionRunRegistry.registerWithMessageList(runId, registryEntry, messageList, { threadId, resourceId });
       }
       await this.#attachStreamPublisher(runId, { threadId, resourceId });
@@ -5078,7 +5089,7 @@ export class DurableAgent<
           if (!explicit || owner === undefined || !runtimeBindingId) return;
           // A successor reused the run id: it owns the id now, and this handle's
           // execution was already released (PF-5928).
-          if (isRunIdReboundFrom(runId, runtimeBindingId)) return;
+          if (isRunIdReboundFrom(runId, runtimeBindingId, this.#mastra)) return;
           const ownerExecution = getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)?.workflowExecution;
           void Promise.resolve(ownerExecution)
             .catch(() => {})
@@ -6393,7 +6404,7 @@ export class DurableAgent<
             // would otherwise publish events nobody consumes and hang.
             await this.ensureEngineWorkersStarted();
             const activeEntry = entry;
-            const pinnedEntry = pinGlobalRunRegistryEntry(runId);
+            const pinnedEntry = pinGlobalRunRegistryEntry(runId, this.#mastra);
             if (pinnedEntry !== activeEntry) this.#throwRunIdConflict(runId);
             let result;
             try {
@@ -6773,7 +6784,7 @@ export class DurableAgent<
         // later resume()) lost the run: whoever took it over writes to it.
         if (
           this.executionRunRegistry.get(runId) === registryEntry ||
-          getGlobalRunRegistryEntry(runId) === registryEntry
+          getGlobalRunRegistryEntry(runId, this.#mastra) === registryEntry
         ) {
           // Upstream #27941 / COR-1560: an execution that settled its own deadline still owns
           // its topics, while an unverified reader cannot clear shared lifecycle state.
@@ -6829,7 +6840,7 @@ export class DurableAgent<
         // evict it so recovery does not collide with its own crashed execution. An entry without
         // a fence, whose fence is still the active one, or whose execution settled (for example
         // parked on a suspension) still collides.
-        const lostEntry = getGlobalRunRegistryEntry(runId);
+        const lostEntry = getGlobalRunRegistryEntry(runId, this.#mastra);
         const lostFence = lostEntry?.executionFence;
         if (
           lostEntry &&
@@ -7231,7 +7242,7 @@ export class DurableAgent<
       registryEntry.agentId = this.id;
       registryEntry.messageList = messageList;
       this.#coordinateRegistryCleanup(runId, registryEntry);
-      registerGlobalRunRegistryEntry(runId, registryEntry);
+      registerGlobalRunRegistryEntry(runId, registryEntry, this.#mastra);
       this.executionRunRegistry.registerWithMessageList(runId, registryEntry, messageList, { threadId, resourceId });
       await this.#attachStreamPublisher(runId, { threadId, resourceId });
       const runtimeBindingId = registryEntry.runtimeBindingId;
@@ -8629,7 +8640,7 @@ export class DurableAgent<
     { keepTopic = false, expectedEntry }: { keepTopic?: boolean; expectedEntry?: RunRegistryEntry } = {},
   ): void {
     // A lost execution's late cleanup must not remove a successor that reused the binding.
-    const current = getGlobalRunRegistryEntry(runId);
+    const current = getGlobalRunRegistryEntry(runId, this.#mastra);
     if (expectedEntry !== undefined && current !== undefined && current !== expectedEntry) return;
     const entryForTopic = expectedEntry ?? getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra);
     const cleanedLocal = this.executionRunRegistry.cleanupBound(runId, runtimeBindingId);
@@ -8871,7 +8882,7 @@ export class DurableAgent<
         integrityFingerprint: this.#preparedExecutionIntegrityFingerprint(privatePreparation),
         preparation: privatePreparation,
       });
-      registerGlobalRunRegistryEntry(privatePreparation.runId, privatePreparation.registryEntry);
+      registerGlobalRunRegistryEntry(privatePreparation.runId, privatePreparation.registryEntry, this.#mastra);
       this.executionRunRegistry.registerWithMessageList(
         privatePreparation.runId,
         privatePreparation.registryEntry,

@@ -14,7 +14,32 @@ import { getExecutionClaim } from './execution-fence';
 import { stepFailure } from './segment-spans';
 import type { RunRegistryEntry } from './types';
 
-const pinnedRunRegistry = new Map<string, { entry: RunRegistryEntry; count: number }>();
+type RunPin = { entry: RunRegistryEntry; count: number };
+
+/** Entries of active segments, one per Mastra instance running the run ID (see `RunEntries`). */
+const pinnedRunRegistry = new Map<string, RunPin[]>();
+
+/** The pin `mastra` holds, else one without an instance; without `mastra`, the only pin. */
+function findPin(runId: string, mastra: Mastra | undefined): RunPin | undefined {
+  const pins = pinnedRunRegistry.get(runId) ?? [];
+  const unowned = pins.find(({ entry }) => !entry.mastra);
+  if (!mastra) return unowned ?? (pins.length === 1 ? pins[0] : undefined);
+  const instance = unwrapMastraTracingProxy(mastra);
+  return pins.find(({ entry }) => entry.mastra && unwrapMastraTracingProxy(entry.mastra) === instance) ?? unowned;
+}
+
+function isPinned(runId: string, entry: RunRegistryEntry): boolean {
+  return pinnedRunRegistry.get(runId)?.some(pin => pin.entry === entry) ?? false;
+}
+
+function removePin(runId: string, entry: RunRegistryEntry): boolean {
+  const pins = pinnedRunRegistry.get(runId);
+  const index = pins?.findIndex(pin => pin.entry === entry) ?? -1;
+  if (!pins || index < 0) return false;
+  pins.splice(index, 1);
+  if (pins.length === 0) pinnedRunRegistry.delete(runId);
+  return true;
+}
 
 /**
  * How long a run's entries stay registered without being read. Every read
@@ -48,7 +73,7 @@ const runs = new TTLCache<string, RunEntries>({
   updateAgeOnGet: true,
   dispose: (entries, runId) => {
     for (const entry of entries.values()) {
-      if (pinnedRunRegistry.get(runId)?.entry !== entry) entry.cleanup?.();
+      if (!isPinned(runId, entry)) entry.cleanup?.();
     }
   },
   noDisposeOnSet: true,
@@ -78,21 +103,22 @@ function findEntry(runId: string, mastra: Mastra | undefined, updateAgeOnGet = t
  * A missing key is checked with `has()` first: with `updateAgeOnGet`, `get()` on a
  * missing runId schedules an expiration for a key that has no value.
  */
-export function getGlobalRunRegistryEntry(runId: string): RunRegistryEntry | undefined {
+export function getGlobalRunRegistryEntry(runId: string, mastra?: Mastra): RunRegistryEntry | undefined {
   return (
-    pinnedRunRegistry.get(runId)?.entry ?? (globalRunRegistry.has(runId) ? globalRunRegistry.get(runId) : undefined)
+    findPin(runId, mastra)?.entry ??
+    (globalRunRegistry.has(runId, mastra) ? globalRunRegistry.get(runId, mastra) : undefined)
   );
 }
 
 /** Keep an active workflow segment immune to TTL/capacity eviction. */
-export function pinGlobalRunRegistryEntry(runId: string): RunRegistryEntry | undefined {
-  const pinned = pinnedRunRegistry.get(runId);
+export function pinGlobalRunRegistryEntry(runId: string, mastra?: Mastra): RunRegistryEntry | undefined {
+  const pinned = findPin(runId, mastra);
   if (pinned) {
     pinned.count += 1;
     return pinned.entry;
   }
-  const entry = globalRunRegistry.has(runId) ? globalRunRegistry.get(runId) : undefined;
-  if (entry) pinnedRunRegistry.set(runId, { entry, count: 1 });
+  const entry = globalRunRegistry.has(runId, mastra) ? globalRunRegistry.get(runId, mastra) : undefined;
+  if (entry) pinnedRunRegistry.set(runId, [...(pinnedRunRegistry.get(runId) ?? []), { entry, count: 1 }]);
   return entry;
 }
 
@@ -106,12 +132,16 @@ export function unpinGlobalRunRegistryEntry(
    */
   expectedEntry?: RunRegistryEntry,
 ): void {
-  const pinned = pinnedRunRegistry.get(runId);
-  if (!pinned || pinned.entry.runtimeBindingId !== runtimeBindingId) return;
-  if (expectedEntry !== undefined && pinned.entry !== expectedEntry) return;
+  const pinned = pinnedRunRegistry
+    .get(runId)
+    ?.find(
+      ({ entry }) =>
+        entry.runtimeBindingId === runtimeBindingId && (expectedEntry === undefined || entry === expectedEntry),
+    );
+  if (!pinned) return;
   pinned.count -= 1;
   if (pinned.count > 0) return;
-  pinnedRunRegistry.delete(runId);
+  removePin(runId, pinned.entry);
   if (
     !globalRunRegistry.has(runId, pinned.entry.mastra) &&
     !(pinned.entry.runtimeBindingId && isRuntimeBindingRetired(pinned.entry.runtimeBindingId))
@@ -128,11 +158,7 @@ export function unpinGlobalRunRegistryEntry(
  * cannot touch a successor.
  */
 export function evictLostRunRegistryEntry(runId: string, entry: RunRegistryEntry): boolean {
-  let evicted = false;
-  if (pinnedRunRegistry.get(runId)?.entry === entry) {
-    pinnedRunRegistry.delete(runId);
-    evicted = true;
-  }
+  let evicted = removePin(runId, entry);
   if (globalRunRegistry.has(runId, entry.mastra) && globalRunRegistry.get(runId, entry.mastra) === entry) {
     globalRunRegistry.delete(runId, entry.mastra);
     evicted = true;
@@ -143,8 +169,8 @@ export function evictLostRunRegistryEntry(runId: string, entry: RunRegistryEntry
 }
 
 /** Remove a pin during explicit terminal/consumer cleanup. */
-export function clearPinnedRunRegistryEntry(runId: string): void {
-  pinnedRunRegistry.delete(runId);
+export function clearPinnedRunRegistryEntry(runId: string, entry: RunRegistryEntry): void {
+  removePin(runId, entry);
 }
 
 /** Reset every global runtime binding, including entries pinned by an unfinished segment. */
@@ -214,7 +240,7 @@ export const globalRunRegistry = {
     if (!found) return false;
     found.entries.delete(found.key);
     if (found.entries.size === 0) runs.delete(runId);
-    if (pinnedRunRegistry.get(runId)?.entry !== found.entry) found.entry.cleanup?.();
+    if (!isPinned(runId, found.entry)) found.entry.cleanup?.();
     return true;
   },
 
@@ -224,7 +250,10 @@ export const globalRunRegistry = {
     // while pinned. Let the cache dispose the others exactly once.
     const cachedEntries = new Set(globalRunRegistry.values());
     const pinnedOnly = new Set(
-      [...pinnedRunRegistry.values()].map(({ entry }) => entry).filter(entry => !cachedEntries.has(entry)),
+      [...pinnedRunRegistry.values()]
+        .flat()
+        .map(({ entry }) => entry)
+        .filter(entry => !cachedEntries.has(entry)),
     );
     for (const entry of new Set([...cachedEntries, ...pinnedOnly])) {
       if (entry.runtimeBindingId) retireRuntimeBindingUntilSettled(entry.runtimeBindingId, entry.workflowExecution);
@@ -247,7 +276,7 @@ export const globalRunRegistry = {
 
 /** Read the entry `mastra` holds for a run, as seen from a workflow step running under it. */
 export function getRunRegistryEntry(runId: string, mastra: Mastra | undefined): RunRegistryEntry | undefined {
-  const pinned = pinnedRunRegistry.get(runId)?.entry;
+  const pinned = findPin(runId, mastra)?.entry;
   if (
     pinned &&
     (!mastra || !pinned.mastra || unwrapMastraTracingProxy(pinned.mastra) === unwrapMastraTracingProxy(mastra))
@@ -295,7 +324,7 @@ export function getLiveRunRequestContext(
 /** Publish the entry `mastra` holds for `runId`. Other instances' entries for the run are untouched. */
 export function setRunRegistryEntry(runId: string, entry: RunRegistryEntry, mastra: Mastra | undefined): boolean {
   if (entry.runtimeBindingId && isRuntimeBindingRetired(entry.runtimeBindingId)) return false;
-  const pinned = pinnedRunRegistry.get(runId)?.entry;
+  const pinned = findPin(runId, mastra)?.entry;
   if (
     pinned &&
     pinned !== entry &&
@@ -564,7 +593,7 @@ export function __resetRunRegistryActivityForTests(): void {
 function registryEntries(): RunRegistryEntry[] {
   const entries = new Set<RunRegistryEntry | undefined>([
     ...globalRunRegistry.values(),
-    ...[...pinnedRunRegistry.values()].map(({ entry }) => entry),
+    ...[...pinnedRunRegistry.values()].flat().map(({ entry }) => entry),
   ]);
   return Array.from(entries).filter((entry): entry is RunRegistryEntry => entry !== undefined);
 }
@@ -673,8 +702,8 @@ export function getBoundRunRegistryEntry(
  * `runtimeBindingId`. A stale handle uses this to stand down quietly instead of
  * throwing (or acting) against a successor that legitimately reused the id.
  */
-export function isRunIdReboundFrom(runId: string, runtimeBindingId: string | undefined): boolean {
-  const entry = getGlobalRunRegistryEntry(runId);
+export function isRunIdReboundFrom(runId: string, runtimeBindingId: string | undefined, mastra?: Mastra): boolean {
+  const entry = getGlobalRunRegistryEntry(runId, mastra);
   return entry !== undefined && isReboundRunRegistryEntry(entry, runtimeBindingId);
 }
 
@@ -718,12 +747,31 @@ export function isRuntimeBindingRetired(runtimeBindingId: string): boolean {
   return retiredRuntimeBindings.has(runtimeBindingId);
 }
 
-/** Register without replacing another active run that happens to reuse the same ID. */
-export function registerGlobalRunRegistryEntry(runId: string, entry: RunRegistryEntry): void {
-  if (getGlobalRunRegistryEntry(runId)) {
+/**
+ * Whether `runId` is taken for a new run of `mastra`: by an entry of that instance, or by one of
+ * another instance that saves runs in the same store, where the two runs would share one row.
+ */
+export function isRunIdTaken(runId: string, mastra: Mastra | undefined): boolean {
+  if (getGlobalRunRegistryEntry(runId, mastra)) return true;
+  const store = mastra?.getStorage()?.stores?.workflows;
+  if (!store) return false;
+  const others = [
+    ...(entriesOf(runId, false)?.values() ?? []),
+    ...(pinnedRunRegistry.get(runId) ?? []).map(({ entry }) => entry),
+  ];
+  return others.some(({ mastra: other }) => other?.getStorage()?.stores?.workflows === store);
+}
+
+/** Register without replacing another active run of the same instance that happens to reuse the same ID. */
+export function registerGlobalRunRegistryEntry(
+  runId: string,
+  entry: RunRegistryEntry,
+  mastra: Mastra | undefined = entry.mastra,
+): void {
+  if (getGlobalRunRegistryEntry(runId, mastra)) {
     throw new Error(`Durable run ${runId} is already active. Refusing to replace its runtime dependencies.`);
   }
-  globalRunRegistry.set(runId, entry);
+  globalRunRegistry.set(runId, entry, mastra);
 }
 
 /**
@@ -736,7 +784,12 @@ export function deleteBoundRunRegistryEntry(
   runtimeBindingId: string,
   expectedEntry?: RunRegistryEntry,
 ): boolean {
-  const pinned = pinnedRunRegistry.get(runId);
+  const pinned = pinnedRunRegistry
+    .get(runId)
+    ?.find(
+      ({ entry }) =>
+        entry.runtimeBindingId === runtimeBindingId && (expectedEntry === undefined || entry === expectedEntry),
+    );
   // Guarded read (upstream #26315 bug class): `get` on the TTL cache refreshes and can recreate the key.
   const owner = expectedEntry?.mastra ?? pinned?.entry.mastra;
   const cached = globalRunRegistry.has(runId, owner) ? globalRunRegistry.get(runId, owner) : undefined;
@@ -751,7 +804,7 @@ export function deleteBoundRunRegistryEntry(
   // Terminal cleanup can race the active segment's `finally`. Remove the
   // matching pin first so a later unpin cannot restore terminal runtime state
   // into the TTL registry and block legitimate run-ID reuse.
-  if (pinnedMatches) pinnedRunRegistry.delete(runId);
+  if (pinnedMatches) removePin(runId, pinned.entry);
 
   if (cachedMatches) {
     globalRunRegistry.delete(runId, cached.mastra);

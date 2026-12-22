@@ -27,6 +27,7 @@ import type { MastraCompositeStore } from '../../../storage';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
 import { createEventedAgent } from '../create-evented-agent';
+import { allowWorkerRebuild } from './allow-worker-rebuild';
 
 class PushOnlyPubSub extends EventEmitterPubSub {
   override get supportedModes(): ReadonlyArray<PubSubDeliveryMode> {
@@ -119,6 +120,7 @@ function createInstance(label: string, shared: Shared, options: { workers?: fals
     logger: false,
     ...(options.workers === false ? { workers: false as const } : {}),
   });
+  allowWorkerRebuild(agent);
   shared.instances.push(mastra);
   return { agent, mastra };
 }

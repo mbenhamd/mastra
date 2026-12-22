@@ -21,6 +21,7 @@ import { Agent } from '../../agent';
 import { getRunAgentScopes } from '../../scopes';
 import { createEventedAgent } from '../create-evented-agent';
 import { globalRunRegistry } from '../run-registry';
+import { allowWorkerRebuild } from '../test-utils/allow-worker-rebuild';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const AGENT_ID = 'scoped-agent';
@@ -162,7 +163,7 @@ async function runOnWorker(scenario: Scenario, returnToOrigin = false) {
   const replica = (workers: boolean) => {
     const pubsub = new SerializingPubSub(events);
     const mastra = new Mastra({
-      agents: { [AGENT_ID]: createEventedAgent({ agent: agent(), pubsub }) },
+      agents: { [AGENT_ID]: allowWorkerRebuild(createEventedAgent({ agent: agent(), pubsub })) },
       storage,
       pubsub,
       logger: false,
