@@ -584,7 +584,9 @@ export function persistWorkflowStepUpdateRecord(
 
 function acceptedLifecycleEvents(events: WorkflowLifecycleEvent[] | undefined): WorkflowLifecycleEvent[] | undefined {
   if (!events || events.length === 0) return undefined;
-  return events.slice(-WORKFLOW_LIFECYCLE_OUTBOX_LIMIT);
+  // Return every accepted event for immediate publication; `persistedStepUpdate`
+  // applies `WORKFLOW_LIFECYCLE_OUTBOX_LIMIT` to the retained `lifecycleOutbox`.
+  return [...events];
 }
 
 function persistedStepUpdate(

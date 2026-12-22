@@ -172,4 +172,112 @@ describe.each([1, 2] as const)('canonical events of foreach items (storage v%s)'
       expect(storedItems(event.stored)[1]).toMatchObject({ status: 'failed' });
     }
   });
+
+  it('publishes every item completion event even when a foreach batches more than 16 items', async () => {
+    const storage = new MockStore();
+    const pubsub = new EventEmitterPubSub();
+    const items = Array.from({ length: 18 }, (_, i) => i);
+    const workflow = createWorkflow({
+      id: `foreach-many-events-v${storageVersion}`,
+      inputSchema: z.array(z.number()),
+      outputSchema: z.any(),
+      options: { storageVersion },
+      retryConfig: { attempts: 0 },
+    })
+      .foreach(
+        createStep({
+          id: 'item',
+          inputSchema: z.number(),
+          outputSchema: z.number(),
+          execute: async ({ inputData }) => inputData,
+        }),
+        { concurrency: 18 },
+      )
+      .commit();
+    const mastra = new Mastra({ logger: false, storage, pubsub, workflows: { [workflow.id]: workflow } });
+    const run = await workflow.createRun();
+
+    const completed: unknown[] = [];
+    const publish = pubsub.publish.bind(pubsub);
+    vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+      const lifecycle = event.data?.event;
+      if (lifecycle?.stepId === 'item' && lifecycle.type === 'step.completed') {
+        completed.push(lifecycle);
+      }
+      return publish(topic, event, options);
+    });
+
+    try {
+      const result = await run.start({ inputData: items });
+      expect(result.status).toBe('success');
+      expect(completed).toHaveLength(18);
+    } finally {
+      await mastra.shutdown();
+    }
+  });
+
+  it('defers item completion events to the final entry write when a progress checkpoint throws', async () => {
+    const storage = new MockStore();
+    const pubsub = new EventEmitterPubSub();
+    const workflow = createWorkflow({
+      id: `foreach-checkpoint-fail-v${storageVersion}`,
+      inputSchema: z.array(z.number()),
+      outputSchema: z.any(),
+      options: { storageVersion },
+      retryConfig: { attempts: 0 },
+    })
+      .foreach(
+        createStep({
+          id: 'item',
+          inputSchema: z.number(),
+          outputSchema: z.number(),
+          execute: async ({ inputData }) => inputData,
+        }),
+        { concurrency: 3 },
+      )
+      .commit();
+    const mastra = new Mastra({ logger: false, storage, pubsub, workflows: { [workflow.id]: workflow } });
+    const store = (await storage.getStore('workflows'))!;
+    const run = await workflow.createRun();
+
+    let failedOnce = false;
+    if (storageVersion === 1) {
+      const origUpdate = store.persistWorkflowStepUpdate.bind(store);
+      vi.spyOn(store, 'persistWorkflowStepUpdate').mockImplementation(async input => {
+        if (!failedOnce && input.snapshot.context.item?.metadata?.foreachProgress) {
+          failedOnce = true;
+          throw new Error('transient checkpoint failure');
+        }
+        return origUpdate(input);
+      });
+    } else {
+      const origAppend = store.appendWorkflowRunEntries.bind(store);
+      vi.spyOn(store, 'appendWorkflowRunEntries').mockImplementation(async input => {
+        if (!failedOnce && input.steps.item?.metadata?.foreachProgress) {
+          failedOnce = true;
+          throw new Error('transient checkpoint failure');
+        }
+        return origAppend(input);
+      });
+    }
+
+    const completed: unknown[] = [];
+    const publish = pubsub.publish.bind(pubsub);
+    vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+      const lifecycle = event.data?.event;
+      if (lifecycle?.stepId === 'item' && lifecycle.type === 'step.completed') {
+        completed.push(lifecycle);
+      }
+      return publish(topic, event, options);
+    });
+
+    try {
+      const result = await run.start({ inputData: [0, 1, 2] });
+      expect(result.status).toBe('failed');
+      expect(failedOnce).toBe(true);
+      expect(completed).toHaveLength(3);
+    } finally {
+      await mastra.shutdown();
+    }
+  });
 });

@@ -6741,9 +6741,12 @@ export class Run<
       let preflightExecutionGeneration: WorkflowExecutionGeneration | undefined;
       // execute() owns the success/error terminalization once it starts. Any
       // validation, admission, or onStart rejection must end the span here.
-      const { inputDataToUse, initialStateToUse, lifecycleExecution } = await (async () => {
+      const { inputDataToUse, initialStateToUse, startedFromSnapshot, lifecycleExecution } = await (async () => {
         const validatedInput = await this._validateInput(inputData);
         const validatedState = await this._validateInitialState(initialState ?? ({} as TState));
+        // Capture the nested hand-back baseline after stateSchema validation and before
+        // `onStart`, so in-place state mutations performed by `onStart` propagate to the parent.
+        const preOnStartState = this.parentWorkflow ? toJsonState(validatedState) : undefined;
         await this._validateRequestContext(requestContext as RequestContext);
 
         if (this.workflowRunStatus !== 'pending') {
@@ -6777,6 +6780,7 @@ export class Run<
         return {
           inputDataToUse: validatedInput,
           initialStateToUse: validatedState,
+          startedFromSnapshot: preOnStartState,
           lifecycleExecution: admittedLifecycleExecution,
         };
       })().catch(error => {
@@ -6791,7 +6795,7 @@ export class Run<
         throw error;
       });
 
-      if (this.parentWorkflow) this.startedFromState = toJsonState(initialStateToUse);
+      if (this.parentWorkflow) this.startedFromState = startedFromSnapshot;
 
       // Upstream #24673: startAsync() resolves only once dispatch is durable. The admitted
       // `pending` row carries no input (createRun writes `context: {}` for a top-level run), so a

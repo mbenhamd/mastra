@@ -1275,6 +1275,7 @@ export async function executeForeach(
   const checkpointProgress = checkpointsMidBlockProgress(engine);
   let checkpointDirty = false;
   let checkpointClosed = false;
+  let checkpointSuperseded = false;
   let checkpointChain: Promise<void> | undefined;
   let checkpointError: Error | undefined;
   let checkpointCount = 0;
@@ -1310,6 +1311,7 @@ export async function executeForeach(
             // Another owner settled the run and published its terminal event: start no more
             // items, and append nothing after it.
             canceledResult ??= { ...stepInfo, status: 'canceled', output: results, endedAt: Date.now() };
+            checkpointSuperseded = true;
             checkpointClosed = true;
             killQueue();
             if (inFlight === 0) resolveCompletion?.();
@@ -1321,12 +1323,17 @@ export async function executeForeach(
           // A refused checkpoint means another process took the run over; its claim logged that.
           if (isOwnRunFenceConflict(err)) {
             // Start no more items: their results can never be stored, and the new owner runs them.
+            checkpointSuperseded = true;
             killQueue();
             if (inFlight === 0) resolveCompletion?.();
           } else {
             engine
               .getLogger()
               ?.error('Failed to checkpoint foreach progress', { stepId, runId, error: checkpointError });
+            // Retain failed-checkpoint events for the final entry write so successful items
+            // are still announced once the entry write durably stores them (PF-3750).
+            if (lifecycleEvents.length > 0) deferItemEvents?.(lifecycleEvents);
+            if (unpublishedEvents.length > 0) deferItemEvents?.(unpublishedEvents.splice(0));
           }
           checkpointClosed = true;
         }
@@ -1539,7 +1546,7 @@ export async function executeForeach(
       // clear it to keep the snapshot small.
       prevForeachOutput[k] = result.status === 'suspended' ? result : { ...result, suspendPayload: {} };
 
-      if (result.status === 'success' && checkpointProgress) {
+      if (result.status === 'success' && checkpointProgress && !checkpointClosed) {
         // Checkpoint finished items on the still-running foreach so a crash
         // before the rest finish does not run them again on restart (#26214).
         foreachProgress[k] = {
@@ -1552,8 +1559,9 @@ export async function executeForeach(
         // Not awaited: holding the queue slot for the write would change which
         // items start before a sibling suspends and stops the queue.
         scheduleCheckpoint();
-      } else if (itemEvents.length > 0) {
-        // Fork (PF-3750): progress records only successes, so a checkpoint is no evidence of this result.
+      } else if (itemEvents.length > 0 && !checkpointSuperseded) {
+        // Fork (PF-3750): progress records only successes (or checkpointing closed after a
+        // transient write error), so defer until the final entry write stores the result.
         deferItemEvents?.(itemEvents);
       }
 
