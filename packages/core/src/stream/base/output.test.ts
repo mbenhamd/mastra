@@ -4333,6 +4333,45 @@ describe('MastraModelOutput output processors and the tool terminals the model s
             : inputData.part,
       }),
     });
+    // Top-level workflow inputSchema that rebuilds `part` also keeps the terminal binding (default and evented).
+    const rebuildingInputSchema = z
+      .object({ part: z.any().transform(p => (p && typeof p === 'object' ? { ...p } : p)) })
+      .passthrough();
+    const editStep = createStep({
+      id: 'edit-validated-part',
+      inputSchema: ProcessorStepSchema,
+      outputSchema: ProcessorStepSchema,
+      execute: async ({ inputData }) => ({
+        ...inputData,
+        part:
+          (inputData.part as ChunkType | undefined)?.type === 'tool-result'
+            ? {
+                ...(inputData.part as Record<string, unknown>),
+                payload: {
+                  ...((inputData.part as { payload: Record<string, unknown> }).payload ?? {}),
+                  result: 'top-validated',
+                },
+              }
+            : inputData.part,
+      }),
+    });
+    const topValidatedWf = createWorkflow({
+      id: 'top-validated-part-wf',
+      type: 'processor',
+      inputSchema: rebuildingInputSchema,
+      outputSchema: ProcessorStepSchema,
+      options: { validateInputs: true },
+    })
+      .then(editStep)
+      .commit();
+    expect(
+      await runProvider('top-validated-part-run', [topValidatedWf as unknown as OutputProcessorOrWorkflow]),
+    ).toEqual({
+      streamed: [['search-call', 'top-validated']],
+      results: [['tool-result', 'search-call', 'top-validated']],
+      stepResults: [['tool-result', 'search-call', 'top-validated']],
+    });
+
     const validatedWf = createWorkflow({
       id: 'validated-part-wf',
       type: 'processor',

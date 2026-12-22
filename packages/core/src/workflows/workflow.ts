@@ -6445,7 +6445,18 @@ export class Run<
       return inputData;
     }
 
-    return this.#validateSchema(this.inputSchema, inputData, 'input data');
+    const validated = await this.#validateSchema(this.inputSchema, inputData, 'input data');
+    if (
+      inputData &&
+      typeof inputData === 'object' &&
+      'part' in inputData &&
+      validated &&
+      typeof validated === 'object' &&
+      'part' in validated
+    ) {
+      carryToolTerminalSource((inputData as { part?: unknown }).part, (validated as { part?: unknown }).part);
+    }
+    return validated;
   }
 
   protected async _validateInitialState(initialState?: TState) {

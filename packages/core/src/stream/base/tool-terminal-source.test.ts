@@ -1,6 +1,7 @@
 import { ReadableStream, TransformStream } from 'node:stream/web';
 import type { ReadableStreamDefaultController, TransformStreamDefaultController } from 'node:stream/web';
 import { describe, expect, it, vi } from 'vitest';
+import type { ChunkType } from '../types';
 import { getChunkProducedAt, stampChunkProducedAt } from './produced-at';
 import {
   bindToolTerminalSource,
@@ -1141,9 +1142,11 @@ describe('the copy of a tool terminal a stream transform gets', () => {
   it('shares a platform object it cannot copy, a namespaced one included, and copies a URL with its search params', async () => {
     const format = new Intl.NumberFormat('en-US');
     const url = new URL('https://example.com/source?q=1');
-    const seen = await throughTransform({ format, url, params: url.searchParams }, copy => {
+    const params = Object.assign(url.searchParams, { meta: { cursor: 'next' } });
+    const seen = await throughTransform({ format, url, params }, copy => {
       copy.url.pathname = '/edited';
       copy.params.set('q', '2');
+      copy.params.meta.cursor = 'mutated';
     });
 
     expect(seen.format).toBe(format);
@@ -1151,7 +1154,9 @@ describe('the copy of a tool terminal a stream transform gets', () => {
     expect(seen.url).toBeInstanceOf(URL);
     expect(seen.url.href).toBe('https://example.com/edited?q=2');
     expect(seen.params).toBe(seen.url.searchParams);
+    expect(seen.params.meta).toEqual({ cursor: 'mutated' });
     expect(url.href).toBe('https://example.com/source?q=1');
+    expect(params.meta).toEqual({ cursor: 'next' });
   });
 
   it('settles cancellation immediately when an async stream transform is awaiting unresolved I/O', async () => {

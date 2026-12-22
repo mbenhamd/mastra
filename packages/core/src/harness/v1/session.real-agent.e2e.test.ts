@@ -4540,9 +4540,12 @@ describe('Harness v1 real-agent E2E — an unregistered resumed segment ends its
     ],
   ] as const)(
     'ends a declined call with the decline an output processor %s, live and on replay',
-    async (_label, process, expectedEnd, expectedReceipts) => {
+    async (_label, processPart, expectedEnd, expectedReceipts) => {
       const replay = new InMemoryHarness({ db: new InMemoryDB() });
-      const agent = approvalAgent({ id: 'decline-processor', processOutputStream: async ({ part }) => process(part) });
+      const agent = approvalAgent({
+        id: 'decline-processor',
+        processOutputStream: async ({ part }) => processPart(part),
+      });
       const { harness, session, pending, respondUnregistered, toolEnds, receipts } = await start(agent, { replay });
       try {
         await respondUnregistered({ approved: false, reason: 'PF_RAW_DECLINE_REASON' });

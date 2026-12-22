@@ -604,6 +604,7 @@ export function detachToolEvidence<T>(value: T): T {
       }
     }
     if (shape.kind === 'set') for (const entry of shape.values) scan(entry);
+    if (shape.kind === 'url') scan(shape.searchParams);
   };
 
   const storeOf = (buffer: ArrayBufferLike): { copy: ArrayBuffer; base: number } => {
@@ -720,7 +721,14 @@ export function detachToolEvidence<T>(value: T): T {
       }
       case 'url': {
         const copy = adopt(object, new URL(shape.href), prototype);
-        copies.set(shape.searchParams, urlSearchParams.call(copy));
+        const searchParamsCopy = urlSearchParams.call(copy);
+        const paramsShape = shapes.get(shape.searchParams);
+        if (paramsShape?.kind === 'params') {
+          adopt(shape.searchParams, searchParamsCopy, paramsShape.prototype);
+          copyOwn(searchParamsCopy, paramsShape.props);
+        } else {
+          copies.set(shape.searchParams, searchParamsCopy);
+        }
         return copyOwn(copy, props);
       }
       case 'params': {
