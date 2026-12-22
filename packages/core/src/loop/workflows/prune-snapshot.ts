@@ -81,7 +81,8 @@ function stripHeavyIterationFields<T>(value: T): T {
 
   delete pruned.messages;
   for (const key of Object.keys(pruned)) {
-    if (key.startsWith('__')) delete pruned[key];
+    // A restart reads step results back as the next iteration's input, which needs its kind.
+    if (key.startsWith('__') && key !== '__workflowKind') delete pruned[key];
   }
 
   if (isPlainObject(pruned.output)) {
@@ -116,7 +117,8 @@ function stripTerminalOutputFields<T>(value: T): T {
 
   delete pruned.messages;
   for (const key of Object.keys(pruned)) {
-    if (key.startsWith('__')) delete pruned[key];
+    // A restart reads step results back as the next iteration's input, which needs its kind.
+    if (key.startsWith('__') && key !== '__workflowKind') delete pruned[key];
   }
 
   if (isPlainObject(pruned.output)) {
@@ -549,18 +551,7 @@ export function pruneAgentLoopSnapshot({
   const context: WorkflowRunState['context'] = {} as WorkflowRunState['context'];
   for (const [key, value] of Object.entries(snapshot.context ?? {})) {
     if (key === 'input') {
-      // `stripHeavyIterationFields` drops every `__`-prefixed key on the input
-      // object, but the durable-agent workflow input carries a
-      // `__workflowKind: 'durable-agent'` literal that identifies the snapshot
-      // as recoverable (see `DurableAgent.recover` / `listActiveRuns`). Restore
-      // it after pruning when the original input declared it — the strip is
-      // still what drops heavy state like `__streamState`.
-      const strippedInput = stripHeavyIterationFields(value ?? undefined) as Record<string, any> | undefined;
-      const originalKind = isPlainObject(value) ? (value as Record<string, any>).__workflowKind : undefined;
-      if (strippedInput && typeof originalKind === 'string') {
-        strippedInput.__workflowKind = originalKind;
-      }
-      context.input = strippedInput;
+      context.input = stripHeavyIterationFields(value ?? undefined) as any;
     } else {
       context[key] = pruneStepResult(value as Record<string, any>, {
         preserveTerminalPayloadState: activeStepIds.has(key) || restartReads.payloads.has(key),

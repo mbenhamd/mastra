@@ -23,6 +23,11 @@ const FINISHED_STATUSES: ReadonlySet<WorkflowRunStatus> = new Set<WorkflowRunSta
   'skipped',
 ]);
 
+/** Whether a nested run that ended with `status` has a result for its parent's step: an output or an error. */
+export function isNestedResultStatus(status: WorkflowRunStatus): boolean {
+  return status === 'success' || status === 'failed' || status === 'tripwire';
+}
+
 export function nestedRunRecoveryAction(parentStatus: WorkflowRunStatus | null): NestedRunRecovery {
   // No parent row: the parent is gone, so nothing else can pick the nested run up.
   if (parentStatus === null) return 'restart';

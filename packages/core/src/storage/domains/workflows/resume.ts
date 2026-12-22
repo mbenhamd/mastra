@@ -503,8 +503,14 @@ export function persistWorkflowStepUpdateRecord(
     input.expectedResumeOperationHash === undefined &&
     input.expectedLifecycleResumeAttempt !== undefined &&
     input.expectedLifecycleResumeAttempt > 0;
+  // An agent loop's row stays `running` when its iteration ends (see `WorkflowRunState.endedIteration`),
+  // but the write is that execution's result, not progress of one that can still suspend again.
+  const endsIteration = proposed.endedIteration !== undefined;
   const isOrdinaryResumeResultStatus =
-    proposed.status === 'suspended' || proposed.status === 'paused' || TERMINAL_STATUSES.has(proposed.status);
+    proposed.status === 'suspended' ||
+    proposed.status === 'paused' ||
+    TERMINAL_STATUSES.has(proposed.status) ||
+    endsIteration;
   if (
     isUnadmittedOrdinaryResume &&
     (proposed.lifecycleResumeAttempt !== input.expectedLifecycleResumeAttempt ||
@@ -540,7 +546,16 @@ export function persistWorkflowStepUpdateRecord(
   ) {
     return { status: 'stale_execution' };
   }
-  if ((existing.status === 'suspended' || existing.status === 'paused') && proposed.status === 'running') {
+  // Only a resume-authorized completion (an ordinary resume that passed attempt/generation
+  // validation above, or a checkpoint-bound resume) may write an endedIteration over a
+  // suspended/paused row; unbound writes stay refused as protected_state.
+  const isAuthorizedResumeCompletion =
+    endsIteration && (isUnadmittedOrdinaryResume || input.expectedResumeOperationHash !== undefined);
+  if (
+    (existing.status === 'suspended' || existing.status === 'paused') &&
+    proposed.status === 'running' &&
+    !isAuthorizedResumeCompletion
+  ) {
     return { status: 'protected_state' };
   }
 
@@ -569,7 +584,9 @@ export function persistWorkflowStepUpdateRecord(
 
 function acceptedLifecycleEvents(events: WorkflowLifecycleEvent[] | undefined): WorkflowLifecycleEvent[] | undefined {
   if (!events || events.length === 0) return undefined;
-  return events.slice(-WORKFLOW_LIFECYCLE_OUTBOX_LIMIT);
+  // Return every accepted event for immediate publication; `persistedStepUpdate`
+  // applies `WORKFLOW_LIFECYCLE_OUTBOX_LIMIT` to the retained `lifecycleOutbox`.
+  return [...events];
 }
 
 function persistedStepUpdate(

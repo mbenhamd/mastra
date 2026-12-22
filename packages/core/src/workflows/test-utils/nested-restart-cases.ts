@@ -24,6 +24,8 @@ type WriteArgs = { workflowName: string; snapshot?: { status?: string }; header?
 /** Every store method a v1 or v2 run writes through. */
 const WRITE_METHODS = [
   'persistWorkflowSnapshot',
+  // Fork (PF-2007): a storage v1 run's step writes are lineage-fenced through this method.
+  'persistWorkflowStepUpdate',
   'updateWorkflowResults',
   'updateWorkflowState',
   'updateWorkflowRunHeader',
@@ -212,7 +214,8 @@ export function describeNestedRestartCases({ createStorage }: { createStorage: (
       });
       new Mastra({ logger: false, storage, workflows });
       const run = await workflows.parent!.createRun();
-      void run.start({ inputData: { value }, initialState: { log: ['parent'] } });
+      // Storage refuses a write the dead process sends after its lease expired, which ends its run.
+      run.start({ inputData: { value }, initialState: { log: ['parent'] } }).catch(() => {});
       await dead;
       await committed(store, run.runId);
       await nextProcess.run(true, () => expireLease(store, run.runId));
@@ -332,7 +335,10 @@ export function describeNestedRestartCases({ createStorage }: { createStorage: (
 
     it('runs a nested workflow that does not save pending snapshots', async () => {
       const options: Pick<WorkflowOptions, 'shouldPersistSnapshot'> = {
-        shouldPersistSnapshot: ({ workflowStatus }) => workflowStatus !== 'pending',
+        // Fork (PF-6186): a storage v1 step update never creates a missing row, unless the predicate
+        // rejects `running` too and so shows that the run never had one.
+        shouldPersistSnapshot: ({ workflowStatus }) =>
+          workflowStatus !== 'pending' && (version === 2 || workflowStatus !== 'running'),
       };
       const { storage, store, runId, revived } = await crashAtNestedWrite(buildSequential(options), { n: 1 });
       await expectNestedStepRunningWithoutNestedRun(store, runId);

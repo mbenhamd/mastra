@@ -957,6 +957,7 @@ describe('explicitly transient workflow lifecycle reads', () => {
         expectedExecutionGeneration: identity.executionGeneration,
         expectedLifecycleResumeAttempt: 0,
       },
+      storageVersion: 1,
     });
     expect(run.abortController.signal.aborted).toBe(true);
     expect(run.workflowRunStatus).toBe('canceled');

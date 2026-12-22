@@ -11,7 +11,7 @@ import { waitMs } from '../utils/test-waits';
 import { MAX_DRAIN_TIMEOUT_MS as MAX_TIMER_DELAY_MS } from '../worker/drain-timeout';
 import type { ExecutionGraph } from './execution-engine';
 import { workflowRunNotActiveError } from './lifecycle-errors';
-import { withoutNestedRunStartState } from './nested-state';
+import { isPlainObject, rebaseNestedState, withoutNestedRunStartState } from './nested-state';
 import type { Step } from './step';
 import { getEntryId } from './step-entry';
 import type {
@@ -187,6 +187,29 @@ export async function validateStepStateData({
     }
   }
   return { stateData, validationError };
+}
+
+/**
+ * The top-level state keys a nested run removed since `base`, as a delta that removes them from its
+ * parent's state too. A key the nested workflow's `stateSchema` doesn't accept was never in the
+ * nested run's state, so the nested run can't have removed it.
+ */
+export async function removedNestedStateKeys(
+  step: Partial<Pick<Step<string, any, any>, 'stateSchema'>>,
+  base: Record<string, unknown> | undefined,
+  state: unknown,
+): Promise<Record<string, undefined> | undefined> {
+  if (!base || !isPlainObject(state)) return undefined;
+  const missing = Object.keys(base).filter(key => !Object.hasOwn(state, key));
+  if (missing.length === 0) return undefined;
+  const { stateData: accepted, validationError } = await validateStepStateData({
+    stateData: { ...state, ...Object.fromEntries(missing.map(key => [key, base[key]])) },
+    step,
+    validateInputs: true,
+  });
+  if (validationError) return undefined;
+  const removed = missing.filter(key => Object.hasOwn(accepted, key));
+  return removed.length > 0 ? Object.fromEntries(removed.map(key => [key, undefined])) : undefined;
 }
 
 export async function validateStepRequestContext({
@@ -373,6 +396,33 @@ export function applyStateDelta(state: Record<string, any>, delta: Record<string
     if (value === undefined) delete state[key];
     else state[key] = value;
   }
+}
+
+/**
+ * Applies a step's state changes to `state` and returns the state to use from then on: `state`
+ * itself, changed in place, so everything that shares it sees the changes. With `stateBase`, the
+ * update is a nested run's state and only its changes since then are applied: they are rebased here,
+ * not when the run finishes, because steps running alongside it may change the state in between.
+ */
+export function applyStateMutations(
+  state: Record<string, any>,
+  mutations: {
+    stateUpdate?: Record<string, any> | null;
+    stateBase?: Record<string, unknown>;
+    stateDelta?: Record<string, unknown>;
+  },
+): Record<string, any> {
+  const { stateUpdate, stateBase, stateDelta } = mutations;
+  let next = state;
+  if (stateUpdate != null) {
+    if (isPlainObject(state) && isPlainObject(stateUpdate)) {
+      Object.assign(state, stateBase ? rebaseNestedState(state, stateBase, stateUpdate) : stateUpdate);
+    } else {
+      next = stateUpdate;
+    }
+  }
+  if (stateDelta) applyStateDelta(next, stateDelta);
+  return next;
 }
 
 /**

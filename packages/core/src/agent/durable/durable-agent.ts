@@ -997,7 +997,13 @@ export class DurableAgent<
   ): Promise<Awaited<ReturnType<typeof hydrateMessageListState>> | undefined> {
     let latest: unknown;
     try {
-      const nested = await workflowsStore.getWorkflowRunById({ runId, workflowName: DurableStepIds.AGENTIC_EXECUTION });
+      // Evented iterations have their own run id, which the parent records; the default engine's
+      // iterations share one row under this run's id, so it always holds the newest one.
+      const nestedRunId = fallbackSnapshot.context?.[DurableStepIds.AGENTIC_EXECUTION]?.metadata?.nestedRunId;
+      const nested = await workflowsStore.getWorkflowRunById({
+        runId: typeof nestedRunId === 'string' ? nestedRunId : runId,
+        workflowName: DurableStepIds.AGENTIC_EXECUTION,
+      });
       const snapshot = typeof nested?.snapshot === 'string' ? JSON.parse(nested.snapshot) : nested?.snapshot;
       latest = snapshot && latestMessageListState(snapshot);
     } catch {
@@ -8639,19 +8645,10 @@ export class DurableAgent<
     parentSnapshot: WorkflowRunState,
   ): Promise<number | undefined> {
     try {
-      const nestedMetadata = parentSnapshot.context?.[DurableStepIds.AGENTIC_EXECUTION]?.metadata as
-        | { nestedRunId?: unknown; iterationCount?: unknown }
-        | undefined;
-      // Fork (step.ts): default-engine loop iterations > 1 persist the active nested run under
-      // `${runId}:iter:${iterationCount}` while recording `iterationCount` on the parent step.
-      const nestedRunId =
-        typeof nestedMetadata?.nestedRunId === 'string'
-          ? nestedMetadata.nestedRunId
-          : typeof nestedMetadata?.iterationCount === 'number' && nestedMetadata.iterationCount > 1
-            ? `${runId}:iter:${nestedMetadata.iterationCount}`
-            : runId;
+      // Evented iterations have their own run id; the parent records the active one.
+      const nestedRunId = parentSnapshot.context?.[DurableStepIds.AGENTIC_EXECUTION]?.metadata?.nestedRunId;
       const nested = await workflowsStore.getWorkflowRunById({
-        runId: nestedRunId,
+        runId: typeof nestedRunId === 'string' ? nestedRunId : runId,
         workflowName: DurableStepIds.AGENTIC_EXECUTION,
       });
       const snapshot = typeof nested?.snapshot === 'string' ? JSON.parse(nested.snapshot) : nested?.snapshot;

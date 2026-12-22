@@ -1,4 +1,4 @@
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
@@ -66,7 +66,8 @@ export function copyState<T>(value: T, copies = new Map<unknown, unknown>()): T 
  * takes the nested run's, such as a schema default, when the parent doesn't have it). A list the
  * nested run only appended to gets those items appended to the parent's list, after any the
  * parent's other steps appended. An object is merged key by key. Any other changed value is the
- * nested run's. A top-level key the nested run removed is left alone, as `setState` does.
+ * nested run's. A top-level key the nested run removed isn't part of the result: the hand-back
+ * removes it from the parent's state separately (`removedNestedStateKeys`).
  */
 export function rebaseNestedState<TState>(target: TState, base: Record<string, unknown>, final: TState): TState {
   const finalJson = toJsonState(final);

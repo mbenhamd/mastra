@@ -429,6 +429,9 @@ describe('canonical workflow lifecycle model', () => {
     expect(endWorkflowSpan).toHaveBeenCalledOnce();
     expect(endWorkflowSpan).toHaveBeenCalledWith({
       output: { value: 1 },
+      outcome: 'success',
+      stopReason: null,
+      stopReasonContext: null,
       attributes: { status: 'success' },
     });
     expect(run.workflowRunStatus).toBe('success');

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod/v4';
+import { Mastra } from '../../mastra';
 import { createWorkflow } from '../create';
 import type { SerializedStepFlowEntry } from '../types';
 import { createStep } from '../workflow';
@@ -131,8 +132,11 @@ describe('workflow terminal graph fingerprint', () => {
   it('is stable across reconstructed implicit mapping step IDs while retaining explicit IDs', () => {
     const schema = z.object({ value: z.number() });
     const mapping = async ({ inputData }: { inputData: { value: number } }) => ({ value: inputData.value + 1 });
+    // Implicit mapping IDs differ between builds only when a custom generator mints them (#21222).
+    let generatedIds = 0;
+    const mastra = new Mastra({ logger: false, idGenerator: () => `generated-${generatedIds++}` });
     const build = (id?: string) =>
-      createWorkflow({ id: 'mapped-workflow', inputSchema: schema, outputSchema: schema })
+      createWorkflow({ id: 'mapped-workflow', inputSchema: schema, outputSchema: schema, mastra })
         .map(mapping as never, id === undefined ? undefined : { id })
         .commit();
 

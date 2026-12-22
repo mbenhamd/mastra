@@ -118,33 +118,29 @@ const starts = (log: Entry[], step: string) => log.filter(e => e.generation === 
 describe.each(['default', 'evented'] as Engine[])('%s restart after a nested workflow finished (COR-1351)', engine => {
   // PapersFlow fork default engine preserves the nested workflow's own error on restart
   // (upstream marked default `it.fails` when it came back as "Unknown error").
-  it(
-    "fails the parent with the nested workflow's own error, without re-running it",
-    async () => {
-      const log: Entry[] = [];
-      const result = await restartAtHold({
-        engine,
-        name: 'failed',
-        hold: { workflowName: 'failed-child', when: s => s.status === 'failed' },
-        build: (core, generation) => {
-          const { createWorkflow } = factories(core, engine);
-          const child = createWorkflow({ id: 'failed-child', inputSchema: N, outputSchema: N })
-            .then(inc(core, engine, log, generation, 'inner', { fail: true }))
-            .commit();
-          return createWorkflow({ id: 'failed-parent', inputSchema: N, outputSchema: N })
-            .then(child)
-            .then(inc(core, engine, log, generation, 'last'))
-            .commit();
-        },
-      });
+  it("fails the parent with the nested workflow's own error, without re-running it", async () => {
+    const log: Entry[] = [];
+    const result = await restartAtHold({
+      engine,
+      name: 'failed',
+      hold: { workflowName: 'failed-child', when: s => s.status === 'failed' },
+      build: (core, generation) => {
+        const { createWorkflow } = factories(core, engine);
+        const child = createWorkflow({ id: 'failed-child', inputSchema: N, outputSchema: N })
+          .then(inc(core, engine, log, generation, 'inner', { fail: true }))
+          .commit();
+        return createWorkflow({ id: 'failed-parent', inputSchema: N, outputSchema: N })
+          .then(child)
+          .then(inc(core, engine, log, generation, 'last'))
+          .commit();
+      },
+    });
 
-      expect(result.status).toBe('failed');
-      expect(String(result.error?.message ?? result.error)).toContain('inner failed on n=1');
-      expect(starts(log, 'inner')).toEqual([]);
-      expect(starts(log, 'last')).toEqual([]);
-    },
-    60_000,
-  );
+    expect(result.status).toBe('failed');
+    expect(String(result.error?.message ?? result.error)).toContain('inner failed on n=1');
+    expect(starts(log, 'inner')).toEqual([]);
+    expect(starts(log, 'last')).toEqual([]);
+  }, 60_000);
 
   it('reuses a finished child three levels deep', async () => {
     const log: Entry[] = [];
@@ -173,6 +169,41 @@ describe.each(['default', 'evented'] as Engine[])('%s restart after a nested wor
     expect(starts(log, 'inner')).toEqual([]);
     expect(starts(log, 'middle-last')).toEqual([{ n: 2 }]);
     expect(starts(log, 'last')).toEqual([{ n: 3 }]);
+  }, 60_000);
+
+  // The evented engine stores a finished run's result as a step result, `{ status, output }`.
+  it("hands up a finished child's output that itself looks like a step result", async () => {
+    const log: Entry[] = [];
+    const output = { status: 'success', value: 7 };
+    const result = await restartAtHold({
+      engine,
+      name: 'result-shaped-output',
+      hold: { workflowName: 'shaped-child', when: s => s.status === 'success' },
+      build: (core, generation) => {
+        const { createStep, createWorkflow } = factories(core, engine);
+        const step = (id: string) =>
+          createStep({
+            id,
+            inputSchema: z.any(),
+            outputSchema: z.any(),
+            execute: async ({ inputData }: any) => {
+              log.push({ generation, step: id, input: inputData });
+              return output;
+            },
+          });
+        const child = createWorkflow({ id: 'shaped-child', inputSchema: N, outputSchema: z.any() })
+          .then(step('inner'))
+          .commit();
+        return createWorkflow({ id: 'shaped-parent', inputSchema: N, outputSchema: z.any() })
+          .then(child)
+          .then(step('last'))
+          .commit();
+      },
+    });
+
+    expect(result.status).toBe('success');
+    expect(starts(log, 'inner')).toEqual([]);
+    expect(starts(log, 'last')).toEqual([output]);
   }, 60_000);
 
   it('evaluates the loop condition on the finished iteration and runs the next one', async () => {
@@ -236,18 +267,20 @@ describe.each(['default', 'evented'] as Engine[])('%s restart after a nested wor
   (engine === 'evented' ? it.fails : it)(
     "runs the next iteration when the run was cut before that iteration's child started",
     async () => {
-    const log: Entry[] = [];
-    const result = await restartAtHold({
-      engine,
-      name: 'loop-next-not-started',
-      hold: { when: iteration2NotStarted },
-      build: loop(engine, log),
-    });
+      const log: Entry[] = [];
+      const result = await restartAtHold({
+        engine,
+        name: 'loop-next-not-started',
+        hold: { when: iteration2NotStarted },
+        build: loop(engine, log),
+      });
 
-    expect(result.status).toBe('success');
-    expect(result.result).toEqual({ n: 3 });
-    expect(starts(log, 'inner')).toEqual([{ n: 2 }]);
-  }, 60_000);
+      expect(result.status).toBe('success');
+      expect(result.result).toEqual({ n: 3 });
+      expect(starts(log, 'inner')).toEqual([{ n: 2 }]);
+    },
+    60_000,
+  );
 });
 
 // The parent saves its nested step as running before the child run saves anything. On the default

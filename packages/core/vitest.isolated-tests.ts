@@ -68,6 +68,7 @@ export const isolatedTestFiles = [
   'src/agent/durable/__tests__/evented-workflow-sleep-restart.test.ts', // reset-modules
   'src/agent/durable/__tests__/execution-ownership-guard.test.ts', // timers
   'src/agent/durable/__tests__/execution-ownership-wrapper.test.ts', // timers
+  'src/agent/durable/__tests__/recover-approved-tool.test.ts', // reset-modules
   'src/agent/durable/__tests__/recover-processor-agent.test.ts', // reset-modules
   'src/agent/durable/__tests__/recover-task-completion-repro.test.ts', // reset-modules
   'src/agent/durable/__tests__/recover-tool-search.test.ts', // reset-modules
@@ -77,6 +78,7 @@ export const isolatedTestFiles = [
   'src/agent/durable/__tests__/stored-signal-hint.test.ts', // reset-modules
   'src/agent/durable/__tests__/workflow-restart-shapes.test.ts', // reset-modules
   'src/agent/durable/workflows/__tests__/finalize-run.test.ts', // vi.mock
+  'src/agent/durable/workflows/shared/schemas-zod-v3.test.ts', // vi.mock
   'src/agent/durable/workflows/steps/llm-mapping-background-race.test.ts', // vi.mock
   'src/agent/durable/workflows/steps/llm-mapping-pending-client-tool.test.ts', // vi.mock
   'src/agent/durable/workflows/steps/tool-approval-recall.test.ts', // vi.mock
@@ -172,7 +174,9 @@ export const isolatedTestFiles = [
   'src/workflows/evented/restart-completed-boundary.test.ts', // reset-modules
   'src/workflows/evented/test-utils/redelivery-contract.test.ts', // timers
   'src/workflows/fetch-import.test.ts', // global
+  'src/workflows/lifecycle-identity-reservation.test.ts', // vi.mock
   'src/workflows/on-start.test.ts', // vi.mock
+  'src/workflows/restart-claim.test.ts', // vi.mock
   'src/workflows/schedule-declaration.test.ts', // env
   'src/workflows/storage-v2-suite.test.ts', // global: patches RunJournal.prototype.write
   'src/workflows/workflow.test.ts', // vi.mock

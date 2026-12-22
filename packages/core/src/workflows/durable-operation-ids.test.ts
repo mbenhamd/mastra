@@ -178,7 +178,7 @@ describe('durable operation ids — persistStepUpdate (issue #21639)', () => {
 
 /**
  * A step resumed inside a parallel or conditional entry now runs the shared entry
- * tail, which persists the block's own completion with `phase: 'entry-end'`
+ * tail, which persists the block's own completion with `phase: 'entry-result'`
  * (issue #31873). That is a new persist on the block's execution path, so it must
  * not collide with the persists the resumed step already makes on the same path.
  */
@@ -246,7 +246,8 @@ describe.each([1, 2] as const)(
       expect(ids.length).toBeGreaterThan(0);
       expect(duplicatesOf(ids)).toEqual([]);
       // The resumed block persists its own completion at the top-level entry path.
-      expect(ids.filter(id => id.endsWith('.path.[1].stepUpdate.entry-end'))).toHaveLength(1);
+      // Fork (PF-2007): the fork names this persist `entry-result`.
+      expect(ids.filter(id => id.endsWith('.path.[1].stepUpdate.entry-result'))).toHaveLength(1);
     });
 
     it('emits unique stepUpdate ids when a parallel entry resumes', async () => {
@@ -278,7 +279,8 @@ describe.each([1, 2] as const)(
       const ids = recorder.take();
       expect(ids.length).toBeGreaterThan(0);
       expect(duplicatesOf(ids)).toEqual([]);
-      expect(ids.filter(id => id.endsWith('.path.[1].stepUpdate.entry-end'))).toHaveLength(1);
+      // Fork (PF-2007): the fork names this persist `entry-result`.
+      expect(ids.filter(id => id.endsWith('.path.[1].stepUpdate.entry-result'))).toHaveLength(1);
     });
   },
 );

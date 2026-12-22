@@ -468,7 +468,9 @@ describe('storage v2 result steps loader', () => {
     const result = await started;
 
     expect(result.status).toBe('canceled');
-    expectOnlyStubs(result);
+    // Fork (PF-2007): a step that finishes after the run was canceled is recorded as canceled.
+    const resident = expectOnlyStubs(result, ['wait']);
+    expect(resident.wait?.status).toBe('canceled');
     const { reads } = recordStepReads(storage);
     expect(await (result.steps as unknown as () => Promise<unknown>)()).toMatchObject(fullChain);
     expect(reads).toHaveLength(1);

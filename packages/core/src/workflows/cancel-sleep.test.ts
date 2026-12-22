@@ -159,9 +159,10 @@ describe.each([1, 2] as const)('workflow sleep cancellation (storage v%s)', stor
 
         const activeRun = await activeWorkflow.createRun();
         const store = (await storage.getStore('workflows'))!;
-        const loadStatus = store.loadWorkflowRunStatus.bind(store);
+        // Fork (PF-2007): the engine reads the stored status with the run's lineage, in one read.
+        const loadStatus = store.getWorkflowExecutionState.bind(store);
         let canceled = false;
-        vi.spyOn(store, 'loadWorkflowRunStatus').mockImplementation(async args => {
+        vi.spyOn(store, 'getWorkflowExecutionState').mockImplementation(async args => {
           if (!canceled && firstStep.mock.calls.length > 0) {
             canceled = true;
             const remoteRun = await remoteWorkflow.createRun({ runId: activeRun.runId });
@@ -195,7 +196,13 @@ describe.each([1, 2] as const)('workflow sleep cancellation (storage v%s)', stor
     const writes = store as unknown as Record<string, (args: any) => Promise<unknown>>;
     const state = { canceled: false };
     // Storage v1 writes a whole snapshot; storage v2 writes the run's header with its entries.
-    for (const method of ['persistWorkflowSnapshot', 'writeWorkflowRunCheckpoint', 'appendWorkflowRunEntries']) {
+    // Fork (PF-2007): v1 step writes go through the lineage-fenced `persistWorkflowStepUpdate`.
+    for (const method of [
+      'persistWorkflowSnapshot',
+      'persistWorkflowStepUpdate',
+      'writeWorkflowRunCheckpoint',
+      'appendWorkflowRunEntries',
+    ]) {
       const persist = writes[method]!.bind(store);
       vi.spyOn(writes, method).mockImplementation(async args => {
         const writtenStatus = (args.snapshot ?? args.header).status;
@@ -330,8 +337,9 @@ describe.each([1, 2] as const)('workflow sleep cancellation (storage v%s)', stor
         const store = (await storage.getStore('workflows'))!;
         // Abort the executor after the first step has finished, so the loop-top abort branch
         // writes `waiting` instead of the step handler.
-        const loadStatus = store.loadWorkflowRunStatus.bind(store);
-        vi.spyOn(store, 'loadWorkflowRunStatus').mockImplementation(async args => {
+        // Fork (PF-2007): the engine reads the stored status with the run's lineage, in one read.
+        const loadStatus = store.getWorkflowExecutionState.bind(store);
+        vi.spyOn(store, 'getWorkflowExecutionState').mockImplementation(async args => {
           if (firstStep.mock.calls.length > 0) activeRun.abortController.abort();
           return loadStatus(args);
         });

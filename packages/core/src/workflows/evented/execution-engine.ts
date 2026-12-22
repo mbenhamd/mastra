@@ -213,6 +213,7 @@ export class EventedExecutionEngine extends ExecutionEngine {
       stepResults: Record<string, StepResult<any, any, any, any>>;
       resumePayload: any;
       resumePath: number[];
+      replayedByRestart?: boolean;
       forEachIndex?: number;
       label?: string;
     };
@@ -476,6 +477,7 @@ export class EventedExecutionEngine extends ExecutionEngine {
             outputOptions: params.outputOptions,
             forEachIndex: params.resume.forEachIndex,
             resumeLabel: params.resume.label,
+            ...(params.resume.replayedByRestart ? { replayedByRestart: true } : {}),
             ...storageVersionTag,
           },
         });

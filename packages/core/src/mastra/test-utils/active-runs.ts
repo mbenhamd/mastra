@@ -3,13 +3,16 @@ import type { PubSub } from '../../events/pubsub';
 import type { Event } from '../../events/types';
 import type { MastraStorage } from '../../storage';
 import { createEmptyWorkflowSnapshot } from '../../storage/workflow-snapshot';
-import type { WorkflowRunStatus } from '../../workflows';
+import type { SerializedStepFlowEntry, WorkflowRunStatus } from '../../workflows';
 
 export const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
  * Stores a run of `workflowName` its process left `status` mid-run, as a crash leaves it. `updatedAt`
  * backdates its last write, so a test needs no wait for its grace period to pass.
+ *
+ * Fork (PF-558): the evented engine restarts a stored run only when the run's stored step graph matches
+ * the deployed workflow, so an evented test passes the workflow's `serializedStepGraph`.
  */
 export async function persistActiveRun(
   storage: MastraStorage,
@@ -18,13 +21,25 @@ export async function persistActiveRun(
     status = 'running',
     workflowName = 'recovered-wf',
     updatedAt,
-  }: { status?: WorkflowRunStatus; workflowName?: string; updatedAt?: Date } = {},
+    serializedStepGraph,
+  }: {
+    status?: WorkflowRunStatus;
+    workflowName?: string;
+    updatedAt?: Date;
+    serializedStepGraph?: SerializedStepFlowEntry[];
+  } = {},
 ) {
   const store = (await storage.getStore('workflows'))!;
   await store.persistWorkflowSnapshot({
     workflowName,
     runId,
-    snapshot: { ...createEmptyWorkflowSnapshot(runId), status, activePaths: [], context: { input: {} } as any },
+    snapshot: {
+      ...createEmptyWorkflowSnapshot(runId),
+      status,
+      activePaths: [],
+      context: { input: {} } as any,
+      ...(serializedStepGraph ? { serializedStepGraph } : {}),
+    },
     ...(updatedAt ? { updatedAt } : {}),
   });
 }

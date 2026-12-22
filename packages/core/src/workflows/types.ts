@@ -708,6 +708,11 @@ export interface NestedWorkflowParent {
   runId: string;
   stepId: string;
   foreachIndex?: number;
+  /**
+   * The parent's loop iteration this run belongs to. Only set for a nested workflow with
+   * `parentRetiresResumedRun`, whose iterations all use the parent's run ID.
+   */
+  iterationCount?: number;
 }
 
 export interface WorkflowRunState {
@@ -786,6 +791,14 @@ export interface WorkflowRunState {
     /** The approval decision or `resumeSchema` data the resume passes to the suspended tool call. */
     resumeData?: unknown;
   };
+  /**
+   * How the iteration in an agent loop's storage v1 row ended (see `parentRetiresResumedRun`). The
+   * row's own `status` stays `running`: the next iteration, and a later run with the same id, use the
+   * row again, and Postgres never reopens a v1 run it stored as ended (PF-1946). Only counts for the
+   * execution that wrote it. `RunStorage` reads such a row back with the status given here.
+   * @internal
+   */
+  endedIteration?: { status: WorkflowRunStatus; executionGeneration?: string };
   /**
    * @internal Snapshot stored only because evented step guards or storage v2 need it while the run
    * runs; the workflow's `shouldPersistSnapshot` declined it.
@@ -1010,6 +1023,18 @@ export interface WorkflowOptions<TStorageVersion extends 1 | 2 = 1> {
    * persistence, even when this option is true.
    */
   allowUnclaimedResumes?: boolean;
+
+  /**
+   * Keeps one stored row for all of a loop's iterations of this nested workflow, under the parent's
+   * run ID. From a resume or restart on, the row also stores the result of an iteration that ended,
+   * although `shouldPersistSnapshot` excludes terminal statuses, until the next iteration replaces
+   * it. A parent whose own row stopped at the suspension then recovers from the newest iteration
+   * instead of resuming the answered one again.
+   *
+   * @internal Set by the agent loops' execution workflows, whose parent deletes that row together
+   * with its own after the final reply is saved.
+   */
+  parentRetiresResumedRun?: boolean;
 
   /**
    * Writes the resume claim (`suspended -> running`) even when `shouldPersistSnapshot`

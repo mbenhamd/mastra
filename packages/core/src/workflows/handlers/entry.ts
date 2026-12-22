@@ -12,8 +12,13 @@ import { WorkflowCancelRequestedError } from '../cancel-request';
 import { WORKFLOW_CANCELLED_SYMBOL } from '../constants';
 import type { DefaultExecutionEngine } from '../default';
 import { workflowChildTermination as workflowTermination } from '../execution-outcome';
-import { requireWorkflowExecutionGeneration, workflowLifecycleEventsAreSuppressed } from '../lifecycle-events';
+import {
+  publishWorkflowLifecycleEvent,
+  requireWorkflowExecutionGeneration,
+  workflowLifecycleEventsAreSuppressed,
+} from '../lifecycle-events';
 import type { WorkflowLifecycleEvent } from '../lifecycle-events';
+import { isNestedResultStatus } from '../nested-run-recovery';
 import type { RunJournal } from '../run-journal';
 import type {
   EntryExecutionResult,
@@ -25,11 +30,13 @@ import type {
   StepFlowEntry,
   StepResult,
   TimeTravelExecutionParams,
+  WorkflowOptions,
   WorkflowRunStatus,
   WorkflowRunState,
 } from '../types';
 import { getSingleStepEntryId, isSingleStepEntry } from '../utils';
 import { getControlFlowIdentityAttributes, getControlFlowSpanName } from './control-flow';
+import { admitStepResultPublication } from './step';
 
 function publishStepEvent(
   engine: DefaultExecutionEngine,
@@ -309,6 +316,15 @@ function lifecyclePayloadEquals(left: unknown, right: unknown, seen: WeakMap<obj
   );
 }
 
+/**
+ * A canonical step event without its payload. A storage v2 run calls `pruneSnapshot` only once it
+ * finished, so a payload published before that would carry what the hook may remove.
+ */
+function omitLifecyclePayload(event: WorkflowLifecycleEvent): WorkflowLifecycleEvent {
+  const payloadKey = lifecyclePayloadKey(event);
+  return payloadKey ? ({ ...event, [payloadKey]: undefined } as WorkflowLifecycleEvent) : event;
+}
+
 function getPrunedLifecycleEvents(
   snapshot: WorkflowRunState,
   baseline: LifecyclePayloadBaseline[],
@@ -566,7 +582,8 @@ export async function isWorkflowRunCanceled(
   }
 }
 
-export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: PersistStepUpdateParams) {
+/** The run snapshot a step update stores, before `pruneSnapshot`. */
+function buildStepSnapshot(engine: DefaultExecutionEngine, params: PersistStepUpdateParams): WorkflowRunState {
   const {
     runId,
     executionContext,
@@ -585,7 +602,7 @@ export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: Pers
   const serializedRequestContext = engine.serializeRequestContext(requestContext);
   const requestContextObj = bound ? bound(serializedRequestContext) : serializedRequestContext;
 
-  const snapshot: WorkflowRunState = {
+  return {
     runId,
     parentWorkflow: executionContext.parentWorkflow,
     executionGeneration: executionContext.executionGeneration,
@@ -609,6 +626,38 @@ export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: Pers
     tracingContext,
     ...(lifecycleEvents && lifecycleEvents.length > 0 ? { lifecycleOutbox: lifecycleEvents } : {}),
   };
+}
+
+/**
+ * What `pruneSnapshot` leaves of a finished storage v2 run. The hook gets its own copy, as on v1,
+ * because the run's result still reads the live state and step results. A step result the hook didn't
+ * change is returned as the original object, which the journal doesn't store again.
+ */
+function pruneFinishedSnapshot(
+  prune: NonNullable<WorkflowOptions['pruneSnapshot']>,
+  snapshot: WorkflowRunState,
+  workflowStatus: WorkflowRunStatus,
+): WorkflowRunState {
+  const pruned = prune({ snapshot: cloneLifecyclePayload(snapshot) as WorkflowRunState, workflowStatus });
+  const context = { ...pruned.context };
+  for (const stepId of Object.keys(context)) {
+    const original = snapshot.context[stepId];
+    if (original !== undefined && storesTheSame(context[stepId], original)) context[stepId] = original;
+  }
+  return { ...pruned, context };
+}
+
+function storesTheSame(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+export function prepareStepSnapshot(engine: DefaultExecutionEngine, params: PersistStepUpdateParams) {
+  const { workflowStatus, lifecycleEvents } = params;
+  const snapshot = buildStepSnapshot(engine, params);
 
   const lifecyclePayloadBaseline = engine.options?.pruneSnapshot ? captureLifecyclePayloadBaseline(snapshot) : [];
   const snapshotToPersist = engine.options?.pruneSnapshot
@@ -730,22 +779,53 @@ export async function persistStepUpdate(
       // The hook reads every result, so the evicted ones are loaded first. A pruned copy of a stub
       // isn't a stub, and writing it would replace the stored result with its summary.
       if (prune) await journal.hydrate(stepResults);
-      const { snapshot } = prepareStepSnapshot(engine, params);
+      // The step entries of this write are its durable evidence, so it stores no lifecycle outbox.
+      const snapshot = buildStepSnapshot(engine, { ...params, lifecycleEvents: undefined });
       const written = await journal.write({
         resourceId,
-        snapshot: prune ? prune({ snapshot, workflowStatus }) : snapshot,
+        snapshot: prune ? pruneFinishedSnapshot(prune, snapshot, workflowStatus) : snapshot,
         stepIds,
         foreachItems,
         ...(guardCancellation ? { expectedStatus: NOT_CANCELED_STATUSES } : {}),
       });
-      if (!written) {
-        engine.setLastPersistedStatus(runId, 'canceled');
-        return;
-      }
+      // Not recorded as this engine's last persisted status: another owner wrote `canceled`, and
+      // `readExecutionAuthority` must keep telling that apart from this engine's own write.
+      if (!written) return { status: 'finalized', disposition: 'canceled' };
       engine.setLastPersistedStatus(runId, workflowStatus);
+      return {
+        status: 'persisted',
+        ...(lifecycleEvents?.length
+          ? {
+              acceptedEvents: engine.options?.pruneSnapshot
+                ? lifecycleEvents.map(omitLifecyclePayload)
+                : lifecycleEvents,
+            }
+          : {}),
+      };
+    }
+    const endsLoopIteration =
+      executionContext.parentWorkflow?.iterationCount !== undefined && isNestedResultStatus(workflowStatus);
+    // The row of an ended iteration stays `running`, so a policy that declines `running` doesn't get
+    // it either. A run that needs its result stored has an override.
+    if (
+      endsLoopIteration &&
+      !runPersistenceOverride &&
+      !persistencePredicate?.({ stepResults: predicateStepResults, workflowStatus: 'running' })
+    ) {
       return;
     }
-    const { snapshot, snapshotForPersistence, prunedLifecycleEvents } = prepareStepSnapshot(engine, params);
+    const {
+      snapshot,
+      snapshotForPersistence: preparedSnapshot,
+      prunedLifecycleEvents,
+    } = prepareStepSnapshot(engine, params);
+    const snapshotForPersistence: WorkflowRunState = endsLoopIteration
+      ? {
+          ...preparedSnapshot,
+          status: 'running',
+          endedIteration: { status: workflowStatus, executionGeneration: executionContext.executionGeneration },
+        }
+      : preparedSnapshot;
     const workflowsStore = await engine.mastra?.getStorage()?.getStore('workflows');
     const resumeCapabilities = workflowsStore?.getWorkflowResumeCapabilities();
     if (
@@ -816,7 +896,6 @@ export async function persistStepUpdate(
         },
       });
       if (atomicGuard && written === false) {
-        engine.setLastPersistedStatus(runId, 'canceled');
         return { status: 'finalized', disposition: 'canceled' };
       }
       engine.setLastPersistedStatus(runId, workflowStatus);
@@ -990,6 +1069,8 @@ async function executeEntryBody(
   // `suspended` — e.g. a payload-free resume of a nested run re-enters the parent block while
   // leaving the parent snapshot `suspended` on purpose (issue #31873).
   let resumedEntryCompleted = false;
+  // Canonical events that wait for this entry's own write, which stores what they announce.
+  let entryEvents: WorkflowLifecycleEvent[] = [];
 
   if (isSingleStepEntry(entry)) {
     // The engine dispatches by step type: a plain `step` runs as-is, while the
@@ -1296,6 +1377,9 @@ async function executeEntryBody(
       disableScorers,
       serializedStepGraph,
       perStep,
+      deferItemEvents: events => {
+        entryEvents.push(...events);
+      },
     });
   } else if (entry.type === 'sleep') {
     executionContext.stepExecutionPath?.push(entry.id);
@@ -1595,7 +1679,7 @@ async function executeEntryBody(
       (execResults.status === 'suspended' || execResults.status === 'paused' || execResults.status === 'waiting')
         ? execResults.status
         : 'running';
-    persistOutcome = await engine.persistStepUpdate({
+    const entryWrite: PersistStepUpdateParams = {
       workflowId,
       runId,
       resourceId,
@@ -1606,7 +1690,13 @@ async function executeEntryBody(
       requestContext,
       phase: 'entry-result',
       recordResumedEntryCompletion: resumedEntryCompleted && execResults.status === 'success',
-    });
+      ...(entryEvents.length > 0 ? { lifecycleEvents: entryEvents } : {}),
+    };
+    persistOutcome = await engine.persistStepUpdate(entryWrite);
+    if (entryEvents.length > 0) {
+      const publication = await admitStepResultPublication(engine, entryWrite, persistOutcome);
+      entryEvents = publication.blocked ? [] : (publication.canonicalEvents ?? entryEvents);
+    }
     if (persistOutcome?.status === 'protected_state' && workflowStatus === 'running') {
       const executionGeneration = requireWorkflowExecutionGeneration(
         executionContext.executionGeneration,
@@ -1635,6 +1725,16 @@ async function executeEntryBody(
       persistOutcome = undefined;
     } else if (persistOutcome && persistOutcome.status !== 'persisted') {
       execResults = { ...execResults, status: 'canceled', endedAt: Date.now() };
+    }
+  }
+
+  if (entryEvents.length > 0) {
+    const executionGeneration = requireWorkflowExecutionGeneration(
+      executionContext.executionGeneration,
+      `Workflow entry ${workflowId}/${runId}`,
+    );
+    for (const event of entryEvents) {
+      await publishWorkflowLifecycleEvent({ pubsub, workflowId, runId, executionGeneration, event });
     }
   }
 

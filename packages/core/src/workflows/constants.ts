@@ -22,6 +22,18 @@ export const PARENT_STATE_SYMBOL = Symbol('parent_state');
 // the state its changes are relative to, so they're applied to the parent's state then.
 export const HAND_BACK_STATE_SYMBOL = Symbol('hand_back_state');
 
+// Symbol used to hand a nested workflow step the suspension its parent recorded for it (the
+// `__workflow_meta` of its suspend payload), which is what the parent's resume data answers.
+export const RECORDED_SUSPENSION_SYMBOL = Symbol('recorded_suspension');
+
+/** The parts of a nested run's `__workflow_meta` that name the suspension a parent recorded. */
+export type RecordedSuspension = {
+  /** The nested run's suspended step first. */
+  path?: string[];
+  /** When that step suspended. A nested run that parked again since has another one. */
+  suspendedAt?: number;
+};
+
 // Abort reason used when workflow code explicitly cancels a run.
 export const WORKFLOW_CANCELLED_SYMBOL = Symbol('workflow_cancelled');
 

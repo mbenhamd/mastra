@@ -145,6 +145,44 @@ describe('step-result lifecycle fence', () => {
     },
   );
 
+  it.each([1, 2] as const)(
+    "streams one canceled chunk when the run's own cancel refuses the step result (storage v%s)",
+    async storageVersion => {
+      const workflow = createWorkflow({
+        id: 'pf-3750-own-cancel',
+        inputSchema: ioSchema,
+        outputSchema: ioSchema,
+        options: { storageVersion },
+      })
+        .then(
+          createStep({
+            id: 'cancels-its-run',
+            inputSchema: ioSchema,
+            outputSchema: ioSchema,
+            execute: async ({ inputData }) => {
+              await run.cancel();
+              return inputData;
+            },
+          }),
+        )
+        .commit();
+      const mastra = new Mastra({ logger: false, storage: new MockStore(), workflows: { [workflow.id]: workflow } });
+      const run = await workflow.createRun();
+
+      try {
+        const stream = run.stream({ inputData: { value: 'ok' } });
+        const chunkTypes: string[] = [];
+        for await (const chunk of stream.fullStream) chunkTypes.push(chunk.type);
+
+        expect((await stream.result).status).toBe('canceled');
+        expect(chunkTypes.filter(type => type === 'workflow-canceled')).toHaveLength(1);
+        expect(chunkTypes).not.toContain('workflow-step-result');
+      } finally {
+        await mastra.shutdown();
+      }
+    },
+  );
+
   it('retains a complete parallel failure snapshot and a serialized lifecycle error', async () => {
     const storage = new MockStore();
     const pubsub = new EventEmitterPubSub();
@@ -445,13 +483,15 @@ describe('step-result lifecycle fence', () => {
     }
   });
 
-  it('retains shared state across delayed nested foreach publication', async () => {
+  // Upstream #29308: nested runs beside each other start from their own copy of the parent state and hand
+  // back what they changed. A sibling's update is no longer visible inside an iteration, but none is lost.
+  it('retains both state updates across delayed nested foreach publication', async () => {
     const storage = new MockStore();
     const pubsub = new EventEmitterPubSub();
     const firstPublicationStarted = Promise.withResolvers<void>();
     const releaseFirstPublication = Promise.withResolvers<void>();
     const secondIterationSuspended = Promise.withResolvers<void>();
-    let secondIterationState: number | undefined;
+    let secondIterationState: unknown;
     let secondSuspendPayload: unknown;
     const publish = pubsub.publish.bind(pubsub);
     const publishSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (...args) => {
@@ -467,7 +507,7 @@ describe('step-result lifecycle fence', () => {
       }
       return publish(...args);
     });
-    const stateSchema = z.object({ count: z.number() });
+    const stateSchema = z.object({ first: z.number(), second: z.number() });
     const update = createStep({
       id: 'update',
       inputSchema: z.number(),
@@ -476,16 +516,16 @@ describe('step-result lifecycle fence', () => {
       suspendSchema: stateSchema,
       execute: async ({ inputData, state, setState, suspend }) => {
         if (inputData === 0) {
-          await setState({ count: 1 });
+          await setState({ ...state, first: 1 });
           return 0;
         }
 
         await firstPublicationStarted.promise;
-        secondIterationState = state.count;
-        const count = state.count + 1;
-        await setState({ count });
-        await suspend({ count });
-        secondSuspendPayload = { count };
+        secondIterationState = { ...state };
+        const updated = { ...state, second: 2 };
+        await setState(updated);
+        await suspend(updated);
+        secondSuspendPayload = updated;
         secondIterationSuspended.resolve();
         return 1;
       },
@@ -512,22 +552,22 @@ describe('step-result lifecycle fence', () => {
     try {
       const execution = run.start({
         inputData: [0, 1],
-        initialState: { count: 0 },
+        initialState: { first: 0, second: 0 },
         outputOptions: { includeState: true },
       });
       await secondIterationSuspended.promise;
-      expect(secondIterationState).toBe(1);
-      expect(secondSuspendPayload).toEqual({ count: 2 });
+      expect(secondIterationState).toEqual({ first: 0, second: 0 });
+      expect(secondSuspendPayload).toEqual({ first: 0, second: 2 });
 
       releaseFirstPublication.resolve();
       const result = await execution;
-      expect(result).toMatchObject({ status: 'suspended', state: { count: 2 } });
+      expect(result).toMatchObject({ status: 'suspended', state: { first: 1, second: 2 } });
       const workflowsStore = await storage.getStore('workflows');
       const snapshot = await workflowsStore?.loadWorkflowSnapshot({
         workflowName: parent.id,
         runId: run.runId,
       });
-      expect(snapshot?.value).toMatchObject({ count: 2 });
+      expect(snapshot?.value).toMatchObject({ first: 1, second: 2 });
     } finally {
       releaseFirstPublication.resolve();
       await mastra.shutdown();
@@ -597,7 +637,8 @@ describe('step-result lifecycle fence', () => {
         runId: run.runId,
       });
 
-      expect(secondIterationState).toBe(1);
+      // The iteration reads the copy it started with (#29308); handing it back unchanged reverts nothing.
+      expect(secondIterationState).toBe(0);
       expect(result).toMatchObject({ status: 'success', result: [0, 1], state: { count: 1 } });
       expect(snapshot?.value).toMatchObject({ count: 1 });
     } finally {

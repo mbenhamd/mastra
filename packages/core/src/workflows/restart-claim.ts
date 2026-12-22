@@ -71,26 +71,19 @@ export async function claimWorkflowRestart({
       lifecycleStepStates: lifecycleExecution.lifecycleStepStates,
       ...carriedIntent,
     };
-    if (runStorage) {
+    if (!supportsWorkflowStateUpdate(workflowsStore)) {
+      await workflowsStore.persistWorkflowSnapshot({
+        workflowName: workflowId,
+        runId,
+        snapshot: { ...snapshot, ...nonCasOpts },
+      });
+    } else if (runStorage) {
       await runStorage.updateHeader(nonCasOpts);
-    } else if (supportsWorkflowStateUpdate(workflowsStore)) {
+    } else {
       await workflowsStore.updateWorkflowState({
         workflowName: workflowId,
         runId,
         opts: nonCasOpts,
-      });
-    } else {
-      await workflowsStore.persistWorkflowSnapshot({
-        workflowName: workflowId,
-        runId,
-        snapshot: {
-          ...snapshot,
-          status: 'running',
-          executionGeneration: lifecycleExecution.executionGeneration,
-          lifecycleResumeAttempt: lifecycleExecution.lifecycleResumeAttempt,
-          lifecycleStepStates: lifecycleExecution.lifecycleStepStates,
-          ...carriedIntent,
-        },
       });
     }
     return;

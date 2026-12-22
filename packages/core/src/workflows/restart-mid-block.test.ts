@@ -538,6 +538,8 @@ describe.each([1, 2] as const)(
 const RUN_TABLES = ['workflows', 'workflowRunHeaders', 'workflowRunEntries'] as const;
 const WRITE_METHODS = [
   'persistWorkflowSnapshot',
+  // Fork (PF-2007): a storage v1 run's step writes are lineage-fenced through this method.
+  'persistWorkflowStepUpdate',
   'updateWorkflowResults',
   'updateWorkflowState',
   'updateWorkflowRunHeader',
