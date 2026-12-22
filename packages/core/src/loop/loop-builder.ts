@@ -329,6 +329,8 @@ export class AgenticLoopBuilder<Tools extends ToolSet = ToolSet, OUTPUT = undefi
         // Agent resume methods claim the parent agentic-loop run before the loop
         // starts instead, so suppress the per-resume warning.
         allowUnclaimedResumes: true,
+        // The stream deletes this row with the agentic-loop row, after the final save.
+        parentRetiresResumedRun: true,
         // Agent-loop snapshots are pure resume artifacts — strip everything a
         // resume never reads (stale suspend payloads, duplicated message
         // arrays, AI SDK step history) before persisting.

@@ -2469,6 +2469,7 @@ export class Workflow<
       shouldPersistSnapshot: options.shouldPersistSnapshot ?? (this.type === 'processor' ? () => false : () => true),
       evaluatePersistencePredicateBeforeDurableOperation: options.evaluatePersistencePredicateBeforeDurableOperation,
       allowUnclaimedResumes: options.allowUnclaimedResumes,
+      parentRetiresResumedRun: options.parentRetiresResumedRun,
       persistResumeClaim: options.persistResumeClaim,
       localCancellationOnly: options.localCancellationOnly,
       isOwnershipLostError: options.isOwnershipLostError,
@@ -4284,8 +4285,13 @@ export class Workflow<
     // (issue #20225): a parent's activeStepsPath can lag behind a child's
     // durable completion after a crash, and resetting the row here would turn
     // the child's restart into "was not active" and fail the parent.
+    // A row left for the parent to retire (see below) still holds the state its finished run was
+    // resumed from, so a fresh start that finds one replaces it like a terminal row.
+    const existingNestedRunIsStale =
+      existingNestedRunIsTerminal ||
+      (this.#options.parentRetiresResumedRun === true && run.workflowRunStatus !== 'pending');
     // Time travel re-enters the stored run and claims its new lineage itself.
-    if (!isResume && !restart && !isTimeTravel && existingNestedRunIsTerminal) {
+    if (!isResume && !restart && !isTimeTravel && existingNestedRunIsStale) {
       // Loop and foreach iterations and step retries intentionally invoke a nested
       // workflow repeatedly under the parent run id. Replace the previous terminal row
       // with a fresh pending lineage before starting the next logical
@@ -4486,7 +4492,11 @@ export class Workflow<
     // This also keeps the in-memory run map from reusing a terminal handle for
     // the next logical nested invocation.
     const terminalStatus = res.status === 'success' || res.status === 'failed' || res.status === 'tripwire';
-    if (terminalStatus && run.transientExecution) {
+    // Fork (PF-2007): storage readers must still find a resumed agent run until its final reply is
+    // saved (#27445). The parent deletes the row under its own run ID once it has settled.
+    const parentRetiresRow =
+      this.#options.parentRetiresResumedRun === true && isResume && run.runId === parentWorkflow?.runId;
+    if (terminalStatus && (run.transientExecution || parentRetiresRow)) {
       this.#runs.delete(run.runId);
     } else if (
       terminalStatus &&

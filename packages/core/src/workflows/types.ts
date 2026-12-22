@@ -1012,6 +1012,15 @@ export interface WorkflowOptions<TStorageVersion extends 1 | 2 = 1> {
   allowUnclaimedResumes?: boolean;
 
   /**
+   * Leaves the stored row of a resumed nested run under the parent's run ID in place when the
+   * nested run ends, although `shouldPersistSnapshot` excludes terminal statuses.
+   *
+   * @internal Set by the agent loops' execution workflows, whose parent deletes that row together
+   * with its own after the final reply is saved.
+   */
+  parentRetiresResumedRun?: boolean;
+
+  /**
    * Writes the resume claim (`suspended -> running`) even when `shouldPersistSnapshot`
    * excludes `running`, so a resumed run stops reading back as `suspended` while it runs.
    *
