@@ -16,6 +16,7 @@ import { Agent } from '../agent';
 import { agentThreadStreamRuntime } from '../thread-stream-runtime';
 
 const RESOURCE = 'follower-user';
+const GENERATION = 1;
 
 /** A follower of a fresh thread and a producer writing one produced stream of one run to it. */
 async function produce() {
@@ -40,16 +41,25 @@ async function produce() {
       ...run,
       part: { runId: run.runId, from: 'AGENT', ...part },
       sourceId: 'exec:worker',
-      generation: 1,
+      generation: GENERATION,
     });
   const endOf = (run: { runId: string; streamId: string }, status = 'success') =>
     agentThreadStreamRuntime.publishProducedEnd(pubsub, thread, { ...run, status });
   const write = (part: Record<string, unknown>) => writeTo({ runId, streamId }, part);
   const end = (status = 'success') => endOf({ runId, streamId }, status);
+  // A worker claims the thread before it writes; followers take only parts signed by the thread's lease owner.
+  const claim = (id: string) =>
+    agentThreadStreamRuntime.claimDurableThreadLease(pubsub, id, threadId, RESOURCE, GENERATION);
+  const release = (id: string) =>
+    agentThreadStreamRuntime.releaseDurableThreadLease(pubsub, id, threadId, RESOURCE, GENERATION);
+  await claim(runId);
   /** Wait until the follower shows the run's outcome, so everything it shows of the stream is in. */
   const ended = () =>
     vi.waitFor(() => expect(parts.some(part => part.type === 'thread-run-status')).toBe(true), { timeout: 5_000 });
   return {
+    runId,
+    claim,
+    release,
     writeTo,
     endOf,
     write,
@@ -158,6 +168,8 @@ describe('a follower of a produced stream', () => {
     await p.end();
     // The follower handles the thread's events in order, so once it shows a later run's end it handled these.
     const next = { runId: `run-${crypto.randomUUID()}`, streamId: `stream-${crypto.randomUUID()}` };
+    await p.release(p.runId);
+    await p.claim(next.runId);
     await p.writeTo(next, { type: 'text-delta', payload: { id: 'text', text: 'next run' } });
     await p.endOf(next);
     await vi.waitFor(() => expect(p.parts.filter(part => part.type === 'thread-run-status')).toHaveLength(2), {

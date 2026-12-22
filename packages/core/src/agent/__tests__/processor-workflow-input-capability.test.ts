@@ -64,6 +64,8 @@ describe('step-only input processor workflows', () => {
     expect(isProcessorWorkflow(workflow!) && workflow.__processInput).toBe(false);
   });
 
+  // Processors whose phases differ stay separate (`combineProcessorsIntoWorkflow`), so each runs only in the phases it
+  // has, in the order they were given, with no workflow around them.
   it('still runs both phases when a processor implements processInput', async () => {
     const { events, text } = await recordRun(events => [
       {
@@ -80,7 +82,7 @@ describe('step-only input processor workflows', () => {
       stepOnly('b', events),
     ]);
     expect(text).toBe('ok');
-    expect(events).toEqual(['createRun', 'a:input', 'createRun', 'a:step', 'b:step']);
+    expect(events).toEqual(['a:input', 'a:step', 'b:step']);
   });
 
   it('still runs opaque user workflows nested among step-only processors', async () => {
@@ -92,7 +94,8 @@ describe('step-only input processor workflows', () => {
       .commit();
     const { events, text } = await recordRun(events => [stepOnly('a', events), opaque]);
     expect(text).toBe('ok');
-    expect(events).toEqual(['createRun', 'createRun', 'a:step']);
-    expect(execute).toHaveBeenCalledTimes(2);
+    expect(events).toEqual(['a:step']);
+    // The opaque workflow declares no phases, so it runs in both.
+    expect(execute.mock.calls.map(([{ inputData }]) => inputData.phase)).toEqual(['input', 'inputStep']);
   });
 });

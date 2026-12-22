@@ -11,6 +11,7 @@ import type { MastraModelOutput } from '../../stream/base/output';
 import type { Agent } from '../agent';
 import { verifyRunLease } from '../run-lease-fence';
 import { AgentThreadLeaseLostError, AgentThreadStreamRuntime } from '../thread-stream-runtime';
+import { decodeLeaseOwnerRunId } from './signals-test-utils';
 
 vi.hoisted(() => {
   process.env.MASTRA_AGENT_THREAD_LEASE_RENEW_INTERVAL_MS = '20';
@@ -26,6 +27,27 @@ class LeaseLosingPubSub extends EventEmitterPubSub {
     if (this.lost) return Promise.resolve(false);
     return super.renewLease(key, owner, ttlMs);
   }
+}
+
+/**
+ * Registers a run and resolves to the token its lease is held under, which names the run and this process attempt.
+ * `registerRun`'s promise settles when the run ends, and rejects for a run that lost its lease.
+ */
+async function registerLeasedRun(
+  runtime: AgentThreadStreamRuntime,
+  agent: Agent<any, any, any, any>,
+  output: MastraModelOutput<unknown>,
+  thread: { thread: string; resource: string },
+  pubsub: LeaseLosingPubSub,
+) {
+  void runtime.registerRun(agent, output, { memory: thread } as any, pubsub)?.catch(() => {});
+  const key = [thread.resource, thread.thread].join('\u0000');
+  const leaseOwner = await vi.waitFor(async () => {
+    const owner = await pubsub.getLeaseOwner(key);
+    expect(decodeLeaseOwnerRunId(owner)).toBe(output.runId);
+    return owner!;
+  });
+  return { key, leaseOwner };
 }
 
 describe('thread lease loss for an agent without abortRunStream', () => {
@@ -61,18 +83,18 @@ describe('thread lease loss for an agent without abortRunStream', () => {
       _waitUntilFinished: () => finished,
     } as unknown as MastraModelOutput<unknown>;
 
-    await runtime.registerRun(
+    const lease = await registerLeasedRun(
+      runtime,
       agent,
       output,
-      { memory: { thread: 'stub-thread', resource: 'stub-user' } } as any,
+      { thread: 'stub-thread', resource: 'stub-user' },
       pubsub,
     );
-    expect(await pubsub.getLeaseOwner(['stub-user', 'stub-thread'].join('\u0000'))).toBe(runId);
 
     await expect(verifyRunLease(runId)).resolves.toBeUndefined();
     pubsub.lost = true;
     // Another run holds it now; a lease nobody holds would be taken back.
-    await pubsub.transferLease(['stub-user', 'stub-thread'].join('\u0000'), runId, 'successor-run', 60_000);
+    expect(await pubsub.transferLease(lease.key, lease.leaseOwner, 'successor-run', 60_000)).toBe(true);
     await vi.waitFor(() => expect(verifyRunLease(runId)).rejects.toBeInstanceOf(AgentThreadLeaseLostError), {
       timeout: 2_000,
     });
@@ -114,14 +136,15 @@ describe('thread lease loss for an agent without abortRunStream', () => {
     process.on('uncaughtException', onUncaught);
 
     try {
-      await runtime.registerRun(
+      const lease = await registerLeasedRun(
+        runtime,
         agent,
         output,
-        { memory: { thread: 'throwing-thread', resource: 'throwing-user' } } as any,
+        { thread: 'throwing-thread', resource: 'throwing-user' },
         pubsub,
       );
       pubsub.lost = true;
-      await pubsub.transferLease(['throwing-user', 'throwing-thread'].join('\u0000'), runId, 'successor-run', 60_000);
+      expect(await pubsub.transferLease(lease.key, lease.leaseOwner, 'successor-run', 60_000)).toBe(true);
       // No step is running, so the run is stopped as soon as the lease is lost.
       await vi.waitFor(() => expect(abortRunStream).toHaveBeenCalledWith(runId), { timeout: 2_000 });
       await new Promise(resolve => setTimeout(resolve, 50));

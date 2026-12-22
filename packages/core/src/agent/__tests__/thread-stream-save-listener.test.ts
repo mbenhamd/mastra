@@ -152,7 +152,8 @@ describe('thread-save listeners of durable runs (#29010)', () => {
       }),
       _waitUntilFinished: () => new Promise<void>(() => {}),
     };
-    await runtime.registerRun(
+    // registerRun's promise settles when the run ends, which this one never does.
+    void runtime.registerRun(
       { id: 'error-agent' } as any,
       output as any,
       { memory: { thread: threadId, resource: 'user' } } as any,

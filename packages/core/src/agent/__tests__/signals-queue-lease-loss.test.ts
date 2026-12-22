@@ -61,7 +61,6 @@ describe('Agent signals: queueSignal across processes', () => {
     const agent = { id: 'queue-owner-agent', stream } as unknown as Agent<any, any, any, any>;
     let finish!: () => void;
     const finished = new Promise<void>(resolve => (finish = resolve));
-    pubsub.owners.set(key, 'owner-run');
     runtime.registerRun(
       agent,
       createFakeThreadRun('owner-run', finished),
@@ -98,7 +97,6 @@ describe('Agent signals: queueSignal across processes', () => {
     const agent = { id: 'queue-stored-owner-agent', stream } as unknown as Agent<any, any, any, any>;
     let finish!: () => void;
     const finished = new Promise<void>(resolve => (finish = resolve));
-    pubsub.owners.set(key, 'owner-run');
     runtime.registerRun(
       agent,
       createFakeThreadRun('owner-run', finished),
@@ -146,7 +144,6 @@ describe('Agent signals: queueSignal across processes', () => {
       threadId,
       resourceId,
     } as any;
-    pubsub.owners.set(key, 'owner-run');
     runtime.registerRun(
       agent,
       createFakeThreadRun('owner-run', new Promise<void>(() => {})),
@@ -183,7 +180,6 @@ describe('Agent signals: queueSignal across processes', () => {
     await memory.setSignalRun({ threadId, runId: 'owner-run' });
     let finish!: () => void;
     const finished = new Promise<void>(resolve => (finish = resolve));
-    pubsub.owners.set(key, 'owner-run');
     runtime.registerRun(
       agent,
       createFakeThreadRun('owner-run', finished),
@@ -271,7 +267,6 @@ describe('Agent signals: queueSignal across processes', () => {
     let resolutions = 0;
     let finish!: () => void;
     const finished = new Promise<void>(resolve => (finish = resolve));
-    pubsub.owners.set(key, 'owner-run');
     runtime.registerRun(
       agent,
       createFakeThreadRun('owner-run', finished),
@@ -438,7 +433,6 @@ describe('Agent signals: queueSignal across processes', () => {
       const memory = new InMemoryMemory({ db: new InMemoryDB() });
       await memory.saveThread({ thread: { id: threadId, resourceId, createdAt: new Date(), updatedAt: new Date() } });
       await memory.setSignalRun({ threadId, runId: 'owner-run' });
-      pubsub.owners.set(key, 'owner-run');
       runtime.registerRun(
         agent,
         createFakeThreadRun('owner-run', new Promise<void>(() => {})),
@@ -592,6 +586,7 @@ describe('Agent signals: queueSignal across processes', () => {
         agentId: agent.id,
         signalsStored: true,
         sourceId: 'other-process',
+        leaseOwner: 'stored-winner',
       },
     });
     await pubsub.flush();
@@ -640,14 +635,12 @@ describe('Agent signals: queueSignal across processes', () => {
     const memory = { memory: { resource: resourceId, thread: threadId } } as any;
     let finishOld!: () => void;
     const oldFinished = new Promise<void>(resolve => (finishOld = resolve));
-    pubsub.owners.set(key, 'old-run');
     runtime.registerRun(agent, createFakeThreadRun('old-run', oldFinished), memory, pubsub);
     await pubsub.flush();
     finishOld();
     await waitForCondition(() => runtime.getActiveThreadRunId({ resourceId, threadId }, pubsub) === undefined);
     let finishNew!: () => void;
     const newFinished = new Promise<void>(resolve => (finishNew = resolve));
-    pubsub.owners.set(key, 'new-run');
     runtime.registerRun(agent, createFakeThreadRun('new-run', newFinished), memory, pubsub);
     await pubsub.flush();
 
@@ -719,7 +712,6 @@ describe('Agent signals: queued input drained to another process after lease los
     } as unknown as Agent<any, any, any, any>;
     let finishLocal!: () => void;
     const localFinished = new Promise<void>(resolve => (finishLocal = resolve));
-    pubsub.owners.set(key, 'local-run');
     runtime.registerRun(
       agent,
       createFakeThreadRun('local-run', localFinished),
@@ -739,6 +731,7 @@ describe('Agent signals: queued input drained to another process after lease los
           agentId: agent.id,
           signalsStored: true,
           sourceId: 'other-process',
+          leaseOwner: 'remote-winner',
         },
       });
     const queued = runtime.queueSignal(

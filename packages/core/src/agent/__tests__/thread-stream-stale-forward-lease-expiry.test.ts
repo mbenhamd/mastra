@@ -77,7 +77,8 @@ it('runs a follow-up sent to the process that parked a run once when the process
         const turn = makeStream({ runId: turnOptions.runId });
         streams.push(turn);
         await turn.ready;
-        await runtime.registerRun(agent, turn.output, turnOptions as any, pubsub);
+        // registerRun's promise settles when the run ends, and rejects once the run loses its lease.
+        void runtime.registerRun(agent, turn.output, turnOptions as any, pubsub)?.catch(() => {});
         return turn.output;
       }),
     } as unknown as Agent<any, any, any, any>;
@@ -94,7 +95,8 @@ it('runs a follow-up sent to the process that parked a run once when the process
     const first = makeStream({ closeOnSuspend: true });
     streams.push(first);
     await first.ready;
-    await parking.registerRun(agent, first.output, options, pubsub);
+    void parking.registerRun(agent, first.output, options, pubsub)?.catch(() => {});
+    await vi.waitFor(() => expect(events('run-registered')).toHaveLength(1));
     await emitChunkEvent(pubsub, runId, {
       type: 'tool-call-suspended',
       payload: { toolCallId: 'call-1', toolName: 'ask', suspendPayload: {} },

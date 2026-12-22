@@ -112,7 +112,9 @@ describe('tool permission conversion prefilter', () => {
       throw new Error('policy backend unavailable');
     });
 
-    await expect(agent.getToolsForExecution({ requestContext, runId: 'policy-failure-run' })).resolves.toEqual({});
+    const tools = await agent.getToolsForExecution({ requestContext, runId: 'policy-failure-run' });
+    // The map also records its raw tool names under a symbol, which offers the model nothing.
+    expect(Object.keys(tools)).toEqual([]);
     expect(readPreconvertedDeniedToolNames(requestContext, 'policy-failure-run')).toEqual(['guarded']);
   });
 });

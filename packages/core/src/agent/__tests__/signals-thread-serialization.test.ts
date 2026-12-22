@@ -146,7 +146,7 @@ describe('Agent signals: thread serialization', () => {
 
       // Fully suspended: a same-agent contender must not wait on human input.
       await withTimeout(
-        runtime.waitForCrossAgentThreadRun(agent, options, pubsub),
+        runtime.waitForCrossAgentThreadRun(agent, options, pubsub, false),
         'Fully suspended wait should resolve immediately',
       );
 
@@ -164,7 +164,7 @@ describe('Agent signals: thread serialization', () => {
       // reservation, and waitForCrossAgentThreadRun only orders cross-agent work, so a same-agent
       // contender is not held here even while the resumed segment runs.
       await withTimeout(
-        runtime.waitForCrossAgentThreadRun(agent, options, pubsub),
+        runtime.waitForCrossAgentThreadRun(agent, options, pubsub, false),
         'A same-agent contender must not wait in waitForCrossAgentThreadRun',
       );
 
