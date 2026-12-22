@@ -546,6 +546,7 @@ async function processChunkThroughOutputProcessors(
             outputProcessors: registryEntry.outputProcessors,
             logger,
             agentName,
+            agent: registryEntry.agent,
             processorStates: registryEntry.processorStates,
           })
         : null;
@@ -606,15 +607,15 @@ async function processChunkThroughOutputProcessors(
       emitChunk: async c => {
         if (pubsub) {
           // Mark chunks the processors ran on so the stream consumer doesn't run
-          // them again. Without a runner (no processors, or none in this process)
-          // the chunk goes out unmarked and the consumer processes it.
+          // them again, and chunks no processor of this run handles, which are
+          // final as they are. Only when this process could not learn the run's
+          // processors does the chunk go out unmarked for the consumer to process.
+          // Fork (PF-2236): there is no runner when none of them handles chunks. Read the list, not the
+          // cached runner, so a list learned after that was decided never marks an unprocessed chunk.
+          const processors = registryEntry?.outputProcessors;
+          const final = !!runner || (!!processors && !outputProcessorsSupportStream(processors));
           try {
-            await emitChunkEvent(
-              pubsub,
-              runId,
-              c,
-              !!runner || registryEntry?.outputProcessors?.length === 0 || undefined,
-            );
+            await emitChunkEvent(pubsub, runId, c, final || undefined);
           } catch (error) {
             throw new DurableChunkPublishError(error);
           }
@@ -1057,20 +1058,21 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         );
       }
       if (pubsub) {
-        try {
-          await ensureRemoteAbortListener(
-            pubsub,
-            runId,
-            runtimeBindingId,
-            mastra as Mastra | undefined,
-            readRunDeadline(requestContext),
-          );
-        } catch (error) {
+        // Arms the run's abort signal at once, but a subscription can take seconds to be confirmed, so a
+        // step whose claim is lost or whose workflow run stops does not wait for it.
+        const listening = ensureRemoteAbortListener(
+          pubsub,
+          runId,
+          runtimeBindingId,
+          mastra as Mastra | undefined,
+          readRunDeadline(requestContext),
+        ).catch(error => {
           logger?.warn?.('Failed to subscribe to cross-process abort requests', {
             runId,
             error: error instanceof Error ? error.message : String(error),
           });
-        }
+        });
+        await untilSettledOrAborted(listening, rebuildStopSignal(params.abortSignal, undefined, ownership));
         registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
       }
       const replacementToolNames =
@@ -3653,7 +3655,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 validationError:
                   params.status === 'completed' ? getModelFacingValidationError(params.result) : undefined,
               });
-              if (info.disposition !== 'awaited' && state?.threadId && state?.resourceId) {
+              // The notice starts a turn on an idle thread, and that turn would save to a thread this run only reads.
+              if (
+                info.disposition !== 'awaited' &&
+                state?.threadId &&
+                state?.resourceId &&
+                !state.memoryConfig?.readOnly
+              ) {
                 const owner = Object.values(mastra?.listAgents?.() ?? {}).find(agent => agent.id === initData.agentId);
                 void owner?.__notifyBackgroundTaskFinished({
                   threadId: state.threadId,

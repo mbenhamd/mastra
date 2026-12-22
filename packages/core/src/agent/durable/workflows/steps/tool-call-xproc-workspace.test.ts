@@ -70,6 +70,7 @@ describe('durable tool-call cross-process workspace tool resolution', () => {
       suspend: vi.fn(),
       resumeData: undefined,
       requestContext: new Map(),
+      getState: async () => ({}),
       getInitData: () =>
         makeInitData({
           requireToolApproval: false,
@@ -102,6 +103,7 @@ describe('durable tool-call cross-process workspace tool resolution', () => {
       suspend: vi.fn(),
       resumeData: undefined,
       requestContext: new Map(),
+      getState: async () => ({}),
       getInitData: () =>
         makeInitData({
           toolHookPolicy: {

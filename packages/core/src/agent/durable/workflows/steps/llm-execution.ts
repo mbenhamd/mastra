@@ -3998,6 +3998,20 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
 
             ownership?.throwIfLost();
             if (streamAborted) {
+              const abortReason = new Error('The run was aborted while its model stream was read');
+              abortReason.name = 'AbortError';
+              // A total deadline is a failure (#30918): log and report it before the fatal path takes it.
+              const abortedByDeadline = resolveTotalTimeoutAbort(executionAbortSignal, abortReason);
+              if (abortedByDeadline) {
+                logger?.error?.('Error processing LLM stream', { error: abortedByDeadline, runId });
+                if (modelSpanTracker) {
+                  modelSpanTracker.reportGenerationError({ error: abortedByDeadline, endSpan: false });
+                } else if (modelSpan) {
+                  modelSpan.error({ error: abortedByDeadline, endSpan: false });
+                }
+                throw abortedByDeadline;
+              }
+              logger?.debug?.('LLM stream aborted', { error: abortReason, runId });
               runTracingSafely(() =>
                 modelSpanTracker?.endStep?.({ attributes: { finishReason: 'abort', isContinued: false } }),
               );

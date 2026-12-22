@@ -106,7 +106,7 @@ import type {
 } from '../types';
 import { isSupportedLanguageModel } from '../utils';
 
-import { publishAbortRequest } from './abort-transport';
+import { publishAbortRequest, releaseRemoteAbortListener } from './abort-transport';
 import {
   AGENT_CONTROL_TOPIC,
   AGENT_STREAM_TOPIC,
@@ -3161,6 +3161,7 @@ export class DurableAgent<
       // The observable deadline must not wait for snapshot I/O.
       if (error) await reportError(error);
       if (!finished) return;
+      await releaseRemoteAbortListener(runId, this.#mastra);
       try {
         await this.deleteRunSnapshots(runId);
       } catch (deleteError) {

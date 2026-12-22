@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitterPubSub } from '../../../../events/event-emitter';
+import { Mastra } from '../../../../mastra';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { globalRunRegistry } from '../../run-registry';
 import { createDurableSignalDrainStep } from './signal-drain';
@@ -36,6 +37,46 @@ describe('createDurableSignalDrainStep', () => {
     } finally {
       globalRunRegistry.delete(RUN_ID);
       await pubsub.close();
+    }
+  });
+
+  it('leaves no placeholder or subscription behind for a run without a runtime binding', async () => {
+    const pubsub = { subscribeWithReplay: vi.fn(), unsubscribe: vi.fn() };
+    const input = { stepResult: { isContinued: false } };
+
+    const result = await (createDurableSignalDrainStep() as any).execute({
+      inputData: input,
+      getInitData: () => ({ runId: RUN_ID }),
+      [PUBSUB_SYMBOL]: pubsub,
+    });
+
+    expect(result).toBe(input);
+    expect(pubsub.subscribeWithReplay).not.toHaveBeenCalled();
+    expect(globalRunRegistry.has(RUN_ID)).toBe(false);
+  });
+
+  it("drains the signals of the executing instance's own run", async () => {
+    const own = new Mastra({ logger: false });
+    const sibling = new Mastra({ logger: false });
+    const ownDrain = vi.fn(() => []);
+    const siblingDrain = vi.fn(() => []);
+    const entry = (drainPendingSignals: () => unknown[]) =>
+      ({ runtimeBindingId: 'shared-binding', tools: {}, model: {}, drainPendingSignals }) as any;
+    globalRunRegistry.set(RUN_ID, entry(siblingDrain), sibling);
+    globalRunRegistry.set(RUN_ID, entry(ownDrain), own);
+
+    try {
+      await (createDurableSignalDrainStep() as any).execute({
+        inputData: { stepResult: { isContinued: false } },
+        getInitData: () => ({ runId: RUN_ID, runtimeBindingId: 'shared-binding' }),
+        mastra: own,
+      });
+
+      expect(ownDrain).toHaveBeenCalledOnce();
+      expect(siblingDrain).not.toHaveBeenCalled();
+    } finally {
+      globalRunRegistry.delete(RUN_ID, own);
+      globalRunRegistry.delete(RUN_ID, sibling);
     }
   });
 
