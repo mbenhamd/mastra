@@ -926,4 +926,34 @@ describe('thread stream: a durable run whose claim generation arrives after it t
     } as any);
     await vi.waitFor(async () => expect(await pubsub.getLeaseOwner(lateKey)).toBeUndefined());
   });
+
+  it("preserves a successor generation's suspended tool approval when its predecessor finishes", async () => {
+    const { pubsub, original, subscription } = await setup();
+
+    const gen1 = controlledOutput('run-1');
+    await original.registerRun(agent, gen1.output, options, pubsub, { strict: true, generation: 1 });
+
+    // Generation 2 replaces generation 1 on the same runId and parks on a tool approval before generation 1 ends.
+    lapseSupersededLease(pubsub);
+    const gen2 = controlledOutput('run-1');
+    await original.registerRun(agent, gen2.output, options, pubsub, { strict: true, generation: 2 });
+    gen2.push(start);
+    gen2.push({
+      type: 'tool-call-approval',
+      payload: { toolCallId: 'call-gen-2', toolName: 'approveMe', args: {} },
+      runId: 'run-1',
+    });
+    gen2.end('suspended');
+    await vi.waitFor(() => expect(original.isSuspendedToolCall('run-1', 'call-gen-2', pubsub)).toBe(true));
+
+    // Generation 1 finishing afterward must not clear generation 2's suspended tool call.
+    gen1.end('failed');
+    await nextTicks(30);
+
+    try {
+      expect(original.isSuspendedToolCall('run-1', 'call-gen-2', pubsub)).toBe(true);
+    } finally {
+      subscription.unsubscribe();
+    }
+  });
 });
