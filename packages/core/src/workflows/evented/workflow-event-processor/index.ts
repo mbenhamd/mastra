@@ -5704,12 +5704,17 @@ export class WorkflowEventProcessor extends EventProcessor {
         const isInFlightNestedResume =
           snapshot?.status === 'running' &&
           (nestedStepResults?.[nestedSteps[0]!] as { status?: string } | undefined)?.status === 'suspended';
+        const activeNestedPath = isInFlightNestedResume
+          ? (snapshot?.activeStepsPath?.[nestedSteps[0]!] ??
+            (snapshot?.activePaths?.length ? snapshot.activePaths : undefined))
+          : undefined;
+        // A running foreach item is recorded at [entry, item], but a resume addresses the foreach at
+        // [entry] and names the item apart.
+        const isActiveForeachItem =
+          activeNestedPath?.length === 2 && nestedWorkflow.stepGraph[activeNestedPath[0]!]?.type === 'foreach';
         const nestedExecutionPath =
           snapshot?.suspendedPaths?.[nestedSteps[0]!] ??
-          (isInFlightNestedResume
-            ? (snapshot?.activeStepsPath?.[nestedSteps[0]!] ??
-              (snapshot?.activePaths?.length ? snapshot.activePaths : undefined))
-            : undefined);
+          (isActiveForeachItem ? activeNestedPath.slice(0, 1) : activeNestedPath);
         const nestedResumeEntry = resolveWorkflowStepPath(nestedWorkflow, nestedExecutionPath);
         const nestedResumeLeaf: SingleStepEntry | undefined =
           nestedResumeEntry === undefined
