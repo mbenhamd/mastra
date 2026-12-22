@@ -17,6 +17,8 @@ import type { AnyWorkflow } from '../workflow';
 
 const WRITE_METHODS = [
   'persistWorkflowSnapshot',
+  // Fork (PF-2007): a storage v1 run's step writes are lineage-fenced through this method.
+  'persistWorkflowStepUpdate',
   'updateWorkflowResults',
   'updateWorkflowState',
   'updateWorkflowRunHeader',
@@ -426,6 +428,8 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
 
       const run = await workflow.createRun();
       const done = run.start({ inputData: [{ n: 1 }, { n: 2 }, { n: 3 }] });
+      // When item 2 did not start, the run rejects before the assertion below observes it.
+      done.catch(() => {});
       await vi.waitFor(() => expect(ran).toEqual([1]));
       await takeOverAndFinish(store, id, run.runId);
       const afterTakeover = writes.length;
@@ -702,9 +706,10 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
       },
     );
 
-    // A resumed run that suspends again leaves the cache like a started one. A later resume's rollback
-    // of its unused claim runs under its lease, so after a takeover it is refused like any other save.
-    it('releases a re-suspended run, and refuses its rollback after a takeover', async () => {
+    // A resumed run that suspends again leaves the cache like a started one. A later resume whose first
+    // save is refused after a takeover writes nothing else.
+    // Fork (PF-2007): a failed execution keeps its resume claim consumed, so there is no rollback save.
+    it('releases a re-suspended run, and stops a later resume at its first save after a takeover', async () => {
       const { store, workflow, id, holdNext, writes } = await setup(({ id, options }) =>
         createWorkflow({ id, inputSchema: empty, outputSchema: empty, options })
           .then(
@@ -740,11 +745,8 @@ export function describeStaleDriverCases({ getStorage }: { getStorage: () => Mas
       firstSave.release();
 
       await expect(resumed).rejects.toMatchObject(conflict);
-      // The held save, then the rollback of the unused claim, both refused.
-      expect(writes.slice(afterTakeover)).toEqual([
-        expect.objectContaining({ fenced: true, refused: true }),
-        expect.objectContaining({ fenced: true, refused: true }),
-      ]);
+      // Only the held save, refused.
+      expect(writes.slice(afterTakeover)).toEqual([expect.objectContaining({ fenced: true, refused: true })]);
       expect(await loadStatus(store, id, run.runId)).toBe('running');
       await vi.waitFor(() => expect(workflow.runs.has(run.runId)).toBe(false));
     });

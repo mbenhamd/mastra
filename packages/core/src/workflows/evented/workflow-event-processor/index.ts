@@ -5905,17 +5905,28 @@ export class WorkflowEventProcessor extends EventProcessor {
         // outcome up as the run itself would have (#20225 does the same on the
         // default engine). Only a run started for this step's path qualifies: a
         // foreach iteration can fall back to a sibling iteration's run id.
+        // Fork: a row that records no parent qualifies under the run ID derived from this step's own
+        // coordinate, which no sibling shares.
         const recordedParent = snapshot.parentWorkflow as StoredParentWorkflow | undefined;
-        const ranForThisStep =
-          recordedParent?.runId === runId &&
-          recordedParent.executionPath?.length === executionPath.length &&
-          recordedParent.executionPath.every((index, depth) => index === executionPath[depth]);
-        const finishedResult =
-          snapshot.status === 'success' &&
-          (snapshot.result as StepResult<any, any, any, any> | undefined)?.status === 'success'
-            ? (snapshot.result as StepResult<any, any, any, any>)
-            : undefined;
-        if (ranForThisStep && (finishedResult || snapshot.status === 'failed')) {
+        const ranForThisStep = recordedParent
+          ? recordedParent.runId === runId &&
+            recordedParent.executionPath?.length === executionPath.length &&
+            recordedParent.executionPath.every((index, depth) => index === executionPath[depth])
+          : nestedRunId === createNestedWorkflowRunId(nestedRunCoordinate);
+        const storedResult = snapshot.result as StepResult<any, any, any, any> | undefined;
+        const finishedResult: StepSuccess<any, any, any, any> | undefined =
+          snapshot.status !== 'success'
+            ? undefined
+            : storedResult?.status === 'success'
+              ? storedResult
+              : {
+                  status: 'success',
+                  output: snapshot.result,
+                  payload: undefined,
+                  startedAt: snapshot.timestamp,
+                  endedAt: snapshot.timestamp,
+                };
+        if (ranForThisStep && (finishedResult || snapshot.status === 'failed' || snapshot.status === 'tripwire')) {
           const parentContext: ParentWorkflow = {
             ...lifecycleExecution,
             shouldPersistSnapshot: parentShouldPersistSnapshot,
@@ -5955,7 +5966,8 @@ export class WorkflowEventProcessor extends EventProcessor {
           // Hand up the failed step's own record, which keeps the step's error as thrown.
           const failedStepId = getStepId(nestedWorkflow, snapshot.activePaths ?? []);
           const failedStep = failedStepId ? (snapshot.context as Record<string, any>)[failedStepId] : undefined;
-          const rawError = failedStep?.status === 'failed' ? failedStep.error : snapshot.error;
+          const rawError =
+            failedStep?.status === 'failed' ? failedStep.error : (snapshot.error ?? snapshot.tripwire?.reason);
           const normalizedError = getErrorFromUnknown(rawError, { serializeStack: false }).toJSON();
           await this.#pubsub.publish('workflows', {
             type: 'workflow.step.end',
@@ -5970,7 +5982,11 @@ export class WorkflowEventProcessor extends EventProcessor {
               prevResult:
                 failedStep?.status === 'failed'
                   ? { ...failedStep, error: normalizedError }
-                  : { status: 'failed', error: normalizedError },
+                  : {
+                      status: 'failed',
+                      error: normalizedError,
+                      ...(snapshot.tripwire ? { tripwire: snapshot.tripwire } : {}),
+                    },
               timeTravel,
               restart,
               resumeData,

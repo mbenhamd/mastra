@@ -3555,6 +3555,8 @@ export class EventedRun<
         snapshot.status === 'skipped')
     ) {
       this.workflowRunStatus = snapshot.status;
+      // An earlier cancel can have stopped between this run and its nested runs, so a retry finishes them.
+      if (snapshot.status === 'canceled') await this.cancelSuspendedNestedRuns(snapshot);
       return;
     }
 
@@ -3570,10 +3572,21 @@ export class EventedRun<
     // `result`) so callers and concurrent declined-suspend cleanup observe
     // `canceled` immediately while the worker still admits the terminal
     // lifecycle/result transition once.
-    await this.dispatchCancelEvent();
+    // Fork (PF-2007): no worker executes a run that was never started, so its
+    // cancellation has one writer. A published event stays authoritative and the
+    // row nonterminal until the worker consumes it; when the publish failed, the
+    // guarded write below cancels the run without the event.
+    const unstartedRun = snapshot?.status === 'pending' && !snapshot.startRequested;
+    let dispatched = true;
+    try {
+      dispatched = await this.dispatchCancelEvent();
+    } catch (error) {
+      if (!unstartedRun) throw error;
+      dispatched = false;
+    }
     if (this.abortController !== cancellationController) return;
 
-    if (workflowsStore) {
+    if (workflowsStore && !(unstartedRun && dispatched)) {
       const concurrentCas = workflowsStore.supportsConcurrentUpdates();
       let canceled: WorkflowRunHeader | null = null;
       try {

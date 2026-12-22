@@ -106,6 +106,8 @@ function payloadGateStep(id: string, suspendData: unknown) {
 const RUN_TABLES = ['workflows', 'workflowRunHeaders', 'workflowRunEntries'] as const;
 const WRITE_METHODS = [
   'persistWorkflowSnapshot',
+  // Fork (PF-2007): a storage v1 run's step writes are lineage-fenced through this method.
+  'persistWorkflowStepUpdate',
   'updateWorkflowResults',
   'updateWorkflowState',
   'updateWorkflowRunHeader',
@@ -312,6 +314,21 @@ describe.each([1, 2] as const)(
       return { first, run, resumed, captures, store: base, storage };
     }
 
+    /**
+     * Fork (PF-2216, PF-7806): storage keeps a resumed v1 run as its claim left it until the run settles,
+     * and refuses `running` step writes in between (`protected_state`), so no block boundary is stored.
+     * A crash before the run settles restarts from the claim, which continues the resume with its stored
+     * input. Restarts from the last write before `workflowName` settled, and returns that restart.
+     */
+    async function restartFromClaim(build: () => Built, runId: string, captures: Capture[], workflowName: string) {
+      const unsettled = captures.filter(
+        capture => capture.workflowName === workflowName && capture.snapshot?.status === 'running',
+      );
+      expect(unsettled.length, 'the resume never claimed the run').toBeGreaterThan(0);
+      for (const { snapshot } of unsettled) expect(snapshot!.context).toEqual(unsettled[0]!.snapshot!.context);
+      return restartFromCapture(build, runId, unsettled.at(-1)!);
+    }
+
     it('does not re-run a resumed branch once the conditional entry completed', async () => {
       const build = (): Built => {
         const start = step('start', async () => ({}));
@@ -349,6 +366,16 @@ describe.each([1, 2] as const)(
       expect(first.fns.skipBranch).toHaveBeenCalledTimes(1);
       expect(first.fns.skipped).not.toHaveBeenCalled();
 
+      if (storageVersion === 1) {
+        const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+        expect(fns.gate).toHaveBeenCalledTimes(1);
+        expect(fns.takeBranch).not.toHaveBeenCalled();
+        expect(fns.skipBranch).not.toHaveBeenCalled();
+        expect(fns.after).toHaveBeenCalledTimes(1);
+        expect(restarted.result).toEqual(resumed.result);
+        return;
+      }
+
       const boundary = completedBlockCapture(captures, 1, ['gate'], 'after');
       expect(boundary, 'the resumed conditional entry never persisted its own completion').toBeDefined();
 
@@ -383,6 +410,15 @@ describe.each([1, 2] as const)(
       expect(resumed.status).toBe('success');
       expect(first.fns.gate).toHaveBeenCalledTimes(2);
       expect(first.fns.other).toHaveBeenCalledTimes(1);
+
+      if (storageVersion === 1) {
+        const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+        expect(fns.gate).toHaveBeenCalledTimes(1);
+        expect(fns.other).not.toHaveBeenCalled();
+        expect(fns.after).toHaveBeenCalledTimes(1);
+        expect(restarted.result).toEqual(resumed.result);
+        return;
+      }
 
       const boundary = completedBlockCapture(captures, 1, ['gate', 'other'], 'after');
       expect(boundary, 'the resumed parallel entry never persisted its own completion').toBeDefined();
@@ -431,6 +467,17 @@ describe.each([1, 2] as const)(
       expect(first.fns.skipBranch).toHaveBeenCalledTimes(1);
       expect(first.fns.skipped).not.toHaveBeenCalled();
 
+      if (storageVersion === 1) {
+        const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+        // The rebuilt gate counts its calls anew, so it suspends again: the resume continued at the gate.
+        expect(restarted.status).toBe('suspended');
+        expect(fns.gate).toHaveBeenCalledTimes(1);
+        expect(fns.takeBranch).not.toHaveBeenCalled();
+        expect(fns.skipBranch).not.toHaveBeenCalled();
+        expect(fns.after).not.toHaveBeenCalled();
+        return;
+      }
+
       const boundary = completedBlockCapture(captures, 1, ['gate'], 'after');
       expect(boundary, 'a resume with no resume data never persisted the conditional entry completion').toBeDefined();
 
@@ -463,6 +510,16 @@ describe.each([1, 2] as const)(
       expect(resumed.status).toBe('success');
       expect(first.fns.gate).toHaveBeenCalledTimes(2);
       expect(first.fns.other).toHaveBeenCalledTimes(1);
+
+      if (storageVersion === 1) {
+        const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+        // The rebuilt gate counts its calls anew, so it suspends again: the resume continued at the gate.
+        expect(restarted.status).toBe('suspended');
+        expect(fns.gate).toHaveBeenCalledTimes(1);
+        expect(fns.other).not.toHaveBeenCalled();
+        expect(fns.after).not.toHaveBeenCalled();
+        return;
+      }
 
       const boundary = completedBlockCapture(captures, 1, ['gate', 'other'], 'after');
       expect(boundary, 'a resume with no resume data never persisted the parallel entry completion').toBeDefined();
@@ -598,6 +655,14 @@ describe.each([1, 2] as const)(
           const { first, run, resumed, captures } = await resumeWithArgs(build, resumeArgs);
           expect(resumed.status).toBe('success');
 
+          if (storageVersion === 1) {
+            const { restarted, built } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+            expect(restarted.status).toBe('success');
+            expect(restarted.result).toEqual(resumed.result);
+            expect(built.seen!.gate).toEqual([{ suspendData: originalSuspendData, resumeData: expectResumeData }]);
+            return;
+          }
+
           // The write the resumed step made when it started running, before it completed.
           const startCapture = captures.findLast(
             capture =>
@@ -663,6 +728,16 @@ describe.each([1, 2] as const)(
         const { first, run, resumed, captures } = await resumeBlockWithoutData(build, ['nested-child', 'gate']);
         expect(resumed.status).toBe('success');
         expect(first.fns.after).toHaveBeenCalledTimes(1);
+
+        if (storageVersion === 1) {
+          const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+          expect(restarted.result).toEqual(resumed.result);
+          // The nested run had finished, so the parent takes its stored result.
+          expect(fns.gate).not.toHaveBeenCalled();
+          expect(fns.sibling).not.toHaveBeenCalled();
+          expect(fns.after).toHaveBeenCalledTimes(1);
+          return;
+        }
 
         // The parent's own completed-block checkpoint must exist: the nested step done, nothing
         // in flight, and `after` not started.
@@ -731,6 +806,16 @@ describe.each([1, 2] as const)(
         expect(resumed.status).toBe('success');
         expect(first.fns.after).toHaveBeenCalledTimes(1);
         expect(first.fns.skipped).not.toHaveBeenCalled();
+
+        if (storageVersion === 1) {
+          const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+          expect(restarted.result).toEqual(resumed.result);
+          // The nested run had finished, so the parent takes its stored result.
+          expect(fns.gate).not.toHaveBeenCalled();
+          expect(fns.skipped).not.toHaveBeenCalled();
+          expect(fns.after).toHaveBeenCalledTimes(1);
+          return;
+        }
 
         const parentBoundary = completedBlockCapture(
           captures,
@@ -829,6 +914,15 @@ describe.each([1, 2] as const)(
         expect(first.fns.sibling.mock.calls.length).toBe(siblingCallsBefore + 1);
         expect(first.fns.after).toHaveBeenCalledTimes(1);
 
+        if (storageVersion === 1) {
+          const { restarted, fns } = await restartFromClaim(build, run.runId, secondCaptures, first.workflow.id);
+          expect(restarted.result).toEqual(secondResume.result);
+          expect(fns.gate).not.toHaveBeenCalled();
+          expect(fns.sibling).toHaveBeenCalledTimes(1);
+          expect(fns.after).toHaveBeenCalledTimes(1);
+          return;
+        }
+
         const completedBoundary = completedBlockCapture(
           secondCaptures,
           1,
@@ -889,6 +983,19 @@ describe.each([1, 2] as const)(
         ]);
         expect(resumed.status).toBe('success');
         expect(first.fns.after).toHaveBeenCalledTimes(1);
+
+        if (storageVersion === 1) {
+          const { restarted, fns } = await restartFromClaim(build, run.runId, captures, first.workflow.id);
+          expect(restarted.result).toEqual(resumed.result);
+          // The middle run had finished, so the outer run takes its stored result.
+          expect(fns.gate).not.toHaveBeenCalled();
+          expect(fns.middlePeer).not.toHaveBeenCalled();
+          expect(fns.outerPeer).not.toHaveBeenCalled();
+          expect(fns.takeBranch).not.toHaveBeenCalled();
+          expect(fns.skipBranch).not.toHaveBeenCalled();
+          expect(fns.after).toHaveBeenCalledTimes(1);
+          return;
+        }
 
         const indexOf = (predicate: (capture: Capture) => boolean) => captures.findIndex(predicate);
 

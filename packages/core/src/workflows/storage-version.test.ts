@@ -397,7 +397,8 @@ describe('storageVersion per run', () => {
 
     const store = (await storage.getStore('workflows'))!;
     const db = (store as any).db;
-    const key = `gated-${run.runId}`;
+    // Fork: the in-memory store keys a run by the (workflow name, run id) tuple.
+    const key = JSON.stringify(['gated', run.runId]);
     expect(db.workflows.has(key)).toBe(false);
     expect(db.workflowRunEntries.get(key).length).toBeGreaterThan(0);
 
@@ -467,9 +468,10 @@ describe('storageVersion per run', () => {
     const run = await workflow.createRun();
     expect((await run.start({ inputData: { n: 0 } })).status).toBe('suspended');
 
-    const persist = store.persistWorkflowSnapshot.bind(store);
+    // Fork (PF-2007): v1 step writes go through the lineage-fenced `persistWorkflowStepUpdate`.
+    const persist = store.persistWorkflowStepUpdate.bind(store);
     const writes: unknown[] = [];
-    vi.spyOn(store, 'persistWorkflowSnapshot').mockImplementation(async args => {
+    vi.spyOn(store, 'persistWorkflowStepUpdate').mockImplementation(async args => {
       const { status, context } = args.snapshot;
       const { input: _input, ...stepResults } = context;
       const steps = Object.fromEntries(Object.entries(stepResults).map(([id, step]) => [id, step.status]));
@@ -482,12 +484,13 @@ describe('storageVersion per run', () => {
 
     expect(resumed.status).toBe('success');
     expect(writes).toEqual([
-      { status: 'running', steps: { approve: 'running' } },
+      // Fork (PF-2007): v1 stores no start for the resumed step (#27127 is adopted on storage v2 only);
+      // its suspended record stays the resume artifact until it settles.
       // The resumed branch step now stores its own success when it ends, like storage v2,
       // instead of only when the next step starts (issue #31873).
       { status: 'running', steps: { approve: 'success' } },
-      { status: 'running', steps: { approve: 'success', next: 'running' } },
-      { status: 'running', steps: { approve: 'success', next: 'success' } },
+      // Fork (PF-2216): the resume claim is the row's record until the resumed run settles, so the
+      // steps after the resumed one send no `running` write of their own.
       { status: 'success', steps: { approve: 'success', next: 'success' } },
     ]);
   });
@@ -1161,8 +1164,15 @@ function addOne(id: string, onRun?: (ctx: { setState: (state: z.infer<typeof mar
   });
 }
 
-/** Appends `<id>:<n>` to `state.items` after `onRun`; with `suspends`, only once resumed. */
-function appendItem(id: string, { suspends = false, onRun }: { suspends?: boolean; onRun?: () => unknown } = {}) {
+/** Appends `<id>:<n>` to `state.items` after `onRun`; with `suspends`, only once resumed. `onEnter` runs first. */
+function appendItem(
+  id: string,
+  {
+    suspends = false,
+    onEnter,
+    onRun,
+  }: { suspends?: boolean; onEnter?: () => Promise<unknown>; onRun?: () => unknown } = {},
+) {
   return createStep({
     id,
     inputSchema: num,
@@ -1170,6 +1180,7 @@ function appendItem(id: string, { suspends = false, onRun }: { suspends?: boolea
     stateSchema: items,
     resumeSchema: z.boolean(),
     execute: async ({ inputData, getState, setState, resumeData, suspend }) => {
+      await onEnter?.();
       const state = await getState();
       if (suspends && resumeData === undefined) return suspend({});
       await onRun?.();
@@ -1223,7 +1234,8 @@ function recordV2Writes(storage: InstanceType<typeof MockStore>) {
     return append(args);
   };
   const entries = (workflowName: string, runId: string): { kind: string; stepId?: string }[] =>
-    (store as any).db.workflowRunEntries.get(`${workflowName}-${runId}`);
+    // Fork: the in-memory store keys a run by the (workflow name, run id) tuple.
+    (store as any).db.workflowRunEntries.get(JSON.stringify([workflowName, runId]));
   return { writes, entries };
 }
 
@@ -1255,9 +1267,13 @@ describe('storage v2 write volume', () => {
     expect(writes.slice(0, 2).map(w => w.changes)).toEqual([undefined, undefined]);
     const appends = writes.slice(2);
     expect(appends.every(w => w.changes)).toBe(true);
-    for (const { status, changes } of appends) {
-      expect(changes!.stepIds).toHaveLength(status === 'running' ? 1 : 0);
-    }
+    // Fork (PF-3750): each step stores its start, then its result before its lifecycle event is
+    // published, so the write that ends its entry has no step left to send.
+    const changedSteps = Array.from({ length: STEPS }, (_, i) => [[`s${i}`], [`s${i}`], []]).flat();
+    expect(appends.map(w => [w.status, w.changes!.stepIds])).toEqual([
+      ...changedSteps.map(stepIds => ['running', stepIds]),
+      ['success', []],
+    ]);
     // The run ends with the state s10 set, so the end sends no state.
     expect(appends.filter(w => w.changes!.state)).toEqual([
       { status: 'running', changes: { stepIds: ['s10'], state: true } },
@@ -1282,11 +1298,19 @@ describe('storage v2 write volume', () => {
     expect(result.status).toBe('success');
     expect(result.status === 'success' && result.result).toEqual({ n: STEPS });
 
-    // One append per iteration start, and one when the loop ends.
+    // One append per iteration start, and one when the loop ends. Fork (PF-3750): each iteration
+    // also writes before its lifecycle event is published. That write keeps the step `running`, so a
+    // restart re-enters the loop, and after the first iteration it has nothing new to send.
     const appends = writes.filter(w => w.changes);
-    expect(appends.filter(w => w.status === 'running').map(w => w.changes)).toEqual(
-      Array.from({ length: STEPS + 1 }, () => ({ stepIds: ['count'], state: false })),
-    );
+    expect(appends.filter(w => w.status === 'running').map(w => w.changes)).toEqual([
+      { stepIds: ['count'], state: false },
+      { stepIds: ['count'], state: false },
+      ...Array.from({ length: STEPS - 1 }, () => [
+        { stepIds: ['count'], state: false },
+        { stepIds: [], state: false },
+      ]).flat(),
+      { stepIds: ['count'], state: false },
+    ]);
 
     // The checkpoint holds the input and the state; each append above replaces the step's previous entry. The state never changes.
     const stored = entries('loop', run.runId);
@@ -1560,13 +1584,19 @@ describe('storage v2 write volume', () => {
 
 const TIMESTAMP_KEYS = new Set(['startedAt', 'endedAt', 'suspendedAt', 'resumedAt', 'timestamp']);
 
+/** Fork (PF-2007): random per run, so only their presence is compared. */
+const LIFECYCLE_ID_KEYS = new Set(['executionGeneration', 'stepCallId']);
+
 function withoutTimestamps(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutTimestamps);
   if (!value || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) return value;
   return Object.fromEntries(
     Object.entries(value)
       .filter(([key]) => !TIMESTAMP_KEYS.has(key))
-      .map(([key, v]) => [key, withoutTimestamps(v)]),
+      .map(([key, v]) => [
+        key,
+        LIFECYCLE_ID_KEYS.has(key) && typeof v === 'string' ? `<${key}>` : withoutTimestamps(v),
+      ]),
   );
 }
 
@@ -1594,6 +1624,9 @@ async function runAndReadBack(storageVersion: 1 | 2, { build, drive }: Scenario)
     // v1 keeps the snapshot it was given, so clone it: an in-place edit after a write then shows up as a v1/v2 difference.
     const persist = store.persistWorkflowSnapshot.bind(store);
     store.persistWorkflowSnapshot = args => persist({ ...args, snapshot: cloneRunData(args.snapshot) });
+    // Fork (PF-2007): v1 step writes go through the lineage-fenced `persistWorkflowStepUpdate`.
+    const persistStep = store.persistWorkflowStepUpdate.bind(store);
+    store.persistWorkflowStepUpdate = args => persistStep({ ...args, snapshot: cloneRunData(args.snapshot) });
   }
   const workflow = build(storageVersion);
   new Mastra({ logger: false, storage, workflows: { [workflow.id]: workflow } });
@@ -1615,6 +1648,8 @@ async function runAndReadBack(storageVersion: 1 | 2, { build, drive }: Scenario)
           withoutNestedRunStartState(stepResult),
         ]),
       ) as typeof snapshot.context;
+      // Fork (PF-2007): a v1 row carries its lifecycle events; on v2 the step entries are that record.
+      delete snapshot.lifecycleOutbox;
     }
     runs[`${workflow_name}/${run_id}`] = withoutTimestamps(snapshot);
   }
@@ -1990,9 +2025,13 @@ describe('storage v2 nested runs', () => {
         const run = await outer.createRun();
         expect((await run.start({ inputData: { n: 0 }, initialState: { items: [] } })).status).toBe('success');
         const store = storage.stores.workflows!;
-        const load = (workflowName: string) =>
-          store.loadWorkflowRun({ workflowName, runId: run.runId, successfulSteps: 'full' });
-        const [outerRun, innerRun] = await Promise.all([load('outer'), load('inner')]);
+        const load = (workflowName: string, runId: string) =>
+          store.loadWorkflowRun({ workflowName, runId, successfulSteps: 'full' });
+        // Fork: every iteration after the first is a nested run of its own.
+        const [outerRun, innerRun] = await Promise.all([
+          load('outer', run.runId),
+          load('inner', `${run.runId}:iter:${iterations}`),
+        ]);
         expect(outerRun!.state.items).toHaveLength(iterations);
         expect(innerRun!.state).toEqual(outerRun!.state);
         return {
@@ -2004,8 +2043,8 @@ describe('storage v2 nested runs', () => {
 
       for (const iterations of [4, 8, 16]) {
         const { innerCheckpoints, sent, final } = await nestedLoop(iterations);
-        // Every iteration re-checkpoints the nested run, which reuses the parent's run id.
-        expect(innerCheckpoints).toEqual([Array(iterations + 1).fill('none')]);
+        // Fork: every iteration checkpoints its own nested run, pending then running, on the parent's state.
+        expect(innerCheckpoints).toEqual(Array.from({ length: iterations }, () => ['none', 'none']));
         // Copying the state into every iteration's checkpoint would send about iterations / 2 times the final state.
         expect(sent).toBeLessThanOrEqual(2.5 * final);
       }
@@ -2383,7 +2422,12 @@ describe('storage v2 nested runs', () => {
       'a parallel of a step and a nested run that suspends': {
         build: v =>
           outerOf(v)
-            .parallel([appendItem('plain'), appender('inner', v)])
+            // Fork: v1 and v2 take a different number of awaits to start the nested run, so `plain`
+            // appends only once that run started, on both.
+            .parallel([
+              appendItem('plain', { onEnter: () => new Promise(resolve => setTimeout(resolve, 20)) }),
+              appender('inner', v),
+            ])
             .commit(),
         inputData: { n: 0 },
         resumes: [{ step: ['inner', 'inner-wait'] }],
@@ -2525,10 +2569,12 @@ describe('storage v2 nested runs', () => {
 
     it("builds on the parent's stored state, and stores no full state when it pauses", async () => {
       const [inner, inner2] = await nestedSends('a parallel of two nested runs that suspend, resumed one at a time');
-      const suspended = ['pending none', 'running none', 'running none', 'running patch', 'running none'];
-      const resumed = ['running none', 'running patch', 'running none', 'running patch', 'success none'];
+      // Fork (PF-3750): a step's result is stored before its lifecycle event is published, so each
+      // step sends its start, its result with the state it set, and its entry's end.
+      const ran = ['running none', 'running patch', 'running none'];
+      const paused = ['running none', 'suspended none', 'suspended none', 'suspended none'];
       // The pin to the parent's state version holds while it pauses, so the pause stores no copy.
-      expect(inner).toEqual([...suspended, 'suspended none', 'suspended none', ...resumed]);
+      expect(inner).toEqual(['pending none', 'running none', ...ran, ...paused, ...ran, ...ran, 'success none']);
       expect(inner2).toEqual(inner);
     });
 
@@ -2536,7 +2582,9 @@ describe('storage v2 nested runs', () => {
       const storage = new MockStore();
       const sends = recordStateSends(storage);
       await drive(2, scenarios['a foreach over a nested run that does not suspend']!, storage);
-      const ran = ['running none', 'running patch', 'running none', 'running patch', 'running none', 'running patch'];
+      // Fork (PF-3750): each step sends its start, its result with the state it set, and its entry's end.
+      const step = ['running none', 'running patch', 'running none'];
+      const ran = [...step, ...step, ...step];
       const inner: Record<string, string[]> = {};
       for (const { workflowName, runId, status, state } of sends) {
         if (workflowName !== 'outer') (inner[runId] ??= []).push(`${status} ${state}`);
@@ -2887,7 +2935,13 @@ describe('a re-driven nested step whose nested run already finished', () => {
     let dying = true;
     let died!: () => void;
     const dead = new Promise<void>(resolve => (died = resolve));
-    for (const method of ['persistWorkflowSnapshot', 'writeWorkflowRunCheckpoint', 'appendWorkflowRunEntries']) {
+    // Fork (PF-2007): v1 step writes go through the lineage-fenced `persistWorkflowStepUpdate`.
+    for (const method of [
+      'persistWorkflowSnapshot',
+      'persistWorkflowStepUpdate',
+      'writeWorkflowRunCheckpoint',
+      'appendWorkflowRunEntries',
+    ]) {
       const write = store[method]!.bind(store);
       store[method] = async args => {
         if (dying && innerDone && args.workflowName === 'outer') {
@@ -2895,10 +2949,9 @@ describe('a re-driven nested step whose nested run already finished', () => {
           return new Promise(() => {});
         }
         // v1 stores the snapshot object itself; copy it so later in-place edits don't show up stored.
-        await write(
-          method === 'persistWorkflowSnapshot' ? { ...args, snapshot: structuredClone(args.snapshot) } : args,
-        );
+        const written = await write(args.snapshot ? { ...args, snapshot: structuredClone(args.snapshot) } : args);
         if (args.workflowName === 'inner' && (args.snapshot ?? args.header)?.status === 'success') innerDone = true;
+        return written;
       };
     }
     return dead.then(async () => {
@@ -3413,7 +3466,9 @@ describe('storage v2 memory', () => {
     expect(downstreamRuns).toBe(1);
   });
 
-  it('releases the claim of a failed resume only while no entry was written since the claim', async () => {
+  // Fork: a failed execution never releases its resume claim, because a rejection doesn't prove that no
+  // step ran. `restart()` continues the resume from the claim, with the answer it stored.
+  it('keeps the claim of a failed resume, and restarts it from the claim', async () => {
     const storage = new MockStore();
     const workflow = gateWorkflow(2);
     host(storage, workflow);
@@ -3426,25 +3481,17 @@ describe('storage v2 memory', () => {
 
     execute.mockRejectedValueOnce(new Error('engine boom'));
     await expect(run.resume({ step: 'gate', resumeData: true })).rejects.toThrow('engine boom');
-    expect(await status()).toBe('suspended');
-
-    // An entry written under the claim keeps it, even when the header still looks as claimed:
-    // only `lastSeq` shows the write.
-    execute.mockImplementationOnce(async () => {
-      const current = (await store.loadWorkflowRunHeader({ workflowName: 'gated', runId: run.runId }))!;
-      await store.appendWorkflowRunEntries({
-        workflowName: 'gated',
-        runId: run.runId,
-        header: current.header,
-        steps: { gate: { status: 'success', output: { approved: true }, payload: {}, startedAt: 1, endedAt: 2 } },
-      });
-      throw new Error('engine boom');
-    });
-    await expect(run.resume({ step: 'gate', resumeData: true })).rejects.toThrow('engine boom');
     expect(await status()).toBe('running');
+
+    const restartedWorkflow = gateWorkflow(2);
+    host(storage, restartedWorkflow);
+    const restarted = await restartedWorkflow.createRun({ runId: run.runId });
+    expect(await restarted.restart()).toMatchObject({ status: 'success', result: { approved: true } });
+    expect(await status()).toBe('success');
   });
 
-  it('releases a v2 parent whose resume fails before writing, after a nested child claimed it', async () => {
+  // Fork: a failed execution never releases its resume claim (see above).
+  it('keeps the claim of a v2 parent whose resume fails before writing, after a nested child claimed it', async () => {
     const storage = new MockStore();
     const inner = createWorkflow({
       id: 'inner',
@@ -3480,7 +3527,7 @@ describe('storage v2 memory', () => {
     // The child claims the parent and hands the claimed snapshot to the parent's resume, whose
     // own RunStorage must find the `lastSeq` the claim loaded it at.
     await vi.waitFor(() => expect(parentExecute).toHaveBeenCalledTimes(1));
-    await vi.waitFor(async () => expect((await parentHeader())?.header.status).toBe('suspended'));
+    expect((await parentHeader())?.header.status).toBe('running');
     expect((await parentHeader())?.lastSeq).toBe(lastSeqBefore);
     // The claim loads the parent the way the parent's resume would.
     expect(
@@ -3501,12 +3548,20 @@ describe('storage v2 memory', () => {
     await run.cancel();
 
     expect(calls.map(c => c.call)).toEqual(['loadWorkflowRunHeader', 'updateWorkflowRunHeader']);
-    expect(calls[1]!.args.opts).toEqual({ status: 'canceled' });
+    // Fork (PF-2007): the write names the execution it read, so it can't cancel a later one.
+    expect(calls[1]!.args.opts).toEqual({
+      status: 'canceled',
+      expectedStatus: 'suspended',
+      expectedExecutionGeneration: expect.any(String),
+      expectedLifecycleResumeAttempt: 0,
+    });
     const stored = await storage.stores.workflows!.loadWorkflowRunHeader({ workflowName: 'gated', runId: run.runId });
     expect(stored?.header.status).toBe('canceled');
   });
 
-  it('creates runs with one header read, probing v1 only for a caller-given id it has not stored', async () => {
+  // Fork (PF-2007): a run that is stored as pending reads its header once more, to start as the
+  // execution the store admitted rather than the one it proposed.
+  it('creates runs with two header reads, probing v1 only for a caller-given id it has not stored', async () => {
     const storage = new MockStore();
     const workflow = gateWorkflow(2);
     host(storage, workflow);
@@ -3518,11 +3573,15 @@ describe('storage v2 memory', () => {
     };
 
     const fresh = await createRunCalls();
-    expect(fresh.calls).toEqual(['loadWorkflowRunHeader']);
-    expect((await createRunCalls({ runId: fresh.run.runId })).calls).toEqual(['loadWorkflowRunHeader']);
+    expect(fresh.calls).toEqual(['loadWorkflowRunHeader', 'loadWorkflowRunHeader']);
+    expect((await createRunCalls({ runId: fresh.run.runId })).calls).toEqual([
+      'loadWorkflowRunHeader',
+      'loadWorkflowRunHeader',
+    ]);
     expect((await createRunCalls({ runId: 'unstored' })).calls).toEqual([
       'loadWorkflowRunHeader',
       'loadWorkflowSnapshot v1',
+      'loadWorkflowRunHeader',
     ]);
   });
 });
