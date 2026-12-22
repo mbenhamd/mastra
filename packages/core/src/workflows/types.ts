@@ -708,6 +708,11 @@ export interface NestedWorkflowParent {
   runId: string;
   stepId: string;
   foreachIndex?: number;
+  /**
+   * The parent's loop iteration this run belongs to. Only set for a nested workflow with
+   * `parentRetiresResumedRun`, whose iterations all use the parent's run ID.
+   */
+  iterationCount?: number;
 }
 
 export interface WorkflowRunState {
@@ -1012,8 +1017,11 @@ export interface WorkflowOptions<TStorageVersion extends 1 | 2 = 1> {
   allowUnclaimedResumes?: boolean;
 
   /**
-   * Leaves the stored row of a resumed nested run under the parent's run ID in place when the
-   * nested run ends, although `shouldPersistSnapshot` excludes terminal statuses.
+   * Keeps one stored row for all of a loop's iterations of this nested workflow, under the parent's
+   * run ID. From a resume or restart on, the row also stores the result of an iteration that ended,
+   * although `shouldPersistSnapshot` excludes terminal statuses, until the next iteration replaces
+   * it. A parent whose own row stopped at the suspension then recovers from the newest iteration
+   * instead of resuming the answered one again.
    *
    * @internal Set by the agent loops' execution workflows, whose parent deletes that row together
    * with its own after the final reply is saved.

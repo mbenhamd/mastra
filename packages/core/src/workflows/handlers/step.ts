@@ -25,11 +25,13 @@ import { WorkflowCancelRequestedError } from '../cancel-request';
 import {
   HAND_BACK_STATE_SYMBOL,
   PARENT_STATE_SYMBOL,
+  RECORDED_SUSPENSION_SYMBOL,
   PUBSUB_SYMBOL,
   STREAM_FORMAT_SYMBOL,
   TRANSIENT_EXECUTION_SYMBOL,
   WORKFLOW_CANCELLED_SYMBOL,
 } from '../constants';
+import type { RecordedSuspension } from '../constants';
 import type { DefaultExecutionEngine } from '../default';
 import { workflowChildTermination as workflowTermination } from '../execution-outcome';
 import {
@@ -52,6 +54,7 @@ import type {
   StepResult,
   TimeTravelExecutionParams,
   WorkflowCancelRequestV1,
+  WorkflowOptions,
   WorkflowRunStatus,
 } from '../types';
 import {
@@ -177,10 +180,18 @@ export async function executeStep(
           ?.nestedRunId
       : stepResults[step.id]?.suspendPayload?.__workflow_meta?.runId;
   const nestedRunId =
+  // An agent loop keeps one nested row for all its iterations, under this run's id. On storage v1
+  // this run's row stays at the suspension it was resumed from, so it couldn't name the row of a
+  // later iteration, and a restart would resume the answered iteration again.
+  const sharesNestedRow =
+    step.component === 'WORKFLOW' &&
+    executionContext.foreachIndex === undefined &&
+    iterationCount !== undefined &&
+    (step as { options?: WorkflowOptions }).options?.parentRetiresResumedRun === true;
     step.component === 'WORKFLOW'
       ? executionContext.foreachIndex !== undefined
         ? (persistedNestedRunId ?? globalThis.crypto.randomUUID())
-        : iterationCount !== undefined && iterationCount > 1
+        : iterationCount !== undefined && iterationCount > 1 && !sharesNestedRow
           ? (persistedNestedRunId ?? `${runId}:iter:${iterationCount}`)
           : undefined
       : undefined;
@@ -845,7 +856,13 @@ export async function executeStep(
         resourceId,
         workflowId,
         parentWorkflow: isNestedWorkflow
-          ? { workflowId, runId, stepId: step.id, foreachIndex: executionContext.foreachIndex }
+          ? {
+              workflowId,
+              runId,
+              stepId: step.id,
+              foreachIndex: executionContext.foreachIndex,
+              ...(sharesNestedRow ? { iterationCount } : {}),
+            }
           : undefined,
         mastra: mastraForStep,
         requestContext,
@@ -946,6 +963,9 @@ export async function executeStep(
         scorers: disableScorers === false ? undefined : step.scorers,
         validateInputs: engine.options?.validateInputs,
         perStep,
+        [RECORDED_SUSPENSION_SYMBOL]: sharesNestedRow
+          ? (priorStepResult?.suspendPayload?.__workflow_meta as RecordedSuspension | undefined)
+          : undefined,
       };
       const output = await runStep(
         defineLazyWriter(

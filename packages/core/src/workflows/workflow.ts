@@ -85,6 +85,7 @@ import type { WorkflowsStorage } from '../storage/domains/workflows/base';
 import type { WorkflowRunHeader } from '../storage/domains/workflows/journal';
 import { coverNestedRun } from '../storage/run-fencing';
 import type { RunOwnershipRecord } from '../storage/run-fencing';
+import { WorkflowStaleSnapshotPersistError } from '../storage/workflow-snapshot-handoff';
 import { carryToolTerminalSource } from '../stream/base/tool-terminal-source';
 import { WorkflowRunOutput } from '../stream/RunOutput';
 import type { ChunkType, LanguageModelUsage, ProviderMetadata } from '../stream/types';
@@ -108,9 +109,11 @@ import {
   PARENT_STATE_SYMBOL,
   PROCESSOR_EXECUTION_SYMBOL,
   PUBSUB_SYMBOL,
+  RECORDED_SUSPENSION_SYMBOL,
   TRANSIENT_EXECUTION_SYMBOL,
   WORKFLOW_CANCELLED_SYMBOL,
 } from './constants';
+import type { RecordedSuspension } from './constants';
 import { DefaultExecutionEngine } from './default';
 import { getAdmittedJsonSchema } from './dynamic/admitted-schema-source';
 import type { ClassifierStepOutput } from './entry-executors';
@@ -139,6 +142,7 @@ import { validateTemplate } from './mapping-template';
 import {
   cancelNestedRun,
   createNestedRunParentStatusLookup,
+  isNestedResultStatus,
   nestedRunParentOf,
   nestedRunRecoveryAction,
   nestedRunStatusOf,
@@ -2253,6 +2257,8 @@ export class Workflow<
      * when it wasn't stored before. Unset on a resume.
      */
     start?: { input: TInput; state: TState; inheritedState?: StateBase };
+    /** The ended run stored under the same id, which this new run's first snapshot replaces. */
+    replaces?: WorkflowRunHeader;
     /** Set by createRun() when it saved the run's first snapshot: the run wasn't stored before. */
     inserted?: boolean;
   };
@@ -3938,7 +3944,7 @@ export class Workflow<
       // round trip per streamed chunk on the agent output-processor hot path (#19015).
       const lookUpStoredRun =
         !transientExecution && (shouldPersistSnapshot || !!options?.runId || usesCustomGeneratedRunId);
-      const { storageVersion, existsInStorage, stored } = transientExecution
+      const resolved = transientExecution
         ? { storageVersion: 1 as const, existsInStorage: false, stored: undefined }
         : await this.resolveRunStorage({
             runId: runIdToUse,
@@ -3947,6 +3953,11 @@ export class Workflow<
             nestedRun,
             lookUpStoredRun,
           });
+      const { storageVersion } = resolved;
+      // A run this one replaces isn't reopened: the first snapshot below is written over it.
+      const replaces = nestedRun?.replaces;
+      const existsInStorage = resolved.existsInStorage && !replaces;
+      const stored = replaces ? undefined : resolved.stored;
 
       // Read again after the storage await: a held instance may have been evicted meanwhile.
       if (!this.liveRun(runIdToUse) && this.#evictedRuns.delete(runIdToUse)) {
@@ -3978,7 +3989,7 @@ export class Workflow<
           parentWorkflow: options?.parentWorkflow,
           // A reopen without a resourceId keeps the one the run was stored under. SQL stores read a
           // missing one back as `null`, which the first save of a nested run started from here refuses.
-          resourceId: options?.resourceId ?? stored?.resourceId ?? undefined,
+          resourceId: options?.resourceId ?? resolved.stored?.resourceId ?? undefined,
           isInternalWorkflow: this.isInternal,
           executionEngine: this.executionEngine,
           executionGraph: this.executionGraph,
@@ -4048,7 +4059,7 @@ export class Workflow<
           error: undefined,
           timestamp: Date.now(),
         };
-        await run.runStorage.writeSnapshot(
+        const written = await run.runStorage.writeSnapshot(
           // Storage v2 doesn't prune; a nested workflow with the hook can still run as v2 under a v2 parent.
           this.#options.pruneSnapshot && storageVersion === 1
             ? {
@@ -4058,8 +4069,9 @@ export class Workflow<
             : initialSnapshot,
           options?.resourceId,
           // The nested run starts from exactly that version of the parent's state.
-          { stateBase: nestedRunStart?.inheritedState?.ref },
+          { stateBase: nestedRunStart?.inheritedState?.ref, replaces },
         );
+        if (!written) throw new WorkflowStaleSnapshotPersistError({ workflowName: this.id, runId: runIdToUse });
         if (nestedRun) nestedRun.inserted = true;
       }
 
@@ -4124,6 +4136,7 @@ export class Workflow<
     [TRANSIENT_EXECUTION_SYMBOL]: inheritedTransientExecution,
     [PARENT_STATE_SYMBOL]: parentState,
     [HAND_BACK_STATE_SYMBOL]: handBackState,
+    [RECORDED_SUSPENSION_SYMBOL]: recordedSuspension,
     mastra,
     requestContext,
     abort,
@@ -4166,6 +4179,7 @@ export class Workflow<
     [TRANSIENT_EXECUTION_SYMBOL]?: boolean;
     [PARENT_STATE_SYMBOL]?: ParentStateLink;
     [HAND_BACK_STATE_SYMBOL]?: (state: TState, base: Record<string, unknown>) => Promise<void>;
+    [RECORDED_SUSPENSION_SYMBOL]?: RecordedSuspension;
     mastra: Mastra;
     requestContext?: RequestContext<TRequestContext>;
     engine: DefaultEngineType;
@@ -4255,16 +4269,17 @@ export class Workflow<
     if (parentWorkflow && nestedRunId) {
       coverNestedWorkflowRun(parentWorkflow.runId, nestedRunId);
       // Fork (PF): default-engine loop iterations > 1 allocate `${runId}:iter:${iterationCount}`
-      // for nested workflows; cover it on enclosing durable-agent fences as well.
+      // for nested workflows (not the agent loops' own, see `parentRetiresResumedRun`); cover it on enclosing durable-agent fences as well.
       coverNestedRun(parentWorkflow.runId, nestedRunId);
     }
     // createRun() takes it off the instance, and records on it whether it saved the run.
     const nestedRunHandoff: { inserted?: boolean } = {};
-    const openNestedRun = (openedRunId: string | undefined) => {
+    const openNestedRun = (openedRunId: string | undefined, replaces?: WorkflowRunHeader) => {
       // Nothing may await between this and createRun(), which takes it synchronously.
       this.#nestedRun = Object.assign(nestedRunHandoff, {
         storageVersion: parentState ? (2 as const) : (1 as const),
         start: !isResume ? { input: inputData, state: startState, inheritedState } : undefined,
+        replaces,
       });
       return this.createRun({
         runId: openedRunId,
@@ -4285,24 +4300,47 @@ export class Workflow<
     // (issue #20225): a parent's activeStepsPath can lag behind a child's
     // durable completion after a crash, and resetting the row here would turn
     // the child's restart into "was not active" and fail the parent.
-    // A row left for the parent to retire (see below) still holds the state its finished run was
-    // resumed from, so a fresh start that finds one replaces it like a terminal row.
-    const existingNestedRunIsStale =
-      existingNestedRunIsTerminal ||
-      (this.#options.parentRetiresResumedRun === true && run.workflowRunStatus !== 'pending');
+    // Fork (PF-2007): an agent loop keeps one row for all its iterations (`parentRetiresResumedRun`),
+    // so a restart can also find the ended iteration before the one it restarts. That one is replaced.
+    const loopIteration = isTimeTravel ? undefined : parentWorkflow?.iterationCount;
+    const existingNestedRunIsEarlierIteration =
+      loopIteration !== undefined && (run.parentWorkflow?.iterationCount ?? 0) < loopIteration;
+    // From a resume or restart on, that row also stores the result of an iteration that ended:
+    // the parent's own row can still be at the suspension (storage v1), and storage readers must
+    // find a resumed agent run until its final reply is saved (#27445). The next iteration replaces
+    // it, and the parent deletes it once it has settled.
+    let keepsResult = loopIteration !== undefined && (isResume || !!restart);
     // Time travel re-enters the stored run and claims its new lineage itself.
-    if (!isResume && !restart && !isTimeTravel && existingNestedRunIsStale) {
+    if (
+      !isResume &&
+      !isTimeTravel &&
+      existingNestedRunIsTerminal &&
+      (!restart || existingNestedRunIsEarlierIteration)
+    ) {
       // Loop and foreach iterations and step retries intentionally invoke a nested
       // workflow repeatedly under the parent run id. Replace the previous terminal row
       // with a fresh pending lineage before starting the next logical
       // invocation; otherwise lifecycle admission correctly rejects the stale
       // terminal generation loaded by createRun().
+      // An agent loop's row is replaced in one write, not deleted first: its parent can only
+      // recover from that row, so a crash must never leave the loop without one.
+      const replaced = loopIteration !== undefined ? await run.runStorage.loadHeader() : null;
       if (run.transientExecution) {
         this.#runs.delete(run.runId);
+      } else if (replaced) {
+        this.forgetRun(run.runId);
+        keepsResult = true;
       } else {
         await this.deleteWorkflowRunById(run.runId);
       }
-      run = await openNestedRun(run.runId);
+      run = await openNestedRun(run.runId, replaced ?? undefined);
+    }
+    if (keepsResult && !run.transientExecution) {
+      const { shouldPersistSnapshot } = this.#options;
+      this.executionEngine.setRunPersistenceOverride(
+        run.runId,
+        params => isNestedResultStatus(params.workflowStatus) || shouldPersistSnapshot(params),
+      );
     }
     const nestedAbortCb = () => {
       abort();
@@ -4359,9 +4397,25 @@ export class Workflow<
       let restartNested = !!restart;
       let resumeNested = isResume;
       let storedPending = false;
+      let parkedAgain: WorkflowRunState | null = null;
       if ((restart || isResume) && !isTimeTravel) {
-        const nestedSnapshot = await run.runStorage.loadHeader();
+        const recordedStepId = recordedSuspension?.path?.[0];
+        const nestedSnapshot = recordedStepId
+          ? await run.runStorage.loadStep(recordedStepId)
+          : await run.runStorage.loadHeader();
         let nestedStatus = nestedSnapshot?.status;
+        // The parent's resume data answers the suspension it recorded. An agent loop's row can have
+        // parked on another one since (a later tool call), which only its own answer may resume.
+        if (loopIteration !== undefined && nestedSnapshot && nestedStatus === 'suspended') {
+          const recordedAt = recordedSuspension?.suspendedAt;
+          const parkedAt = recordedStepId
+            ? (nestedSnapshot as { context?: Record<string, { suspendedAt?: number }> }).context?.[recordedStepId]
+                ?.suspendedAt
+            : undefined;
+          if (recordedAt !== undefined ? parkedAt !== recordedAt : !isResume && !recordedSuspension) {
+            parkedAgain = await run.runStorage.loadForResume({ wait: false });
+          }
+        }
         // A crash between the nested run's resume claim and its resumed step starting leaves a
         // `running` snapshot that still only has suspended steps. Restarting it would drop the
         // resume data, so hand it back to `suspended` and resume it with the parent's saved data.
@@ -4388,6 +4442,15 @@ export class Workflow<
           }
         }
         if (isResume && (nestedStatus === 'running' || nestedStatus === 'waiting')) {
+          restartNested = true;
+        } else if (
+          loopIteration !== undefined &&
+          isResume &&
+          nestedStatus &&
+          (isNestedResultStatus(nestedStatus) || (nestedStatus === 'pending' && !nestedRunHandoff.inserted))
+        ) {
+          // The loop went on after the suspension the parent recorded: a later iteration was about
+          // to start, or ended. A restart starts the first and returns the stored result of the second.
           restartNested = true;
         } else if (restart && nestedStatus === 'suspended') {
           restartNested = false;
@@ -4418,6 +4481,15 @@ export class Workflow<
           perStep,
         });
         handBackBase = startedFrom;
+      } else if (parkedAgain) {
+        // The parent records the suspension this run is parked on now, and waits for its answer.
+        const { input: _input, ...steps } = parkedAgain.context;
+        res = {
+          status: 'suspended',
+          steps,
+          state: parkedAgain.value,
+          resumeLabels: parkedAgain.resumeLabels,
+        } as unknown as typeof res;
       } else if (restartNested) {
         // The changes since the drive started are the ones the parent hasn't received: from a fresh
         // start, none of them; from a resume, those after the suspension the parent took in.
@@ -4491,13 +4563,11 @@ export class Workflow<
     // `suspended` row and either resumes stale work or fails lifecycle admission.
     // This also keeps the in-memory run map from reusing a terminal handle for
     // the next logical nested invocation.
-    const terminalStatus = res.status === 'success' || res.status === 'failed' || res.status === 'tripwire';
-    // Fork (PF-2007): storage readers must still find a resumed agent run until its final reply is
-    // saved (#27445). The parent deletes the row under its own run ID once it has settled.
-    const parentRetiresRow =
-      this.#options.parentRetiresResumedRun === true && isResume && run.runId === parentWorkflow?.runId;
-    if (terminalStatus && (run.transientExecution || parentRetiresRow)) {
+    const terminalStatus = isNestedResultStatus(res.status);
+    if (terminalStatus && run.transientExecution) {
       this.#runs.delete(run.runId);
+    } else if (terminalStatus && keepsResult) {
+      this.forgetRun(run.runId);
     } else if (
       terminalStatus &&
       !this.#options.shouldPersistSnapshot({
@@ -4551,6 +4621,8 @@ export class Workflow<
               // the parent's current state with this base, so keys a sibling changed meanwhile are
               // not overwritten and nothing this nested run already handed back is applied twice.
               ...(handedBack ? { startState: handedBack } : {}),
+              // Which suspension the parent recorded, so its resume data never answers a later one.
+              ...(loopIteration !== undefined ? { suspendedAt: (stepResult as any).suspendedAt } : {}),
               runId: run.runId,
               path: suspendPath,
             },
@@ -5678,7 +5750,7 @@ export class Run<
     executionGeneration: WorkflowExecutionGeneration;
     lifecycleResumeAttempt: number;
     lifecycleStepStates: WorkflowStepLifecycleStateMap;
-  }): Promise<void> {
+  }): Promise<WorkflowRunHeader | null> {
     const snapshot = await this.runStorage.loadHeader();
     if (!snapshot) return null;
 
@@ -5706,6 +5778,7 @@ export class Run<
       throw new Error(`Workflow run ${this.workflowId}/${this.runId} lifecycle execution admission is stale`);
     }
     this.#restartableStartGeneration = undefined;
+    return snapshot;
   }
 
   /**
@@ -5720,7 +5793,7 @@ export class Run<
     executionGeneration: WorkflowExecutionGeneration;
     lifecycleResumeAttempt: number;
     lifecycleStepStates: WorkflowStepLifecycleStateMap;
-  }): Promise<WorkflowRunHeader | null> {
+  }): Promise<void> {
     if (this.#mastra) return;
     const mastra = this.executionEngine.mastra;
     const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
@@ -5778,7 +5851,6 @@ export class Run<
       return;
     }
     await workflowsStore.persistWorkflowSnapshot(admission);
-    return snapshot;
   }
 
   #getParentWorkflow(parent: NestedWorkflowParent) {

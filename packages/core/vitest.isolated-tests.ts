@@ -68,6 +68,7 @@ export const isolatedTestFiles = [
   'src/agent/durable/__tests__/evented-workflow-sleep-restart.test.ts', // reset-modules
   'src/agent/durable/__tests__/execution-ownership-guard.test.ts', // timers
   'src/agent/durable/__tests__/execution-ownership-wrapper.test.ts', // timers
+  'src/agent/durable/__tests__/recover-approved-tool.test.ts', // reset-modules
   'src/agent/durable/__tests__/recover-processor-agent.test.ts', // reset-modules
   'src/agent/durable/__tests__/recover-task-completion-repro.test.ts', // reset-modules
   'src/agent/durable/__tests__/recover-tool-search.test.ts', // reset-modules
