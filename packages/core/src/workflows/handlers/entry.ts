@@ -18,6 +18,7 @@ import {
   workflowLifecycleEventsAreSuppressed,
 } from '../lifecycle-events';
 import type { WorkflowLifecycleEvent } from '../lifecycle-events';
+import { isNestedResultStatus } from '../nested-run-recovery';
 import type { RunJournal } from '../run-journal';
 import type {
   EntryExecutionResult,
@@ -802,7 +803,20 @@ export async function persistStepUpdate(
           : {}),
       };
     }
-    const { snapshot, snapshotForPersistence, prunedLifecycleEvents } = prepareStepSnapshot(engine, params);
+    const {
+      snapshot,
+      snapshotForPersistence: preparedSnapshot,
+      prunedLifecycleEvents,
+    } = prepareStepSnapshot(engine, params);
+    const endsLoopIteration =
+      executionContext.parentWorkflow?.iterationCount !== undefined && isNestedResultStatus(workflowStatus);
+    const snapshotForPersistence: WorkflowRunState = endsLoopIteration
+      ? {
+          ...preparedSnapshot,
+          status: 'running',
+          endedIteration: { status: workflowStatus, executionGeneration: executionContext.executionGeneration },
+        }
+      : preparedSnapshot;
     const workflowsStore = await engine.mastra?.getStorage()?.getStore('workflows');
     const resumeCapabilities = workflowsStore?.getWorkflowResumeCapabilities();
     if (

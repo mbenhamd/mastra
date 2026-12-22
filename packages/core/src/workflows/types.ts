@@ -792,6 +792,14 @@ export interface WorkflowRunState {
     resumeData?: unknown;
   };
   /**
+   * How the iteration in an agent loop's storage v1 row ended (see `parentRetiresResumedRun`). The
+   * row's own `status` stays `running`: the next iteration, and a later run with the same id, use the
+   * row again, and Postgres never reopens a v1 run it stored as ended (PF-1946). Only counts for the
+   * execution that wrote it. `RunStorage` reads such a row back with the status given here.
+   * @internal
+   */
+  endedIteration?: { status: WorkflowRunStatus; executionGeneration?: string };
+  /**
    * @internal Snapshot stored only because evented step guards or storage v2 need it while the run
    * runs; the workflow's `shouldPersistSnapshot` declined it.
    */

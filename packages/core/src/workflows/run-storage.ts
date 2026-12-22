@@ -168,13 +168,15 @@ class RunStorageV1 implements RunStorage {
   }
 
   async #load(store: WorkflowsStorage | undefined): Promise<WorkflowRunState | null> {
-    return (
-      (await store?.loadWorkflowSnapshot({
-        workflowName: this.#workflowName,
-        runId: this.#runId,
-        storageVersion: 1,
-      })) ?? null
-    );
+    const stored = await store?.loadWorkflowSnapshot({
+      workflowName: this.#workflowName,
+      runId: this.#runId,
+      storageVersion: 1,
+    });
+    const ended = stored?.endedIteration;
+    return ended && stored.status === 'running' && ended.executionGeneration === stored.executionGeneration
+      ? { ...stored, status: ended.status }
+      : (stored ?? null);
   }
 
   async loadHeader(): Promise<WorkflowRunHeader | null> {

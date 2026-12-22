@@ -503,8 +503,14 @@ export function persistWorkflowStepUpdateRecord(
     input.expectedResumeOperationHash === undefined &&
     input.expectedLifecycleResumeAttempt !== undefined &&
     input.expectedLifecycleResumeAttempt > 0;
+  // An agent loop's row stays `running` when its iteration ends (see `WorkflowRunState.endedIteration`),
+  // but the write is that execution's result, not progress of one that can still suspend again.
+  const endsIteration = proposed.endedIteration !== undefined;
   const isOrdinaryResumeResultStatus =
-    proposed.status === 'suspended' || proposed.status === 'paused' || TERMINAL_STATUSES.has(proposed.status);
+    proposed.status === 'suspended' ||
+    proposed.status === 'paused' ||
+    TERMINAL_STATUSES.has(proposed.status) ||
+    endsIteration;
   if (
     isUnadmittedOrdinaryResume &&
     (proposed.lifecycleResumeAttempt !== input.expectedLifecycleResumeAttempt ||
@@ -540,7 +546,11 @@ export function persistWorkflowStepUpdateRecord(
   ) {
     return { status: 'stale_execution' };
   }
-  if ((existing.status === 'suspended' || existing.status === 'paused') && proposed.status === 'running') {
+  if (
+    (existing.status === 'suspended' || existing.status === 'paused') &&
+    proposed.status === 'running' &&
+    !endsIteration
+  ) {
     return { status: 'protected_state' };
   }
 

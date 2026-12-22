@@ -3775,7 +3775,7 @@ export class Workflow<
           if (header) storageVersion = 2;
         }
         stored = {
-          status: existingRun.status as WorkflowRunStatus,
+          status: header?.status ?? (existingRun.status as WorkflowRunStatus),
           parentWorkflow: header?.parentWorkflow,
           executionGeneration: header?.executionGeneration,
           lifecycleResumeAttempt: header?.lifecycleResumeAttempt,
