@@ -32,8 +32,13 @@ export interface RunStorage {
    * reject the write when this execution no longer owns the run. With `expectedLastTriggerEventId`,
    * nothing is written to a stored run whose last applied trigger event is another one (see
    * `persistWorkflowSnapshot`). `storedRun`, a header `loadHeader` returned, also refuses the write
-   * when that run is no longer stored: it was deleted, or on v2, deleted and its id reused. Resolves
-   * to false when a guard rejected the write.
+   * when that run is no longer stored: it was deleted, or on v2, deleted and its id reused.
+   * `replaces`, also a header `loadHeader` returned, starts a new run in the place of that ended one
+   * in a single write, so no reader and no crash finds the id without a row. It refuses like
+   * `storedRun`, and on v1 also (by throwing, where the store compares it) when the stored run has
+   * another execution generation. With `ifAbsent` (v2; v1 has `createWorkflowSnapshotIfAbsent`), the
+   * write only creates the run: a stored one is left as it is. Resolves to false when a guard
+   * rejected the write.
    */
   writeSnapshot(
     snapshot: WorkflowRunState,
@@ -43,6 +48,8 @@ export interface RunStorage {
       fence?: RunFence;
       expectedLastTriggerEventId?: string | null;
       storedRun?: WorkflowRunHeader;
+      replaces?: WorkflowRunHeader;
+      ifAbsent?: boolean;
     },
   ): Promise<boolean>;
   /** After a claim: has nothing been written to the run since `claimed` was loaded? */
@@ -206,7 +213,13 @@ class RunStorageV1 implements RunStorage {
       fence,
       expectedLastTriggerEventId,
       storedRun,
-    }: { fence?: RunFence; expectedLastTriggerEventId?: string | null; storedRun?: WorkflowRunHeader } = {},
+      replaces,
+    }: {
+      fence?: RunFence;
+      expectedLastTriggerEventId?: string | null;
+      storedRun?: WorkflowRunHeader;
+      replaces?: WorkflowRunHeader;
+    } = {},
   ): Promise<boolean> {
     const store = await this.#getStore();
     const written = await store?.persistWorkflowSnapshot({
@@ -216,7 +229,10 @@ class RunStorageV1 implements RunStorage {
       snapshot,
       fence,
       ...(expectedLastTriggerEventId !== undefined && { expectedLastTriggerEventId }),
-      ...(storedRun && { requireStoredRun: true }),
+      ...((storedRun || replaces) && { requireStoredRun: true }),
+      ...(replaces?.executionGeneration !== undefined && {
+        expectedExecutionGeneration: replaces.executionGeneration,
+      }),
     });
     return written !== false;
   }
@@ -435,15 +451,20 @@ class RunStorageV2 implements RunStorage {
       stateBase,
       fence,
       expectedLastTriggerEventId,
-      storedRun,
+      storedRun: loadedRun,
+      replaces,
+      ifAbsent,
     }: {
       stateBase?: StateRef;
       fence?: RunFence;
       expectedLastTriggerEventId?: string | null;
       storedRun?: WorkflowRunHeader;
+      replaces?: WorkflowRunHeader;
+      ifAbsent?: boolean;
     } = {},
   ): Promise<boolean> {
     const store = await this.#getStore();
+    const storedRun = loadedRun ?? replaces;
     // The evented engine keeps its state in `context.__state`; on v2 that's the run's state, not a step.
     const { context, value, ...header } = snapshot;
     const { __state: _state, ...steps } = context as Record<string, any>;
@@ -458,6 +479,8 @@ class RunStorageV2 implements RunStorage {
       fence,
       ...(expectedLastTriggerEventId !== undefined && { expectedLastTriggerEventId }),
       ...(storedRun && { requireStoredRun: true, expectedRunToken: headerRunTokens.get(storedRun) }),
+      // No stored status is in an empty list, and a run that isn't stored has none to compare.
+      ...(ifAbsent && { expectedStatus: [] }),
       ...(stateBase ? { stateBase } : { state: value }),
     });
     return written !== null;

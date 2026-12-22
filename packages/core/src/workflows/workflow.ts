@@ -5731,11 +5731,12 @@ export class Run<
       this.executionEngine.getRunPersistenceOverride(this.runId) ?? this.executionEngine.options.shouldPersistSnapshot;
     if (!shouldPersistSnapshot({ workflowStatus: 'pending', stepResults: {} })) return;
     // A row admitted by another handle is judged by assertLifecycleExecutionAdmission().
-    // Stores with `createIfAbsentVersion: 1` insert atomically, so this admission can never
-    // overwrite a row another creator wrote (and may already be running) after an absence
-    // check; other stores keep the read-then-write fallback and its residual window.
-    const createIfAbsent = workflowsStore.getWorkflowResumeCapabilities().createIfAbsentVersion === 1;
-    if ((!createIfAbsent || this.storageVersion === 2) && (await this.runStorage.loadHeader())) return;
+    // Storage v2 and stores with `createIfAbsentVersion: 1` insert atomically, so this admission
+    // can never overwrite a row another creator wrote (and may already be running) after an absence
+    // check; other v1 stores keep the read-then-write fallback and its residual window.
+    const createIfAbsent =
+      this.storageVersion === 2 || workflowsStore.getWorkflowResumeCapabilities().createIfAbsentVersion === 1;
+    if (!createIfAbsent && (await this.runStorage.loadHeader())) return;
 
     const initialSnapshot: WorkflowRunState = {
       runId: this.runId,
@@ -5754,7 +5755,9 @@ export class Run<
       timestamp: Date.now(),
     };
     if (this.storageVersion === 2) {
-      await this.runStorage.writeSnapshot({ ...initialSnapshot, ...lifecycleExecution }, this.resourceId);
+      await this.runStorage.writeSnapshot({ ...initialSnapshot, ...lifecycleExecution }, this.resourceId, {
+        ifAbsent: true,
+      });
       return;
     }
     const admission = {
