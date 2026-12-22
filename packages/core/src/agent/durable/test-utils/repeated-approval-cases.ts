@@ -39,7 +39,7 @@ export function describeRepeatedApprovalCases({
     { kind: 'evented', storageVersion: 1 },
     { kind: 'evented', storageVersion: 2 },
   ] as const)('$kind agent on storage v$storageVersion', ({ kind, storageVersion }) => {
-    async function setup(shouldPersistSnapshot?: ShouldPersistSnapshotFn) {
+    async function setup(shouldPersistSnapshot?: ShouldPersistSnapshotFn, requireApproval = true) {
       const executed: string[] = [];
       const agent = new Agent({
         id: 'paying-agent',
@@ -68,7 +68,7 @@ export function describeRepeatedApprovalCases({
             id: 'pay',
             description: 'Needs approval',
             inputSchema: z.object({}),
-            requireApproval: true,
+            requireApproval,
             execute: async (_input, context) => {
               executed.push(context.agent!.toolCallId);
               return { ok: true };
@@ -90,9 +90,11 @@ export function describeRepeatedApprovalCases({
         // An id is refused until the run that used it before is cleaned up.
         const started = await vi.waitFor(() => durable.stream('Pay', { runId }), { timeout: 10_000 });
         const seen = [await read(started.fullStream as AsyncIterable<any>)];
-        for (const toolCallId of calls) {
-          const approved = await durable.approveToolCall({ runId, toolCallId });
-          seen.push(await read(approved.fullStream as AsyncIterable<any>));
+        if (requireApproval) {
+          for (const toolCallId of calls) {
+            const approved = await durable.approveToolCall({ runId, toolCallId });
+            seen.push(await read(approved.fullStream as AsyncIterable<any>));
+          }
         }
         return { seen, executed: executed.splice(0) };
       };
@@ -110,11 +112,28 @@ export function describeRepeatedApprovalCases({
     it.runIf(kind === 'durable').each<[string, ShouldPersistSnapshotFn]>([
       ['every status', () => true],
       ['every status but running', ({ workflowStatus }) => workflowStatus !== 'running'],
+      ['only suspended', ({ workflowStatus }) => workflowStatus === 'suspended'],
+      [
+        'only suspended and success',
+        ({ workflowStatus }) => workflowStatus === 'suspended' || workflowStatus === 'success',
+      ],
     ])(
       'runs a call approved in each iteration once when the policy stores %s',
       async (name, policy) => {
         const payAll = await setup(policy);
         expect(await payAll(`repeated-approval-${name.replaceAll(' ', '-')}-${storageVersion}`)).toEqual(once);
+      },
+      60_000,
+    );
+
+    it.runIf(kind === 'durable' && storageVersion === 2)(
+      'completes multiple non-approval iterations when the policy stores only success',
+      async () => {
+        const payAll = await setup(({ workflowStatus }) => workflowStatus === 'success', false);
+        expect(await payAll(`repeated-no-approval-only-success-v${storageVersion}`)).toEqual({
+          seen: ['done'],
+          executed: calls,
+        });
       },
       60_000,
     );

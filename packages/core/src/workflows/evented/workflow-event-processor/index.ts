@@ -164,6 +164,8 @@ export type ProcessorArgs = {
   resumeData?: any;
   /** Original public resume label, retained while routing through nested workflow boundaries. */
   resumeLabel?: string;
+  /** Set only by `Run._restart` when replaying an accepted resume (PF-7806). */
+  replayedByRestart?: boolean;
   parentWorkflow?: ParentWorkflow;
   parentContext?: {
     workflowId: string;
@@ -1890,6 +1892,7 @@ export class WorkflowEventProcessor extends EventProcessor {
     prevResult,
     resumeData,
     resumeLabel,
+    replayedByRestart,
     timeTravel,
     restart,
     executionPath,
@@ -2757,6 +2760,7 @@ export class WorkflowEventProcessor extends EventProcessor {
       restart = undefined;
       resumeSteps = [];
       resumeData = undefined;
+      replayedByRestart = undefined;
       timeTravel = undefined;
     }
     const startExecutionPath = executionPath ?? [0];
@@ -2785,6 +2789,7 @@ export class WorkflowEventProcessor extends EventProcessor {
         actor,
         resumeData,
         resumeLabel,
+        ...(replayedByRestart ? { replayedByRestart } : {}),
         activeStepsPath: successorActiveStepsPath ?? restart?.activeStepsPath ?? {},
         perStep,
         state: initialState,
@@ -4074,6 +4079,7 @@ export class WorkflowEventProcessor extends EventProcessor {
       prevResult,
       resumeData,
       resumeLabel,
+      replayedByRestart,
       parentWorkflow,
       requestContext,
       actor,
@@ -4232,6 +4238,7 @@ export class WorkflowEventProcessor extends EventProcessor {
           timeTravel,
           prevResult,
           resumeData,
+          ...(replayedByRestart ? { replayedByRestart } : {}),
           parentWorkflow,
           requestContext,
           actor,
@@ -4262,6 +4269,7 @@ export class WorkflowEventProcessor extends EventProcessor {
           timeTravel,
           prevResult,
           resumeData,
+          ...(replayedByRestart ? { replayedByRestart } : {}),
           parentWorkflow,
           requestContext,
           actor,
@@ -4390,6 +4398,7 @@ export class WorkflowEventProcessor extends EventProcessor {
           prevResult,
           resumeData,
           resumeLabel,
+          ...(replayedByRestart ? { replayedByRestart } : {}),
           parentWorkflow,
           requestContext,
           actor,
@@ -4870,6 +4879,7 @@ export class WorkflowEventProcessor extends EventProcessor {
       prevResult,
       resumeData,
       resumeLabel,
+      replayedByRestart,
       parentWorkflow,
       retryCount = 0,
       perStep,
@@ -5499,6 +5509,27 @@ export class WorkflowEventProcessor extends EventProcessor {
       if (nestedRunId) {
         coverNestedRun(runId, nestedRunId);
       }
+      // PF-7806: when recovery replays an accepted resume after the nested run already moved
+      // past the resumed step (e.g. an approved tool finished before the crash), continue or
+      // adopt the nested run via `restart` instead of failing or hanging on a settled item.
+      // Gated on `replayedByRestart` so a live/redelivered resume never takes over a running child.
+      if (replayedByRestart && (nestedDispatch === 'resume-single' || nestedDispatch === 'resume-many')) {
+        const moved = nestedRunId ? await this.#runStorage(leafId, nestedRunId).loadFull() : null;
+        if (moved && moved.status !== 'suspended') {
+          if (nestedDispatch === 'resume-single') {
+            nestedDispatch = 'restart';
+          } else {
+            const target = resumeSteps?.[1] ? (moved.context?.[resumeSteps[1]] as any) : undefined;
+            const item =
+              forEachIndex !== undefined && Array.isArray(target?.output) ? target.output[forEachIndex] : undefined;
+            const settled =
+              target && (target.status !== 'suspended' || (item != null && !isEventedForeachSuspensionResult(item)));
+            if (settled) {
+              nestedDispatch = 'restart';
+            }
+          }
+        }
+      }
       // Handle resume with only nested workflow ID specified (auto-detect suspended inner step)
       if (nestedDispatch === 'resume-single') {
         if (!nestedRunId) {
@@ -5661,6 +5692,7 @@ export class WorkflowEventProcessor extends EventProcessor {
             prevResult: nestedPrevResult,
             resumeData,
             resumeLabel,
+            ...(replayedByRestart ? { replayedByRestart } : {}),
             forEachIndex: nestedResumeLabel?.foreachIndex ?? forEachIndex,
             activeStepsPath,
             requestContext,
@@ -5701,9 +5733,15 @@ export class WorkflowEventProcessor extends EventProcessor {
 
         const nestedStepResults = snapshot?.context;
         const nestedSteps = resumeSteps.slice(1);
+        const inFlightStep = nestedStepResults?.[nestedSteps[0]!] as { status?: string; output?: unknown } | undefined;
+        // A foreach item that already finished has nothing left to resume; its replay would never end.
+        const isSettledForeachItem =
+          forEachIndex !== undefined &&
+          Array.isArray(inFlightStep?.output) &&
+          inFlightStep.output[forEachIndex] != null &&
+          !isEventedForeachSuspensionResult(inFlightStep.output[forEachIndex]);
         const isInFlightNestedResume =
-          snapshot?.status === 'running' &&
-          (nestedStepResults?.[nestedSteps[0]!] as { status?: string } | undefined)?.status === 'suspended';
+          snapshot?.status === 'running' && inFlightStep?.status === 'suspended' && !isSettledForeachItem;
         const activeNestedPath = isInFlightNestedResume
           ? (snapshot?.activeStepsPath?.[nestedSteps[0]!] ??
             (snapshot?.activePaths?.length ? snapshot.activePaths : undefined))
@@ -5803,6 +5841,7 @@ export class WorkflowEventProcessor extends EventProcessor {
             prevResult: nestedPrevResult,
             resumeData,
             resumeLabel,
+            ...(replayedByRestart ? { replayedByRestart } : {}),
             forEachIndex,
             activeStepsPath,
             requestContext,

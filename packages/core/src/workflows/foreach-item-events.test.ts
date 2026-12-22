@@ -14,7 +14,10 @@ const suspendSchema = z.object({ item: z.number() });
  */
 async function runForeach(
   storageVersion: 1 | 2,
-  runItem: (item: number, context: { suspend: any; cancel: () => Promise<void> }) => Promise<unknown>,
+  runItem: (
+    item: number,
+    context: { suspend: any; cancel: () => Promise<void>; afterStepEvent: (type: string) => Promise<void> },
+  ) => Promise<unknown>,
 ) {
   const storage = new MockStore();
   const pubsub = new EventEmitterPubSub();
@@ -31,7 +34,8 @@ async function runForeach(
         inputSchema: z.number(),
         outputSchema: z.any(),
         suspendSchema,
-        execute: async ({ inputData, suspend }) => runItem(inputData, { suspend, cancel: () => run.cancel() }),
+        execute: async ({ inputData, suspend }) =>
+          runItem(inputData, { suspend, cancel: () => run.cancel(), afterStepEvent }),
       }),
       { concurrency: 3 },
     )
@@ -41,6 +45,15 @@ async function runForeach(
   const run = await workflow.createRun();
 
   const published: { type: string; error?: unknown; runStatus?: string; stored: any }[] = [];
+  const waiters = new Map<string, Array<() => void>>();
+  const afterStepEvent = (type: string): Promise<void> => {
+    if (published.some(event => event.type === type)) return Promise.resolve();
+    const deferred = Promise.withResolvers<void>();
+    const list = waiters.get(type) ?? [];
+    list.push(deferred.resolve);
+    waiters.set(type, list);
+    return deferred.promise;
+  };
   const publish = pubsub.publish.bind(pubsub);
   vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event, options) => {
     const lifecycle = event.data?.event;
@@ -48,7 +61,15 @@ async function runForeach(
       const snapshot = await store.loadWorkflowSnapshot({ workflowName: workflow.id, runId: run.runId });
       published.push({ type: lifecycle.type, runStatus: snapshot?.status, stored: snapshot?.context.item });
     }
-    return publish(topic, event, options);
+    const res = await publish(topic, event, options);
+    if (lifecycle?.stepId === 'item' && lifecycle.type !== 'step.started') {
+      const list = waiters.get(lifecycle.type);
+      if (list) {
+        waiters.delete(lifecycle.type);
+        for (const resolve of list) resolve();
+      }
+    }
+    return res;
   });
 
   try {
@@ -64,13 +85,18 @@ const storedItems = (stored: any) => stored?.suspendPayload?.__workflow_meta?.fo
 
 describe.each([1, 2] as const)('canonical events of foreach items (storage v%s)', storageVersion => {
   it('publishes the failure of an item only once storage holds it', async () => {
-    const siblingsMayEnd = Promise.withResolvers<void>();
-    const { result, of } = await runForeach(storageVersion, async item => {
+    const item1Threw = Promise.withResolvers<void>();
+    const { result, of } = await runForeach(storageVersion, async (item, { afterStepEvent }) => {
       if (item === 1) {
-        setTimeout(siblingsMayEnd.resolve, 30);
+        item1Threw.resolve();
         throw new Error('item 1 failed');
       }
-      await siblingsMayEnd.promise;
+      if (item === 0) {
+        await item1Threw.promise;
+        return item;
+      }
+      // Wait until item 0's progress checkpoint has been written and published after item 1 threw.
+      await afterStepEvent('step.completed');
       return item;
     });
 
@@ -85,11 +111,9 @@ describe.each([1, 2] as const)('canonical events of foreach items (storage v%s)'
   });
 
   it('publishes the successes of a foreach as its progress is stored, without waiting for the failure', async () => {
-    const checkpointed = Promise.withResolvers<void>();
-    const { published } = await runForeach(storageVersion, async item => {
+    const { published } = await runForeach(storageVersion, async (item, { afterStepEvent }) => {
       if (item === 0) return item;
-      await new Promise(resolve => setTimeout(resolve, 30));
-      checkpointed.resolve();
+      await afterStepEvent('step.completed');
       throw new Error(`item ${item} failed`);
     });
 
@@ -102,9 +126,17 @@ describe.each([1, 2] as const)('canonical events of foreach items (storage v%s)'
   });
 
   it('publishes the suspension of an item only once the run is stored as suspended', async () => {
-    const { result, of } = await runForeach(storageVersion, async (item, { suspend }) => {
-      if (item === 1) return suspend({ item });
-      await new Promise(resolve => setTimeout(resolve, 30));
+    const item1Suspended = Promise.withResolvers<void>();
+    const { result, of } = await runForeach(storageVersion, async (item, { suspend, afterStepEvent }) => {
+      if (item === 1) {
+        item1Suspended.resolve();
+        return suspend({ item });
+      }
+      if (item === 0) {
+        await item1Suspended.promise;
+        return item;
+      }
+      await afterStepEvent('step.completed');
       return item;
     });
 
@@ -116,16 +148,23 @@ describe.each([1, 2] as const)('canonical events of foreach items (storage v%s)'
   });
 
   it('never announces a failure that a cancellation kept out of storage', async () => {
-    const failed = Promise.withResolvers<void>();
-    const { result, published, snapshot } = await runForeach(storageVersion, async (item, { cancel }) => {
-      if (item === 1) {
-        setTimeout(failed.resolve, 30);
-        throw new Error('item 1 failed');
-      }
-      await failed.promise;
-      if (item === 2) await cancel();
-      return item;
-    });
+    const item1Threw = Promise.withResolvers<void>();
+    const { result, published, snapshot } = await runForeach(
+      storageVersion,
+      async (item, { cancel, afterStepEvent }) => {
+        if (item === 1) {
+          item1Threw.resolve();
+          throw new Error('item 1 failed');
+        }
+        if (item === 0) {
+          await item1Threw.promise;
+          return item;
+        }
+        await afterStepEvent('step.completed');
+        await cancel();
+        return item;
+      },
+    );
 
     expect(result.status).toBe('canceled');
     expect(snapshot?.status).toBe('canceled');

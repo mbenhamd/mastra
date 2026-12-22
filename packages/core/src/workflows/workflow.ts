@@ -3932,12 +3932,15 @@ export class Workflow<
 
     const open = async () => {
       const cachedRun = this.liveRun(runIdToUse);
+      // A run that replaces an ended one writes over its row whatever the policy says: that row
+      // would otherwise refuse this run's admission.
       const shouldPersistSnapshot =
         !transientExecution &&
-        (options?.shouldPersistSnapshot ?? this.#options.shouldPersistSnapshot)({
-          workflowStatus: cachedRun?.workflowRunStatus ?? 'pending',
-          stepResults: {},
-        });
+        (!!nestedRun?.replaces ||
+          (options?.shouldPersistSnapshot ?? this.#options.shouldPersistSnapshot)({
+            workflowStatus: cachedRun?.workflowRunStatus ?? 'pending',
+            stepResults: {},
+          }));
       // A freshly-minted run for a workflow that never persists a snapshot (e.g. the
       // transient processor workflows from #17344) cannot have a stored row, so this
       // existence read would be a guaranteed miss. Skipping it removes one storage
@@ -4483,6 +4486,7 @@ export class Workflow<
         handBackBase = startedFrom;
       } else if (parkedAgain) {
         // The parent records the suspension this run is parked on now, and waits for its answer.
+        handBackBase = await run.runStorage.loadDriveStartState();
         const { input: _input, ...steps } = parkedAgain.context;
         res = {
           status: 'suspended',
@@ -8940,6 +8944,7 @@ export class Run<
                     stepExecutionPath: snapshot.stepExecutionPath,
                     forEachIndex: resumeIntent.forEachIndex,
                     label: resumeIntent.label,
+                    replayedByRestart: true,
                   },
                 }
               : { restart: restartData }),

@@ -546,10 +546,15 @@ export function persistWorkflowStepUpdateRecord(
   ) {
     return { status: 'stale_execution' };
   }
+  // Only a resume-authorized completion (an ordinary resume that passed attempt/generation
+  // validation above, or a checkpoint-bound resume) may write an endedIteration over a
+  // suspended/paused row; unbound writes stay refused as protected_state.
+  const isAuthorizedResumeCompletion =
+    endsIteration && (isUnadmittedOrdinaryResume || input.expectedResumeOperationHash !== undefined);
   if (
     (existing.status === 'suspended' || existing.status === 'paused') &&
     proposed.status === 'running' &&
-    !endsIteration
+    !isAuthorizedResumeCompletion
   ) {
     return { status: 'protected_state' };
   }

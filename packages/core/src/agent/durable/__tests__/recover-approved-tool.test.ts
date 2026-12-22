@@ -20,8 +20,8 @@ type Turns = Call[][];
 const pay = (id: string): Call => ({ id, tool: 'pay' });
 const note = (id: string): Call => ({ id, tool: 'note' });
 
-/** Where the first process stops: inside a tool call, or inside the model's final answer. */
-type StopIn = { call: string } | 'final answer';
+/** Where the first process stops: inside a tool call, before a model turn, or inside the final answer. */
+type StopIn = { call: string } | { turn: number } | 'final answer';
 
 const kinds = ['durable', 'evented'] as const;
 const storageVersions = [1, 2] as const;
@@ -34,11 +34,15 @@ function approvalScenario({
   storageVersion,
   turns,
   stopIn,
+  hold,
+  onRecoveredChunk,
 }: {
   kind: (typeof kinds)[number];
   storageVersion: (typeof storageVersions)[number];
   turns: Turns;
   stopIn?: StopIn;
+  hold?: Parameters<typeof createRestartScenario>[0]['hold'];
+  onRecoveredChunk?: Parameters<typeof createRestartScenario>[0]['onRecoveredChunk'];
 }) {
   const runId = `recover-approved-${++runs}`;
   const gate = createGate();
@@ -61,7 +65,13 @@ function approvalScenario({
         doStream: async ({ prompt }) => {
           const answered = prompt.filter(message => message.role === 'tool').length;
           const turn = turns[answered];
-          if (!turn && generation === 1 && stopIn === 'final answer') await gate.wait();
+          if (
+            generation === 1 &&
+            ((!turn && stopIn === 'final answer') ||
+              (typeof stopIn === 'object' && 'turn' in stopIn && stopIn.turn === answered))
+          ) {
+            await gate.wait();
+          }
           return {
             stream: convertArrayToReadableStream([
               { type: 'stream-start', warnings: [] },
@@ -100,6 +110,8 @@ function approvalScenario({
     runId,
     storageVersion,
     build,
+    ...(hold ? { hold } : {}),
+    ...(onRecoveredChunk ? { onRecoveredChunk } : {}),
   });
   /** The run's row of `workflowName`, as process `generation` has it stored now. */
   const stored = async (generation: number, workflowName: string) => {
@@ -272,4 +284,107 @@ describe('recovery after an approved tool', () => {
         expect(executed).toEqual(approvedCallIsUnsettled ? [`${generation}:a`] : []);
       }
     }, 60_000);
+
+  // R2-2: evented recovery when a crash lands after the approved tool finished (same iteration).
+  for (const storageVersion of storageVersions)
+    it(`recovers an evented run that crashed after an approved tool finished [storage v${storageVersion}]`, async () => {
+      let approvedB = false;
+      const v2Cut = createGate();
+      const { runId, executed, scenario } = start({
+        kind: 'evented',
+        storageVersion,
+        turns: [[pay('a')], [pay('b')]],
+        // On v1, cut inside the nested iteration once `durable-tool-call` saved `a`'s success
+        // while the parent loop still holds the accepted resume for `a`.
+        ...(storageVersion === 1
+          ? {
+              hold: {
+                workflowName: DurableStepIds.AGENTIC_EXECUTION,
+                when: snapshot =>
+                  snapshot.status === 'running' &&
+                  (snapshot.context?.[DurableStepIds.TOOL_CALL] as any)?.status === 'success',
+              },
+            }
+          : {}),
+        onRecoveredChunk: (chunk, graph) => {
+          if (!approvedB && chunk.type === 'tool-call-approval' && chunk.payload?.toolCallId === 'b') {
+            approvedB = true;
+            void (graph as any).agent.approveToolCall({ runId, toolCallId: 'b' });
+          }
+        },
+      });
+      const original = await scenario.start(async ({ agent, workflows }) => {
+        if (storageVersion === 2) {
+          let held = false;
+          const origMerge = workflows.mergeWorkflowRunStepResult.bind(workflows);
+          workflows.mergeWorkflowRunStepResult = async (input: any) => {
+            const res = await origMerge(input);
+            if (
+              !held &&
+              input?.workflowName === DurableStepIds.AGENTIC_EXECUTION &&
+              input?.stepId === DurableStepIds.TOOL_CALL &&
+              input?.result?.status === 'success'
+            ) {
+              held = true;
+              await v2Cut.wait();
+            }
+            return res;
+          };
+          for (const method of ['appendWorkflowRunEntries', 'appendWorkflowRunEntriesContinuing'] as const) {
+            const origWrite = workflows[method].bind(workflows);
+            workflows[method] = async (input: any) => {
+              const res = await origWrite(input);
+              if (
+                !held &&
+                input?.workflowName === DurableStepIds.AGENTIC_EXECUTION &&
+                input?.steps?.[DurableStepIds.TOOL_CALL]?.status === 'success'
+              ) {
+                held = true;
+                await v2Cut.wait();
+              }
+              return res;
+            };
+          }
+        }
+        await untilApprovalNeeded((await agent.stream('go', { runId })).fullStream);
+        void agent.approveToolCall({ runId, toolCallId: 'a' });
+      });
+      try {
+        await (storageVersion === 1 ? original.held : v2Cut.reached);
+        const recovered = await scenario.restart(await original.checkpoint());
+        expect(approvedB).toBe(true);
+        expect(recovered.streamErrors).toEqual([]);
+        expect(recovered.text).toBe('done');
+        expect(executed).toEqual(['1:a', '2:b']);
+      } finally {
+        v2Cut.release();
+      }
+    }, 30_000);
+
+  // R2-3: storage v1 recovery between iterations preserves `__workflowKind` so the next approval succeeds.
+  it('approves a call after storage v1 recovery between iterations', async () => {
+    let approvedB = false;
+    const { runId, gate, executed, scenario } = start({
+      kind: 'durable',
+      storageVersion: 1,
+      turns: [[note('n')], [pay('b')]],
+      // Cut at turn 1 (after iteration 1's pruned result became iteration 2's input).
+      stopIn: { turn: 1 },
+      onRecoveredChunk: (chunk, graph) => {
+        if (!approvedB && chunk.type === 'tool-call-approval' && chunk.payload?.toolCallId === 'b') {
+          approvedB = true;
+          void (graph as any).agent.approveToolCall({ runId, toolCallId: 'b' });
+        }
+      },
+    });
+    const original = await scenario.start(async ({ agent }) => {
+      void agent.stream('go', { runId });
+    });
+    await gate.reached;
+    const recovered = await scenario.restart(await original.checkpoint());
+    expect(approvedB).toBe(true);
+    expect(recovered.streamErrors).toEqual([]);
+    expect(recovered.text).toBe('done');
+    expect(executed).toEqual(['1:n', '2:b']);
+  }, 30_000);
 });
