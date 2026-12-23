@@ -303,4 +303,20 @@ describe('createDurableBackgroundTaskCheckStep', () => {
     expect(result.stepResult.isContinued).toBe(false);
     expect(result.terminalToolResult).toBeUndefined();
   });
+
+  it('skips waiting and returns untouched when the run ended on an input tripwire', async () => {
+    const { waitForNextTask, getInitData } = setupRegistry({});
+    const step = createDurableBackgroundTaskCheckStep();
+    const input = { ...baseInput(), stepResult: { reason: 'tripwire', isContinued: false } };
+
+    const result = await (step as any).execute({
+      inputData: input,
+      retryCount: 0,
+      getInitData: () => ({ ...getInitData()(), inputTripwire: { reason: 'Policy violation' } }),
+    });
+
+    expect(result).toBe(input);
+    expect(waitForNextTask).not.toHaveBeenCalled();
+    expect(result.stepResult.isContinued).toBe(false);
+  });
 });

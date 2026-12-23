@@ -64,7 +64,9 @@ export function createDurableBackgroundTaskCheckStep() {
         runtimeResolution?: 'registry-required';
         options?: Pick<SerializableDurableOptions, 'skipBgTaskWait' | 'callOutputProcessors'>;
         state?: { threadId?: string; resourceId?: string };
+        inputTripwire?: unknown;
       }>();
+      if (typedInput.stepResult?.reason === 'tripwire' && initData.inputTripwire) return typedInput;
       const { runId, runtimeBindingId, agentId } = initData;
       const registryEntryBeforeAbortListener = getBoundRunRegistryEntry(runId, runtimeBindingId, params.mastra);
       if (
