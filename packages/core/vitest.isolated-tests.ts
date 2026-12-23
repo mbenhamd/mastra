@@ -113,6 +113,7 @@ export const isolatedTestFiles = [
   'src/evals/scoreTraces/scoreTrace.test.ts', // vi.mock
   'src/events/unix-socket-pubsub-lease-recovery.test.ts', // vi.mock
   'src/events/unix-socket-pubsub.test.ts', // heap
+  'src/harness/v1/terminal-subagent-result-zod-v3.test.ts', // vi.mock
   'src/hooks/index.test.ts', // global
   'src/knowledge/importers/__tests__/runner.test.ts', // vi.mock
   'src/knowledge/importers/read-once.test.ts', // vi.mock
