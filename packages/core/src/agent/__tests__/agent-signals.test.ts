@@ -7259,9 +7259,8 @@ describe('Agent signals', () => {
       },
     );
 
-    it.each([true, false])(
-      'distinguishes a replay from a handoff after observing another replica admit input (same run: %s)',
-      async sameRun => {
+    it('distinguishes a replay from a handoff after observing another replica admit input', async () => {
+      for (const sameRun of [true, false]) {
         const pubsub = new ControlledLeasePubSub();
         const runtime = new AgentThreadStreamRuntime();
         const memory = { resource: 'observer', thread: 'takeover' };
@@ -7280,20 +7279,23 @@ describe('Agent signals', () => {
           await pubsub.flush();
           expect(runtime.reserveRun(prepared, pubsub, 'observer')).toBeDefined();
           for (const input of [signal, signal, fresh]) {
+            // A replay retains its pre-run address. The handoff sends ordinary input to the successor.
+            const preRun = sameRun && input === signal;
             await pubsub.publish(topic, {
               type: 'signal-enqueued',
-              data: { type: 'signal-enqueued', runId, sourceId: 'remote', signal: input.toDataPart().data },
+              data: { type: 'signal-enqueued', runId, sourceId: 'remote', preRun, signal: input.toDataPart().data },
             });
           }
           await pubsub.flush();
+          expect(runtime.drainPendingSignals(runId, pubsub, 'pre-run')).toEqual([]);
           expect(runtime.drainPendingSignals(runId, pubsub).map(entry => entry.id)).toEqual(
             sameRun ? [fresh.id] : [signal.id, fresh.id],
           );
         } finally {
           runtime.releaseThreadRunReservation(runId, pubsub);
         }
-      },
-    );
+      }
+    });
 
     it('does not readmit consumed or cancelled input on duplicate control delivery', async () => {
       const scope = { resourceId: 'duplicate-control', threadId: 'duplicate-control' };
