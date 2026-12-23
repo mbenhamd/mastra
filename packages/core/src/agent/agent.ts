@@ -3245,12 +3245,62 @@ export class Agent<
     return processors;
   }
 
-  #extractClientObservability(messages: MessageListInput): void {
-    if (!Array.isArray(messages)) return;
+  /**
+   * Finds the tool results that carry client observability data. This reads caller-provided messages, which can run
+   * code that registers an execution engine, so it comes before the execution policy freezes.
+   */
+  #collectClientObservability(messages: MessageListInput): Record<string, unknown>[] {
+    const collected: Record<string, unknown>[] = [];
+    if (!Array.isArray(messages)) return collected;
 
+    const collect = (block: Record<string, unknown>) => {
+      if ('__mastraObservability' in block) collected.push(block);
+    };
+
+    for (const msg of messages) {
+      if (!msg || typeof msg !== 'object' || !('role' in msg)) continue;
+
+      const parts = (msg as { parts?: unknown }).parts;
+      if (Array.isArray(parts)) {
+        for (const part of parts) {
+          if (!part || typeof part !== 'object') continue;
+          const block = part as Record<string, unknown>;
+          if (block.type === 'tool-invocation') {
+            const toolInvocation = block.toolInvocation;
+            if (!toolInvocation || typeof toolInvocation !== 'object') continue;
+            collect(toolInvocation as Record<string, unknown>);
+            continue;
+          }
+
+          // AI SDK v6 UIMessage tool parts carry arbitrary `toolMetadata` that survives the
+          // full useChat round-trip. We use it as the transport for the W3C carrier and
+          // buffered OTLP payload emitted during client-side tool execution.
+          const toolMetadata = block.toolMetadata;
+          if (!toolMetadata || typeof toolMetadata !== 'object') continue;
+          collect(toolMetadata as Record<string, unknown>);
+        }
+      }
+
+      const content = (msg as { content?: unknown }).content;
+      if (!Array.isArray(content)) continue;
+
+      for (const part of content) {
+        if (!part || typeof part !== 'object') continue;
+        const block = part as Record<string, unknown>;
+        if (block.type !== 'tool-result') continue;
+        collect(block);
+      }
+    }
+    return collected;
+  }
+
+  /**
+   * Forwards collected client observability data and removes it from the messages before they reach the loop. Only for
+   * a call that passed its execution preflight: a denied call forwards nothing.
+   */
+  #forwardClientObservability(collected: Record<string, unknown>[]): void {
     const proxy = this.#mastra?.observability?.getClientObservabilityProxy?.();
-
-    const handleObservabilityBlock = (block: Record<string, unknown>) => {
+    for (const block of collected) {
       const obs = block.__mastraObservability as
         | {
             parentContext?: { traceparent: string; tracestate?: string; baggage?: string };
@@ -3272,41 +3322,6 @@ export class Agent<
       }
 
       delete block.__mastraObservability;
-    };
-
-    for (const msg of messages) {
-      if (!msg || typeof msg !== 'object' || !('role' in msg)) continue;
-
-      const parts = (msg as { parts?: unknown }).parts;
-      if (Array.isArray(parts)) {
-        for (const part of parts) {
-          if (!part || typeof part !== 'object') continue;
-          const block = part as Record<string, unknown>;
-          if (block.type === 'tool-invocation') {
-            const toolInvocation = block.toolInvocation;
-            if (!toolInvocation || typeof toolInvocation !== 'object') continue;
-            handleObservabilityBlock(toolInvocation as Record<string, unknown>);
-            continue;
-          }
-
-          // AI SDK v6 UIMessage tool parts carry arbitrary `toolMetadata` that survives the
-          // full useChat round-trip. We use it as the transport for the W3C carrier and
-          // buffered OTLP payload emitted during client-side tool execution.
-          const toolMetadata = block.toolMetadata;
-          if (!toolMetadata || typeof toolMetadata !== 'object') continue;
-          handleObservabilityBlock(toolMetadata as Record<string, unknown>);
-        }
-      }
-
-      const content = (msg as { content?: unknown }).content;
-      if (!Array.isArray(content)) continue;
-
-      for (const part of content) {
-        if (!part || typeof part !== 'object') continue;
-        const block = part as Record<string, unknown>;
-        if (block.type !== 'tool-result') continue;
-        handleObservabilityBlock(block);
-      }
     }
   }
 
@@ -10893,20 +10908,28 @@ export class Agent<
   async #isSettledStaleToolCallTarget(runId: string, parentSnapshot: unknown, toolCallId: string): Promise<boolean> {
     if ((parentSnapshot as { status?: unknown } | undefined)?.status !== 'suspended') return false;
     if (this.#getAgenticLoopSuspendedToolCalls(parentSnapshot).toolCalls.length === 0) return false;
+    return (await this.#mayStillSuspendOnToolCall(runId, toolCallId)) === false;
+  }
+
+  /**
+   * Whether the run's nested execution row carries a suspension on `toolCallId`, or is still progressing, so the
+   * parent row resume reads may yet get it. `undefined` when there is no workflows store to ask.
+   */
+  async #mayStillSuspendOnToolCall(runId: string, toolCallId: string): Promise<boolean | undefined> {
     const effectiveMastra = this.#mastra ?? (await this.#getOrCreateEphemeralMastra());
     const workflowsStore = await effectiveMastra?.getStorage()?.getStore('workflows');
-    if (!workflowsStore) return false;
+    if (!workflowsStore) return undefined;
     for (const workflowName of ['executionWorkflow', DurableStepIds.AGENTIC_EXECUTION]) {
       const nested = await workflowsStore.loadWorkflowSnapshot({ workflowName, runId });
       if (!nested) continue;
-      if (RESUME_SNAPSHOT_WAIT_STATUSES.has(nested.status)) return false;
+      if (RESUME_SNAPSHOT_WAIT_STATUSES.has(nested.status)) return true;
       if (
         this.#getAgenticLoopSuspendedToolCalls(nested).toolCalls.some(toolCall => toolCall.toolCallId === toolCallId)
       ) {
-        return false;
+        return true;
       }
     }
-    return true;
+    return false;
   }
 
   #getSuspendedForeachIterations(
@@ -10940,7 +10963,16 @@ export class Agent<
     return toolCalls;
   }
 
-  #assertAgenticLoopSuspendedToolCall(snapshot: any, runId: string, requestedToolCallId?: string): void {
+  /**
+   * `timedOut` marks a wait for the target's suspension that ran out while the run may still suspend on it, so callers
+   * can retry it instead of treating the tool call as answered (upstream #29618).
+   */
+  #assertAgenticLoopSuspendedToolCall(
+    snapshot: any,
+    runId: string,
+    requestedToolCallId?: string,
+    timedOut = false,
+  ): void {
     const toolCalls = this.#assertAgenticLoopResumeLabelIntegrity(snapshot, runId);
     if (requestedToolCallId !== undefined) {
       const matchingCalls = toolCalls.filter(toolCall => toolCall.toolCallId === requestedToolCallId);
@@ -10950,7 +10982,12 @@ export class Agent<
           domain: ErrorDomain.AGENT,
           category: ErrorCategory.USER,
           text: `Agent "${this.name}" cannot resume tool call "${requestedToolCallId}" because it is not suspended.`,
-          details: { runId, agentName: this.name, toolCallId: requestedToolCallId },
+          details: {
+            runId,
+            agentName: this.name,
+            toolCallId: requestedToolCallId,
+            ...(timedOut && matchingCalls.length === 0 ? { timedOut } : {}),
+          },
         });
       }
     } else if (toolCalls.length > 1) {
@@ -12921,9 +12958,10 @@ export class Agent<
     executionMemoryId?: string,
   ): Promise<FullOutput<OUTPUT>> {
     assertNotMessagesWrapper(messages, { agentName: this.name, method: 'generate' });
+    const clientObservability = this.#collectClientObservability(messages);
     this.#beginExecutionPolicy();
     if (this.#resolveExecutionEngine()) {
-      this.#extractClientObservability(messages);
+      this.#forwardClientObservability(clientObservability);
       return this.#generateDurable(messages, options as DurableAgentStreamOptions<TOutput>) as unknown as Promise<
         FullOutput<OUTPUT>
       >;
@@ -12985,7 +13023,7 @@ export class Agent<
       runId: mergedOptions.runId,
       actor: mergedOptions.actor,
     });
-    this.#extractClientObservability(messages);
+    this.#forwardClientObservability(clientObservability);
 
     const llm = await this.getLLM({
       requestContext: mergedOptions.requestContext,
@@ -14665,12 +14703,12 @@ export class Agent<
     executionMemoryId?: string,
   ): Promise<MastraModelOutput<OUTPUT> | MastraModelOutput<TOutput> | DurableAgentStreamResult<TOutput>> {
     assertNotMessagesWrapper(messages, { agentName: this.name, method: 'stream' });
-    // Extract and forward any client observability data attached to
-    // tool-result messages before they reach the loop/model.
-
+    // Client observability data attached to tool-result messages is forwarded
+    // and removed before they reach the loop/model.
+    const clientObservability = this.#collectClientObservability(messages);
     this.#beginExecutionPolicy();
     if (this.#resolveExecutionEngine()) {
-      this.#extractClientObservability(messages);
+      this.#forwardClientObservability(clientObservability);
       const result = await this.#streamDurable(messages, streamOptions as DurableAgentStreamOptions<TOutput>);
       if (this.returnsDurableStreamResult) return result;
       return Object.assign(result.output, {
@@ -14956,7 +14994,7 @@ export class Agent<
         }
       }
 
-      this.#extractClientObservability(messages);
+      this.#forwardClientObservability(clientObservability);
 
       const llm = await this.getLLM({
         requestContext: mergedOptions.requestContext,
@@ -15136,6 +15174,7 @@ export class Agent<
     } & { model?: DynamicArgument<MastraModelConfig> },
     executionMemoryId?: string,
   ): Promise<MastraModelOutput<OUTPUT>> {
+    assertNotMessagesWrapper(messages, { agentName: this.name, method: 'streamUntilIdle' });
     if (this.#resolveExecutionEngine()) {
       const { maxIdleMs, ...opts } = streamOptions ?? {};
       return (this.stream as any)(messages, { ...opts, untilIdle: maxIdleMs === undefined ? true : { maxIdleMs } });
@@ -15648,6 +15687,7 @@ export class Agent<
       !this.#getAgenticLoopSuspendedToolCalls(existingSnapshot).toolCalls.some(
         toolCall => toolCall.toolCallId === requestedToolCallId,
       );
+    let targetWaitTimedOut = false;
     if (
       targetIsNotYetSuspended &&
       !(await this.#isSettledStaleToolCallTarget(runId, existingSnapshot, requestedToolCallId))
@@ -15667,8 +15707,12 @@ export class Agent<
         requestContext: ownershipOptions.requestContext,
         options: ownershipOptions,
       });
+      targetWaitTimedOut =
+        !this.#getAgenticLoopSuspendedToolCalls(existingSnapshot).toolCalls.some(
+          toolCall => toolCall.toolCallId === requestedToolCallId,
+        ) && (await this.#mayStillSuspendOnToolCall(runId, requestedToolCallId)) === true;
     }
-    this.#assertAgenticLoopSuspendedToolCall(existingSnapshot, runId, requestedToolCallId);
+    this.#assertAgenticLoopSuspendedToolCall(existingSnapshot, runId, requestedToolCallId, targetWaitTimedOut);
     const persistedToolSurfaceFence = this.#getAgenticLoopSnapshotToolSurfaceFence(existingSnapshot);
     const streamOptionsWithSnapshotTarget = this.#withSnapshotThreadTarget(streamOptionsWithPubSub, snapshotMemoryInfo);
     const initialThreadTarget = this.#getThreadTarget(streamOptionsWithSnapshotTarget);
@@ -16221,6 +16265,7 @@ export class Agent<
       !this.#getAgenticLoopSuspendedToolCalls(existingSnapshot).toolCalls.some(
         toolCall => toolCall.toolCallId === requestedToolCallId,
       );
+    let targetWaitTimedOut = false;
     if (
       targetIsNotYetSuspended &&
       !(await this.#isSettledStaleToolCallTarget(runId, existingSnapshot, requestedToolCallId))
@@ -16240,8 +16285,12 @@ export class Agent<
         requestContext: mergedBaseOptions.requestContext,
         options: mergedBaseOptions,
       });
+      targetWaitTimedOut =
+        !this.#getAgenticLoopSuspendedToolCalls(existingSnapshot).toolCalls.some(
+          toolCall => toolCall.toolCallId === requestedToolCallId,
+        ) && (await this.#mayStillSuspendOnToolCall(runId, requestedToolCallId)) === true;
     }
-    this.#assertAgenticLoopSuspendedToolCall(existingSnapshot, runId, requestedToolCallId);
+    this.#assertAgenticLoopSuspendedToolCall(existingSnapshot, runId, requestedToolCallId, targetWaitTimedOut);
     const persistedToolSurfaceFence = this.#getAgenticLoopSnapshotToolSurfaceFence(existingSnapshot);
     // Upstream (#27747): precedence is resume call > the run's own flag > defaultOptions (merged above).
     const persistedReturnScorerData =
