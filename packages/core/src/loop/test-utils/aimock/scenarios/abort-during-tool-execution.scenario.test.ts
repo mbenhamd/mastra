@@ -300,8 +300,6 @@ describeForAllEngines(
               id: 'check',
               description: 'Check the account before continuing',
               inputSchema: z.object({}),
-              // A suspend-capable tool runs in the foreach, not eagerly.
-              suspendSchema: z.object({ question: z.string() }),
               execute: async () => {
                 await paymentFinished.promise;
                 controller.abort();
@@ -324,7 +322,9 @@ describeForAllEngines(
               { endpoint: 'chat', hasToolResult: false },
               {
                 toolCalls: [
-                  { id: 'call_check', name: 'check', arguments: {} },
+                  // A call that carries a background override runs in the foreach, not eagerly, and lets the
+                  // calls after it start. A tool that can suspend would hold them back.
+                  { id: 'call_check', name: 'check', arguments: { _background: { enabled: false } } },
                   { id: 'call_payment', name: 'payment', arguments: {} },
                 ],
               },

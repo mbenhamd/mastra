@@ -54,6 +54,11 @@ export const STEP_CONTENT_KEY = createRunScopeKey<LocatedStepContent>('loop:step
 export const STEP_WORKSPACE_KEY = createRunScopeKey<Workspace>('loop:stepWorkspace');
 export const TOOL_APPROVAL_VERDICTS_KEY =
   createRunScopeKey<Map<string, ResolvedToolApproval>>('loop:toolApprovalVerdicts');
+/**
+ * Ids of the calls in a resumed batch that must still ask before they run: the batch parked on an
+ * approval that neither its tools nor the stored policy explain (see the foreach in `loop-builder.ts`).
+ */
+export const UNEXPLAINED_APPROVAL_CALLS_KEY = createRunScopeKey<Set<string>>('loop:unexplainedApprovalCalls');
 /** Usage retained out of band until the suspended step finishes (PF-5349). */
 export const STEP_USAGE_KEY = createRunScopeKey<LanguageModelUsage | undefined>('loop:stepUsage');
 /** Provider metadata consumed by the first suspension chunk of the step. */

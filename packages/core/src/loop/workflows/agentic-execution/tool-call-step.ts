@@ -83,6 +83,7 @@ import {
   THREAD_EXISTS_KEY,
   THREAD_ID_KEY,
   TOOL_APPROVAL_VERDICTS_KEY,
+  UNEXPLAINED_APPROVAL_CALLS_KEY,
   TOOL_PAYLOAD_TRANSFORM_KEY,
 } from '../../run-scope-keys';
 import { approvalResumeSchema } from '../../shared/approval-schema';
@@ -1041,7 +1042,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         const rawSuspendData = executionContext.suspendData as
           | {
               toolCallId?: string;
-              requireToolApproval?: { toolCallId?: string };
+              requireToolApproval?: { toolCallId?: string; approvalReasons?: string[] };
               toolCallResume?: { toolCallId?: string };
             }
           | undefined;
@@ -1498,6 +1499,15 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           };
         }
 
+        // The resumed call runs before the rest of its batch. An approval that a delegated run asked
+        // for, or an approval-shaped answer to a suspension, never gated the calls next to it. The
+        // session permission that asked for this one is read again for each call.
+        const ownSuspendData = suspendData as typeof rawSuspendData;
+        const askedBySessionPermission = ownSuspendData?.requireToolApproval?.approvalReasons?.includes('policy');
+        if (workflowResumeData !== undefined && (!isApprovalResumeData || askedBySessionPermission)) {
+          writeScoped(scopeCtx, UNEXPLAINED_APPROVAL_CALLS_KEY, 'unexplainedApprovalCalls', undefined);
+        }
+
         if (needsCanonicalArgsRestore) {
           args = structuredClone(storedResumeMetadata!.canonicalArgs);
           expectedIdentityDigest = createToolCallIdentityDigest({
@@ -1784,14 +1794,18 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         // With no policy, a fresh call handed a sibling's approval payload still asks, as it did before
         // suspend data was matched to its call: a run stored before function policies left a stand-in
         // has nothing else that says its calls need approval. A delegated approval never gated a sibling.
+        // A call that starts after the approved one has finished is not handed its payload; the foreach
+        // lists it in UNEXPLAINED_APPROVAL_CALLS_KEY instead.
         const siblingSuspendData = executionContext.suspendData as
           | { requireToolApproval?: unknown; suspendedToolRunId?: unknown }
           | undefined;
         const siblingApprovalWithoutPolicy =
           requireToolApproval === undefined &&
           suspendData === undefined &&
-          !!siblingSuspendData?.requireToolApproval &&
-          !siblingSuspendData?.suspendedToolRunId;
+          ((!!siblingSuspendData?.requireToolApproval && !siblingSuspendData?.suspendedToolRunId) ||
+            readScoped(scopeCtx, UNEXPLAINED_APPROVAL_CALLS_KEY, 'unexplainedApprovalCalls')?.has(
+              inputData.toolCallId,
+            ) === true);
         // Upstream #24763: reuse the scheduling evaluation (verdict AND its reasons) so a
         // possibly stateful policy runs exactly once per call.
         const approvalRequirement =

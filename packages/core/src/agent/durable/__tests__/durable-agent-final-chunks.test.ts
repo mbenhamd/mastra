@@ -115,7 +115,8 @@ async function tailRunStream(pubsub: EventEmitterPubSub, runId: string) {
 
 /**
  * An output processor that counts, per instance, each chunk it sees, and replaces `from` with `to` in
- * text and tool results, as a redacting processor does.
+ * text and tool results, as a redacting processor does. It keeps the call's id and tool name: a chunk
+ * whose call identity a processor changed is withheld from readers.
  */
 function rewriting(id: string, from: string, to: string, seen: Array<{ host: string; type: string }>, host: string) {
   return {
@@ -130,7 +131,9 @@ function rewriting(id: string, from: string, to: string, seen: Array<{ host: str
         return { ...part, payload: { ...part.payload, text: part.payload.text.replaceAll(from, to) } };
       }
       if (part.type === 'tool-result' || part.type === 'tool-error') {
-        return JSON.parse(JSON.stringify(part).replaceAll(from, to));
+        const { toolCallId, toolName } = part.payload;
+        const rewritten = JSON.parse(JSON.stringify(part).replaceAll(from, to));
+        return { ...rewritten, payload: { ...rewritten.payload, toolCallId, toolName } };
       }
       return part;
     },
@@ -386,13 +389,15 @@ describe('output processors on a run whose steps execute in another process', ()
     expect(full?.error).toBeUndefined();
     expect(modelCalls).toEqual(['A', 'B']);
     const callerError = chunks.find(chunk => chunk.type === 'tool-error');
-    expect(JSON.stringify(callerError)).toContain('lookup[city]');
-    expect(JSON.stringify(callerError)).not.toContain('Paris');
+    expect(callerError?.payload.toolName).toBe('lookupParis');
+    expect(JSON.stringify(callerError?.payload.error)).toContain('lookup[city]');
+    expect(JSON.stringify(callerError?.payload.error)).not.toContain('Paris');
     // What crossed the pubsub is already rewritten and marked, so a reader without processors shows it too.
     const published = tail.filter(event => event.data?.type === 'tool-error');
     expect(published).toHaveLength(1);
     expect(published[0]!.outputProcessed).toBe(true);
-    expect(JSON.stringify(published[0]!.data)).not.toContain('Paris');
+    expect(JSON.stringify(published[0]!.data.payload.error)).toContain('lookup[city]');
+    expect(JSON.stringify(published[0]!.data.payload.error)).not.toContain('Paris');
     // B ran the processor on it; the caller's reader did not run it again.
     expect(seen.filter(entry => entry.type === 'tool-error')).toEqual([{ host: 'B', type: 'tool-error' }]);
     // Each chunk the caller read went through the processor exactly once, whichever process produced it.
