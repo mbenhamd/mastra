@@ -62,7 +62,6 @@ import type {
 import { RegisteredLogger } from '../logger';
 import { AGENTIC_EXECUTION_WORKFLOW_ID, AGENTIC_LOOP_WORKFLOW_ID } from '../loop/loop-builder';
 import { networkLoop } from '../loop/network';
-import { LOCAL_MODEL_REQUEST_KEY } from '../loop/run-scope-keys';
 import { recordDelegationFailure } from '../loop/shared/delegation-outcome';
 import { executionFailureTermination } from '../loop/shared/execution-outcome';
 import {
@@ -75,7 +74,6 @@ import type { AgenticLoopEditedApprovalResumeLoader, AgentLoopResumeClaim } from
 import { withDefaultToolCallConcurrencyLimit } from '../loop/workflows/agentic-execution/tool-call-concurrency';
 import type { Mastra } from '../mastra';
 import { mastraCtorHolder } from '../mastra/mastra-ctor-holder';
-import { createRunScope } from '../mastra/run-scope';
 import { DEFAULT_RESTART_CONCURRENCY, runWithConcurrency } from '../mastra/run-with-concurrency';
 import type { VersionOverrides } from '../mastra/types';
 import { persistGeneratedMessages } from '../memory/internal';
@@ -271,6 +269,7 @@ import {
   writeProducedThreadParts,
 } from './durable/execution-stream-publisher';
 import type { ProducedThreadWrite } from './durable/execution-stream-publisher';
+import { createLocalRequestReader } from './durable/local-request-reader';
 import { detachFullStreamOnEnd } from './durable/observe-full-stream';
 import type { PreparationOptions, PreparationResult } from './durable/preparation';
 import {
@@ -616,17 +615,6 @@ function idleContinuationOptions(
       thread: runThread && runThreadId === resolved.threadId ? runThread : resolved.threadId,
       resource: resolved.resourceId,
     },
-  };
-}
-
-function createLocalRequestReader(runId: string, entry: RunRegistryEntry, mastra: Mastra | undefined) {
-  const scope = (entry.runScope ??= createRunScope());
-  scope.delete(LOCAL_MODEL_REQUEST_KEY);
-  const fence = entry.executionFence;
-  return () => {
-    const current = getRunRegistryEntry(runId, mastra);
-    if (current?.runScope !== scope || current.executionFence !== fence || fence?.isLost()) return undefined;
-    return scope.get(LOCAL_MODEL_REQUEST_KEY);
   };
 }
 

@@ -488,6 +488,8 @@ export interface PreparationResult<_OUTPUT = undefined> {
   threadId?: string;
   /** Resource ID if using memory */
   resourceId?: string;
+  /** The agent defaults this run was prepared with. Callbacks on them apply to the call that starts the run. */
+  defaultOptions?: AgentExecutionOptions<_OUTPUT>;
 }
 
 /**
@@ -1771,6 +1773,7 @@ async function prepareInScope<OUTPUT>(
       messageList,
       threadId,
       resourceId,
+      defaultOptions,
     };
   } catch (error) {
     if (toolSurfaceFenceOwnerId) {
