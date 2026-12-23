@@ -7,6 +7,8 @@ Fixed agent threads that lost messages, showed the wrong end of a run, or stoppe
 **`generate()` on a busy thread**
 
 - `agent.generate()` on a thread with a run in progress now waits for that run to end, as `agent.stream()` does. Two concurrent calls no longer interleave their messages. Read-only and threadless calls do not wait.
+- As with `agent.stream()`, a suspended `agent.generate()` (waiting on tool approval or `suspend()`) now parks on its thread and holds its thread lease until resumed (`resumeGenerate()`, `approveToolCallGenerate()`, `declineToolCallGenerate()`, or `resumeStream()`), aborted (`abortRunStream()`), or expired by the suspended-run TTL. While parked, signals sent to the thread route to the parked run, and runs started from another process abort with an empty result until the parked run is resumed or aborted.
+- Resuming a suspended run with `resumeGenerate()`, `approveToolCallGenerate()`, or `declineToolCallGenerate()` now registers the resumed turn on the thread runtime so completion releases the thread lease and drains queued input (and a re-suspension remains tracked).
 - This also applies to a tool that calls `generate()` on the thread of the run it belongs to: that call now waits for its own run. Give the inner call a different thread, no thread, or read-only memory.
 - As with `agent.stream()`, a `runId` can be in use by only one call at a time: a second `generate()` with memory and the `runId` of a call still in progress fails with `is already reserved`.
 - As with `agent.stream()`, the `abortSignal` a tool receives follows the caller's signal while the run is in progress, and no longer after the run has ended.

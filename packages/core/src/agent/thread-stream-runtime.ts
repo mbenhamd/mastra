@@ -4129,7 +4129,7 @@ export class AgentThreadStreamRuntime {
     void output
       ._waitUntilFinished()
       .then(() => {
-        if (output.status !== 'failed' || output._hasFinishedModelStep()) return;
+        if (output.status !== 'failed' || output._hasFinishedModelStep() || output._hasStartedToolCall?.()) return;
         const acceptedMessage = state.acceptedIdleMessagesByIdentity.get(identity);
         if (acceptedMessage?.runId === runId && !acceptedMessage.admission) {
           state.acceptedIdleMessagesByIdentity.delete(identity);
@@ -4140,10 +4140,11 @@ export class AgentThreadStreamRuntime {
 
   /**
    * PF-11783: the same release for the fork's payload ledger, which answers a retry
-   * by signal id. A run that failed before any model step finished ran no turn, so a
-   * later send under that id (a notification the store put back to `pending`, with
-   * new delivery metadata) starts a run instead of being refused. A signal with a
-   * logical message id keeps its record: its sender owns that retry decision.
+   * by signal id. A run that failed before any model step finished or any tool call
+   * started ran no irreversible work, so a later send under that id (a notification
+   * the store put back to `pending`, with new delivery metadata) starts a run
+   * instead of being refused. A signal with a logical message id keeps its record:
+   * its sender owns that retry decision.
    */
   #forgetAdmissionIfRunFailsBeforeModelStep(
     state: AgentThreadRuntimeState,
@@ -4158,7 +4159,7 @@ export class AgentThreadStreamRuntime {
     void output
       ._waitUntilFinished()
       .then(() => {
-        if (output.status !== 'failed' || output._hasFinishedModelStep()) return;
+        if (output.status !== 'failed' || output._hasFinishedModelStep() || output._hasStartedToolCall?.()) return;
         this.#forgetSignalAdmission(state, key, runId, signal);
         this.#forgetCallerSignalsForRun(state, runId);
       })

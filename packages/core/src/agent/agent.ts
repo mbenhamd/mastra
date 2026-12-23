@@ -952,6 +952,8 @@ interface ThreadTurnReservation {
   target?: { resourceId?: string; threadId?: string };
   /** The run whose stream PubSub is remembered, to forget it when the run fails to start. */
   trackedPubSub?: { runId?: string; resourceId?: string; threadId?: string };
+  /** The prepared run's abort signal, so early failures without a reservation still release its listener and entry. */
+  preparedAbortSignal?: AbortSignal;
 }
 
 function isReadOnlyMemoryExecution(memory: AgentExecutionOptions<any>['memory']): boolean {
@@ -2048,6 +2050,7 @@ export class Agent<
     options: OPTIONS,
     pubsub: PubSub,
     reservation: ThreadTurnReservation,
+    turnOptions?: { isResume?: boolean },
   ): Promise<OPTIONS & { _pubsub: PubSub }> {
     const isReadOnlyThreadRun = isReadOnlyMemoryExecution(options.memory);
     await agentThreadStreamRuntime.waitForCrossAgentThreadRun(
@@ -2099,16 +2102,21 @@ export class Agent<
       // owned reservation makes this wait return as soon as it is ready.
       await agentThreadStreamRuntime.waitForThreadRunReservation(options, pubsub, this.id);
     }
+    if (turnOptions?.isResume && options.runId) {
+      // PF-5928 (upstream #26871 over fork PF-513): resuming a parked suspension is a new attempt.
+      agentThreadStreamRuntime.admitParkedRunResume(options.runId, pubsub);
+    }
     const preparedOptions = {
       ...agentThreadStreamRuntime.prepareRunOptions(
         options,
         pubsub,
-        this as Agent<any, any, any, any>,
+        turnOptions?.isResume ? undefined : (this as Agent<any, any, any, any>),
         // Upstream (#27791): an abort that fences this run's suspension drops its stored rows.
         this.#abortedSuspendedRunCleanup(options.runId!),
       ),
       _pubsub: pubsub,
     } as OPTIONS & { _pubsub: PubSub };
+    reservation.preparedAbortSignal = preparedOptions.abortSignal;
     this.#rememberThreadStreamPubSub(preparedOptions, pubsub);
     reservation.trackedPubSub = { runId: preparedOptions.runId, ...this.#getThreadTarget(preparedOptions) };
     return preparedOptions;
@@ -2128,6 +2136,7 @@ export class Agent<
       this.#forgetThreadStreamPubSub(options);
       reservation.release();
       reservation.release = undefined;
+      reservation.preparedAbortSignal = undefined;
       return;
     }
 
@@ -2137,14 +2146,21 @@ export class Agent<
       options as unknown as AgentExecutionOptions<any>,
       options._pubsub,
     );
+    reservation.preparedAbortSignal = undefined;
     this.#trackThreadStreamPubSub(output, options, completion);
   }
 
   /** Frees the thread of a run that failed before it was registered. */
   #giveUpThreadTurn(reservation: ThreadTurnReservation, runId: string | undefined, pubsub: PubSub) {
     if (reservation.trackedPubSub) this.#forgetThreadStreamPubSubForTarget(reservation.trackedPubSub);
-    if (reservation.release) reservation.release();
-    else agentThreadStreamRuntime.rejectUnregisteredRun(runId, pubsub);
+    if (reservation.release) {
+      reservation.release();
+    } else {
+      if (runId && reservation.preparedAbortSignal) {
+        agentThreadStreamRuntime.releaseThreadRunReservation(runId, pubsub, undefined, reservation.preparedAbortSignal);
+      }
+      agentThreadStreamRuntime.rejectUnregisteredRun(runId, pubsub);
+    }
   }
 
   #resolveThreadStreamPubSub(options: { runId?: string; threadId?: string; resourceId?: string }): PubSub | undefined {
@@ -16097,7 +16113,16 @@ export class Agent<
 
       if (result.status !== 'success') {
         this.#forgetThreadStreamPubSub(preparedOptionsWithPubSub);
-        releaseReservedRun?.();
+        if (releaseReservedRun) {
+          releaseReservedRun();
+        } else if (runId && preparedOptionsWithPubSub.abortSignal) {
+          agentThreadStreamRuntime.releaseThreadRunReservation(
+            runId,
+            pubsub,
+            undefined,
+            preparedOptionsWithPubSub.abortSignal,
+          );
+        }
         if (result.status === 'failed') {
           throw new MastraError(
             {
@@ -16159,7 +16184,16 @@ export class Agent<
       } else {
         this.#forgetThreadStreamPubSub(streamOptionsWithSnapshotTarget ?? {});
       }
-      releaseReservedRun?.();
+      if (releaseReservedRun) {
+        releaseReservedRun();
+      } else if (runId && preparedOptionsWithPubSub?.abortSignal) {
+        agentThreadStreamRuntime.releaseThreadRunReservation(
+          runId,
+          pubsub,
+          undefined,
+          preparedOptionsWithPubSub.abortSignal,
+        );
+      }
       throw error;
     }
   }
@@ -16211,14 +16245,12 @@ export class Agent<
   ): Promise<FullOutput<OUTPUT>> {
     if (this.#resolveExecutionEngine())
       return this.#resumeDurableGenerate(Array.from(arguments)) as unknown as Promise<FullOutput<OUTPUT>>;
-    const releaseResumeHold = agentThreadStreamRuntime.holdParkedRunForResume(options?.runId ?? '', this.getPubSub());
-    let completed = false;
+    const pubsub = (options as { _pubsub?: PubSub } | undefined)?._pubsub ?? this.getPubSub();
+    const releaseResumeHold = agentThreadStreamRuntime.holdParkedRunForResume(options?.runId ?? '', pubsub);
     try {
-      const result = await this.#resumePlainGenerate<OUTPUT>(resumeData, options, executionMemoryId);
-      completed = result.finishReason !== 'suspended';
-      return result;
+      return await this.#resumePlainGenerate<OUTPUT>(resumeData, options, executionMemoryId);
     } finally {
-      releaseResumeHold({ startQueuedTurn: completed });
+      releaseResumeHold();
     }
   }
 
@@ -16346,14 +16378,21 @@ export class Agent<
     const runAutoResume = options?.autoResumeSuspendedTools ?? findLatestSuspendedAutoResume(existingSnapshot);
     if (runAutoResume !== undefined) mergedBaseOptions.autoResumeSuspendedTools = runAutoResume;
     // Upstream (#26593): a resumed run keeps the scopes it suspended with. Ownership above is
-    // verified against the caller's own options; execution uses the run-scoped copy.
-    const { options: mergedOptions, resolved: resolvedScopes } = await this.#resolveRunScopes(mergedBaseOptions, {
-      callScopes: options?.scopes,
-      defaultScopes: defaultOptions?.scopes,
-      existingSnapshot,
-    });
+    // verified against the caller's own options; execution uses the run-scoped copy and carries
+    // the snapshot's thread/resource target when the caller omitted memory.
+    const mergedBaseWithSnapshotTarget =
+      this.#withSnapshotThreadTarget(mergedBaseOptions, snapshotMemoryInfo) ?? mergedBaseOptions;
+    const { options: mergedOptions, resolved: resolvedScopes } = await this.#resolveRunScopes(
+      mergedBaseWithSnapshotTarget,
+      {
+        callScopes: options?.scopes,
+        defaultScopes: defaultOptions?.scopes,
+        existingSnapshot,
+      },
+    );
     // Scope resolution keeps (or replaces with a run-scoped copy) the context set above.
     mergedOptions.requestContext ??= mergedBaseOptions.requestContext;
+    if (runId) mergedOptions.runId = runId;
     // Upstream (#27130): reject resume data that fails the tool's resumeSchema while still suspended.
     await this.#validateToolResumeData({
       snapshot: existingSnapshot,
@@ -16365,9 +16404,7 @@ export class Agent<
       runId,
       method: 'resumeGenerate',
     });
-    const loopOptions = { ...mergedOptions };
     const actor = mergedOptions.actor;
-    delete loopOptions.actor;
 
     await this.#assertAgentExecutionPreflight(mergedOptions.requestContext, {
       memory: mergedOptions.memory,
@@ -16404,14 +16441,27 @@ export class Agent<
       });
     }
 
-    let result;
+    const pubsub =
+      (options as { _pubsub?: PubSub } | undefined)?._pubsub ?? this.getPubSub() ?? defaultAgentThreadPubSub;
+    const reservation: ThreadTurnReservation = { owned: false };
+    let fenceRequestContext = mergedOptions.requestContext;
+    let output: MastraModelOutput<OUTPUT>;
     let stagedToolSurfaceFenceRestore = false;
     let resumeClaim: AgentLoopResumeClaim | undefined;
     try {
-      // Generation resumes must also refuse a thread taken by a successor.
-      await agentThreadStreamRuntime.reacquireParkedRunLease(runId, this.getPubSub());
-      if (persistedToolSurfaceFence) {
-        stageToolSurfaceFenceRestore(mergedOptions.requestContext, runId, persistedToolSurfaceFence);
+      if (runId && this.#getThreadTarget(mergedOptions).threadId && !isReadOnlyMemoryExecution(mergedOptions.memory)) {
+        // The suspended segment's terminal delivery can lag its provider; let it
+        // park before this same-run resume reserves the thread.
+        const priorSegmentSettlement = agentThreadStreamRuntime.waitForSuspendedSegmentSettlement(runId, pubsub);
+        if (priorSegmentSettlement) await priorSegmentSettlement;
+      }
+      // Generation resumes must also refuse a thread taken by a successor, before
+      // reserving the thread clears the parked record.
+      await agentThreadStreamRuntime.reacquireParkedRunLease(runId, pubsub);
+      const preparedOptions = await this.#takeThreadTurn(mergedOptions, pubsub, reservation, { isResume: true });
+      fenceRequestContext = preparedOptions.requestContext ?? mergedOptions.requestContext;
+      if (persistedToolSurfaceFence && fenceRequestContext) {
+        stageToolSurfaceFenceRestore(fenceRequestContext, runId, persistedToolSurfaceFence);
         stagedToolSurfaceFenceRestore = true;
       }
       // Upstream (#26688): claim the suspended agentic-loop row for exactly one resume, after every
@@ -16424,9 +16474,9 @@ export class Agent<
         toolCallId: requestedToolCallId,
         method: 'resumeGenerate',
       });
-      result = await this.#execute(
+      const result = await this.#execute(
         {
-          ...loopOptions,
+          ...preparedOptions,
           actor,
           structuredOutput: mergedOptions.structuredOutput
             ? {
@@ -16444,64 +16494,71 @@ export class Agent<
             claim: resumeClaim,
           },
           methodType: 'generate',
+          _pubsub: pubsub,
           _toolSurfaceFenceOwnerId: toolSurfaceFenceOwnerId,
           // Use agent's maxProcessorRetries as default, allow options to override
           maxProcessorRetries: mergedOptions.maxProcessorRetries ?? this.#maxProcessorRetries,
         } as unknown as InnerAgentExecutionOptions<OUTPUT> & { _threadStreamPubSub?: PubSub },
         executionMemoryId,
       );
+
+      if (result.status !== 'success') {
+        if (result.status === 'failed') {
+          throw new MastraError(
+            {
+              id: 'AGENT_GENERATE_FAILED',
+              domain: ErrorDomain.AGENT,
+              category: ErrorCategory.USER,
+            },
+            // pass original error to preserve stack trace
+            result.error,
+          );
+        }
+        throw new MastraError({
+          id: 'AGENT_GENERATE_UNKNOWN_ERROR',
+          domain: ErrorDomain.AGENT,
+          category: ErrorCategory.USER,
+          text: 'An unknown error occurred while generating',
+        });
+      }
+
+      if (typeof result.result?.getFullOutput !== 'function') {
+        throw new MastraError({
+          id: 'AGENT_GENERATE_MALFORMED_RESULT',
+          domain: ErrorDomain.AGENT,
+          category: ErrorCategory.SYSTEM,
+          text: 'Execution workflow produced a result without getFullOutput — this usually means the evented engine failed to deliver events (e.g. socket publish failure)',
+        });
+      }
+
+      output = result.result as MastraModelOutput<OUTPUT>;
+      // Replace the parked thread record with the resumed turn so completion releases the thread
+      // lease and drains queued input (and a re-suspension stays tracked).
+      this.#registerThreadTurn(output, preparedOptions, reservation);
     } catch (error) {
       await resumeClaim?.release();
-      if (stagedToolSurfaceFenceRestore) {
-        consumeToolSurfaceFenceRestore(mergedOptions.requestContext, runId);
+      if (stagedToolSurfaceFenceRestore && fenceRequestContext) {
+        consumeToolSurfaceFenceRestore(fenceRequestContext, runId);
       }
-      if (mergedOptions.requestContext) {
+      if (fenceRequestContext) {
+        clearToolSurfaceFence(fenceRequestContext, runId, toolSurfaceFenceOwnerId);
+      }
+      if (mergedOptions.requestContext && mergedOptions.requestContext !== fenceRequestContext) {
         clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
       }
+      this.#giveUpThreadTurn(reservation, runId, pubsub);
       throw error;
     }
 
-    if (result.status !== 'success') {
-      await resumeClaim?.release();
-      if (mergedOptions.requestContext) {
-        clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
-      }
-      if (result.status === 'failed') {
-        throw new MastraError(
-          {
-            id: 'AGENT_GENERATE_FAILED',
-            domain: ErrorDomain.AGENT,
-            category: ErrorCategory.USER,
-          },
-          // pass original error to preserve stack trace
-          result.error,
-        );
-      }
-      throw new MastraError({
-        id: 'AGENT_GENERATE_UNKNOWN_ERROR',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.USER,
-        text: 'An unknown error occurred while generating',
-      });
-    }
-
-    if (typeof result.result?.getFullOutput !== 'function') {
-      await resumeClaim?.release();
-      throw new MastraError({
-        id: 'AGENT_GENERATE_MALFORMED_RESULT',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.SYSTEM,
-        text: 'Execution workflow produced a result without getFullOutput — this usually means the evented engine failed to deliver events (e.g. socket publish failure)',
-      });
-    }
-
-    const output = result.result as MastraModelOutput<OUTPUT>;
     let fullOutput: Awaited<ReturnType<MastraModelOutput<OUTPUT>['getFullOutput']>>;
     try {
       fullOutput = (await output.getFullOutput()) as Awaited<ReturnType<MastraModelOutput<OUTPUT>['getFullOutput']>>;
     } catch (error) {
       await resumeClaim?.release();
-      if (mergedOptions.requestContext) {
+      if (fenceRequestContext) {
+        clearToolSurfaceFence(fenceRequestContext, runId, toolSurfaceFenceOwnerId);
+      }
+      if (mergedOptions.requestContext && mergedOptions.requestContext !== fenceRequestContext) {
         clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
       }
       throw error;
@@ -16509,18 +16566,25 @@ export class Agent<
     const error = fullOutput.error;
 
     if (error) {
-      if (mergedOptions.requestContext) {
+      if (fenceRequestContext) {
+        clearToolSurfaceFence(fenceRequestContext, runId, toolSurfaceFenceOwnerId);
+      }
+      if (mergedOptions.requestContext && mergedOptions.requestContext !== fenceRequestContext) {
         clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
       }
       throw error;
     }
 
-    if (mergedOptions.requestContext) {
+    const fenceTarget = fenceRequestContext ?? mergedOptions.requestContext;
+    if (fenceTarget) {
       if (fullOutput.finishReason === 'suspended') {
-        suspendToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
+        suspendToolSurfaceFence(fenceTarget, runId, toolSurfaceFenceOwnerId);
       } else {
-        clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
+        clearToolSurfaceFence(fenceTarget, runId, toolSurfaceFenceOwnerId);
       }
+    }
+    if (mergedOptions.requestContext && mergedOptions.requestContext !== fenceTarget) {
+      clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
     }
 
     return fullOutput;

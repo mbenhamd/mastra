@@ -761,6 +761,8 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
   #bufferedSteps: LLMStepResult<OUTPUT>[] = [];
   /** Run-lifetime; not cleared by `#truncateRunBuffers()`. */
   #modelStepFinished = false;
+  /** Run-lifetime; not cleared by `#truncateRunBuffers()`. */
+  #toolCallStarted = false;
   #bufferedReasoningDetails: Record<string, LLMStepResult<OUTPUT>['reasoning'][number]> = {};
   /**
    * Per-step counterpart of `#bufferedReasoningDetails`. Reset on `step-finish`
@@ -1743,6 +1745,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
               }
               // A call already recorded under this id in this step (a repeated tool-call) is not emitted twice.
               if (!show) return;
+              self.#toolCallStarted = true;
               self.#toolCalls.push(chunk);
               self.#bufferedByStep.toolCalls.push(chunk);
               const toolCallPayload = chunk.payload;
@@ -1759,6 +1762,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
             case 'tool-result': {
               // Partial provider results are streamed only; the final result follows.
               if (chunk.payload.preliminary) break;
+              self.#toolCallStarted = true;
               // The run keeps a copy of its own: a processor or consumer that holds the streamed part and changes it
               // later (its content, the call it names or its type) changes nothing the run reports.
               const evidence = detachToolTerminal(chunk);
@@ -3716,6 +3720,13 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
    */
   _hasFinishedModelStep(): boolean {
     return this.#modelStepFinished;
+  }
+  /**
+   * @internal Whether any tool call or tool result was emitted during this run.
+   * Unlike the step buffer, goal-evaluation truncation keeps it.
+   */
+  _hasStartedToolCall(): boolean {
+    return this.#toolCallStarted;
   }
   /** @internal  */
   _getBaseStream() {

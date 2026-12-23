@@ -26,7 +26,14 @@ export function agentInOtherProcess<T extends Agent<any, any, any, any>>(agent: 
   const other = new Proxy(agent, {
     get(target, property) {
       const value: any = Reflect.get(target, property, target);
-      if (property === 'stream') return (...args: unknown[]) => runningIn.run(runtime, () => value.apply(target, args));
+      if (
+        property === 'stream' ||
+        property === 'generate' ||
+        property === 'sendSignal' ||
+        property === 'queueMessage'
+      ) {
+        return (...args: unknown[]) => runningIn.run(runtime, () => value.apply(target, args));
+      }
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
