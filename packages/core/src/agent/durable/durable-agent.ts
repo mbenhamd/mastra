@@ -1909,10 +1909,10 @@ export class DurableAgent<
       outputProcessors,
       errorProcessors,
       processorStates,
-      drainPendingSignals: (scope?: 'pending' | 'pre-run') => wrapped.__getDrainPendingSignals()(runId, scope),
-      subscribePendingSignals: (listener: () => void) => wrapped.__getSubscribePendingSignals()(runId, listener),
+      drainPendingSignals: (scope?: 'pending' | 'pre-run') => this.__getDrainPendingSignals()(runId, scope),
+      subscribePendingSignals: (listener: () => void) => this.__getSubscribePendingSignals()(runId, listener),
       enqueuePendingSignal: (signalInput: AgentSignalInput) =>
-        wrapped.__getEnqueuePendingSignal()({ runId, resourceId, threadId }, signalInput),
+        this.__getEnqueuePendingSignal()({ runId, resourceId, threadId }, signalInput),
       cleanup: () => {},
     };
     this.#installAbortWithTotalTimeout(
@@ -4581,10 +4581,8 @@ export class DurableAgent<
       outputProcessors,
       errorProcessors,
       processorStates: new Map(),
-      drainPendingSignals: (scope?: 'pending' | 'pre-run') =>
-        this.#wrappedAgent.__getDrainPendingSignals()(runId, scope),
-      subscribePendingSignals: (listener: () => void) =>
-        this.#wrappedAgent.__getSubscribePendingSignals()(runId, listener),
+      drainPendingSignals: (scope?: 'pending' | 'pre-run') => this.__getDrainPendingSignals()(runId, scope),
+      subscribePendingSignals: (listener: () => void) => this.__getSubscribePendingSignals()(runId, listener),
       backgroundTaskManager: this.#mastra?.backgroundTaskManager,
       backgroundTasksConfig: this.#wrappedAgent.getBackgroundTasksConfig(),
       messageList,
@@ -5037,6 +5035,7 @@ export class DurableAgent<
         executionFence = await this.#claimExecution(allocatedRunId, 'acquire');
         preparation = await prepareForDurableExecution<TOutput>({
           agent: this.#wrappedAgent as Agent<string, any, TOutput>,
+          signalAgent: this,
           messages,
           options: options as AgentExecutionOptions<TOutput>,
           resolvedDefaultOptions: defaultsForClaim,
@@ -7337,6 +7336,7 @@ export class DurableAgent<
       executionFence = await this.#claimExecution(allocatedRunId, 'acquire');
       preparation = await prepareForDurableExecution<TOutput>({
         agent: this.#wrappedAgent as Agent<string, any, TOutput>,
+        signalAgent: this,
         messages,
         options: options as AgentExecutionOptions<TOutput>,
         resolvedDefaultOptions: defaultsForClaim,
@@ -8877,6 +8877,7 @@ export class DurableAgent<
       }
       preparation = await prepareForDurableExecution<TOutput>({
         agent: this.#wrappedAgent as Agent<string, any, TOutput>,
+        signalAgent: this,
         durableAgentId: this.id,
         durableAgentName: this.name,
         messages,
