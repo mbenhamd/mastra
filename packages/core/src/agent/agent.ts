@@ -943,6 +943,17 @@ type ProcessorLoadedToolsProvider = {
   }) => Record<string, ToolToConvert> | Promise<Record<string, ToolToConvert>>;
 };
 
+/** What a plain run holds of its thread until it is registered there. */
+interface ThreadTurnReservation {
+  owned: boolean;
+  /** Frees the reservation. Unset when a caller made the reservation, or there is none. */
+  release?: () => void;
+  /** The thread `release` frees. */
+  target?: { resourceId?: string; threadId?: string };
+  /** The run whose stream PubSub is remembered, to forget it when the run fails to start. */
+  trackedPubSub?: { runId?: string; resourceId?: string; threadId?: string };
+}
+
 function isReadOnlyMemoryExecution(memory: AgentExecutionOptions<any>['memory']): boolean {
   return Boolean(memory && typeof memory === 'object' && 'options' in memory && memory.options?.readOnly);
 }
@@ -2026,6 +2037,114 @@ export class Agent<
     void (completion ?? output._waitUntilFinished())
       .finally(() => this.#forgetThreadStreamPubSub(options))
       .catch(() => {});
+  }
+
+  /**
+   * Waits for a plain run's turn on its thread, reserves the thread for it and prepares its options. Read-only and
+   * threadless runs neither wait nor reserve. `reservation` is updated as this moves on, so that the caller can give
+   * the turn up when this or a later step fails.
+   */
+  async #takeThreadTurn<OPTIONS extends AgentExecutionOptions<any>>(
+    options: OPTIONS,
+    pubsub: PubSub,
+    reservation: ThreadTurnReservation,
+  ): Promise<OPTIONS & { _pubsub: PubSub }> {
+    const isReadOnlyThreadRun = isReadOnlyMemoryExecution(options.memory);
+    await agentThreadStreamRuntime.waitForCrossAgentThreadRun(
+      this as Agent<any, any, any, any>,
+      options,
+      pubsub,
+      reservation.owned,
+    );
+    while (!reservation.owned && !isReadOnlyThreadRun && this.#getThreadTarget(options).threadId) {
+      reservation.release = agentThreadStreamRuntime.reserveRun(options, pubsub, this.id);
+      reservation.owned = Boolean(reservation.release);
+      if (reservation.owned) {
+        reservation.target = this.#getThreadTarget(options);
+        this.#rememberThreadStreamPubSub(options, pubsub);
+        reservation.trackedPubSub = { runId: options.runId, ...reservation.target };
+        break;
+      }
+      await agentThreadStreamRuntime.waitForThreadRunReservation(options, pubsub, this.id);
+    }
+    if (reservation.owned && reservation.target) {
+      const preparedThreadTarget = this.#getThreadTarget(options);
+      if (!this.#sameThreadTarget(reservation.target, preparedThreadTarget)) {
+        const retargetedReservation = agentThreadStreamRuntime.retargetReservedRun(
+          options.runId,
+          reservation.target,
+          preparedThreadTarget,
+          pubsub,
+          this.id,
+        );
+        if (!retargetedReservation) {
+          throw new Error(`Agent thread run id "${options.runId}" could not be retargeted`);
+        }
+        this.#forgetThreadStreamPubSubForTarget({ runId: options.runId, ...reservation.target });
+        reservation.release = () =>
+          agentThreadStreamRuntime.releaseRunReservation(options.runId, pubsub, {
+            cleanupPrepared: true,
+            clearAbort: true,
+            rejectOutputWaiters: true,
+          });
+        reservation.target = preparedThreadTarget;
+        reservation.trackedPubSub = { runId: options.runId, ...preparedThreadTarget };
+        this.#rememberThreadStreamPubSubForTarget(reservation.trackedPubSub, pubsub);
+      }
+    }
+    if (reservation.owned && !isReadOnlyThreadRun) {
+      // Upstream parity: the thread control listener must be live before the
+      // run prepares, so remote enqueues/cancellations cannot slip past it. The
+      // fork's same-agent cross-agent wait no longer installs it, and the
+      // owned reservation makes this wait return as soon as it is ready.
+      await agentThreadStreamRuntime.waitForThreadRunReservation(options, pubsub, this.id);
+    }
+    const preparedOptions = {
+      ...agentThreadStreamRuntime.prepareRunOptions(
+        options,
+        pubsub,
+        this as Agent<any, any, any, any>,
+        // Upstream (#27791): an abort that fences this run's suspension drops its stored rows.
+        this.#abortedSuspendedRunCleanup(options.runId!),
+      ),
+      _pubsub: pubsub,
+    } as OPTIONS & { _pubsub: PubSub };
+    this.#rememberThreadStreamPubSub(preparedOptions, pubsub);
+    reservation.trackedPubSub = { runId: preparedOptions.runId, ...this.#getThreadTarget(preparedOptions) };
+    return preparedOptions;
+  }
+
+  /** Registers a started run on the thread `#takeThreadTurn` reserved for it. Registration settles when the run ends. */
+  #registerThreadTurn(
+    output: MastraModelOutput<any>,
+    options: AgentExecutionOptionsBase<any> & { runId?: string; _pubsub: PubSub },
+    reservation: ThreadTurnReservation,
+  ) {
+    if (reservation.release && agentThreadStreamRuntime.isRunAborted(output.runId, options._pubsub)) {
+      // PF-4402: the thread aborted this run while it was still preparing.
+      // The aborted attempt is never registered (fail-closed); releasing its
+      // held reservation hands the thread's queued input to a fresh follow-up
+      // run (upstream parity), and the caller still gets its aborted output.
+      this.#forgetThreadStreamPubSub(options);
+      reservation.release();
+      reservation.release = undefined;
+      return;
+    }
+
+    const completion = agentThreadStreamRuntime.registerRun(
+      this as Agent<any, any, any, any>,
+      output,
+      options as unknown as AgentExecutionOptions<any>,
+      options._pubsub,
+    );
+    this.#trackThreadStreamPubSub(output, options, completion);
+  }
+
+  /** Frees the thread of a run that failed before it was registered. */
+  #giveUpThreadTurn(reservation: ThreadTurnReservation, runId: string | undefined, pubsub: PubSub) {
+    if (reservation.trackedPubSub) this.#forgetThreadStreamPubSubForTarget(reservation.trackedPubSub);
+    if (reservation.release) reservation.release();
+    else agentThreadStreamRuntime.rejectUnregisteredRun(runId, pubsub);
   }
 
   #resolveThreadStreamPubSub(options: { runId?: string; threadId?: string; resourceId?: string }): PubSub | undefined {
@@ -12860,15 +12979,11 @@ export class Agent<
         }) || randomUUID();
     }
 
-    const loopOptions = { ...mergedOptions };
-    const actor = mergedOptions.actor;
-    delete loopOptions.actor;
-
     await this.requireAgentExecutionFGA({
       requestContext: mergedOptions.requestContext,
       memory: mergedOptions.memory,
       runId: mergedOptions.runId,
-      actor,
+      actor: mergedOptions.actor,
     });
     this.#extractClientObservability(messages);
 
@@ -12901,70 +13016,74 @@ export class Agent<
       });
     }
 
-    const executeOptions = {
-      ...loopOptions,
-      actor,
-      structuredOutput: mergedOptions.structuredOutput
-        ? {
-            ...mergedOptions.structuredOutput,
-            // Convert PublicSchema to StandardSchemaWithJSON at API boundary
-            // This follows the same pattern as Tool/Workflow constructors
-            schema: toStandardSchema(mergedOptions.structuredOutput.schema),
-            // PF-7309: recorded once from the caller's schema, before any normalization (or kept from upstream).
-            sourceDecision: structuredOutputSourceDecision(mergedOptions.structuredOutput as { schema: unknown }),
-          }
-        : undefined,
-      messages,
-      resolvedScopes: resolvedScopes.scopes,
-      methodType: 'generate',
-      _toolSurfaceFenceOwnerId: toolSurfaceFenceOwnerId,
-      // Use agent's maxProcessorRetries as default, allow options to override
-      maxProcessorRetries: mergedOptions.maxProcessorRetries ?? this.#maxProcessorRetries,
-    } as unknown as InnerAgentExecutionOptions<any> & { _threadStreamPubSub?: PubSub };
-
-    let result;
+    const pubsub =
+      (options as { _pubsub?: PubSub } | undefined)?._pubsub ?? this.getPubSub() ?? defaultAgentThreadPubSub;
+    const reservation: ThreadTurnReservation = { owned: false };
+    let output: MastraModelOutput<OUTPUT>;
     try {
-      result = await this.#execute(executeOptions, executionMemoryId);
+      const preparedOptions = await this.#takeThreadTurn(mergedOptions, pubsub, reservation);
+      const executeOptions = {
+        ...preparedOptions,
+        structuredOutput: mergedOptions.structuredOutput
+          ? {
+              ...mergedOptions.structuredOutput,
+              // Convert PublicSchema to StandardSchemaWithJSON at API boundary
+              // This follows the same pattern as Tool/Workflow constructors
+              schema: toStandardSchema(mergedOptions.structuredOutput.schema),
+              // PF-7309: recorded once from the caller's schema, before any normalization (or kept from upstream).
+              sourceDecision: structuredOutputSourceDecision(mergedOptions.structuredOutput as { schema: unknown }),
+            }
+          : undefined,
+        messages,
+        resolvedScopes: resolvedScopes.scopes,
+        methodType: 'generate',
+        _toolSurfaceFenceOwnerId: toolSurfaceFenceOwnerId,
+        // Use agent's maxProcessorRetries as default, allow options to override
+        maxProcessorRetries: mergedOptions.maxProcessorRetries ?? this.#maxProcessorRetries,
+      } as unknown as InnerAgentExecutionOptions<any>;
+
+      const result = await this.#execute(executeOptions, executionMemoryId);
+
+      if (result.status !== 'success') {
+        if (result.status === 'failed') {
+          throw new MastraError(
+            {
+              id: 'AGENT_GENERATE_FAILED',
+              domain: ErrorDomain.AGENT,
+              category: ErrorCategory.USER,
+            },
+            // pass original error to preserve stack trace
+            result.error,
+          );
+        }
+        throw new MastraError({
+          id: 'AGENT_GENERATE_UNKNOWN_ERROR',
+          domain: ErrorDomain.AGENT,
+          category: ErrorCategory.USER,
+          text: 'An unknown error occurred while streaming',
+        });
+      }
+
+      if (typeof result.result?.getFullOutput !== 'function') {
+        throw new MastraError({
+          id: 'AGENT_GENERATE_MALFORMED_RESULT',
+          domain: ErrorDomain.AGENT,
+          category: ErrorCategory.SYSTEM,
+          text: 'Execution workflow produced a result without getFullOutput — this usually means the evented engine failed to deliver events (e.g. socket publish failure)',
+        });
+      }
+
+      output = result.result as MastraModelOutput<OUTPUT>;
+      // Not awaited: the registration settles when the run ends, and reading the output below is what ends it.
+      this.#registerThreadTurn(output, preparedOptions, reservation);
     } catch (error) {
       if (mergedOptions.requestContext) {
         clearToolSurfaceFence(mergedOptions.requestContext, mergedOptions.runId, toolSurfaceFenceOwnerId);
       }
+      this.#giveUpThreadTurn(reservation, mergedOptions.runId, pubsub);
       throw error;
     }
 
-    if (result.status !== 'success') {
-      if (mergedOptions.requestContext) {
-        clearToolSurfaceFence(mergedOptions.requestContext, mergedOptions.runId, toolSurfaceFenceOwnerId);
-      }
-      if (result.status === 'failed') {
-        throw new MastraError(
-          {
-            id: 'AGENT_GENERATE_FAILED',
-            domain: ErrorDomain.AGENT,
-            category: ErrorCategory.USER,
-          },
-          // pass original error to preserve stack trace
-          result.error,
-        );
-      }
-      throw new MastraError({
-        id: 'AGENT_GENERATE_UNKNOWN_ERROR',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.USER,
-        text: 'An unknown error occurred while streaming',
-      });
-    }
-
-    if (typeof result.result?.getFullOutput !== 'function') {
-      throw new MastraError({
-        id: 'AGENT_GENERATE_MALFORMED_RESULT',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.SYSTEM,
-        text: 'Execution workflow produced a result without getFullOutput — this usually means the evented engine failed to deliver events (e.g. socket publish failure)',
-      });
-    }
-
-    const output = result.result as MastraModelOutput<OUTPUT>;
     let fullOutput: FullOutput<OUTPUT>;
     try {
       fullOutput = await output.getFullOutput();
@@ -14607,23 +14726,25 @@ export class Agent<
     };
     const ownsExternalReservation = Boolean((streamOptionsWithRunId as any)._threadRunReservationOwner);
     const canReserveBeforePreflight = canReserveBeforeDefaults && !hasExecutionPreflight;
-    let releaseReservedRun = canReserveBeforePreflight
+    const releaseReservedRun = canReserveBeforePreflight
       ? agentThreadStreamRuntime.reserveRun(streamOptionsWithRunId as AgentExecutionOptions<OUTPUT>, pubsub, this.id)
       : undefined;
-    let reservedThreadTarget = releaseReservedRun ? initialThreadTarget : undefined;
-    let ownsReservation = Boolean(releaseReservedRun) || ownsExternalReservation;
-    let trackedThreadStreamPubSubTarget: { runId?: string; resourceId?: string; threadId?: string } | undefined;
+    const reservation: ThreadTurnReservation = {
+      owned: Boolean(releaseReservedRun) || ownsExternalReservation,
+      release: releaseReservedRun,
+      target: releaseReservedRun ? initialThreadTarget : undefined,
+    };
     let attemptedRunId = streamOptionsWithRunId.runId;
-    if (ownsReservation) {
+    if (reservation.owned) {
       this.#rememberThreadStreamPubSub(streamOptionsWithRunId, pubsub);
-      trackedThreadStreamPubSubTarget = {
+      reservation.trackedPubSub = {
         runId: streamOptionsWithRunId.runId,
         resourceId: initialThreadTarget.resourceId,
         threadId: initialThreadTarget.threadId,
       };
     } else if (hasExecutionPreflight && streamOptionsWithRunId.runId) {
       this.#threadStreamPubSubsByRunId.set(streamOptionsWithRunId.runId, pubsub);
-      trackedThreadStreamPubSubTarget = { runId: streamOptionsWithRunId.runId };
+      reservation.trackedPubSub = { runId: streamOptionsWithRunId.runId };
     }
     let preparedOptionsWithPubSub: (AgentExecutionOptionsBase<any> & { runId?: string; _pubsub: PubSub }) | undefined;
     let preflightedRequestContext: RequestContext | undefined = skipExecutionPreflight
@@ -14632,17 +14753,17 @@ export class Agent<
     let hasPreflightedRequestContext = skipExecutionPreflight;
     let fenceRequestContext = requestContextToUse ?? staticDefaultOptions?.requestContext;
     const reserveAdmittedRun = () => {
-      if (ownsReservation || !canReserveBeforeDefaults) return;
-      releaseReservedRun = agentThreadStreamRuntime.reserveRun(
+      if (reservation.owned || !canReserveBeforeDefaults) return;
+      reservation.release = agentThreadStreamRuntime.reserveRun(
         streamOptionsWithRunId as AgentExecutionOptions<OUTPUT>,
         pubsub,
         this.id,
       );
-      ownsReservation = Boolean(releaseReservedRun);
-      if (!ownsReservation) return;
-      reservedThreadTarget = initialThreadTarget;
+      reservation.owned = Boolean(reservation.release);
+      if (!reservation.owned) return;
+      reservation.target = initialThreadTarget;
       this.#rememberThreadStreamPubSub(streamOptionsWithRunId, pubsub);
-      trackedThreadStreamPubSubTarget = {
+      reservation.trackedPubSub = {
         runId: streamOptionsWithRunId.runId,
         resourceId: initialThreadTarget.resourceId,
         threadId: initialThreadTarget.threadId,
@@ -14685,13 +14806,13 @@ export class Agent<
         !(STREAM_UNTIL_IDLE_DEFAULT_OPTIONS in streamOptionsBase) &&
         defaultUntilIdle
       ) {
-        if (trackedThreadStreamPubSubTarget) {
-          this.#forgetThreadStreamPubSubForTarget(trackedThreadStreamPubSubTarget);
+        if (reservation.trackedPubSub) {
+          this.#forgetThreadStreamPubSubForTarget(reservation.trackedPubSub);
         } else {
           this.#forgetThreadStreamPubSub(streamOptionsWithRunId);
         }
-        if (releaseReservedRun && !ownsExternalReservation) releaseReservedRun();
-        releaseReservedRun = undefined;
+        if (reservation.release && !ownsExternalReservation) reservation.release();
+        reservation.release = undefined;
         const maxIdleMs = typeof defaultUntilIdle === 'object' ? defaultUntilIdle.maxIdleMs : undefined;
         return (this.streamUntilIdle as any)(
           messages,
@@ -14751,19 +14872,19 @@ export class Agent<
       fenceRequestContext = mergedOptions.requestContext;
       const isReadOnlyThreadRun = isReadOnlyMemoryExecution(mergedOptions.memory);
 
-      if (isReadOnlyThreadRun && releaseReservedRun && !ownsExternalReservation) {
-        if (reservedThreadTarget) {
+      if (isReadOnlyThreadRun && reservation.release && !ownsExternalReservation) {
+        if (reservation.target) {
           this.#forgetThreadStreamPubSubForTarget({
             runId: streamOptionsWithRunId.runId,
-            resourceId: reservedThreadTarget.resourceId,
-            threadId: reservedThreadTarget.threadId,
+            resourceId: reservation.target.resourceId,
+            threadId: reservation.target.threadId,
           });
         }
-        releaseReservedRun();
-        releaseReservedRun = undefined;
-        ownsReservation = false;
-        reservedThreadTarget = undefined;
-        trackedThreadStreamPubSubTarget = undefined;
+        reservation.release();
+        reservation.release = undefined;
+        reservation.owned = false;
+        reservation.target = undefined;
+        reservation.trackedPubSub = undefined;
       }
 
       const mergedThreadTarget = this.#getThreadTarget(mergedOptions);
@@ -14771,11 +14892,11 @@ export class Agent<
         mergedOptions.runId = this.#generateStreamRunId(mergedThreadTarget);
       }
       attemptedRunId = mergedOptions.runId;
-      if (ownsReservation && reservedThreadTarget) {
-        if (!this.#sameThreadTarget(reservedThreadTarget, mergedThreadTarget)) {
+      if (reservation.owned && reservation.target) {
+        if (!this.#sameThreadTarget(reservation.target, mergedThreadTarget)) {
           const retargetedReservation = agentThreadStreamRuntime.retargetReservedRun(
             streamOptionsWithRunId.runId,
-            reservedThreadTarget,
+            reservation.target,
             mergedThreadTarget,
             pubsub,
             this.id,
@@ -14783,16 +14904,16 @@ export class Agent<
           if (retargetedReservation) {
             this.#forgetThreadStreamPubSubForTarget({
               runId: streamOptionsWithRunId.runId,
-              resourceId: reservedThreadTarget.resourceId,
-              threadId: reservedThreadTarget.threadId,
+              resourceId: reservation.target.resourceId,
+              threadId: reservation.target.threadId,
             });
-            releaseReservedRun = () =>
+            reservation.release = () =>
               agentThreadStreamRuntime.releaseRunReservation(mergedOptions.runId, pubsub, {
                 cleanupPrepared: true,
                 clearAbort: true,
                 rejectOutputWaiters: true,
               });
-            reservedThreadTarget = mergedThreadTarget;
+            reservation.target = mergedThreadTarget;
             this.#rememberThreadStreamPubSubForTarget(
               {
                 runId: mergedOptions.runId,
@@ -14801,7 +14922,7 @@ export class Agent<
               },
               pubsub,
             );
-            trackedThreadStreamPubSubTarget = {
+            reservation.trackedPubSub = {
               runId: mergedOptions.runId,
               resourceId: mergedThreadTarget.resourceId,
               threadId: mergedThreadTarget.threadId,
@@ -14809,28 +14930,28 @@ export class Agent<
           } else if (!callerProvidedRunId) {
             this.#forgetThreadStreamPubSubForTarget({
               runId: streamOptionsWithRunId.runId,
-              resourceId: reservedThreadTarget.resourceId,
-              threadId: reservedThreadTarget.threadId,
+              resourceId: reservation.target.resourceId,
+              threadId: reservation.target.threadId,
             });
-            releaseReservedRun?.();
-            releaseReservedRun = undefined;
-            ownsReservation = false;
-            reservedThreadTarget = undefined;
-            trackedThreadStreamPubSubTarget = undefined;
+            reservation.release?.();
+            reservation.release = undefined;
+            reservation.owned = false;
+            reservation.target = undefined;
+            reservation.trackedPubSub = undefined;
             mergedOptions.runId = this.#generateStreamRunId(mergedThreadTarget);
           }
         }
       }
-      if (!ownsReservation && !isReadOnlyThreadRun) {
-        releaseReservedRun = agentThreadStreamRuntime.reserveRun(mergedOptions, pubsub, this.id);
-        ownsReservation = Boolean(releaseReservedRun);
-        if (ownsReservation) {
-          reservedThreadTarget = this.#getThreadTarget(mergedOptions);
+      if (!reservation.owned && !isReadOnlyThreadRun) {
+        reservation.release = agentThreadStreamRuntime.reserveRun(mergedOptions, pubsub, this.id);
+        reservation.owned = Boolean(reservation.release);
+        if (reservation.owned) {
+          reservation.target = this.#getThreadTarget(mergedOptions);
           this.#rememberThreadStreamPubSub(mergedOptions, pubsub);
-          trackedThreadStreamPubSubTarget = {
+          reservation.trackedPubSub = {
             runId: mergedOptions.runId,
-            resourceId: reservedThreadTarget.resourceId,
-            threadId: reservedThreadTarget.threadId,
+            resourceId: reservation.target.resourceId,
+            threadId: reservation.target.threadId,
           };
         }
       }
@@ -14866,87 +14987,7 @@ export class Agent<
         });
       }
 
-      await agentThreadStreamRuntime.waitForCrossAgentThreadRun(
-        this as Agent<any, any, any, any>,
-        mergedOptions,
-        pubsub,
-        ownsReservation,
-      );
-      while (!ownsReservation && !isReadOnlyThreadRun && this.#getThreadTarget(mergedOptions).threadId) {
-        releaseReservedRun = agentThreadStreamRuntime.reserveRun(mergedOptions, pubsub, this.id);
-        ownsReservation = Boolean(releaseReservedRun);
-        if (ownsReservation) {
-          reservedThreadTarget = this.#getThreadTarget(mergedOptions);
-          this.#rememberThreadStreamPubSub(mergedOptions, pubsub);
-          trackedThreadStreamPubSubTarget = {
-            runId: mergedOptions.runId,
-            resourceId: reservedThreadTarget.resourceId,
-            threadId: reservedThreadTarget.threadId,
-          };
-          break;
-        }
-        await agentThreadStreamRuntime.waitForThreadRunReservation(mergedOptions, pubsub, this.id);
-      }
-      if (ownsReservation && reservedThreadTarget) {
-        const preparedThreadTarget = this.#getThreadTarget(mergedOptions);
-        if (!this.#sameThreadTarget(reservedThreadTarget, preparedThreadTarget)) {
-          const retargetedReservation = agentThreadStreamRuntime.retargetReservedRun(
-            mergedOptions.runId,
-            reservedThreadTarget,
-            preparedThreadTarget,
-            pubsub,
-            this.id,
-          );
-          if (!retargetedReservation) {
-            throw new Error(`Agent thread run id "${mergedOptions.runId}" could not be retargeted`);
-          }
-          this.#forgetThreadStreamPubSubForTarget({
-            runId: mergedOptions.runId,
-            resourceId: reservedThreadTarget.resourceId,
-            threadId: reservedThreadTarget.threadId,
-          });
-          releaseReservedRun = () =>
-            agentThreadStreamRuntime.releaseRunReservation(mergedOptions.runId, pubsub, {
-              cleanupPrepared: true,
-              clearAbort: true,
-              rejectOutputWaiters: true,
-            });
-          reservedThreadTarget = preparedThreadTarget;
-          this.#rememberThreadStreamPubSubForTarget(
-            {
-              runId: mergedOptions.runId,
-              resourceId: preparedThreadTarget.resourceId,
-              threadId: preparedThreadTarget.threadId,
-            },
-            pubsub,
-          );
-          trackedThreadStreamPubSubTarget = {
-            runId: mergedOptions.runId,
-            resourceId: preparedThreadTarget.resourceId,
-            threadId: preparedThreadTarget.threadId,
-          };
-        }
-      }
-      if (ownsReservation && !isReadOnlyThreadRun) {
-        // Upstream parity: the thread control listener must be live before the
-        // run prepares, so remote enqueues/cancellations cannot slip past it. The
-        // fork's same-agent cross-agent wait no longer installs it, and the
-        // owned reservation makes this wait return as soon as it is ready.
-        await agentThreadStreamRuntime.waitForThreadRunReservation(mergedOptions, pubsub, this.id);
-      }
-      const preparedOptions = agentThreadStreamRuntime.prepareRunOptions(
-        mergedOptions,
-        pubsub,
-        this as Agent<any, any, any, any>,
-        // Upstream (#27791): an abort that fences this run's suspension drops its stored rows.
-        this.#abortedSuspendedRunCleanup(mergedOptions.runId!),
-      );
-      preparedOptionsWithPubSub = { ...preparedOptions, _pubsub: pubsub };
-      this.#rememberThreadStreamPubSub(preparedOptionsWithPubSub, pubsub);
-      trackedThreadStreamPubSubTarget = {
-        runId: preparedOptionsWithPubSub.runId,
-        ...this.#getThreadTarget(preparedOptionsWithPubSub),
-      };
+      preparedOptionsWithPubSub = await this.#takeThreadTurn(mergedOptions, pubsub, reservation);
 
       const executeOptions = {
         ...preparedOptionsWithPubSub,
@@ -14972,8 +15013,6 @@ export class Agent<
       const result = await this.#execute(executeOptions, executionMemoryId);
 
       if (result.status !== 'success') {
-        this.#forgetThreadStreamPubSub(preparedOptionsWithPubSub);
-        releaseReservedRun?.();
         if (result.status === 'failed') {
           throw new MastraError(
             {
@@ -15011,42 +15050,14 @@ export class Agent<
         );
       }
 
-      if (releaseReservedRun && agentThreadStreamRuntime.isRunAborted(output.runId, pubsub)) {
-        // PF-4402: the thread aborted this run while it was still preparing.
-        // The aborted attempt is never registered (fail-closed); releasing its
-        // held reservation hands the thread's queued input to a fresh follow-up
-        // run (upstream parity), and the caller still gets its aborted stream.
-        this.#forgetThreadStreamPubSub(preparedOptionsWithPubSub);
-        releaseReservedRun();
-        releaseReservedRun = undefined;
-        return output;
-      }
-
-      const completion = agentThreadStreamRuntime.registerRun(
-        this as Agent<any, any, any, any>,
-        output,
-        preparedOptionsWithPubSub as unknown as AgentExecutionOptions<OUTPUT>,
-        pubsub,
-      );
-      this.#trackThreadStreamPubSub(output, preparedOptionsWithPubSub, completion);
-
+      this.#registerThreadTurn(output, preparedOptionsWithPubSub, reservation);
       return output;
     } catch (error) {
       if (fenceRequestContext) {
         clearToolSurfaceFence(fenceRequestContext, attemptedRunId, toolSurfaceFenceOwnerId);
       }
-      if (preparedOptionsWithPubSub) {
-        this.#forgetThreadStreamPubSub(preparedOptionsWithPubSub);
-      } else if (trackedThreadStreamPubSubTarget) {
-        this.#forgetThreadStreamPubSubForTarget(trackedThreadStreamPubSubTarget);
-      } else {
-        this.#forgetThreadStreamPubSub(streamOptionsWithRunId);
-      }
-      if (releaseReservedRun) {
-        releaseReservedRun();
-      } else {
-        agentThreadStreamRuntime.rejectUnregisteredRun(attemptedRunId, pubsub);
-      }
+      if (!reservation.trackedPubSub) this.#forgetThreadStreamPubSub(streamOptionsWithRunId);
+      this.#giveUpThreadTurn(reservation, attemptedRunId, pubsub);
       throw error;
     }
   }

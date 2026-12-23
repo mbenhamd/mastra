@@ -10,6 +10,7 @@ import { InternalSpans, resolveObservabilityContext } from '../../observability'
 import type { RequestContext } from '../../request-context';
 import { standardSchemaToJSONSchema } from '../../schema';
 import type { Processor } from '../index';
+import { guardRequestContext } from './guard-request-context';
 import { selectMessagesToCheck } from './message-selection';
 import type { LastMessageOnlyOption } from './message-selection';
 import { handleModelError } from './model-error-strategy';
@@ -326,7 +327,7 @@ export class LanguageDetector implements Processor<'language-detector'> {
             temperature: 0,
           },
           providerOptions: this.providerOptions,
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 
@@ -339,7 +340,7 @@ export class LanguageDetector implements Processor<'language-detector'> {
           output: standardSchemaToJSONSchema(schema),
           temperature: 0,
           providerOptions: this.providerOptions as SharedV2ProviderOptions,
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 

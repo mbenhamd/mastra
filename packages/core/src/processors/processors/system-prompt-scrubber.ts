@@ -10,6 +10,7 @@ import type { PublicSchema } from '../../schema';
 import { toStandardSchema, standardSchemaToJSONSchema } from '../../schema';
 import type { ChunkType } from '../../stream';
 import type { Processor } from '../index';
+import { guardRequestContext } from './guard-request-context';
 import { processBufferedTextStream } from './llm-stream-buffer';
 import { selectMessagesToCheck } from './message-selection';
 import type { LastMessageOnlyOption } from './message-selection';
@@ -356,7 +357,7 @@ export class SystemPromptScrubber implements Processor<'system-prompt-scrubber'>
             ...(this.structuredOutputOptions ?? {}),
             schema,
           },
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 
@@ -368,7 +369,7 @@ export class SystemPromptScrubber implements Processor<'system-prompt-scrubber'>
         const standardSchema = toStandardSchema(schema as PublicSchema);
         const response = await this.detectionAgent.generateLegacy(text, {
           output: standardSchemaToJSONSchema(standardSchema),
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 
