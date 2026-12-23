@@ -23,6 +23,20 @@ describe('mergeAgentExecutionOptions', () => {
     expect(mergeAgentExecutionOptions({ maxSteps: 8 }, { maxSteps: 1 })).toMatchObject({ maxSteps: 1 });
   });
 
+  it('merges caller tool hooks over the configured ones and ignores entries that are not functions', () => {
+    const configured = { beforeToolCall: () => {}, afterToolCall: () => {} };
+    const callerAfter = () => {};
+
+    expect(mergeAgentExecutionOptions({ hooks: configured }, { hooks: { afterToolCall: callerAfter } }).hooks).toEqual({
+      beforeToolCall: configured.beforeToolCall,
+      afterToolCall: callerAfter,
+    });
+    // A request body can carry these; none of them may unset a configured hook.
+    for (const hooks of [null, {}, { beforeToolCall: null }, { beforeToolCall: undefined, afterToolCall: 'none' }]) {
+      expect(mergeAgentExecutionOptions({ hooks: configured }, { hooks }).hooks).toEqual(configured);
+    }
+  });
+
   it('does not retain default tools in a caller replacement surface', () => {
     const adminTool = { execute: () => 'admin' };
     const safeTool = { execute: () => 'safe' };

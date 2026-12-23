@@ -42,6 +42,22 @@ export function omitLogicalMessageIdentity<T extends Record<string, any>>(
 }
 
 /**
+ * Run-level tool hooks with every non-function entry dropped. A request body can
+ * carry `hooks: { beforeToolCall: null }`; that must not unset configured hooks.
+ */
+function definedToolHooks(hooks: unknown): Record<string, unknown> | undefined {
+  if (!hooks || typeof hooks !== 'object') return undefined;
+  const entries = Object.entries(hooks).filter(([, hook]) => typeof hook === 'function');
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** Call options whose `hooks` hold only functions, ready to merge over defaults. */
+function withDefinedToolHooks(options: Record<string, any>): Record<string, any> {
+  if (options.hooks === undefined) return options;
+  return { ...options, hooks: definedToolHooks(options.hooks) };
+}
+
+/**
  * Merge agent defaults beneath per-execution options while preserving the
  * replacement tool-surface ceiling. Plain deep merge is unsafe here because
  * it would retain default toolsets when a caller explicitly requested a
@@ -53,7 +69,7 @@ export function mergeAgentExecutionOptions(
 ): Record<string, any> {
   const merged = deepMerge(
     omitLogicalMessageIdentity(defaultOptions) as Record<string, unknown>,
-    callerOptions as Record<string, unknown>,
+    withDefinedToolHooks(callerOptions) as Record<string, unknown>,
   ) as Record<string, any>;
   const callerSymbols = callerOptions as Record<PropertyKey, any>;
   const configuredHooks = (callerSymbols[AGENT_CONFIGURED_EXECUTION_HOOKS] as

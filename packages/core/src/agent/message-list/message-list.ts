@@ -70,6 +70,7 @@ import type {
 } from './state';
 import type { MastraToolInvocationPart } from './state/types';
 import type { AIV5Type, AIV5ResponseMessage, AIV6Type, MessageInput, MessageListInput } from './types';
+import { cloneKeepingFunctions } from './utils/clone-keeping-functions';
 import { dropCrossProviderExecutedParts, pruneOpenAICompactionHistory } from './utils/provider-compat';
 import { repairStoredToolModelOutput } from './utils/repair-stored-tool-model-output';
 import { dedupeResponseProviderItemParts, preserveResponseItemIdsOnMerge } from './utils/response-item-metadata';
@@ -1025,7 +1026,16 @@ export class MessageList {
       if (this.isRecording) {
         this.recordedEvents.push({ type: 'add', source, count: 1 });
       }
+      // A resolved tool part has no `createdAt` (see mergeToolResultIntoPart). Adding the message
+      // stamps every part, so clear it again on parts the processor returned without one.
+      const unstampedToolParts = message.content.parts?.filter(
+        part =>
+          part.type === 'tool-invocation' &&
+          part.createdAt == null &&
+          isTerminalToolInvocationState(part.toolInvocation.state),
+      );
       this.addOne(message, source, { merge: false }, { assumeNew: true, deferFinalization: true });
+      for (const part of unstampedToolParts ?? []) delete part.createdAt;
     }
 
     this.mergeAppendedMessagesInOrder(retainedMessageCount);
@@ -2249,7 +2259,7 @@ export class MessageList {
         // Keep an immutable baseline even when the caller requests live message
         // objects. `commit()` must not acknowledge a newer merge into the same
         // object merely because an older storage write completed successfully.
-        const capturedMessage = structuredClone(transformedMessage);
+        const capturedMessage = cloneKeepingFunctions(transformedMessage);
         capturedMessages.set(message, capturedMessage);
         return options?.detached ? capturedMessage : transformedMessage;
       });
