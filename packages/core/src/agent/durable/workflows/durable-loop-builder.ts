@@ -563,6 +563,15 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       execute: async stepParams => {
         const execOutput = stepParams.inputData as Record<string, any>;
         if (execOutput.stepResult?.signalPreempted && !execOutput.stepResult.isContinued) return execOutput;
+        // Never drain queued signals into a run whose initial input was rejected by
+        // processInput: doing so would forward the rejected transcript to the model
+        // and then drop the follow-up at finalize-run's inputTripwire guard.
+        if (
+          execOutput.stepResult?.reason === 'tripwire' &&
+          stepParams.getInitData<{ inputTripwire?: unknown }>()?.inputTripwire
+        ) {
+          return execOutput;
+        }
         const rt = this.resolveRuntime(stepParams);
         const stored = this.#storedSignalDrain(stepParams, rt);
         const drainPendingSignals = stored?.drain ?? rt.drainPendingSignals;
@@ -1065,9 +1074,10 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       // core resolve to `drained: false` and the next iteration runs with the
       // un-drained state.
       let drainForcedContinue = false;
+      const endedOnInputTripwire = state.lastStepResult?.reason === 'tripwire' && !!params.getInitData()?.inputTripwire;
       const stored = this.#storedSignalDrain(params, rt);
       const drainPendingSignals = stored?.drain ?? rt.drainPendingSignals;
-      if (rt.pubsub && drainPendingSignals) {
+      if (!endedOnInputTripwire && rt.pubsub && drainPendingSignals) {
         try {
           let drainList: ReturnType<typeof createRunMessageList> | undefined;
           const list = () => (drainList ??= createRunMessageList({ mastra: rt.mastra }).deserialize(transcript.read()));
