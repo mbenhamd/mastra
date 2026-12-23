@@ -186,18 +186,34 @@ function withoutMetadataFunctions(state: SerializedMessageListState): Serialized
 /** Drops functions from plain objects, and leaves `null` for one in an array, as JSON does. */
 function withoutFunctions<T>(value: T, ancestors: Set<object>): T {
   if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
-  const isArray = Array.isArray(value);
-  if (!isArray && Object.prototype.toString.call(value) !== '[object Object]') return value;
+  if (Array.isArray(value)) {
+    ancestors.add(value);
+    let changed = false;
+    const next = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      if (!(i in value)) continue;
+      const item = value[i];
+      const kept = typeof item === 'function' ? null : withoutFunctions(item, ancestors);
+      if (kept !== item) changed = true;
+      next[i] = kept;
+    }
+    ancestors.delete(value);
+    return (changed ? next : value) as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
   ancestors.add(value);
   let changed = false;
   const entries = Object.entries(value).flatMap(([key, item]): [string, unknown][] => {
     const kept = typeof item === 'function' ? null : withoutFunctions(item, ancestors);
     changed ||= kept !== item;
-    return typeof item === 'function' && !isArray ? [] : [[key, kept]];
+    return typeof item === 'function' ? [] : [[key, kept]];
   });
   ancestors.delete(value);
   if (!changed) return value;
-  return (isArray ? entries.map(([, item]) => item) : Object.fromEntries(entries)) as T;
+  return (
+    proto === null ? Object.assign(Object.create(null), Object.fromEntries(entries)) : Object.fromEntries(entries)
+  ) as T;
 }
 
 /** The transcript as workflow state stores it. */

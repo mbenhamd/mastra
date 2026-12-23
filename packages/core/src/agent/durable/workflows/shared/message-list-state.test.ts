@@ -105,4 +105,55 @@ describe('a transcript whose message metadata holds a function', () => {
 
     expect(state.messageListState.messages[0].content.metadata).toEqual(storedMetadata);
   });
+
+  it('preserves sparse array indices and leaves non-plain class instances untouched', async () => {
+    class CustomPayload {
+      label = 'original';
+      onDelivered = onDelivered;
+      toJSON() {
+        return { display: this.label };
+      }
+    }
+    const instance = new CustomPayload();
+    const sparse: unknown[] = [];
+    sparse[1] = onDelivered;
+    sparse[2] = 'tail';
+
+    const before = new MessageList({ threadId: 't', resourceId: 'r' })
+      .add(
+        {
+          id: 'signal-2',
+          threadId: 't',
+          resourceId: 'r',
+          role: 'user',
+          createdAt: new Date(1000),
+          content: {
+            format: 2,
+            parts: [{ type: 'text', text: 'check sparse and class metadata' }],
+            metadata: { sparse, instance, dropMe: onDelivered },
+          },
+        },
+        'input',
+      )
+      .serialize();
+
+    let state: any = { messageListState: { messages: [] } };
+    await storeMessageListState(
+      {
+        getState: async () => state,
+        setState: async next => void (state = next),
+        getInitData: () => ({ runId: 'run-2' }),
+      },
+      before,
+    );
+
+    const savedMetadata = state.messageListState.messages[0].content.metadata;
+    expect(savedMetadata.dropMe).toBeUndefined();
+    expect(savedMetadata.instance).toBe(instance);
+    expect(JSON.stringify(savedMetadata.instance)).toBe('{"display":"original"}');
+    expect(savedMetadata.sparse).toHaveLength(3);
+    expect(0 in savedMetadata.sparse).toBe(false);
+    expect(savedMetadata.sparse[1]).toBeNull();
+    expect(savedMetadata.sparse[2]).toBe('tail');
+  });
 });

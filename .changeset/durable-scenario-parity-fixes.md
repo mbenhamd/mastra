@@ -1,7 +1,6 @@
 ---
 '@mastra/core': patch
 '@mastra/observability': patch
-'@mastra/inngest': patch
 ---
 
 Fixed durable and evented agents where they still differed from regular agents after the latest upstream sync:
