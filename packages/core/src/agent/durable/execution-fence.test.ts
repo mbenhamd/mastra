@@ -19,6 +19,7 @@ import {
   __resetExecutionFencesForTests,
   assertExecutionNotSuperseded,
   assertExecutionOwned,
+  backgroundWriteContext,
   DURABLE_PARTICIPANT_FENCES,
   DurableExecutionFenceError,
   EXECUTION_ABANDONED_ERROR_ID,
@@ -2232,6 +2233,67 @@ describe('storage-backed ExecutionFence', () => {
 
     await storageClaim(workflowsStore, 'run-1');
     await expect(assertExecutionNotSuperseded(args)).rejects.toMatchObject({ id: EXECUTION_SUPERSEDED_ERROR_ID });
+  });
+
+  describe('late writes of a segment this process resumed (#30182)', () => {
+    /** Parks `run-1`, then resumes it from the parked segment, optionally after another execution ran it. */
+    async function resumeParked({ otherExecution = false } = {}) {
+      const { storage, workflowsStore } = await stores();
+      const mastra = new Mastra({ storage, logger: false });
+      const parked = await storageClaim(workflowsStore, 'run-1');
+      const requestContext = new RequestContext();
+      setExecutionClaim(requestContext, 'run-1', parked.claim);
+      await parked.settle(async () => {});
+      if (otherExecution) await (await storageClaim(workflowsStore, 'run-1')).settle(async () => {});
+      const resumed = await storageClaim(workflowsStore, 'run-1');
+      resumed.continueFrom(parked);
+      const check = (fence: ExecutionFence) =>
+        assertExecutionNotSuperseded({
+          runId: 'run-1',
+          agentId,
+          requestContext: backgroundWriteContext(requestContext, 'run-1', fence),
+          mastra,
+        });
+      return { workflowsStore, parked, resumed, requestContext, check };
+    }
+
+    it('accepts them under the resume, until another execution claims the run', async () => {
+      const { workflowsStore, parked, resumed, requestContext, check } = await resumeParked();
+
+      await expect(check(resumed)).resolves.toBeUndefined();
+      // The task's own context keeps the claim it started with.
+      expect(getExecutionClaim(requestContext, 'run-1')).toMatchObject({ executionId: parked.executionId });
+
+      await resumed.settle(async () => {});
+      await expect(check(resumed)).resolves.toBeUndefined();
+      await storageClaim(workflowsStore, 'run-1');
+      await expect(check(resumed)).rejects.toMatchObject({ id: EXECUTION_SUPERSEDED_ERROR_ID });
+    });
+
+    it('accepts them after the run was resumed twice', async () => {
+      const { workflowsStore, resumed, check } = await resumeParked();
+      await resumed.settle(async () => {});
+      const again = await storageClaim(workflowsStore, 'run-1');
+      again.continueFrom(resumed);
+
+      await expect(check(again)).resolves.toBeUndefined();
+    });
+
+    it('refuses them when another execution ran the run before the resume', async () => {
+      const { resumed, check } = await resumeParked({ otherExecution: true });
+
+      await expect(check(resumed)).rejects.toMatchObject({ id: EXECUTION_SUPERSEDED_ERROR_ID });
+    });
+
+    it('never carries a lease-backed segment on, since a lease keeps no record of who claimed in between', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const parked = await claim(pubsub, 'run-1');
+      await parked.settle(async () => {});
+      const resumed = await claim(pubsub, 'run-1');
+      resumed.continueFrom(parked);
+
+      expect(resumed.continues(parked.executionId)).toBe(false);
+    });
   });
 
   it('covers the workflows rows of runs nested under the run, which storage checks against the run claim', async () => {

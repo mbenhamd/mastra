@@ -11,6 +11,7 @@ import type { MastraLanguageModel, MastraModelConfig } from '../../llm/model/sha
 import type { IMastraLogger } from '../../logger';
 import { getRunStreamSlot, getScopeStreamSlot } from '../../loop/shared/stream-until-idle-helpers';
 import { TOOL_ABORT_GRACE_MS, TOOL_SETTLE_MARGIN_MS } from '../../loop/shared/tool-abort-grace';
+import { findLatestSuspendedAutoResume } from '../../loop/suspended-run-auto-resume';
 import {
   createTimeoutAbortSignal,
   DEADLINE_SAVE_CLAIM_HOLD_MS,
@@ -168,6 +169,7 @@ import {
   deleteRunRegistryEntry,
 } from './run-registry';
 import type { ExtendedRunRegistry } from './run-registry';
+import { carrySegmentAutoResume } from './segment-spans';
 import {
   durableSnapshotPairIsConsistent,
   getDurableSuspendedToolCalls,
@@ -5494,12 +5496,14 @@ export class DurableAgent<
       setup.resumes++;
       this.#resumeSetups.set(entry, setup);
     };
+    const releaseResumeHold = agentThreadStreamRuntime.holdParkedRunForResume(runId, this.getPubSub());
     try {
       return await this.#resumeRun(runId, resumeData, options, releaseResumeMarker, holdEntry);
     } catch (error) {
       releaseResumeMarker();
       throw error;
     } finally {
+      releaseResumeHold();
       for (const entry of heldEntries) this.#releaseResumeSetup(runId, entry);
     }
   }
@@ -6005,6 +6009,13 @@ export class DurableAgent<
         runId,
       });
       persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
+      // The segment's `autoResumeSuspendedTools`: the resume's own value, else the run's latest, never the agent
+      // default merged into `resolvedOptions`. Left unset, the run keeps the value in its workflow input. (#30190)
+      const runAutoResume =
+        options?.autoResumeSuspendedTools ??
+        (coldSnapshot
+          ? (findLatestSuspendedAutoResume(coldSnapshot) ?? persistedInput?.options?.autoResumeSuspendedTools)
+          : entry.autoResumeSuspendedTools);
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
       // row means there is nothing left to resume; resuming anyway would write a
@@ -6174,12 +6185,15 @@ export class DurableAgent<
         }
       }
       if (persistedInput) this.#deadlineSaveInputs.set(executionFence, { input: persistedInput, entry });
+      // Background tasks of the parked segment may still suspend or finish; this claim covers their writes.
+      executionFence.continueFrom(entry.executionFence);
       for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
         if (!reg) continue;
         reg.executionFence = executionFence;
         // Upstream #27379: the tool call this resume drives; its in-flight marker is
         // cleared when the resumed segment suspends again.
         reg.resumeToolCallId = resolvedOptions.toolCallId;
+        if (runAutoResume !== undefined) reg.autoResumeSuspendedTools = runAutoResume;
         // Upstream #31588: this process holds the resume's live request, so its steps adopt
         // the tools built here instead of rebuilding them from the snapshot.
         if (!coldSnapshot) {
@@ -6405,6 +6419,7 @@ export class DurableAgent<
 
       const resumeStreamOptions: AgentExecutionOptions<TOutput> = {
         ...resolvedOptions,
+        autoResumeSuspendedTools: runAutoResume,
         runId,
       } as AgentExecutionOptions<TOutput>;
       // Continue or register the thread stream before dispatching the workflow
@@ -6502,7 +6517,10 @@ export class DurableAgent<
             if (rehydratedBeforeDispatch) {
               resumeRequestContext = bindResumeRequestContext();
             }
-            if (resumeRequestContext) setExecutionClaim(resumeRequestContext, runId, executionFence.claim);
+            if (resumeRequestContext) {
+              setExecutionClaim(resumeRequestContext, runId, executionFence.claim);
+              if (runAutoResume !== undefined) carrySegmentAutoResume(resumeRequestContext, runId, runAutoResume);
+            }
             this.#setClaimThreadStream(
               resumeRequestContext,
               runId,

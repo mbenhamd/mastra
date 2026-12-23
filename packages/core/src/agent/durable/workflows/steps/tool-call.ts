@@ -125,6 +125,7 @@ import {
   assertExecutionNotSuperseded,
   assertExecutionNotSupersededInStorage,
   assertExecutionOwned,
+  backgroundWriteContext,
   getExecutionClaim,
   getExecutionOwnershipGuard,
   isExecutionFenceError,
@@ -1627,27 +1628,35 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       // queue, so a superseded execution cannot write memory (#23734).
       const assertOwned = () =>
         assertExecutionOwned({ runId, agentId: initData.agentId, requestContext, mastra: mastra as Mastra });
+      // The claim a background task's late write is checked against, read when it lands: this process may have
+      // resumed the run since the step dispatched the task.
+      const lateWriteContext = () => backgroundWriteContext(requestContext, runId, registryEntry?.executionFence);
       // Background-task hooks can fire after the execution settled and
       // released its claim; their writes only stop once another execution
       // claimed the run.
       const assertNotSuperseded = () =>
-        assertExecutionNotSuperseded({ runId, agentId: initData.agentId, requestContext, mastra: mastra as Mastra });
+        assertExecutionNotSuperseded({
+          runId,
+          agentId: initData.agentId,
+          requestContext: lateWriteContext(),
+          mastra: mastra as Mastra,
+        });
       // A late suspension gets that rule only with ownership in storage: a released lease can't show
       // whether another execution claimed and finished the run since, so a lease keeps the strict check.
       const assertSuspensionNotSuperseded = () =>
         assertExecutionNotSupersededInStorage({
           runId,
           agentId: initData.agentId,
-          requestContext,
+          requestContext: lateWriteContext(),
           mastra: mastra as Mastra,
         });
       // Those writes carry the run's claim, so storage rejects one that lands after a successor
       // raised the memory fence, even though it passed the check above (#30182).
-      const claimFenceArgs = {
-        requestContext,
+      const claimFenceArgs = () => ({
+        requestContext: lateWriteContext(),
         runId,
         memoryStore: async () => memory?.storage.getStore('memory'),
-      };
+      });
 
       // Remote workers have no registry message list; persist updates through the recovered resume list.
       const doFlush = async (messagesToFlush = messageList ?? resumeMessageList, beforePersist = assertOwned) => {
@@ -3433,7 +3442,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                       const publishes: CapturedPublish[] = [];
                       capturingBackgroundSuspension = publishes;
                       try {
-                        await runFencedToClaim(claimFenceArgs, () =>
+                        await runFencedToClaim(claimFenceArgs(), () =>
                           suspendToolCall(data, options, assertSuspensionNotSuperseded),
                         );
                       } finally {
@@ -3643,7 +3652,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 const threadId = state?.threadId;
                 if (saveQueueManager && threadId && !state?.memoryConfig?.readOnly) {
                   // Like a late suspend, the result can land after the run settled: the write carries its claim.
-                  await runFencedToClaim(claimFenceArgs, () =>
+                  await runFencedToClaim(claimFenceArgs(), () =>
                     saveQueueManager.flushMessages(messageList, threadId, state.memoryConfig, {
                       beforePersist: assertNotSuperseded,
                     }),
@@ -3717,7 +3726,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             const threadId = state?.threadId;
             if (saveQueueManager && threadId && !state?.memoryConfig?.readOnly) {
               try {
-                await runFencedToClaim(claimFenceArgs, () =>
+                await runFencedToClaim(claimFenceArgs(), () =>
                   saveQueueManager.flushMessages(messageList, threadId, state.memoryConfig, {
                     beforePersist: assertNotSuperseded,
                   }),

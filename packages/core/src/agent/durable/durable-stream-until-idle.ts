@@ -195,11 +195,14 @@ export async function runResumeDurableStreamUntilIdle<OUTPUT = undefined>(
     { ...streamOptions, runId },
     deps,
     (_opts, _memory, _defaultOptions, mergedOptions) =>
-      (agent as any).resume(
-        runId,
-        resumeData,
-        _defaultOptions === undefined ? mergedOptions : { ...mergedOptions, _resolvedDefaultOptions: _defaultOptions },
-      ) as Promise<DurableAgentStreamResult<OUTPUT>>,
+      (agent as any).resume(runId, resumeData, {
+        ...mergedOptions,
+        // The run keeps its own values of these unless the resume call set them, so an agent default merged in
+        // here must not read as the call's. The inner resume merges the defaults again.
+        autoResumeSuspendedTools: streamOptions?.autoResumeSuspendedTools,
+        tracingOptions: streamOptions?.tracingOptions,
+        ...(_defaultOptions === undefined ? {} : { _resolvedDefaultOptions: _defaultOptions }),
+      }) as Promise<DurableAgentStreamResult<OUTPUT>>,
     (opts, memory, defaultOptions) =>
       (agent as any).stream([], {
         ...opts,

@@ -28,7 +28,7 @@ import type { IMastraLogger } from '../../logger';
 import type { Mastra } from '../../mastra';
 import { createRunScope, createRunScopeKey } from '../../mastra/run-scope';
 import type { RunScope, RunScopeKey } from '../../mastra/run-scope';
-import type { RequestContext } from '../../request-context';
+import { RequestContext } from '../../request-context';
 import type { MemoryStorage } from '../../storage/domains/memory/base';
 import type { WorkflowsStorage } from '../../storage/domains/workflows/base';
 import { isRunFenceConflictError, matchesRunFence, runOutsideRunFenceScope } from '../../storage/run-fencing';
@@ -700,6 +700,8 @@ export class ExecutionFence implements RunFenceScope {
   #memoryStore?: MemoryStorage;
   /** Workflow runs the evented engine nests under this run, each under its own runId. */
   readonly #nestedRunIds = new Set<string>();
+  /** Executions of this run's earlier segments that this claim carries on, see {@link continueFrom}. */
+  readonly #continuedExecutionIds = new Set<string>();
   /**
    * Whether {@link fenceFor} hands out the fence. An owned settlement disarms
    * it so the execution's late background writes stay unfenced, as before
@@ -1098,6 +1100,23 @@ export class ExecutionFence implements RunFenceScope {
       ...(this.generation !== undefined ? { generation: this.generation } : {}),
       ...(this.#memoryStore ? { memoryFenced: true } : {}),
     };
+  }
+
+  /**
+   * Record that this claim resumes the run from where the segment holding `parked` suspended it. Every storage claim
+   * raises the generation by one, so only the generation right after `parked`'s shows that no other execution claimed
+   * the run in between. A lease keeps no such record, so a lease-backed claim never carries a segment on.
+   */
+  continueFrom(parked: ExecutionFence | undefined): void {
+    if (parked?.runId !== this.runId || parked.generation === undefined) return;
+    if (this.generation !== parked.generation + 1) return;
+    for (const executionId of parked.#continuedExecutionIds) this.#continuedExecutionIds.add(executionId);
+    this.#continuedExecutionIds.add(parked.executionId);
+  }
+
+  /** Whether this claim carries on the segment `executionId` ran, see {@link continueFrom}. */
+  continues(executionId: string): boolean {
+    return this.#continuedExecutionIds.has(executionId);
   }
 
   isLost(): boolean {
@@ -1763,6 +1782,26 @@ export async function assertExecutionNotSupersededInStorage(
   const claim = getExecutionClaim(args.requestContext, args.runId);
   if (claim?.generation === undefined) return assertExecutionOwned(args);
   return assertExecutionNotSuperseded(args);
+}
+
+/**
+ * The context whose claim a background task's late write to `runId` is checked
+ * against. A resume in this process claims the run again while the tasks of
+ * the parked segment still run; their writes then belong to that resume, not to
+ * a run another execution took over. Only the resume's claim is carried, on a
+ * context of its own: put on the task's context, it would also make the task
+ * adopt the resuming caller's live request context.
+ */
+export function backgroundWriteContext(
+  requestContext: RequestContext,
+  runId: string,
+  currentFence: ExecutionFence | undefined,
+): RequestContext {
+  const claim = getExecutionClaim(requestContext, runId);
+  if (!claim || !currentFence?.continues(claim.executionId)) return requestContext;
+  const context = new RequestContext();
+  setExecutionClaim(context, runId, currentFence.claim);
+  return context;
 }
 
 /**
