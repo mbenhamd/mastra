@@ -25,19 +25,32 @@ function makeAgent(
     storage?: InMemoryStore;
     agentOverrides?: Record<string, unknown>;
     twoTools?: boolean;
+    twoApprovalsInOneStep?: boolean;
     toolDelayMs?: number;
     modelDelayMs?: number;
+    firstModelGate?: Promise<void>;
+    onFirstModelEntered?: () => void;
   } = {},
 ) {
   const prompts: string[] = [];
   let toolRuns = 0;
+  let firstModelGated = false;
+  const waitFirstModel = async () => {
+    if (!firstModelGated && options.firstModelGate) {
+      firstModelGated = true;
+      options.onFirstModelEntered?.();
+      await options.firstModelGate;
+    }
+  };
   const nextStep = (prompt: unknown[]) => {
     const serialized = JSON.stringify(prompt);
     prompts.push(serialized);
     const last = prompt.at(-1) as { role?: string } | undefined;
     const hasC1 = serialized.includes('"c1"') && serialized.includes('"tool-result"');
     const hasC2 = serialized.includes('"c2"') && serialized.includes('"tool-result"');
-    if (last?.role === 'user' && JSON.stringify(last).includes('NEEDTOOL') && !hasC1) return 'call-c1';
+    if (last?.role === 'user' && JSON.stringify(last).includes('NEEDTOOL') && !hasC1) {
+      return options.twoApprovalsInOneStep ? 'call-c1-c2' : 'call-c1';
+    }
     if (options.twoTools && last?.role !== 'user' && serialized.includes('NEEDTOOL') && hasC1 && !hasC2) {
       return 'call-c2';
     }
@@ -45,8 +58,20 @@ function makeAgent(
   };
   const model = new MockLanguageModelV2({
     doGenerate: async ({ prompt }: any) => {
+      await waitFirstModel();
       if (options.modelDelayMs) await new Promise(resolve => setTimeout(resolve, options.modelDelayMs));
       const action = nextStep(prompt);
+      if (action === 'call-c1-c2') {
+        return {
+          content: [
+            { type: 'tool-call' as const, toolCallId: 'c1', toolName: 'work', input: '{}' },
+            { type: 'tool-call' as const, toolCallId: 'c2', toolName: 'work', input: '{}' },
+          ],
+          finishReason: 'tool-calls' as const,
+          usage,
+          warnings: [],
+        };
+      }
       if (action === 'call-c1' || action === 'call-c2') {
         const toolCallId = action === 'call-c1' ? 'c1' : 'c2';
         return {
@@ -64,25 +89,32 @@ function makeAgent(
       };
     },
     doStream: async ({ prompt }: any) => {
+      await waitFirstModel();
       if (options.modelDelayMs) await new Promise(resolve => setTimeout(resolve, options.modelDelayMs));
       const action = nextStep(prompt);
       const parts: any[] =
-        action === 'call-c1' || action === 'call-c2'
+        action === 'call-c1-c2'
           ? [
-              {
-                type: 'tool-call',
-                toolCallId: action === 'call-c1' ? 'c1' : 'c2',
-                toolName: 'work',
-                input: '{}',
-              },
+              { type: 'tool-call', toolCallId: 'c1', toolName: 'work', input: '{}' },
+              { type: 'tool-call', toolCallId: 'c2', toolName: 'work', input: '{}' },
               { type: 'finish', finishReason: 'tool-calls', usage },
             ]
-          : [
-              { type: 'text-start', id: 't' },
-              { type: 'text-delta', id: 't', delta: action },
-              { type: 'text-end', id: 't' },
-              { type: 'finish', finishReason: 'stop', usage },
-            ];
+          : action === 'call-c1' || action === 'call-c2'
+            ? [
+                {
+                  type: 'tool-call',
+                  toolCallId: action === 'call-c1' ? 'c1' : 'c2',
+                  toolName: 'work',
+                  input: '{}',
+                },
+                { type: 'finish', finishReason: 'tool-calls', usage },
+              ]
+            : [
+                { type: 'text-start', id: 't' },
+                { type: 'text-delta', id: 't', delta: action },
+                { type: 'text-end', id: 't' },
+                { type: 'finish', finishReason: 'stop', usage },
+              ];
       return {
         stream: convertArrayToReadableStream([{ type: 'stream-start', warnings: [] }, ...parts]),
       };
@@ -1763,6 +1795,146 @@ describe('generate() thread lifecycle, resumeGenerate(), and early-failure clean
     }
   });
 
+  it.each(['a-id-first', 'b-id-first'] as const)(
+    'keeps a subscribed C message admitted live by B when X re-parks on B before A admission arrives (%s)',
+    async idOrder => {
+      const pubsub = createCrossProcessPubSub();
+      const sideA = makeAgent('approval', { pubsub, twoApprovalsInOneStep: true });
+      const sideB = makeAgent('approval', {
+        pubsub,
+        storage: sideA.storage,
+        twoApprovalsInOneStep: true,
+        toolDelayMs: 60,
+      });
+      const sideC = makeAgent('approval', { pubsub, storage: sideA.storage, twoApprovalsInOneStep: true });
+      // Creating one fresh runtime and pairing it with the default singleton exercises both sourceId orders.
+      const extraRuntime = new AgentThreadStreamRuntime();
+      const runtimeC = new AgentThreadStreamRuntime();
+      const others =
+        idOrder === 'a-id-first'
+          ? agentsInOtherProcesses([
+              [sideB.agent, extraRuntime],
+              [sideC.agent, runtimeC],
+            ])
+          : agentsInOtherProcesses([
+              [sideA.agent, extraRuntime],
+              [sideC.agent, runtimeC],
+            ]);
+      const agentA = idOrder === 'a-id-first' ? sideA.agent : others.agents[0]!;
+      const agentB = idOrder === 'a-id-first' ? others.agents[0]! : sideB.agent;
+      const agentC = others.agents[1]!;
+      const runtimeA = idOrder === 'a-id-first' ? agentThreadStreamRuntime : extraRuntime;
+      const runtimeB = idOrder === 'a-id-first' ? extraRuntime : agentThreadStreamRuntime;
+
+      let enteredReg!: () => void;
+      const hitReg = new Promise<void>(resolve => {
+        enteredReg = resolve;
+      });
+      let releaseReg!: () => void;
+      const regGate = new Promise<void>(resolve => {
+        releaseReg = resolve;
+      });
+      let releaseParkedAdmission!: () => void;
+      const parkedAdmissionGate = new Promise<void>(resolve => {
+        releaseParkedAdmission = resolve;
+      });
+      let parkedRunId: string | undefined;
+      let heldReg = false;
+      let sawParkedAdmission = false;
+      const originalPublish = pubsub.publish.bind(pubsub);
+      pubsub.publish = (async (topic: string, event: any) => {
+        if (!heldReg && parkedRunId && event?.data?.type === 'run-registered' && event?.data?.runId === parkedRunId) {
+          heldReg = true;
+          enteredReg();
+          await regGate;
+        }
+        if (event?.data?.type === 'user-message-admitted' && event?.data?.fromParked === true) {
+          sawParkedAdmission = true;
+          await parkedAdmissionGate;
+        }
+        return originalPublish(topic, event);
+      }) as typeof pubsub.publish;
+
+      let subC: Awaited<ReturnType<typeof sideC.agent.subscribeToThread>> | undefined;
+      try {
+        subC = await agentC.subscribeToThread(thread);
+        void (async () => {
+          try {
+            for await (const _chunk of subC!.stream) {
+              void _chunk;
+            }
+          } catch {
+            // ignore
+          }
+        })();
+
+        const parked = await agentA.generate('NEEDTOOL', { memory });
+        expect(parked.finishReason).toBe('suspended');
+        parkedRunId = parked.runId;
+
+        await vi.waitFor(() => {
+          expect(runtimeC.getActiveThreadRunId(thread, sideC.agent.getPubSub())).toBe(parked.runId);
+        });
+
+        const step2Promise = agentB.approveToolCallGenerate({ runId: parked.runId, toolCallId: 'c1' });
+        await hitReg;
+
+        const tag = `REPARKED_B_DELAYED_A_ADMISSION_${idOrder}`;
+        const sent = agentC.sendSignal(
+          { type: 'user-message', contents: tag },
+          { ...thread, ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'wake' } },
+        );
+        expect((await sent.accepted).action).toBe('deliver');
+        await vi.waitFor(() => {
+          expect(sawParkedAdmission).toBe(true);
+        });
+
+        // Let B finish c1 and re-park on c2 BEFORE A's fromParked admission reaches B.
+        releaseReg();
+        const step2 = await step2Promise;
+        expect(step2.finishReason).toBe('suspended');
+        await vi.waitFor(() => {
+          expect(runtimeB.isRunParked(parked.runId, sideB.agent.getPubSub())).toBe(true);
+        });
+
+        // Now deliver A's delayed fromParked admission while B is suspended on c2.
+        releaseParkedAdmission();
+        await new Promise(resolve => setTimeout(resolve, 30));
+
+        // Finish X on B; the message B admitted live must still be answered strictly once.
+        const step3 = await agentB.approveToolCallGenerate({ runId: parked.runId, toolCallId: 'c2' });
+        expect(step3.finishReason).toBe('stop');
+
+        await vi.waitFor(
+          async () => {
+            expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+            expect(runtimeA.getActiveThreadRunId(thread, sideA.agent.getPubSub())).toBeUndefined();
+            const totalAnswers =
+              sideA.prompts.filter(p => p.includes(tag)).length +
+              sideB.prompts.filter(p => p.includes(tag)).length +
+              sideC.prompts.filter(p => p.includes(tag)).length;
+            expect(totalAnswers).toBe(1);
+          },
+          { timeout: 5_000 },
+        );
+        await new Promise(resolve => setTimeout(resolve, 150));
+        const finalAnswers =
+          sideA.prompts.filter(p => p.includes(tag)).length +
+          sideB.prompts.filter(p => p.includes(tag)).length +
+          sideC.prompts.filter(p => p.includes(tag)).length;
+        expect(finalAnswers).toBe(1);
+      } finally {
+        releaseParkedAdmission();
+        releaseReg();
+        subC?.unsubscribe();
+        extraRuntime.resetForTests(sideA.agent.getPubSub());
+        extraRuntime.resetForTests(sideB.agent.getPubSub());
+        runtimeC.resetForTests(sideC.agent.getPubSub());
+        others.restore();
+      }
+    },
+  );
+
   it.each([
     { first: 'generate' as const, second: 'generate' as const },
     { first: 'generate' as const, second: 'stream' as const },
@@ -1771,29 +1943,63 @@ describe('generate() thread lifecycle, resumeGenerate(), and early-failure clean
   ])(
     'wakes a waiting $second turn when the running $first turn parks on approval',
     async ({ first, second }) => {
-      const { agent } = makeAgent('approval', { modelDelayMs: 80 });
+      let firstEntered!: () => void;
+      const firstModelStarted = new Promise<void>(resolve => {
+        firstEntered = resolve;
+      });
+      let releaseFirstModel!: () => void;
+      const firstModelGate = new Promise<void>(resolve => {
+        releaseFirstModel = resolve;
+      });
+      const { agent } = makeAgent('approval', {
+        firstModelGate,
+        onFirstModelEntered: firstEntered,
+      });
 
-      const firstPromise =
-        first === 'generate'
-          ? agent.generate('NEEDTOOL', { memory })
-          : agent.stream('NEEDTOOL', { memory }).then(async out => {
-              await out.consumeStream();
-              return { finishReason: await out.finishReason };
-            });
+      const originalWait = agentThreadStreamRuntime.waitForThreadRunReservation.bind(agentThreadStreamRuntime);
+      let waiterRegistered!: () => void;
+      const secondWaiting = new Promise<void>(resolve => {
+        waiterRegistered = resolve;
+      });
+      const waitSpy = vi
+        .spyOn(agentThreadStreamRuntime, 'waitForThreadRunReservation')
+        .mockImplementation((...args) => {
+          const pending = originalWait(...args);
+          // Let waitForThreadRunReservation advance past control.ready into #waitForReservationRelease.
+          setTimeout(waiterRegistered, 15);
+          return pending;
+        });
 
-      // Start the second turn while the first is still running on the thread.
-      await new Promise(resolve => setTimeout(resolve, 25));
-      const secondPromise =
-        second === 'generate'
-          ? agent.generate('SECOND_TURN_WHILE_FIRST_PARKS', { memory })
-          : agent.stream('SECOND_TURN_WHILE_FIRST_PARKS', { memory }).then(async out => {
-              await out.consumeStream();
-              return { finishReason: await out.finishReason };
-            });
+      try {
+        const firstPromise =
+          first === 'generate'
+            ? agent.generate('NEEDTOOL', { memory })
+            : agent.stream('NEEDTOOL', { memory }).then(async out => {
+                await out.consumeStream();
+                return { finishReason: await out.finishReason };
+              });
 
-      const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
-      expect(firstResult.finishReason).toBe('suspended');
-      expect(secondResult.finishReason).toBe('stop');
+        await firstModelStarted;
+
+        const secondPromise =
+          second === 'generate'
+            ? agent.generate('SECOND_TURN_WHILE_FIRST_PARKS', { memory })
+            : agent.stream('SECOND_TURN_WHILE_FIRST_PARKS', { memory }).then(async out => {
+                await out.consumeStream();
+                return { finishReason: await out.finishReason };
+              });
+
+        // Establish the reservation waiter before permitting the first turn to park.
+        await secondWaiting;
+        releaseFirstModel();
+
+        const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
+        expect(firstResult.finishReason).toBe('suspended');
+        expect(secondResult.finishReason).toBe('stop');
+      } finally {
+        releaseFirstModel();
+        waitSpy.mockRestore();
+      }
     },
     10_000,
   );

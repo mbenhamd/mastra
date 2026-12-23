@@ -838,6 +838,8 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
   registrationSeen?: boolean;
   /** Another process registered the run after this record did, so it executes the run now: that registration's stream. */
   registeredElsewhere?: string;
+  /** This process observed a terminal event (`run-aborted`, `run-completed`, `run-failed`) for `registeredElsewhere`. */
+  remoteTerminalSeen?: boolean;
   /** Resumes of this parked run that are still setting up; queued input is theirs, see {@link AgentThreadStreamRuntime.holdParkedRunForResume}. */
   resumeHolds?: number;
   /**
@@ -922,6 +924,7 @@ type ThreadControlSubscription = {
   observers: number;
   ownedRunIds: Set<string>;
   admittedSignalIds: Set<string>;
+  liveAdmittedSignalIds: Set<string>;
   parkedAdmittedSignalIds: Set<string>;
   /**
    * Ids a `signals-cancelled` event named. A forward whose insert failed is
@@ -3600,6 +3603,7 @@ export class AgentThreadStreamRuntime {
           const admit = () => {
             const fromParked = live.lifecycle === 'suspended';
             if (fromParked) subscription.parkedAdmittedSignalIds.add(signal.id);
+            else subscription.liveAdmittedSignalIds.add(signal.id);
             if (this.#pendingUserMessageChunk(runId, signal, 'pending')) {
               this.#publish(pubsub, key, {
                 type: 'user-message-admitted',
@@ -3688,6 +3692,7 @@ export class AgentThreadStreamRuntime {
         // on this event while this runtime never queued it, losing the message.
         const admittedFromParked = state.threadRunsById.get(runId)?.lifecycle === 'suspended';
         if (admittedFromParked) subscription.parkedAdmittedSignalIds.add(signal.id);
+        else subscription.liveAdmittedSignalIds.add(signal.id);
         if (this.#pendingUserMessageChunk(runId, signal, 'pending')) {
           this.#publish(pubsub, key, {
             type: 'user-message-admitted',
@@ -3725,17 +3730,24 @@ export class AgentThreadStreamRuntime {
           const isLocalLiveExecutor =
             (localRecord === undefined && state.threadKeysByRunId.get(data.admittedRunId) === key) ||
             localRecord?.lifecycle === 'running';
-          // If both runtimes admitted this signal while parked, use an immutable sourceId
-          // tie-break so later lifecycle transitions on one side cannot leave two copies.
-          // Otherwise, a live executor (reserving, running, or already finished & draining)
-          // never drops its copy on a parked process's admission.
+          // Decide by each runtime's state at the moment it admitted the signal:
+          // - if this runtime admitted it while live, it always keeps its copy even if
+          //   the run has since re-parked or finished;
+          // - if both runtimes admitted it while parked, use an immutable sourceId
+          //   tie-break so later lifecycle transitions can never leave zero or two copies;
+          // - if this runtime has not admitted it yet, a live executor keeps the slot
+          //   open against a parked admission so it can admit the incoming signal live.
           const localAdmittedParked = subscription.parkedAdmittedSignalIds.has(data.signalId);
+          const localAdmittedLive = subscription.liveAdmittedSignalIds.has(data.signalId);
           const keepOverParked =
             data.fromParked === true &&
-            (localAdmittedParked
-              ? data.sourceId < this.#getSourceId()
-              : isLocalLiveExecutor || (localRecord === undefined && subscription.ownedRunIds.has(data.admittedRunId)));
-          const shouldKeep = localAdmittedParked ? keepOverParked : isLocalLiveExecutor || keepOverParked;
+            (localAdmittedLive ||
+              (localAdmittedParked
+                ? data.sourceId < this.#getSourceId()
+                : isLocalLiveExecutor ||
+                  (localRecord === undefined && subscription.ownedRunIds.has(data.admittedRunId))));
+          const shouldKeep =
+            localAdmittedLive || (localAdmittedParked ? keepOverParked : isLocalLiveExecutor || keepOverParked);
           if (!shouldKeep) {
             subscription.admittedSignalIds.add(data.signalId);
             this.#dropAdmittedLocalSignal(state, key, data.signalId);
@@ -3877,7 +3889,7 @@ export class AgentThreadStreamRuntime {
         // registration is rolled back, never publishes a completion.
         this.#releaseRunSupersededBy(state, resolvedPubSub, key, subscription, data.runId);
         if (data.type === 'run-aborted') {
-          this.#retireRunEndedElsewhere(state, resolvedPubSub, key, data.runId, data.streamId);
+          this.#retireRunEndedElsewhere(state, resolvedPubSub, key, data.runId, data.streamId, { terminalSeen: true });
         } else if (data.type === 'run-discarded') {
           const current = state.threadRunsById.get(data.runId);
           if (current && data.streamId !== undefined && current.registeredElsewhere === data.streamId) {
@@ -3911,7 +3923,7 @@ export class AgentThreadStreamRuntime {
         ) {
           return;
         }
-        this.#retireRunEndedElsewhere(state, resolvedPubSub, key, data.runId, data.streamId);
+        this.#retireRunEndedElsewhere(state, resolvedPubSub, key, data.runId, data.streamId, { terminalSeen: true });
         // The process that ended a produced run ends its stream while this process may still read it. Its queued
         // work starts when the local record ends, from the local completion handler, as for a relayed run.
         if (data.type === 'run-completed' && this.#isLiveLocalProducedStream(state, data.streamId)) return;
@@ -3995,6 +4007,7 @@ export class AgentThreadStreamRuntime {
       observers: 0,
       ownedRunIds,
       admittedSignalIds: new Set(),
+      liveAdmittedSignalIds: new Set(),
       parkedAdmittedSignalIds: new Set(),
       cancelledSignalIds: new Set(),
       successorRunIds: new Map(),
@@ -4033,6 +4046,7 @@ export class AgentThreadStreamRuntime {
       return;
     subscription.ownedRunIds.clear();
     subscription.admittedSignalIds.clear();
+    subscription.liveAdmittedSignalIds.clear();
     subscription.parkedAdmittedSignalIds.clear();
     subscription.cancelledSignalIds.clear();
     state.locallyQueuedSignalIdsByThread.delete(key);
@@ -7323,11 +7337,32 @@ export class AgentThreadStreamRuntime {
             return await this.#readLeaseOwnerInTime(provider, remoteKey);
           }
         };
+        const retakePollMs = Math.min(200, Math.max(25, Math.floor(AGENT_THREAD_LEASE_RENEW_INTERVAL_MS / 4)));
+        const confirmPollMs = Math.min(100, Math.max(25, Math.floor(AGENT_THREAD_LEASE_RENEW_INTERVAL_MS / 4)));
+        const confirmRemoteAbort = async (forwardedOwner: string) => {
+          const until = Date.now() + 2 * AGENT_THREAD_LEASE_TTL_MS;
+          while (Date.now() < until && this.#statesByPubSub.get(resolvedPubSub) === state) {
+            if (registeredRecord.remoteTerminalSeen) return;
+            await new Promise<void>(resolve => {
+              const t = setTimeout(resolve, confirmPollMs);
+              t.unref?.();
+            });
+            if (this.#statesByPubSub.get(resolvedPubSub) !== state || registeredRecord.remoteTerminalSeen) return;
+            const owner = await this.#readLeaseOwnerInTime(provider, remoteKey).catch(() => forwardedOwner);
+            if (registeredRecord.remoteTerminalSeen) return;
+            if (owner && forwardedSignalRunId(owner) === runId) continue;
+            // The remote lease lapsed (or another run took the thread) without a
+            // terminal from the remote owner — e.g. the remote process crashed
+            // before reading `run-abort-requested`. Close the stored run locally.
+            fallbackLocal();
+            return;
+          }
+        };
         const watchRetakeAndAbort = async () => {
           const deadline = Date.now() + AGENT_THREAD_LEASE_TTL_MS;
           while (Date.now() < deadline && this.#statesByPubSub.get(resolvedPubSub) === state) {
             await new Promise<void>(resolve => {
-              const t = setTimeout(resolve, 25);
+              const t = setTimeout(resolve, retakePollMs);
               t.unref?.();
             });
             if (this.#statesByPubSub.get(resolvedPubSub) !== state) return;
@@ -7364,6 +7399,7 @@ export class AgentThreadStreamRuntime {
               ).owner;
               if (settled && forwardedSignalRunId(settled) === runId && !isHandoverLeaseOwner(settled)) {
                 sendRemoteAbort(settled);
+                void confirmRemoteAbort(settled).catch(() => {});
               } else {
                 fallbackLocal();
                 if (!settled) void watchRetakeAndAbort().catch(() => {});
@@ -7371,6 +7407,7 @@ export class AgentThreadStreamRuntime {
               return;
             }
             sendRemoteAbort(initialOwner);
+            void confirmRemoteAbort(initialOwner).catch(() => {});
           })
           .catch(error => {
             registeredRecord.agent.__getLogger?.()?.warn?.('Could not read thread lease owner to forward run abort', {
@@ -7714,6 +7751,7 @@ export class AgentThreadStreamRuntime {
     } else {
       this.#releaseThreadLease(pubsub, key, runId);
     }
+    this.#resolveReservationWaiters(state, runId);
   }
 
   #releaseStoredParkedRun(
@@ -7736,6 +7774,7 @@ export class AgentThreadStreamRuntime {
     if (state.activeThreadRunIds.get(key) !== runId) return true;
     state.activeThreadRunIds.delete(key);
     if (state.activeThreadStreamIds.get(key) === record.streamId) state.activeThreadStreamIds.delete(key);
+    this.#resolveReservationWaiters(state, runId);
     // A produced stream's end comes with the run-stream abort the agent publishes once storage canceled the run, which
     // writes the abort parts and a canceled end. An early `run-aborted` here would put those parts after an end.
     if (!record.produced) {
@@ -7783,9 +7822,11 @@ export class AgentThreadStreamRuntime {
     key: string,
     runId: string,
     streamId: string | undefined,
+    options?: { terminalSeen?: boolean },
   ): void {
     const record = state.threadRunsById.get(runId);
     if (!record || streamId === undefined || record.registeredElsewhere !== streamId) return;
+    if (options?.terminalSeen) record.remoteTerminalSeen = true;
     record.lifecycle = 'completed';
     this.#clearSuspendedRun(state, runId);
     this.#stopLeaseRenewal(pubsub, runId);
