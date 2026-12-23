@@ -2,4 +2,4 @@
 '@mastra/core': patch
 ---
 
-Avoid rescanning long words and lines when smoothing streamed agent responses.
+Improved streaming performance for agent responses with long words or lines.
