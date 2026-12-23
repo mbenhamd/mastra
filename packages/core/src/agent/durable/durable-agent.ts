@@ -6010,20 +6010,20 @@ export class DurableAgent<
         runId,
       });
       persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
-      // The segment's `autoResumeSuspendedTools`: explicit resume option, else this host's cached override
-      // ONLY while the snapshot still holds untouched pending siblings from that override, else the latest
+      // The segment's `autoResumeSuspendedTools`: explicit resume option, else this host's committed override
+      // ONLY when the snapshot's suspended entries match the untouched pending siblings exactly, else the latest
       // persisted suspension / workflow input — never the agent default merged into `resolvedOptions`. (#30190)
       const currentSuspendedEntries = current ? listSuspendedAutoResumeEntries(current) : [];
+      const currentSuspendedTokens = new Set(currentSuspendedEntries.map(item => item.token));
       const pendingSiblings = entry.autoResumePendingSiblings;
       const entryCoversPendingSiblings =
         !coldSnapshot &&
-        entry.autoResumeSuspendedTools !== undefined &&
         pendingSiblings !== undefined &&
-        pendingSiblings.size > 0 &&
-        currentSuspendedEntries.length > 0 &&
-        currentSuspendedEntries.every(item => pendingSiblings.has(item.token));
+        pendingSiblings.tokens.size > 0 &&
+        currentSuspendedTokens.size === pendingSiblings.tokens.size &&
+        [...currentSuspendedTokens].every(token => pendingSiblings.tokens.has(token));
       const ownAutoResume =
-        options?.autoResumeSuspendedTools ?? (entryCoversPendingSiblings ? entry.autoResumeSuspendedTools : undefined);
+        options?.autoResumeSuspendedTools ?? (entryCoversPendingSiblings ? pendingSiblings.value : undefined);
       const runAutoResume =
         ownAutoResume ??
         (current ? findLatestSuspendedAutoResume(current) : undefined) ??
@@ -6205,6 +6205,7 @@ export class DurableAgent<
       if (persistedInput) this.#deadlineSaveInputs.set(executionFence, { input: persistedInput, entry });
       // Background tasks of the parked segment may still suspend or finish; this claim covers their writes.
       executionFence.continueFrom(entry.executionFence);
+      const prevAutoResume = entry.autoResumeSuspendedTools;
       for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
         if (!reg) continue;
         reg.executionFence = executionFence;
@@ -6212,8 +6213,6 @@ export class DurableAgent<
         // cleared when the resumed segment suspends again.
         reg.resumeToolCallId = resolvedOptions.toolCallId;
         if (runAutoResume !== undefined) reg.autoResumeSuspendedTools = runAutoResume;
-        reg.autoResumePendingSiblings =
-          remainingSiblingTokens && remainingSiblingTokens.size > 0 ? remainingSiblingTokens : undefined;
         // Upstream #31588: this process holds the resume's live request, so its steps adopt
         // the tools built here instead of rebuilding them from the snapshot.
         if (!coldSnapshot) {
@@ -6629,6 +6628,11 @@ export class DurableAgent<
                     details: { agentName: this.name, runId },
                   });
                   lostResumeRace = true;
+                  for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
+                    if (!reg || reg.executionFence !== executionFence) continue;
+                    reg.autoResumeSuspendedTools = prevAutoResume;
+                    reg.autoResumePendingSiblings = undefined;
+                  }
                   await executionFence.settle(async () => {});
                   for (const span of ownResumeSpans) span?.error({ error: lost, endSpan: true });
                   await failResumeStream(lost);
@@ -6640,6 +6644,38 @@ export class DurableAgent<
               }
             } finally {
               unpinGlobalRunRegistryEntry(runId, activeEntry.runtimeBindingId, activeEntry);
+            }
+            if (result?.status === 'suspended' || result?.status === 'success') {
+              let nextPendingSiblings: { value: boolean; tokens: ReadonlySet<string> } | undefined;
+              if (
+                result.status === 'suspended' &&
+                runAutoResume !== undefined &&
+                remainingSiblingTokens &&
+                remainingSiblingTokens.size > 0
+              ) {
+                try {
+                  const settledSnapshot = await workflowsStore?.loadWorkflowSnapshot({
+                    workflowName: DurableStepIds.AGENTIC_LOOP,
+                    runId,
+                  });
+                  const settledTokens = settledSnapshot
+                    ? new Set(listSuspendedAutoResumeEntries(settledSnapshot).map(item => item.token))
+                    : undefined;
+                  if (
+                    settledTokens &&
+                    settledTokens.size === remainingSiblingTokens.size &&
+                    [...settledTokens].every(token => remainingSiblingTokens.has(token))
+                  ) {
+                    nextPendingSiblings = { value: runAutoResume, tokens: remainingSiblingTokens };
+                  }
+                } catch {
+                  // Leave nextPendingSiblings unset if post-resume snapshot read fails.
+                }
+              }
+              for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
+                if (!reg || reg.executionFence !== executionFence) continue;
+                reg.autoResumePendingSiblings = nextPendingSiblings;
+              }
             }
             // Terminal writes (failed/tripwire ERROR, snapshot cleanup) happen
             // only while this segment still owns the run.
@@ -6660,6 +6696,10 @@ export class DurableAgent<
             }
           })
           .catch(async error => {
+            for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
+              if (!reg || reg.executionFence !== executionFence) continue;
+              reg.autoResumeSuspendedTools = prevAutoResume;
+            }
             if (registrationFailure) {
               // Nothing was dispatched and the run is still parked. Release the
               // claim without touching run state and fail only this caller's stream.

@@ -992,11 +992,15 @@ export interface RunRegistryEntry {
    */
   autoResumeSuspendedTools?: boolean;
   /**
-   * Fingerprints of untouched pending sibling suspensions recorded when `autoResumeSuspendedTools` was set
-   * by a resume on this host. Only while the snapshot's suspended calls are a non-empty subset of these
-   * siblings does `autoResumeSuspendedTools` supersede `findLatestSuspendedAutoResume(snapshot)`. (#30190)
+   * Committed override value and exact set of untouched pending sibling suspension fingerprints left
+   * parked after a same-host resume finished another sibling without re-suspending. Only when the
+   * snapshot's suspended entries match `tokens` exactly does `value` supersede
+   * `findLatestSuspendedAutoResume(snapshot)`. (#30190)
    */
-  autoResumePendingSiblings?: Set<string>;
+  autoResumePendingSiblings?: {
+    value: boolean;
+    tokens: ReadonlySet<string>;
+  };
   /**
    * Resolved tools with execute functions.
    *
