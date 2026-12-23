@@ -337,32 +337,40 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
   );
 
   it.each([
-    ['durable', true, false],
-    ['durable', false, true],
-    ['evented', true, false],
-    ['evented', false, true],
-    ['native-default', true, false],
-    ['native-default', false, true],
-    ['native-evented', true, false],
-    ['native-evented', false, true],
+    ['durable', true, false, false],
+    ['durable', false, true, false],
+    ['evented', true, false, false],
+    ['evented', false, true, false],
+    ['native-default', true, false, false],
+    ['native-default', false, true, false],
+    ['native-evented', true, false, false],
+    ['native-evented', false, true, false],
+    ['durable', true, false, true],
+    ['durable', false, true, true],
+    ['evented', true, false, true],
+    ['evented', false, true, true],
+    ['native-default', true, false, true],
+    ['native-default', false, true, true],
+    ['native-evented', true, false, true],
+    ['native-evented', false, true, true],
   ] as const)(
-    '%s keeps same-process sibling resume override (%s -> %s) when first sibling finishes without re-suspending',
-    async (kind, initialAutoResume, overrideAutoResume) => {
+    '%s keeps same-process parallel sibling resume override (%s -> %s, rejectedRetry=%s) when first sibling finishes without re-suspending',
+    async (kind, initialAutoResume, overrideAutoResume, withRejectedRetry) => {
       const pubsub = new EventEmitterPubSub();
       const storage = new InMemoryStore();
       const memory = new MockMemory({ storage });
-      const threadId = `warm-sibling-override-${kind}-${initialAutoResume}-${overrideAutoResume}`;
+      const threadId = `warm-sibling-override-${kind}-${initialAutoResume}-${overrideAutoResume}-${withRejectedRetry}`;
       const resourceId = 'warm-sibling-override-user';
       await memory.createThread({ threadId, resourceId });
 
       const seenToolsByCall: Array<Record<string, any>> = [];
       let modelCall = 0;
 
+      // Omit suspendSchema so both sibling tool calls suspend in parallel (toolCallConcurrency > 1).
       const askTool = createTool({
         id: 'ask_step',
         description: 'Ask user a question and suspend for the answer',
         inputSchema: z.object({ step: z.string() }),
-        suspendSchema: z.object({ step: z.string() }),
         resumeSchema: z.object({ answer: z.string() }),
         outputSchema: z.object({ step: z.string(), answer: z.string() }),
         execute: async (input, context) => {
@@ -384,7 +392,7 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
           seenToolsByCall.push(toolMap);
 
           if (modelCall === 1) {
-            // Emit two parallel tool calls that both suspend.
+            // Emit two parallel tool calls that both suspend simultaneously.
             return {
               stream: convertArrayToReadableStream([
                 { type: 'stream-start', warnings: [] },
@@ -439,7 +447,7 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
       });
 
       const baseAgent = new Agent({
-        id: `warm-sibling-agent-${kind}-${initialAutoResume}-${overrideAutoResume}`,
+        id: `warm-sibling-agent-${kind}-${initialAutoResume}-${overrideAutoResume}-${withRejectedRetry}`,
         name: 'Warm Sibling Agent',
         instructions: 'Ask two parallel questions then a third.',
         model,
@@ -481,8 +489,15 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
         expect(gen.finishReason).toBe('suspended');
         const runId = gen.runId as string;
 
+        const wfStore = (await storage.getStore('workflows'))!;
+        const readLabels = async () =>
+          Object.keys(
+            (await wfStore.loadWorkflowSnapshot({ workflowName: 'durable-agentic-loop', runId }))?.resumeLabels ?? {},
+          ).sort();
+        expect(await readLabels()).toEqual(['call-q1', 'call-q2']);
+
         // Answer Q1 with an explicit override; Q1 finishes without re-suspending while Q2 stays suspended.
-        const res1 = await registered.resumeGenerate(
+        const res1 = await registered.resumeStream(
           { answer: 'a1' },
           {
             runId,
@@ -491,7 +506,25 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
             autoResumeSuspendedTools: overrideAutoResume,
           },
         );
-        expect(res1.finishReason).toBe('suspended');
+        const res1Chunks = await drainStream((res1.output ?? res1).fullStream);
+        expect(res1Chunks.filter(c => c.type === 'error')).toEqual([]);
+        await vi.waitFor(async () => expect(await readLabels()).toEqual(['call-q2']), { timeout: 10_000 });
+
+        if (withRejectedRetry) {
+          // A rejected Q2 attempt advances the claim generation without modifying the parked sibling;
+          // Q1's override must remain intact for the valid retry.
+          await expect(
+            registered.resumeGenerate(
+              { answer: 123 as any },
+              {
+                runId,
+                toolCallId: 'call-q2',
+                memory: { thread: threadId, resource: resourceId },
+              },
+            ),
+          ).rejects.toThrow();
+          expect(await readLabels()).toEqual(['call-q2']);
+        }
 
         // Answer Q2 omitting autoResumeSuspendedTools; must preserve Q1's override rather than Q2's older snapshot value.
         const res2 = await registered.resumeGenerate(
@@ -508,7 +541,6 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
         const step2SchemaProps = seenToolsByCall[1]?.ask_step?.inputSchema?.properties ?? {};
         expect('suspendedToolCallId' in step2SchemaProps).toBe(overrideAutoResume);
 
-        const wfStore = (await storage.getStore('workflows'))!;
         const snap = await wfStore.loadWorkflowSnapshot({ workflowName: 'durable-agentic-loop', runId });
         const serializedSnap = JSON.stringify(snap);
         expect(serializedSnap).toContain(`"__autoResumeSuspendedTools":${overrideAutoResume}`);
@@ -521,17 +553,25 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
   );
 
   it.each([
-    ['default', true, false],
-    ['default', false, true],
-    ['evented', true, false],
-    ['evented', false, true],
+    ['default', true, false, true],
+    ['default', false, true, true],
+    ['evented', true, false, true],
+    ['evented', false, true, true],
+    ['default', true, false, false],
+    ['default', false, true, false],
+    ['evented', true, false, false],
+    ['evented', false, true, false],
   ] as const)(
-    'native-%s returning warm host A drops its own earlier resume override (%s) once host B overrides (%s)',
-    async (executionEngine, overrideA, overrideB) => {
+    'native-%s returning warm host A drops its own earlier resume override (%s) once host B overrides (%s) (fenced=%s)',
+    async (executionEngine, overrideA, overrideB, fenced) => {
       const storage = new InMemoryStore();
+      if (!fenced) {
+        const wfStore = (await storage.getStore('workflows')) as any;
+        wfStore.supportsRunFencing = () => false;
+      }
       const pubsubA = new EventEmitterPubSub();
       const pubsubB = new EventEmitterPubSub();
-      const agentId = `warm-aaba-${executionEngine}-${overrideA}-${overrideB}`;
+      const agentId = `warm-aaba-${executionEngine}-${overrideA}-${overrideB}-${fenced}`;
 
       const seenToolsByCall: Array<Record<string, any>> = [];
       let modelCall = 0;

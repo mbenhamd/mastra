@@ -41,6 +41,61 @@ export function findLatestSuspendedAutoResume(snapshot: unknown): boolean | unde
   return latest?.value;
 }
 
+export interface SuspendedAutoResumeEntry {
+  toolCallId: string;
+  token: string;
+}
+
+/**
+ * Per-call suspension fingerprints (`toolCallId`, `suspendedAt`, persisted `__autoResumeSuspendedTools`)
+ * currently parked in `snapshot`. Used to distinguish untouched pending siblings from a newer suspension
+ * persisted by another segment or host. (#30190)
+ */
+export function listSuspendedAutoResumeEntries(snapshot: unknown): SuspendedAutoResumeEntry[] {
+  const entries: SuspendedAutoResumeEntry[] = [];
+  const resumeLabels = isRecord(snapshot) && isRecord(snapshot.resumeLabels) ? snapshot.resumeLabels : undefined;
+  const findLabelForStep = (stepKey: string): string | undefined => {
+    if (!resumeLabels) return undefined;
+    const matching = Object.entries(resumeLabels).filter(([, target]) => isRecord(target) && target.stepId === stepKey);
+    return matching.length === 1 ? matching[0]![0] : undefined;
+  };
+  const visit = (entry: unknown, isToolCall: boolean, fallbackId: string): boolean => {
+    if (!isRecord(entry) || entry.status !== 'suspended') return false;
+    const suspendPayload = isRecord(entry.suspendPayload) ? entry.suspendPayload : undefined;
+    const meta = isRecord(suspendPayload?.__workflow_meta) ? suspendPayload.__workflow_meta : undefined;
+    const perCall = Array.isArray(meta?.foreachOutput)
+      ? meta.foreachOutput
+      : isRecord(meta?.foreachOutput)
+        ? Object.values(meta.foreachOutput)
+        : Array.isArray(entry.output)
+          ? entry.output
+          : undefined;
+    const record = () => {
+      const approval = isRecord(suspendPayload?.requireToolApproval) ? suspendPayload.requireToolApproval : undefined;
+      const toolCallId =
+        (typeof approval?.toolCallId === 'string' && approval.toolCallId) ||
+        (typeof suspendPayload?.toolCallId === 'string' && suspendPayload.toolCallId) ||
+        fallbackId;
+      const at = typeof entry.suspendedAt === 'number' ? entry.suspendedAt : 0;
+      const value = suspendPayload?.__autoResumeSuspendedTools;
+      const valueStr = typeof value === 'boolean' ? String(value) : '';
+      entries.push({ toolCallId, token: `${toolCallId}\0${at}\0${valueStr}` });
+      return true;
+    };
+    if (isToolCall) return record();
+    let found = false;
+    for (let i = 0; i < (perCall?.length ?? 0); i += 1) {
+      found = visit(perCall![i], true, `${fallbackId}:${i}`) || found;
+    }
+    return found || record();
+  };
+  const context = isRecord(snapshot) && isRecord(snapshot.context) ? snapshot.context : undefined;
+  for (const [stepKey, step] of Object.entries(context ?? {})) {
+    visit(step, false, findLabelForStep(stepKey) ?? stepKey);
+  }
+  return entries;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }

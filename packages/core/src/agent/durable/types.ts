@@ -992,6 +992,12 @@ export interface RunRegistryEntry {
    */
   autoResumeSuspendedTools?: boolean;
   /**
+   * Fingerprints of untouched pending sibling suspensions recorded when `autoResumeSuspendedTools` was set
+   * by a resume on this host. Only while the snapshot's suspended calls are a non-empty subset of these
+   * siblings does `autoResumeSuspendedTools` supersede `findLatestSuspendedAutoResume(snapshot)`. (#30190)
+   */
+  autoResumePendingSiblings?: Set<string>;
+  /**
    * Resolved tools with execute functions.
    *
    * After a durable LLM step runs input processors this holds the per-step

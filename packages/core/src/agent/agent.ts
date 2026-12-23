@@ -69,7 +69,7 @@ import {
   getScopeStreamSlot,
   untilIdleHandlesBackgroundTask,
 } from '../loop/shared/stream-until-idle-helpers';
-import { findLatestSuspendedAutoResume } from '../loop/suspended-run-auto-resume';
+import { findLatestSuspendedAutoResume, listSuspendedAutoResumeEntries } from '../loop/suspended-run-auto-resume';
 import type { AgenticLoopEditedApprovalResumeLoader, AgentLoopResumeClaim } from '../loop/types';
 import { withDefaultToolCallConcurrencyLimit } from '../loop/workflows/agentic-execution/tool-call-concurrency';
 import type { Mastra } from '../mastra';
@@ -19824,17 +19824,27 @@ export class Agent<
         runId,
       });
       persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
-      const sameHostContinuation =
-        executionFence.generation === undefined ||
-        entry.executionFence?.generation === undefined ||
-        executionFence.generation === entry.executionFence.generation + 1;
-      const entryAutoResume = sameHostContinuation ? entry.autoResumeSuspendedTools : undefined;
-      const ownAutoResume = options?.autoResumeSuspendedTools ?? (coldSnapshot ? undefined : entryAutoResume);
+      const currentSuspendedEntries = current ? listSuspendedAutoResumeEntries(current) : [];
+      const pendingSiblings = entry.autoResumePendingSiblings;
+      const entryCoversPendingSiblings =
+        !coldSnapshot &&
+        entry.autoResumeSuspendedTools !== undefined &&
+        pendingSiblings !== undefined &&
+        pendingSiblings.size > 0 &&
+        currentSuspendedEntries.length > 0 &&
+        currentSuspendedEntries.every(item => pendingSiblings.has(item.token));
+      const ownAutoResume =
+        options?.autoResumeSuspendedTools ?? (entryCoversPendingSiblings ? entry.autoResumeSuspendedTools : undefined);
       const effectiveRunAutoResume =
         ownAutoResume ??
         (current ? findLatestSuspendedAutoResume(current) : undefined) ??
         (coldSnapshot ? coldRunAutoResume : undefined) ??
         persistedInput?.options?.autoResumeSuspendedTools;
+      const resumedTargetId = options?.toolCallId ?? currentSuspendedEntries[0]?.toolCallId;
+      const remainingSiblingTokens =
+        ownAutoResume !== undefined && currentSuspendedEntries.length > 1
+          ? new Set(currentSuspendedEntries.filter(item => item.toolCallId !== resumedTargetId).map(item => item.token))
+          : undefined;
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
       // row means there is nothing left to resume; resuming anyway would write a
@@ -20007,11 +20017,9 @@ export class Agent<
       const resumeProcessorStates = resumeOutputProcessors !== undefined ? new Map() : undefined;
       for (const reg of new Set([entry, globalEntryForContext])) {
         if (!reg) continue;
-        if (ownAutoResume !== undefined) {
-          reg.autoResumeSuspendedTools = ownAutoResume;
-        } else if (!sameHostContinuation && reg.autoResumeSuspendedTools !== undefined) {
-          reg.autoResumeSuspendedTools = undefined;
-        }
+        if (effectiveRunAutoResume !== undefined) reg.autoResumeSuspendedTools = effectiveRunAutoResume;
+        reg.autoResumePendingSiblings =
+          remainingSiblingTokens && remainingSiblingTokens.size > 0 ? remainingSiblingTokens : undefined;
         if (resumeOutputProcessors !== undefined) {
           reg.outputProcessors = resumeOutputProcessors;
           reg.processorStates = resumeProcessorStates;

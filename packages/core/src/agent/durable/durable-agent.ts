@@ -11,7 +11,7 @@ import type { MastraLanguageModel, MastraModelConfig } from '../../llm/model/sha
 import type { IMastraLogger } from '../../logger';
 import { getRunStreamSlot, getScopeStreamSlot } from '../../loop/shared/stream-until-idle-helpers';
 import { TOOL_ABORT_GRACE_MS, TOOL_SETTLE_MARGIN_MS } from '../../loop/shared/tool-abort-grace';
-import { findLatestSuspendedAutoResume } from '../../loop/suspended-run-auto-resume';
+import { findLatestSuspendedAutoResume, listSuspendedAutoResumeEntries } from '../../loop/suspended-run-auto-resume';
 import {
   createTimeoutAbortSignal,
   DEADLINE_SAVE_CLAIM_HOLD_MS,
@@ -6010,20 +6010,30 @@ export class DurableAgent<
         runId,
       });
       persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
-      // The segment's `autoResumeSuspendedTools`: explicit resume option, else this host's cached resume
-      // override if no other execution claimed the run in between, else the latest persisted suspension /
-      // workflow input — never the agent default merged into `resolvedOptions`. (#30190)
-      const sameHostContinuation =
-        executionFence.generation === undefined ||
-        entry.executionFence?.generation === undefined ||
-        executionFence.generation === entry.executionFence.generation + 1;
-      const entryAutoResume = sameHostContinuation ? entry.autoResumeSuspendedTools : undefined;
-      const ownAutoResume = options?.autoResumeSuspendedTools ?? (coldSnapshot ? undefined : entryAutoResume);
+      // The segment's `autoResumeSuspendedTools`: explicit resume option, else this host's cached override
+      // ONLY while the snapshot still holds untouched pending siblings from that override, else the latest
+      // persisted suspension / workflow input — never the agent default merged into `resolvedOptions`. (#30190)
+      const currentSuspendedEntries = current ? listSuspendedAutoResumeEntries(current) : [];
+      const pendingSiblings = entry.autoResumePendingSiblings;
+      const entryCoversPendingSiblings =
+        !coldSnapshot &&
+        entry.autoResumeSuspendedTools !== undefined &&
+        pendingSiblings !== undefined &&
+        pendingSiblings.size > 0 &&
+        currentSuspendedEntries.length > 0 &&
+        currentSuspendedEntries.every(item => pendingSiblings.has(item.token));
+      const ownAutoResume =
+        options?.autoResumeSuspendedTools ?? (entryCoversPendingSiblings ? entry.autoResumeSuspendedTools : undefined);
       const runAutoResume =
         ownAutoResume ??
         (current ? findLatestSuspendedAutoResume(current) : undefined) ??
         (coldSnapshot ? findLatestSuspendedAutoResume(coldSnapshot) : undefined) ??
         persistedInput?.options?.autoResumeSuspendedTools;
+      const resumedTargetId = options?.toolCallId ?? currentSuspendedEntries[0]?.toolCallId;
+      const remainingSiblingTokens =
+        ownAutoResume !== undefined && currentSuspendedEntries.length > 1
+          ? new Set(currentSuspendedEntries.filter(item => item.toolCallId !== resumedTargetId).map(item => item.token))
+          : undefined;
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
       // row means there is nothing left to resume; resuming anyway would write a
@@ -6201,11 +6211,9 @@ export class DurableAgent<
         // Upstream #27379: the tool call this resume drives; its in-flight marker is
         // cleared when the resumed segment suspends again.
         reg.resumeToolCallId = resolvedOptions.toolCallId;
-        if (ownAutoResume !== undefined) {
-          reg.autoResumeSuspendedTools = ownAutoResume;
-        } else if (!sameHostContinuation && reg.autoResumeSuspendedTools !== undefined) {
-          reg.autoResumeSuspendedTools = undefined;
-        }
+        if (runAutoResume !== undefined) reg.autoResumeSuspendedTools = runAutoResume;
+        reg.autoResumePendingSiblings =
+          remainingSiblingTokens && remainingSiblingTokens.size > 0 ? remainingSiblingTokens : undefined;
         // Upstream #31588: this process holds the resume's live request, so its steps adopt
         // the tools built here instead of rebuilding them from the snapshot.
         if (!coldSnapshot) {
