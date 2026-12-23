@@ -33,6 +33,8 @@ import { agentThreadStreamTopic } from '../thread-stream-topic';
 const RESOURCE = 'produced-user';
 const ANSWER = 'the final answer';
 const PROMPT = 'Inspect, then answer.';
+/** The refusal of a process that would continue a run without its processors' state (PF-1875). */
+const PROCESSOR_STATE_REFUSAL = { id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE' };
 
 type Published = { process: string; topic: string; type: string; data: any };
 
@@ -148,8 +150,12 @@ type ModelScript = {
  * Processes running one agent. Its model calls `inspect` the scripted number of times, one step each, then answers;
  * it picks its next move from the tool results in the prompt, so whichever process runs a step makes the same one.
  * Every tool call waits until the tools are open (`openTools`), so a test can act while the run is mid-flight.
+ *
+ * Message history adds processors to a run, and their state for one run stays in the process that prepared it, so
+ * another process refuses to continue such a run once it stopped or parked (PF-1875). `messageHistory: false` runs the
+ * agent without processors, for the tests in which another process resumes or recovers the run.
  */
-async function cluster(script: ModelScript = {}, { fencing = true } = {}) {
+async function cluster(script: ModelScript = {}, { fencing = true, messageHistory = true } = {}) {
   const { toolCalls = 1, approval = false, failAnswer = false, clientCall = false } = script;
   const approvals = approval === true ? 1 : approval || 0;
   const emitter = new EventEmitter();
@@ -289,7 +295,7 @@ async function cluster(script: ModelScript = {}, { fencing = true } = {}) {
     const { createTool } = await import('../../tools');
     const { MockMemory } = await import('../../memory/mock');
     const connection = new ProcessConnection(name, emitter, leases, published);
-    const process = killableProcess({
+    const killable = killableProcess({
       storage: fencing ? storage : withoutRunFencing(storage),
       pubsub: connection,
       cache: localCache ? new ProcessCache() : cache,
@@ -309,14 +315,14 @@ async function cluster(script: ModelScript = {}, { fencing = true } = {}) {
           return { done: true };
         },
       });
+    const createMemory = () =>
+      new MockMemory({ storage: killable.storage as InMemoryStore, enableMessageHistory: messageHistory });
     const agent = new Agent({
       id: 'agent',
       name: 'agent',
       instructions: 'Answer.',
       model,
-      memory: memoryPerRequest
-        ? () => new MockMemory({ storage: process.storage as InMemoryStore })
-        : new MockMemory({ storage: process.storage as InMemoryStore }),
+      memory: memoryPerRequest ? () => createMemory() : createMemory(),
       tools: { inspect: tool('inspect', false), step: tool('step', true) },
       ...(ownPubSub ? { pubsub: new ProcessConnection(name, emitter, leases, published) } : {}),
       ...(tripwireOn || failToolResults || tripwireOnToolResult || stampStepFinish || rewriteToolErrors
@@ -348,31 +354,31 @@ async function cluster(script: ModelScript = {}, { fencing = true } = {}) {
       agents: { agent },
       ...(engine === 'plain' ? {} : { durable: { executionEngine: engine } }),
       storage: holdSuspension
-        ? holdingStatusWrites(process.storage, holdSuspension, 'suspended', onSuspensionHeld)
+        ? holdingStatusWrites(killable.storage, holdSuspension, 'suspended', onSuspensionHeld)
         : holdRunning
-          ? holdingStatusWrites(process.storage, holdRunning.until, 'running', holdRunning.onHeld)
+          ? holdingStatusWrites(killable.storage, holdRunning.until, 'running', holdRunning.onHeld)
           : refuseUndispatchedSettle
             ? refusingUndispatchedSettle(
-                process.storage,
+                killable.storage,
                 refuseUndispatchedSettle === true ? { times: Infinity } : refuseUndispatchedSettle,
               )
             : holdWorkflowsCalls
-              ? holdingWorkflowsCalls(process.storage, holdWorkflowsCalls)
-              : process.storage,
-      pubsub: process.pubsub,
-      cache: process.cache,
+              ? holdingWorkflowsCalls(killable.storage, holdWorkflowsCalls)
+              : killable.storage,
+      pubsub: killable.pubsub,
+      cache: killable.cache,
       ...(workers ? {} : { workers: false }),
       logger: false,
     });
-    instances.push({ mastra, revive: process.revive });
+    instances.push({ mastra, revive: killable.revive });
     if (workers) await mastra.startWorkers();
     const { agentThreadStreamRuntime } = await import('../thread-stream-runtime');
     const processAgent = mastra.getAgent('agent') as any;
     return {
       name,
       connection,
-      kill: process.kill,
-      revive: process.revive,
+      kill: killable.kill,
+      revive: killable.revive,
       mastra,
       agent: processAgent,
       /** The run this process's thread runtime holds active on the thread, if any. */
@@ -593,6 +599,13 @@ async function startRun(agent: any, threadId: string, options: Record<string, un
   return { runId: output.runId as string, reader: drain(output) };
 }
 
+/**
+ * Whether `topic` carries the stops of a run. They go to the runtime the run's steps are bound to, so the topic names
+ * that binding after the run.
+ */
+const isStopTopic = (topic: string, runId: string) =>
+  topic.startsWith(`agent.control.${runId}.`) && topic !== `agent.control.${runId}.ack`;
+
 /** Wait for a fact a follower or the run reaches, as long as a slow machine may need. */
 const waitFor = (assertion: () => void | Promise<void>) => vi.waitFor(assertion, { timeout: 20_000, interval: 20 });
 
@@ -767,7 +780,7 @@ describe('a produced run whose starting process is gone', () => {
   }, 90_000);
 
   it('a follower gets the approval prompt and the suspension, then the rest once another process answers', async () => {
-    const c = await cluster({ toolCalls: 1, approval: true });
+    const c = await cluster({ toolCalls: 1, approval: true }, { messageHistory: false });
     const api = await c.boot('api', { workers: false });
     const worker = await c.boot('worker', { workers: true });
     const session = await c.boot('session', { workers: false });
@@ -989,7 +1002,7 @@ describe('a produced run recovered in another process', () => {
   // A recovered stream is new to followers and emits no `start` of its own. The relay opened a resumed stream with a
   // synthetic one; the recovering process does it for a produced stream.
   it('opens its new stream with a start part, and the rest arrives', async () => {
-    const c = await cluster({ toolCalls: 1 });
+    const c = await cluster({ toolCalls: 1 }, { messageHistory: false });
     const crashed = await c.boot('crashed', { workers: true, hang: true });
     const session = await c.boot('session', { workers: false });
     const follower = await follow(session.agent, c.threadId);
@@ -1033,11 +1046,55 @@ describe('a produced run recovered in another process', () => {
   }, 60_000);
 });
 
+describe('a produced run with processors that another process would continue', () => {
+  // Message history gives the run processors, and their state for this run stayed in the process that prepared it.
+  // Another process refuses to continue the run without it (PF-1875), and nothing of the run happens there.
+  it('refuses the approval there and runs no tool, and the process that parked the run can still answer', async () => {
+    const c = await cluster({ toolCalls: 0, approval: true });
+    const api = await c.boot('api', { workers: false });
+    await c.boot('worker', { workers: true });
+    const session = await c.boot('session', { workers: false });
+    const follower = await follow(session.agent, c.threadId);
+    c.openTools();
+
+    const { runId } = await startRun(api.agent, c.threadId);
+    await waitFor(() => expect(follower.statuses()).toEqual(['suspended']));
+    await expect(session.agent.approveToolCall({ runId, toolCallId: 'call-step-0' })).rejects.toMatchObject(
+      PROCESSOR_STATE_REFUSAL,
+    );
+    expect(c.executions).toEqual([]);
+    expect(c.threadEvents().filter(event => event.type === 'run-completed')).toEqual([]);
+
+    await drain(await api.agent.approveToolCall({ runId, toolCallId: 'call-step-0' })).done;
+    await expectEnds(c, [['worker', 'success']]);
+    expect(c.executions).toEqual([{ tool: 'step', process: 'worker' }]);
+    await waitFor(() => expect(follower.statuses()).toEqual(['suspended', 'success']));
+  }, 60_000);
+
+  it('refuses the recovery there and runs no tool again', async () => {
+    const c = await cluster({ toolCalls: 1 });
+    const crashed = await c.boot('crashed', { workers: true, hang: true });
+    const { runId } = await startRun(crashed.agent, c.threadId);
+    await waitFor(() => expect(c.executions).toHaveLength(1));
+    crashed.kill();
+    const recoverer = await c.boot('recoverer', { workers: true });
+    c.openTools();
+
+    // Until the crashed process's claim lapses, the recovery is refused because another process holds the run.
+    await vi.waitFor(() => expect(recoverer.agent.recover(runId)).rejects.toMatchObject(PROCESSOR_STATE_REFUSAL), {
+      timeout: 20_000,
+      interval: 50,
+    });
+    expect(c.executions).toEqual([{ tool: 'inspect', process: 'crashed' }]);
+    expect(c.runsStarted).toHaveLength(1);
+  }, 60_000);
+});
+
 describe('stopping a produced run parked again by another process', () => {
   // P starts the run, it parks, Q answers it into a new stream, and it parks again there. A stop that lands on P must
   // end Q's stream: P's own entry and record still describe the first one, which followers treat as answered.
   it('ends the stream the run is parked in, not the one the stopping process started', async () => {
-    const c = await cluster({ toolCalls: 0, approval: 2 });
+    const c = await cluster({ toolCalls: 0, approval: 2 }, { messageHistory: false });
     const p = await c.boot('p', { workers: false });
     const q = await c.boot('q', { workers: false });
     await c.boot('worker', { workers: true });
@@ -1244,7 +1301,7 @@ describe('followers of a produced run with the starting process alive', () => {
   ])(
     'an approval answered in $where',
     async ({ resumer, streams }) => {
-      const c = await cluster({ toolCalls: 1, approval: true });
+      const c = await cluster({ toolCalls: 1, approval: true }, { messageHistory: false });
       const processes = {
         api: await c.boot('api', { workers: false }),
         worker: await c.boot('worker', { workers: true }),
@@ -1356,50 +1413,40 @@ describe('a processor that rewrites tool errors', () => {
   }, 60_000);
 });
 
-describe('which streams of a resumed run are produced', () => {
-  // A resume that passes its own output processors, or that resumes a run whose start passed them, has closures only
-  // this process holds: the new stream stays relayed.
+describe('output processors that only one process holds', () => {
+  // Fork (PF-1875): another process cannot rebuild the output processors a call passed, or the state they had, so it
+  // refuses the resume before it opens a stream or runs a tool, and the starting process still answers. The resume it
+  // may do opens a relayed stream: see the next test.
   it.each([
     { how: 'a resume that passes its own output processors', atStart: false, atResume: true },
     { how: 'a resume of a run whose start passed them', atStart: true, atResume: false },
   ])(
-    '$how opens a relayed stream',
+    'another process refuses $how',
     async ({ atStart, atResume }) => {
-      const c = await cluster({ toolCalls: 0, approval: true });
+      const c = await cluster({ toolCalls: 0, approval: true }, { messageHistory: false });
       const api = await c.boot('api', { workers: false });
       await c.boot('worker', { workers: true });
       const session = await c.boot('session', { workers: false });
       const follower = await follow(session.agent, c.threadId);
       c.openTools();
-      const passThrough = { id: 'pass', processOutputStream: async ({ part }: any) => part };
+      const outputProcessors = [{ id: 'pass', processOutputStream: async ({ part }: any) => part }];
 
-      const { runId } = await startRun(api.agent, c.threadId, atStart ? { outputProcessors: [passThrough] } : {});
+      const { runId } = await startRun(api.agent, c.threadId, atStart ? { outputProcessors } : {});
       await waitFor(() => expect(follower.statuses()).toEqual(['suspended']));
-      // Resumed in another process, so the new stream is a new decision.
-      await drain(
-        await session.agent.approveToolCall({
-          runId,
-          toolCallId: 'call-step-0',
-          ...(atResume ? { outputProcessors: [passThrough] } : {}),
-        }),
-      ).done;
+      const approval = { runId, toolCallId: 'call-step-0', ...(atResume ? { outputProcessors } : {}) };
+      await expect(session.agent.approveToolCall(approval)).rejects.toMatchObject(PROCESSOR_STATE_REFUSAL);
+      expect(c.executions).toEqual([]);
+      const registrations = () => c.threadEvents().filter(event => event.type === 'run-registered');
+      const registrars = () => registrations().map(event => event.process);
+      expect(registrars()).toEqual(['api']);
+
+      await drain(await api.agent.approveToolCall(approval)).done;
       await waitFor(() => expect(follower.statuses()).toEqual(['suspended', 'success']));
-      const registrations = c.threadEvents().filter(event => event.type === 'run-registered');
-      expect(registrations.map(event => event.process)).toEqual(['api', 'session']);
-      expect(registrations[1]!.data.mode).toBeUndefined();
-      // The resuming process relays its stream; no producer writes it.
-      const resumedParts = streamParts(c).filter(event => event.data.streamId === registrations[1]!.data.streamId);
-      expect(resumedParts.length).toBeGreaterThan(0);
-      for (const part of resumedParts) {
-        expect({ process: part.process, produced: String(part.data.sourceId).startsWith('exec:') }).toEqual({
-          process: 'session',
-          produced: false,
-        });
-      }
-      // Not asserted: when the first stream was relayed too, the starting process's record continues across the
-      // suspension and relays the resumed segment as well, so followers get the answer twice. Both relays predate
-      // produced runs.
+      expect(c.executions).toEqual([{ tool: 'step', process: 'worker' }]);
       expect(follower.texts()).toContain(ANSWER);
+      // Only the starting process ever opened a stream. A start that passed output processors opened a relayed one.
+      expect(new Set(registrars())).toEqual(new Set(['api']));
+      expect(registrations()[0]!.data.mode).toBe(atStart ? undefined : 'produced');
     },
     60_000,
   );
@@ -1825,7 +1872,7 @@ describe('a produced stream whose start part is refused', () => {
   // The start part goes out before the dispatch. A refused write must not keep the recovery from dispatching, which
   // would leave the stream it registered without an end: the run goes on, and its workers end the stream once.
   it('a recovery still dispatches, and followers get one end', async () => {
-    const c = await cluster({ toolCalls: 1 });
+    const c = await cluster({ toolCalls: 1 }, { messageHistory: false });
     const crashed = await c.boot('crashed', { workers: true, hang: true });
     const session = await c.boot('session', { workers: false });
     const follower = await follow(session.agent, c.threadId);
@@ -1891,22 +1938,23 @@ describe('stopping a produced run through the process that holds it', () => {
     api.kill();
     // Another process listens and acknowledges each request at once, as one that holds no step of the run does.
     const bystander = await c.boot('bystander', { workers: false });
+    const stopTopic = [...worker.connection.subscriptions.keys()].find(topic => isStopTopic(topic, runId))!;
     let acknowledged = 0;
-    await bystander.connection.subscribe(`agent.control.${runId}`, async (event: Event) => {
-      const requestId = (event.data as { requestId?: string } | undefined)?.requestId;
+    await bystander.connection.subscribe(stopTopic, async (event: Event) => {
+      const { requestId, runtimeBindingId } = event.data as { requestId?: string; runtimeBindingId?: string };
       if (requestId) {
         acknowledged++;
         await bystander.connection.publish(`agent.control.${runId}.ack`, {
           type: 'abort-ack',
           runId,
-          data: { requestId },
+          data: { requestId, runtimeBindingId },
         });
       }
     });
     // The worker listens only once the stop's first request went out and was acknowledged elsewhere.
     let missed = false;
     worker.connection.dropDelivery = topic => {
-      if (topic !== `agent.control.${runId}` || acknowledged >= 2) return false;
+      if (topic !== stopTopic || acknowledged >= 2) return false;
       missed = true;
       return true;
     };
@@ -1955,7 +2003,7 @@ describe('stopping a produced run while its suspension is being saved', () => {
     expect(api.agent.abortRunStream(runId)).toBe(true);
     // The stop asks the workers while the run still runs; the suspension is saved after that.
     await waitFor(() =>
-      expect(c.published.some(event => event.topic === `agent.control.${runId}` && event.process === 'api')).toBe(true),
+      expect(c.published.some(event => isStopTopic(event.topic, runId) && event.process === 'api')).toBe(true),
     );
     saved.resolve();
 
@@ -2035,7 +2083,7 @@ describe('stopping a produced run while its suspension is being saved, when its 
     // While the worker still saves the suspension the run is not parked, so the stop leaves its stored signals alone
     // and no follow-up starts.
     await waitFor(() =>
-      expect(c.published.some(event => event.topic === `agent.control.${runId}` && event.process === 'api')).toBe(true),
+      expect(c.published.some(event => isStopTopic(event.topic, runId) && event.process === 'api')).toBe(true),
     );
     const followUpRegistered = () =>
       c.threadEvents().some(event => event.type === 'run-registered' && event.data.runId !== runId);
@@ -2295,7 +2343,7 @@ describe('graceful shutdown during a produced run', () => {
   }, 60_000);
 
   it('of a process that resumed the run', async () => {
-    const c = await cluster({ toolCalls: 1, approval: true });
+    const c = await cluster({ toolCalls: 1, approval: true }, { messageHistory: false });
     const api = await c.boot('api', { workers: false });
     const resumer = await c.boot('resumer', { workers: false });
     const worker = await c.boot('worker', { workers: true });
@@ -2320,7 +2368,7 @@ describe('graceful shutdown during a produced run', () => {
   }, 60_000);
 
   it('of a process that recovered the run', async () => {
-    const c = await cluster({ toolCalls: 1 });
+    const c = await cluster({ toolCalls: 1 }, { messageHistory: false });
     const crashed = await c.boot('crashed', { workers: true, hang: true });
     const session = await c.boot('session', { workers: false });
     const follower = await follow(session.agent, c.threadId);
@@ -2374,7 +2422,7 @@ describe('a start lost with the process that started it', () => {
   // The start is stored `pending` until a worker takes it. No worker got it and the starting process stopped before
   // it could settle it, so the run stays `pending`; recovery finds it as it finds a run that stopped while running.
   it('is recovered from pending, and the run finishes once', async () => {
-    const c = await cluster({ toolCalls: 1 });
+    const c = await cluster({ toolCalls: 1 }, { messageHistory: false });
     const api = await c.boot('api', { workers: false });
     const worker = await c.boot('worker', { workers: true });
     const session = await c.boot('session', { workers: false });
@@ -2579,7 +2627,7 @@ describe('a dispatch whose publish rejected after the broker took it', () => {
 describe('a recovery that fails', () => {
   // The recovering process registered a new stream and then could not dispatch the run: no worker will end it.
   it('ends the stream it opened with the error, once', async () => {
-    const c = await cluster({ toolCalls: 1 });
+    const c = await cluster({ toolCalls: 1 }, { messageHistory: false });
     const crashed = await c.boot('crashed', { workers: true, hang: true });
     const session = await c.boot('session', { workers: false });
     const follower = await follow(session.agent, c.threadId);
@@ -2619,7 +2667,7 @@ describe('recovery superseding an execution that stalled', () => {
   // The stalled execution wakes up after another process recovered the run under a later claim. Its writes carry the
   // claim it lost, so they are refused, and followers get the recovered run once.
   it('a stalled execution that resumes writing puts nothing on the thread', async () => {
-    const c = await cluster({ toolCalls: 1 });
+    const c = await cluster({ toolCalls: 1 }, { messageHistory: false });
     const stalled = await c.boot('stalled', { workers: true, hang: true });
     const session = await c.boot('session', { workers: false });
     const follower = await follow(session.agent, c.threadId);
@@ -2778,7 +2826,7 @@ describe('what followers of a produced run receive', () => {
   // tool-call-resumed (a worker without them publishes none, a gap phase 2's suite pins on the run stream). A follower
   // reads the acknowledgment and the call's result once, though the approval came from a third process.
   it('a resume approved in a third process: followers get the acknowledgment and the result once', async () => {
-    const c = await cluster({ toolCalls: 1, approval: true });
+    const c = await cluster({ toolCalls: 1, approval: true }, { messageHistory: false });
     const api = await c.boot('api', { workers: false });
     await c.boot('worker', { workers: true });
     const session = await c.boot('session', { workers: false });

@@ -14,9 +14,10 @@
  * Fork contract (PF-2935, PF-3375 "RECORDED GAP" note above
  * `deferredRunsByStreamId` in thread-stream-runtime.ts): remote events are
  * admitted only under their segment's exact lease owner, so this fork never
- * defers a run from an origin without a live lease. The fixtures here are
- * unsigned and hold no lease, so every replay below must surface nothing; the
- * rows still pin that no ordering fabricates, reorders or hangs.
+ * defers a run from an origin without a live lease. The unsigned fixtures here
+ * hold no lease, so their replays must surface nothing; the rows still pin
+ * that no ordering fabricates, reorders or hangs. A subscriber that opens the
+ * thread after a signed run ended learns how it ended, and nothing else.
  */
 import { describe, expect, it } from 'vitest';
 
@@ -162,7 +163,6 @@ describe('adversarial orderings of registration/terminal among stream parts', ()
       const publishedOrder = parts.map(part => part.type);
       let cursor = 0;
       const output = collected.filter(part => part.type !== 'thread-run-status');
-      expect(collected.filter(part => part.type === 'thread-run-status')).toHaveLength(1);
       for (const part of output) {
         const idx = publishedOrder.indexOf(part.type, cursor);
         expect(idx, `part ${part.type} out of order in ${collected.map(p => p.type).join(',')}`).toBeGreaterThanOrEqual(
@@ -204,4 +204,78 @@ describe('adversarial orderings of registration/terminal among stream parts', ()
       await consumed;
     });
   }
+
+  // A run that ended before the subscription opened no longer holds the lease, so nothing it streamed is admitted.
+  // Its registration and its ending name the same execution, which is enough to report how it ended.
+  const leaseOwner = 'mastra-thread-owner:["ordering-run","origin","attempt-1"]';
+
+  /** Publishes one ordering of the run on a topic that keeps it, before anyone subscribes. */
+  async function publishEndedRun(seq: string[], owners: { registered?: string; completed?: string }) {
+    const ctx = setup();
+    ctx.pubsub.retain = true;
+    for (const token of seq) {
+      if (token === 'R') {
+        await ctx.emit({
+          type: 'run-registered',
+          runId,
+          streamId,
+          streamSeq: 1,
+          sourceId: 'origin',
+          leaseOwner: owners.registered,
+        });
+      } else if (token === 'C') {
+        await ctx.emit({
+          type: 'run-completed',
+          runId,
+          streamId,
+          persisted: true,
+          status: 'success',
+          leaseOwner: owners.completed,
+        });
+      } else {
+        const part = parts[Number(token.slice(1))];
+        await ctx.emit({ type: 'stream-part', runId, streamId, sourceId: 'origin', part, leaseOwner });
+      }
+    }
+    return ctx;
+  }
+
+  for (const seq of orderings()) {
+    it(`reports only the outcome of a signed run that ended before the subscription for order ${seq.join(' ')}`, async () => {
+      const { runtime, pubsub } = await publishEndedRun(seq, { registered: leaseOwner, completed: leaseOwner });
+      const { subscription, collected, consumed } = await collect(runtime, pubsub);
+      await nextTicks();
+
+      expect(collected).toMatchObject([{ type: 'thread-run-status', runId, payload: { status: 'success' } }]);
+
+      subscription.unsubscribe();
+      await consumed;
+    });
+  }
+
+  it.each([
+    ['its events are unsigned', {}, undefined],
+    ['its ending is unsigned', { registered: leaseOwner }, undefined],
+    ['its registration is unsigned', { completed: leaseOwner }, undefined],
+    [
+      'another execution signed its ending',
+      { registered: leaseOwner, completed: 'mastra-thread-owner:["ordering-run","origin","attempt-2"]' },
+      undefined,
+    ],
+    [
+      'the thread belongs to another run',
+      { registered: leaseOwner, completed: leaseOwner },
+      'mastra-thread-owner:["other-run","origin","attempt-1"]',
+    ],
+  ])('reports nothing for a run that ended before the subscription when %s', async (_case, owners, currentOwner) => {
+    const { runtime, pubsub } = await publishEndedRun(['R', 'P0', 'P1', 'P2', 'C'], owners);
+    if (currentOwner) pubsub.owners.set([harness.resourceId, harness.threadId].join('\u0000'), currentOwner);
+    const { subscription, collected, consumed } = await collect(runtime, pubsub);
+    await nextTicks();
+
+    expect(collected).toEqual([]);
+
+    subscription.unsubscribe();
+    await consumed;
+  });
 });

@@ -46,7 +46,6 @@ describe('Agent signals: per-message scopes', () => {
     const agent = agentNamed('local-scopes-agent');
     const ids = { resourceId: 'local-scopes-resource', threadId: 'local-scopes-thread' };
     const run = runningOutput('local-run');
-    await pubsub.acquireLease(`${ids.resourceId}\u0000${ids.threadId}`, 'local-run', 15000);
     runtime.registerRun(
       agent,
       run.output,
@@ -131,7 +130,6 @@ describe('Agent signals: per-message scopes', () => {
     const ids = { resourceId: 'remote-scopes-resource', threadId: 'remote-scopes-thread' };
     const senderSubscription = await senderRuntime.subscribeToThread(sender, ids, pubsub);
     const run = runningOutput('remote-run');
-    await pubsub.acquireLease(`${ids.resourceId}\u0000${ids.threadId}`, 'remote-run', 15000);
     ownerRuntime.registerRun(
       owner,
       run.output,
@@ -178,7 +176,6 @@ describe('Agent signals: per-message scopes', () => {
     const sender = agentNamed('cross-scopes-sender');
     const senderSubscription = await senderRuntime.subscribeToThread(sender, ids, pubsub);
     const run = runningOutput('cross-run');
-    await pubsub.acquireLease(`${ids.resourceId}\u0000${ids.threadId}`, 'cross-run', 15000);
     ownerRuntime.registerRun(
       agentNamed('cross-scopes-owner'),
       run.output,
@@ -360,13 +357,18 @@ describe('Agent signals: per-message scopes', () => {
       await expect(sendRemote('scoped while busy', ['request:r2']).accepted).rejects.toThrow(
         "scopes don't cross processes",
       );
-      // A scope-less message still joins the run in flight (#28298).
-      await expect(sendRemote('plain while busy').accepted).resolves.toEqual({ action: 'deliver', runId: activeRunId });
+      // PF-6761 (PF-6640 sync): the fork does not take upstream #28298's join, so a scope-less
+      // message is accepted too, but runs after the run in flight as its own run.
+      const plain = sendRemote('plain while busy');
+      await expect(plain.accepted).resolves.toEqual({ action: 'deliver', runId: plain.runId });
+      expect(plain.runId).not.toBe(activeRunId);
 
       releaseFirst();
       await firstRun;
+      await waitForCondition(() => prompts.length === 2, 2_000);
       await pubsub.flush();
-      expect(prompts.join('')).toContain('plain while busy');
+      expect(prompts[0]).not.toContain('plain while busy');
+      expect(prompts[1]).toContain('plain while busy');
       expect(prompts.join('')).not.toContain('scoped while busy');
     } finally {
       releaseFirst();

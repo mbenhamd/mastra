@@ -27,7 +27,11 @@ function assistantMessage(id: string, createdAt: Date, metadata?: Record<string,
 }
 
 function setup(stored: () => MastraDBMessage[], suspendedInStorage: () => AgentRun[] = () => []) {
-  const ctx = setupRuntime(harness);
+  const base = setupRuntime(harness);
+  // PF-4402: this fork authenticates remote thread events by their exact lease owner (a lease-capable pubsub rejects
+  // owner-less remote events), so every synthetic remote event is signed with the owner token the tests lease its
+  // run under: the run id, unless the event names another one.
+  const ctx = { ...base, emit: (data: Record<string, unknown>) => base.emit({ leaseOwner: data.runId, ...data }) };
   ctx.pubsub.retain = true;
   const recalls: unknown[] = [];
   const agent = {
@@ -44,14 +48,11 @@ function setup(stored: () => MastraDBMessage[], suspendedInStorage: () => AgentR
       },
     }),
   } as unknown as Agent<any, any, any, any>;
-  // PF-4402: this fork authenticates remote thread events by their exact
-  // lease owner (a lease-capable pubsub rejects owner-less remote events), so
-  // the synthetic remote run stamps the owner token the tests lease it under.
-  const emitRun = (id: string, stream: string) => ({
+  const emitRun = (id: string, stream: string, leaseOwner = id) => ({
     part: (part: unknown) =>
-      ctx.emit({ type: 'stream-part', runId: id, streamId: stream, sourceId: 'origin', leaseOwner: id, part }),
-    registered: () => ctx.emit({ type: 'run-registered', runId: id, streamId: stream, streamSeq: 1, leaseOwner: id }),
-    completed: () => ctx.emit({ type: 'run-completed', runId: id, streamId: stream, persisted: true, leaseOwner: id }),
+      ctx.emit({ type: 'stream-part', runId: id, streamId: stream, sourceId: 'origin', leaseOwner, part }),
+    registered: () => ctx.emit({ type: 'run-registered', runId: id, streamId: stream, streamSeq: 1, leaseOwner }),
+    completed: () => ctx.emit({ type: 'run-completed', runId: id, streamId: stream, persisted: true, leaseOwner }),
   });
   const subscribe = async (
     withInitialHistory: boolean | { perPage?: number } = true,
@@ -70,6 +71,13 @@ function setup(stored: () => MastraDBMessage[], suspendedInStorage: () => AgentR
   };
   return { ...ctx, agent, recalls, emitRun, subscribe };
 }
+
+/** Moves the thread's lease to one execution of the run, as a resume in another process does, and signs its events. */
+const leaseExecutions = (pubsub: ReturnType<typeof setup>['pubsub']) => (generation: number) => {
+  const leaseOwner = `mastra:thread-lease:${JSON.stringify([runId, 'generation', generation])}`;
+  pubsub.owners.set([resourceId, threadId].join('\u0000'), leaseOwner);
+  return { leaseOwner };
+};
 
 describe('subscribeToThread withInitialHistory', () => {
   it('reports the lease owner even when a fresh runtime has no registration', async () => {
@@ -93,7 +101,9 @@ describe('subscribeToThread withInitialHistory', () => {
       fullStream: new ReadableStream({ start() {} }),
       _waitUntilFinished: () => new Promise<void>(resolve => (finish = resolve)),
     } as any;
-    await runtime.registerRun(agent, output, { memory: { thread: threadId, resource: resourceId } } as any, pubsub);
+    // registerRun's promise settles when the run ends, so wait for its registration instead.
+    void runtime.registerRun(agent, output, { memory: { thread: threadId, resource: resourceId } } as any, pubsub);
+    await pubsub.flush();
     const subscription = await runtime.subscribeToThread(
       agent,
       { threadId, resourceId, withInitialHistory: true },
@@ -130,6 +140,25 @@ describe('subscribeToThread withInitialHistory', () => {
         type: 'thread-history',
         payload: { activeRunId: settled ? null : runId },
       });
+    } finally {
+      subscription.unsubscribe();
+      await consumed;
+    }
+  });
+
+  // PF-4402: only the owner that signed a run's registration can say that the run ended.
+  it('keeps a run active under a retake when another owner signed its end', async () => {
+    const { pubsub, emitRun, subscribe } = setup(() => []);
+    pubsub.owners.set(
+      [resourceId, threadId].join('\u0000'),
+      `mastra:thread-lease:${JSON.stringify([runId, 'retake', 'claim-token'])}`,
+    );
+    await emitRun(runId, streamId).registered();
+    await emitRun(runId, streamId, `mastra:thread-lease:${JSON.stringify([runId, 'generation', 7])}`).completed();
+    const { subscription, collected, consumed } = await subscribe();
+    try {
+      await nextTicks(10);
+      expect(collected[0]).toMatchObject({ type: 'thread-history', payload: { activeRunId: runId } });
     } finally {
       subscription.unsubscribe();
       await consumed;
@@ -197,12 +226,10 @@ describe('subscribeToThread withInitialHistory', () => {
     const { pubsub, emitRun, subscribe } = setup(() => []);
     const leaseShapedRunId = `mastra:thread-lease:${JSON.stringify(['other', 'retake', 'claim-token'])}`;
     const watcher = await subscribe(false);
-    // The backend holds the run ID the way this release writes a prefixed one.
-    pubsub.owners.set(
-      [resourceId, threadId].join('\u0000'),
-      `mastra:thread-lease:${JSON.stringify([leaseShapedRunId, 'run', null])}`,
-    );
-    await emitRun(leaseShapedRunId, streamId).registered();
+    // The backend holds the run ID the way this release writes a prefixed one, and the run signs its events with that.
+    const leaseOwner = `mastra:thread-lease:${JSON.stringify([leaseShapedRunId, 'run', null])}`;
+    pubsub.owners.set([resourceId, threadId].join('\u0000'), leaseOwner);
+    await emitRun(leaseShapedRunId, streamId, leaseOwner).registered();
     await nextTicks(10);
     vi.spyOn(pubsub, 'getLeaseOwner').mockRejectedValue(new Error('Lease unavailable'));
     const { subscription, collected, consumed } = await subscribe();
@@ -499,10 +526,12 @@ describe('subscribeToThread withInitialHistory', () => {
   });
 
   it('delivers deferred output before its outcome and keeps serving later runs', async () => {
-    const { emit, subscribe } = setup(() => []);
+    const { emit, pubsub, subscribe } = setup(() => []);
     const { subscription, collected, consumed } = await subscribe(false);
     try {
       for (const id of ['first', 'second']) {
+        // PF-4402: a run nobody holds the thread for is refused here rather than deferred.
+        pubsub.owners.set([resourceId, threadId].join('\u0000'), id);
         await emit({ type: 'run-registered', runId: id, streamId: id, streamSeq: 1 });
         await emit({
           type: 'stream-part',
@@ -775,7 +804,7 @@ describe('subscribeToThread withInitialHistory', () => {
   // must not keep the follower from reading the resume's output. (#32529)
   it('reads a resume once it runs even if the parked half never ended here (#32529)', async () => {
     const { emit, pubsub, runtime, agent } = setup(() => []);
-    pubsub.owners.set([resourceId, threadId].join('\u0000'), runId);
+    const lease = leaseExecutions(pubsub);
     const subscription = await runtime.subscribeToThread(agent, { threadId, resourceId, withRunStatus: true }, pubsub);
     const approval = { type: 'tool-call-approval', payload: { toolCallId: 'call-1', toolName: 'deploy', args: {} } };
     const collected: any[] = [];
@@ -783,8 +812,18 @@ describe('subscribeToThread withInitialHistory', () => {
       for await (const part of subscription.stream) collected.push(part);
     })();
     try {
-      await emit({ type: 'run-registered', runId, streamId: 'a-2', streamSeq: 2, sourceId: 'a', generation: 2 });
-      await emit({ type: 'stream-part', runId, streamId: 'a-2', sourceId: 'a', part: approval });
+      const parked = lease(2);
+      await emit({
+        type: 'run-registered',
+        runId,
+        streamId: 'a-2',
+        streamSeq: 2,
+        sourceId: 'a',
+        generation: 2,
+        ...parked,
+      });
+      await emit({ type: 'stream-part', runId, streamId: 'a-2', sourceId: 'a', part: approval, ...parked });
+      const resumed = lease(3);
       await emit({
         type: 'run-registered',
         runId,
@@ -793,6 +832,7 @@ describe('subscribeToThread withInitialHistory', () => {
         sourceId: 'b',
         generation: 3,
         discardable: true,
+        ...resumed,
       });
       await emit({
         type: 'stream-part',
@@ -800,6 +840,7 @@ describe('subscribeToThread withInitialHistory', () => {
         streamId: 'b-1',
         sourceId: 'b',
         part: { type: 'text-delta', payload: { id: 't', text: 'deployed' } },
+        ...resumed,
       });
       await vi.waitFor(() => expect(collected.some(p => p.type === 'text-delta')).toBe(true));
     } finally {
@@ -812,7 +853,7 @@ describe('subscribeToThread withInitialHistory', () => {
   // later resume's output and outcome still reach the subscriber. (#32529)
   it('keeps a later resume when an earlier one shows it ran late (#32529)', async () => {
     const { emit, pubsub, runtime, agent } = setup(() => []);
-    pubsub.owners.set([resourceId, threadId].join('\u0000'), runId);
+    const lease = leaseExecutions(pubsub);
     const subscription = await runtime.subscribeToThread(agent, { threadId, resourceId, withRunStatus: true }, pubsub);
     const text = (id: string) => ({ type: 'text-delta', payload: { id, text: id } });
     const collected: any[] = [];
@@ -820,7 +861,16 @@ describe('subscribeToThread withInitialHistory', () => {
       for await (const part of subscription.stream) collected.push(part);
     })();
     try {
-      await emit({ type: 'run-registered', runId, streamId: 'a-2', streamSeq: 2, sourceId: 'a', generation: 2 });
+      await emit({
+        type: 'run-registered',
+        runId,
+        streamId: 'a-2',
+        streamSeq: 2,
+        sourceId: 'a',
+        generation: 2,
+        ...lease(2),
+      });
+      const earlier = lease(3);
       await emit({
         type: 'run-registered',
         runId,
@@ -829,7 +879,9 @@ describe('subscribeToThread withInitialHistory', () => {
         sourceId: 'b',
         generation: 3,
         discardable: true,
+        ...earlier,
       });
+      const later = lease(4);
       await emit({
         type: 'run-registered',
         runId,
@@ -838,11 +890,12 @@ describe('subscribeToThread withInitialHistory', () => {
         sourceId: 'c',
         generation: 4,
         discardable: true,
+        ...later,
       });
-      await emit({ type: 'stream-part', runId, streamId: 'b-1', sourceId: 'b', part: text('b') });
-      await emit({ type: 'run-suspended', runId, streamId: 'b-1' });
-      await emit({ type: 'stream-part', runId, streamId: 'c-1', sourceId: 'c', part: text('c') });
-      await emit({ type: 'run-completed', runId, streamId: 'c-1', status: 'success' });
+      await emit({ type: 'stream-part', runId, streamId: 'b-1', sourceId: 'b', part: text('b'), ...earlier });
+      await emit({ type: 'run-suspended', runId, streamId: 'b-1', ...earlier });
+      await emit({ type: 'stream-part', runId, streamId: 'c-1', sourceId: 'c', part: text('c'), ...later });
+      await emit({ type: 'run-completed', runId, streamId: 'c-1', status: 'success', ...later });
       await vi.waitFor(() =>
         expect(collected.filter(p => p.type === 'thread-run-status').map(p => p.payload.status)).toContain('success'),
       );
@@ -1002,12 +1055,40 @@ describe('subscribeToThread withInitialHistory', () => {
   it.each(['failed', 'canceled'] as const)(
     'reports a retained %s outcome without replaying unsaved output',
     async status => {
-      const { emit, subscribe } = setup(() => []);
+      const { emit, emitRun, subscribe } = setup(() => []);
+      await emitRun(runId, streamId).registered();
       await emit({ type: 'run-completed', runId, streamId, status, persisted: false });
       const { subscription, collected, consumed } = await subscribe();
       await nextTicks(10);
       expect(collected.map(p => p.type)).toEqual(['thread-history', 'thread-run-status']);
       expect(collected[1]).toMatchObject({ runId, payload: { status: status === 'canceled' ? 'aborted' : 'failed' } });
+      subscription.unsubscribe();
+      await consumed;
+    },
+  );
+
+  // The process that parked the run is gone and nobody holds the thread. The run may have been answered since, so its
+  // stored row decides whether it still waits.
+  it.each([
+    { stored: 'suspended', expected: ['suspended'] },
+    { stored: 'running', expected: [] },
+    { stored: undefined, expected: [] },
+  ])(
+    'reports a parked run nobody holds as suspended only while storage does ($stored)',
+    async ({ stored, expected }) => {
+      const { agent, emit, emitRun, subscribe } = setup(() => []);
+      const loadWorkflowRunStatus = async () => stored ?? null;
+      (agent as any).getMastraInstance = () => ({
+        getStorage: () => ({ getStore: async () => ({ loadWorkflowRunStatus }) }),
+      });
+      await emitRun(runId, streamId).registered();
+      await emit({ type: 'run-suspended', runId, streamId });
+      const { subscription, collected, consumed } = await subscribe();
+      await nextTicks(10);
+      expect(collected[0]).toMatchObject({ type: 'thread-history', payload: { activeRunId: null } });
+      expect(collected.slice(1).map(part => [part.type, part.payload.status])).toEqual(
+        expected.map(status => ['thread-run-status', status]),
+      );
       subscription.unsubscribe();
       await consumed;
     },

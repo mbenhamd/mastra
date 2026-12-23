@@ -1067,4 +1067,102 @@ describe('Agent signals: queued input drained to another process after lease los
     expect(ran).toHaveLength(1);
     expect(ran[0]).toContain('NON_RESERVING_PAYLOAD');
   });
+
+  // The winner has the signal, so a sender that retries it while this process still knows of it gets the answer for
+  // the first send. The record of it is kept under the run it was addressed to, or was never tied to a reservation.
+  it.each(['a wake that skipped the reservation', 'a forward taken in from another process'] as const)(
+    'does not run a signal it handed to the winner again when the sender retries it: %s',
+    async source => {
+      const pubsub = new ControlledLeasePubSub();
+      const runtime = new AgentThreadStreamRuntime();
+      const resourceId = 'res-retry-after-forward';
+      const threadId = 'thread-retry-after-forward';
+      const key = `${resourceId}\u0000${threadId}`;
+      const topic = `agent.thread-stream.${encodeURIComponent(key)}`;
+      const ran: string[] = [];
+      const makeAgent = (id: string) => {
+        const agent = {
+          id,
+          stream: vi.fn(async (signal: any, opts: any) => {
+            ran.push(signal.id);
+            const output = createFakeThreadRun(opts.runId, Promise.resolve());
+            void runtime.registerRun(agent, output, opts, pubsub);
+            return output;
+          }),
+          getMemory: async () => undefined,
+        } as unknown as Agent<any, any, any, any>;
+        return agent;
+      };
+      const agent = makeAgent('retry-after-forward-agent');
+      const signal = {
+        id: 'sig-retry-after-forward',
+        type: 'notification' as const,
+        tagName: 'background-task',
+        contents: 'task finished',
+      };
+      const send = () =>
+        runtime.sendSignal(
+          agent,
+          signal,
+          {
+            resourceId,
+            threadId,
+            ifIdle: {
+              behavior: 'wake',
+              streamOptions: {},
+              _skipThreadRunReservationBeforePreflight: source === 'a wake that skipped the reservation',
+            } as any,
+          },
+          pubsub,
+        );
+      const forwards = () =>
+        pubsub.publishedData.filter(
+          data => data?.type === 'signal-enqueued' && data.signal?.id === signal.id && data.runId === 'remote-winner',
+        );
+
+      let finishLocal!: () => void;
+      const localFinished = new Promise<void>(resolve => (finishLocal = resolve));
+      void runtime.registerRun(
+        source === 'a wake that skipped the reservation' ? makeAgent('other-local-agent') : agent,
+        createFakeThreadRun('local-run', localFinished),
+        { memory: { resource: resourceId, thread: threadId } } as any,
+        pubsub,
+      );
+      await pubsub.flush();
+      if (source === 'a wake that skipped the reservation') {
+        await send().accepted;
+      } else {
+        await pubsub.publish(topic, {
+          type: 'signal-enqueued',
+          runId: 'local-run',
+          data: {
+            type: 'signal-enqueued',
+            runId: 'local-run',
+            signal: createSignal(signal as any),
+            sourceId: 'other-process',
+            queued: true,
+          },
+        });
+        await pubsub.flush();
+        await nextTick();
+      }
+
+      // The local run ends, and another process has the thread by the time the signal is drained.
+      pubsub.onTransferLease = () => void pubsub.owners.set(key, 'remote-winner');
+      pubsub.denyLeaseAcquisition = true;
+      finishLocal();
+      await waitForCondition(() => forwards().length === 1);
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      // The winner is done with the thread when the sender retries.
+      pubsub.onTransferLease = undefined;
+      pubsub.owners.delete(key);
+      pubsub.denyLeaseAcquisition = false;
+      await send().accepted;
+      await new Promise(resolve => setTimeout(resolve, 40));
+
+      expect(ran).toEqual([]);
+      expect(forwards()).toHaveLength(1);
+    },
+  );
 });

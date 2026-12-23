@@ -23,6 +23,7 @@ import { createTool } from '../../tools';
 import { createSignal } from '../signals';
 import { AgentThreadStreamRuntime } from '../thread-stream-runtime';
 import { agentThreadStreamTopic } from '../thread-stream-topic';
+import { agentInOtherProcess } from './other-process-agent';
 
 const QUEUED = 'My favourite colour is blue';
 const SENDERS = [
@@ -112,11 +113,9 @@ describeForAllEngines('auto-resume: a message queued on a thread whose run is pa
     const view = await shared.agent.subscribeToThread({ resourceId, threadId });
     onTestFinished(() => view.unsubscribe());
     const otherRuntime = new AgentThreadStreamRuntime();
-    const otherView = await otherRuntime.subscribeToThread(
-      shared.agent,
-      { resourceId, threadId },
-      shared.mastra.pubsub,
-    );
+    const { agent: otherAgent, restore } = agentInOtherProcess(shared.agent, otherRuntime);
+    onTestFinished(restore);
+    const otherView = await otherRuntime.subscribeToThread(otherAgent, { resourceId, threadId }, shared.mastra.pubsub);
     onTestFinished(() => otherView.unsubscribe());
 
     const first = (await shared.agent.stream('Ask me a question', {
@@ -144,7 +143,7 @@ describeForAllEngines('auto-resume: a message queued on a thread whose run is pa
       }
       if (sender === 'another process') {
         const accepted = await otherRuntime.queueMessage(
-          shared.agent,
+          otherAgent,
           QUEUED,
           { resourceId, threadId },
           shared.mastra.pubsub,

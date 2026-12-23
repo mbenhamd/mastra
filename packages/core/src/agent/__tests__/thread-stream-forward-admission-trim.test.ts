@@ -9,6 +9,7 @@ import type { EventCallback } from '../../events/types';
 import { MockMemory } from '../../memory/mock';
 import { Agent } from '../agent';
 import { AgentThreadStreamRuntime } from '../thread-stream-runtime';
+import { agentThreadStreamTopic } from '../thread-stream-topic';
 import { createBlockingFirstTextStreamModel, waitForCondition } from './signals-test-utils';
 import { LeasePubSub } from './thread-stream-test-utils';
 
@@ -76,7 +77,8 @@ async function forwardWhileLagging() {
   const scope = { resourceId: 'forward-admission-user', threadId: 'forward-admission-thread' };
   const pubsub = new LaggingReaderPubSub();
   pubsub.retain = true;
-  const completed: string[] = [];
+  const registered = new Set<string>();
+  const ended: string[] = [];
   let admitted!: () => void;
   const forwardAdmitted = new Promise<void>(resolve => {
     admitted = resolve;
@@ -84,7 +86,11 @@ async function forwardWhileLagging() {
   const publish = pubsub.publish.bind(pubsub);
   let idleBSignalId: string | undefined;
   pubsub.publish = async (topic: string, event: any) => {
-    if (event.type === 'run-completed') completed.push(event.runId);
+    if (event.type === 'run-registered') registered.add(event.runId);
+    // A cancelled run ends with `run-aborted`, without a `run-completed`. The follower announces one too, for the run
+    // it reserved for "idle B" and never started because the thread was taken.
+    const ends = event.type === 'run-completed' || event.type === 'run-aborted';
+    if (ends && registered.has(event.runId)) ended.push(event.runId);
     await publish(topic, event);
     // The forwarder falls behind right after sending its forward.
     if (event.data?.type === 'signal-enqueued' && JSON.stringify(event.data.signal).includes('idle B')) {
@@ -131,7 +137,7 @@ async function forwardWhileLagging() {
     })();
   }
   const stream = await agent.stream('first', { memory: { resource: scope.resourceId, thread: scope.threadId } });
-  const topic = pubsub.retainedTopics()[0]!;
+  const topic = agentThreadStreamTopic(scope.resourceId, scope.threadId);
   const idleBRuns = () =>
     model.doStreamCalls.filter(call => {
       const users = (call.prompt as any[]).filter(message => message.role === 'user');
@@ -153,13 +159,13 @@ async function forwardWhileLagging() {
     await vi.waitFor(() => expect(idleBRuns()).toBe(1), { timeout: 2_000 });
     await vi.waitFor(() => expect(pubsub.owners.size).toBe(0), { timeout: 2_000 });
     // The cancelled run, the follow-up that admits queued "idle B", and the turn "idle B" gets after it.
-    await waitForCondition(() => completed.length === 3, 2_000);
+    await waitForCondition(() => ended.length === 3, 2_000);
     // The admitting run's trim has landed: only its terminal events are left under its run ID.
     await waitForCondition(
       () =>
         pubsub
           .retainedEvents(topic)
-          .filter(event => event.runId === completed[1])
+          .filter(event => event.runId === ended[1])
           .every(event => ['run-registered', 'run-completed'].includes(event.data?.type)),
       2_000,
     );
