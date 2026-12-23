@@ -202,14 +202,14 @@ describeParity('abort parity', target => {
         const snapshot = state.snapshot;
         expect(state.accepted, `${engine}: abort accepted`).toBe(true);
         // PF-5928 adaptation (fork PF-2246): no engine publishes a separate abort chunk; the
-        // FINISH reason carries the abort. Plain reports it through onFinish, durable/evented
-        // through onAbort (PF-6047 parity gap).
+        // FINISH reason carries the abort. Every engine calls onAbort; plain also reports that
+        // finish through onFinish (PF-6047 parity gap).
         expect(chunksOfType(snapshot!, 'abort'), `${engine}: abort chunk`).toBe(0);
         expect(chunksOfType(snapshot!, 'error'), `${engine}: no error chunk`).toBe(0);
         expect(chunksOfType(snapshot!, 'finish'), `${engine}: finish chunk`).toBe(1);
-        expect(state.callbacks, `${engine}: abort callback fired once`).toEqual([
-          engine === 'plain' ? 'onFinish' : 'onAbort',
-        ]);
+        expect(state.callbacks, `${engine}: abort callback fired once`).toEqual(
+          engine === 'plain' ? ['onAbort', 'onFinish'] : ['onAbort'],
+        );
         expect(state.toolLog, `${engine}: step 3 never started`).toEqual([1, BLOCK_AT]);
         // Two calls happen before the abort (step 1, then step 2 parked), so a
         // run that made a call after the abort would report more.
