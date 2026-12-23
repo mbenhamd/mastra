@@ -66,7 +66,7 @@ export function createDurableBackgroundTaskCheckStep() {
         state?: { threadId?: string; resourceId?: string };
         inputTripwire?: unknown;
       }>();
-      if (typedInput.stepResult?.reason === 'tripwire' && initData.inputTripwire) return typedInput;
+      if (initData.inputTripwire) return typedInput;
       const { runId, runtimeBindingId, agentId } = initData;
       const registryEntryBeforeAbortListener = getBoundRunRegistryEntry(runId, runtimeBindingId, params.mastra);
       if (

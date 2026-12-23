@@ -19823,6 +19823,11 @@ export class Agent<
         workflowName: DurableStepIds.AGENTIC_LOOP,
         runId,
       });
+      persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
+      const effectiveRunAutoResume =
+        runAutoResume ??
+        (current ? findLatestSuspendedAutoResume(current) : undefined) ??
+        persistedInput?.options?.autoResumeSuspendedTools;
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
       // row means there is nothing left to resume; resuming anyway would write a
@@ -19886,7 +19891,7 @@ export class Agent<
             requestContext: resumeRequestContext,
             isResume: true,
             memoryConfig: resolvedOptions.memory?.options,
-            autoResumeSuspendedTools: resolvedOptions.autoResumeSuspendedTools,
+            autoResumeSuspendedTools: effectiveRunAutoResume ?? resolvedOptions.autoResumeSuspendedTools,
             // resolvedOptions always carries defaultOptions.delegation, so only a delegation passed
             // to this resume may replace the one the first call parked on the entry.
             delegation: options?.delegation
@@ -19996,7 +20001,7 @@ export class Agent<
       const resumeProcessorStates = resumeOutputProcessors !== undefined ? new Map() : undefined;
       for (const reg of new Set([entry, globalEntryForContext])) {
         if (!reg) continue;
-        if (runAutoResume !== undefined) reg.autoResumeSuspendedTools = runAutoResume;
+        if (effectiveRunAutoResume !== undefined) reg.autoResumeSuspendedTools = effectiveRunAutoResume;
         if (resumeOutputProcessors !== undefined) {
           reg.outputProcessors = resumeOutputProcessors;
           reg.processorStates = resumeProcessorStates;
@@ -20004,6 +20009,7 @@ export class Agent<
           reg.holdsCallOutputProcessors = true;
         }
       }
+      executionFence.continueFrom(entry.executionFence);
       setExecutionClaim(resumeRequestContext, runId, executionFence.claim);
       for (const reg of [entry, getRunRegistryEntry(runId, this.#mastra)]) {
         if (!reg) continue;
@@ -20157,7 +20163,8 @@ export class Agent<
         }
       }
       carrySegmentSpans(resumeRequestContext, runId, resumeSegment);
-      if (runAutoResume !== undefined) carrySegmentAutoResume(resumeRequestContext, runId, runAutoResume);
+      if (effectiveRunAutoResume !== undefined)
+        carrySegmentAutoResume(resumeRequestContext, runId, effectiveRunAutoResume);
       // A cold resume prepared the run again with the resume's options, so this entry says whether this
       // process's reader applies output processors passed with the resume.
       carrySegmentCallOutputProcessors(resumeRequestContext, runId, entry.holdsCallOutputProcessors === true);
@@ -20233,7 +20240,7 @@ export class Agent<
       const resumeStreamOptions: AgentExecutionOptions<TOutput> = {
         ...resolvedOptions,
         runId,
-        autoResumeSuspendedTools: runAutoResume,
+        autoResumeSuspendedTools: effectiveRunAutoResume ?? resolvedOptions.autoResumeSuspendedTools,
       } as AgentExecutionOptions<TOutput>;
       // Continue or register the thread stream before the workflow is dispatched, as a first start does: a worker in
       // another process can publish the resumed segment's first event as soon as the resume is dispatched, and the

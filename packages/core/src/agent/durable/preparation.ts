@@ -1716,6 +1716,7 @@ async function prepareInScope<OUTPUT>(
       // real (toolName, args) on each call. The boolean shadow on the
       // serialized workflow input is the cross-process fallback.
       requireToolApproval: execOptions?.requireToolApproval,
+      autoResumeSuspendedTools: execOptions?.autoResumeSuspendedTools,
       delegation: execOptions?.delegation,
       // Signal drain — the closure reads from AgentThreadStreamRuntime's queues.
       // Non-serializable, so a run whose steps can execute in another process

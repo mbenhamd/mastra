@@ -566,10 +566,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         // Never drain queued signals into a run whose initial input was rejected by
         // processInput: doing so would forward the rejected transcript to the model
         // and then drop the follow-up at finalize-run's inputTripwire guard.
-        if (
-          execOutput.stepResult?.reason === 'tripwire' &&
-          stepParams.getInitData<{ inputTripwire?: unknown }>()?.inputTripwire
-        ) {
+        if (stepParams.getInitData<{ inputTripwire?: unknown }>()?.inputTripwire) {
           return execOutput;
         }
         const rt = this.resolveRuntime(stepParams);
@@ -1031,7 +1028,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         // that reason intact.
         const abortReason = getAbortReason(rt.abortSignal);
         const isTotalTimeout = isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
-        if (isTotalTimeout && state.lastStepResult?.reason !== 'error') {
+        if (isTotalTimeout && state.lastStepResult?.reason !== 'error' && !initData.inputTripwire) {
           await emitStepFinish(true);
           return true;
         }
@@ -1057,7 +1054,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       // An input processor rejected the run before any model step ran: end the
       // loop immediately so queued follow-up signals, stopWhen, and
       // onIterationComplete cannot resurrect the rejected transcript.
-      if (state.lastStepResult?.reason === 'tripwire' && initData.inputTripwire) {
+      if (initData.inputTripwire) {
         state.tracingStopCause = 'model_finished';
         const tracingRegistry = getRunRegistryEntry(state.runId, rt.mastra);
         if (tracingRegistry) tracingRegistry.tracingStopCause = 'model_finished';
@@ -1938,7 +1935,10 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
           async params => {
             const { inputData, getInitData, mastra, requestContext, tracingContext } = params;
             const initData = getInitData() as DurableAgenticWorkflowInput;
-            if (initData.scorers && Object.keys(initData.scorers).length > 0) {
+            if (initData.inputTripwire) {
+              // Release any parked scorer instances without invoking scorers or persisting rejected input.
+              takeRunScorerInstances(initData.runId, mastra as Mastra | undefined);
+            } else if (initData.scorers && Object.keys(initData.scorers).length > 0) {
               try {
                 // Both transcripts may come back from a snapshot that keeps saved messages as refs.
                 const [initial, final] = await Promise.all([

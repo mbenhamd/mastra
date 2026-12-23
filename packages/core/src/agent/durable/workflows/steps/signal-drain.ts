@@ -39,7 +39,7 @@ export function createDurableSignalDrainStep() {
       const { inputData, getInitData } = params;
       const execOutput = inputData as Record<string, any>;
       const initData = getInitData<{ runId: string; runtimeBindingId?: string; inputTripwire?: unknown }>();
-      if (execOutput.stepResult?.reason === 'tripwire' && initData.inputTripwire) return execOutput;
+      if (initData.inputTripwire) return execOutput;
       const { runId, runtimeBindingId } = initData;
       const mastra = params.mastra as Mastra | undefined;
       getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);

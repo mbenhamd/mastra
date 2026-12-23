@@ -48,6 +48,10 @@ export async function executeDurableAgentScorers({
   loadStoredMessages,
   scorerInstances,
 }: ExecuteDurableAgentScorersParams): Promise<void> {
+  if (initData.inputTripwire) {
+    return;
+  }
+
   const scorers = initData.scorers;
   if (!scorers || Object.keys(scorers).length === 0) {
     return;

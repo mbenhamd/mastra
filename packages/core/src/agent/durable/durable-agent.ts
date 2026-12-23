@@ -6016,7 +6016,9 @@ export class DurableAgent<
         options?.autoResumeSuspendedTools ??
         (coldSnapshot
           ? (findLatestSuspendedAutoResume(coldSnapshot) ?? persistedInput?.options?.autoResumeSuspendedTools)
-          : entry.autoResumeSuspendedTools);
+          : (entry.autoResumeSuspendedTools ??
+            (current ? findLatestSuspendedAutoResume(current) : undefined) ??
+            persistedInput?.options?.autoResumeSuspendedTools));
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
       // row means there is nothing left to resume; resuming anyway would write a
@@ -6076,7 +6078,7 @@ export class DurableAgent<
               requestContext: toolBuildContext,
               isResume: true,
               memoryConfig: resolvedOptions.memory?.options,
-              autoResumeSuspendedTools: resolvedOptions.autoResumeSuspendedTools,
+              autoResumeSuspendedTools: runAutoResume ?? resolvedOptions.autoResumeSuspendedTools,
               delegation: options?.delegation
                 ? resolvedOptions.delegation
                 : (entry.delegation ?? resolvedOptions.delegation),
@@ -6431,7 +6433,7 @@ export class DurableAgent<
 
       const resumeStreamOptions: AgentExecutionOptions<TOutput> = {
         ...resolvedOptions,
-        autoResumeSuspendedTools: runAutoResume,
+        autoResumeSuspendedTools: runAutoResume ?? resolvedOptions.autoResumeSuspendedTools,
         runId,
       } as AgentExecutionOptions<TOutput>;
       // Continue or register the thread stream before dispatching the workflow

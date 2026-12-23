@@ -5,7 +5,7 @@
 
 Fixed durable and evented agents where they still differed from regular agents after the latest upstream sync:
 
-- **Rejected input:** A message that an input processor blocks in `processInput` is no longer saved to memory by durable agents, and ends the durable loop immediately (skipping goal evaluation, `isTaskComplete`, `onIterationComplete`, and signal-drain continuations) so queued follow-up signals start a fresh turn and rejected text is never sent to the model.
+- **Rejected input:** A message that an input processor blocks in `processInput` is no longer saved to memory or sent to live scorers by durable agents, and ends the durable loop immediately (skipping background-task checks, goal evaluation, `isTaskComplete`, `onIterationComplete`, and signal-drain continuations) so queued follow-up signals start a fresh turn and rejected text is never sent to a model or persisted in score storage.
 - **Default callbacks:** `onFinish`, `onStepFinish`, `onChunk`, `onError`, `onAbort` and `onSuspended` from an agent's `defaultOptions` are called for durable streams. A callback in the call options still replaces the default one.
 - **Request details:** `output.request` and the `request` passed to `onFinish` hold the model request when this process runs the steps.
 - **Resume & delegation:** A resumed run keeps its `autoResumeSuspendedTools` setting, a new message no longer starts a turn on a parked run that is being resumed, a deferred background tool can suspend again after the process that started it resumed the run, `recoverResume()` requires a `suspended` snapshot, and cancelled sub-agent delegations report `success: false` for both `'abort'` and `'aborted'` finish reasons.

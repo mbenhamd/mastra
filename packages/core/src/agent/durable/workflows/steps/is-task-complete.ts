@@ -68,7 +68,7 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
       };
 
       if (state.terminalToolResult) return state;
-      if (state.lastStepResult?.reason === 'tripwire' && initData.inputTripwire) return state;
+      if (initData.inputTripwire) return state;
 
       const registryEntry = getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
       let policy = registryEntry?.isTaskComplete;
