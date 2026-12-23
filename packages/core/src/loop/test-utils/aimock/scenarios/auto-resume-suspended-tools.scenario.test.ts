@@ -37,9 +37,6 @@ describeForAllEngines(
   'AIMock loop scenario: autoResumeSuspendedTools',
   engine => {
     const getMock = useLoopScenarioAimock();
-    // PF-1875 (PF-6640 sync): the fork refuses to resume a memory-backed durable run in an instance that did not
-    // start it, even for the run's owner, because request-local processor state was not persisted.
-    const refusesColdResume = ['durable', 'evented', 'native-default', 'native-evented'].includes(engine);
 
     it('auto-resumes a suspended tool when the user sends a follow-up message on the same thread', async () => {
       let toolExecuted = false;
@@ -759,25 +756,15 @@ describeForAllEngines(
         Object.assign(executing, { mastra: instance.mastra, runId });
         const answer = `answer ${index + 1}`;
         answers.push(answer);
-        const resuming = instance.agent.resumeStream(
+        const resumed = await instance.agent.resumeStream(
           { answer },
           {
             runId,
             toolCallId: `call-q${index + 1}`,
-            // The fork's cold resume must name the thread and resource that own the run.
-            memory: { thread: threadId, resource: resourceId },
             ...(resumeAutoResume !== undefined ? { autoResumeSuspendedTools: resumeAutoResume } : {}),
             ...(untilIdle ? { untilIdle: true } : {}),
           },
         );
-        if (refusesColdResume) {
-          const requestsBefore = llm.getRequests().length;
-          await expect(resuming).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE' });
-          expect(seen.answers).toEqual([]);
-          expect(llm.getRequests()).toHaveLength(requestsBefore);
-          return;
-        }
-        const resumed = await resuming;
         const resumedChunks: ChunkType[] = [];
         for await (const chunk of resumed.fullStream) resumedChunks.push(chunk);
         expect(seen.answers).toEqual(answers);
@@ -930,19 +917,7 @@ describeForAllEngines(
       // The first question is answered from a fresh instance on the same storage, without the option.
       await getRunRegistryEntry(runId, shared.mastra)?.workflowExecution;
       const instance = await createSharedAgentInAnotherProcess(llm, shared, agentOptions);
-      const resumingA = instance.agent.resumeStream(
-        { answer: 'a' },
-        // The fork's cold resume must name the thread and resource that own the run.
-        { runId, toolCallId: 'call-a', memory: { thread: threadId, resource: resourceId } },
-      );
-      if (refusesColdResume) {
-        const requestsBefore = llm.getRequests().length;
-        await expect(resumingA).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE' });
-        expect(answered).toEqual(['b']);
-        expect(llm.getRequests()).toHaveLength(requestsBefore);
-        return;
-      }
-      const resumedA = await resumingA;
+      const resumedA = await instance.agent.resumeStream({ answer: 'a' }, { runId, toolCallId: 'call-a' });
       for await (const _chunk of resumedA.fullStream) {
         // drain
       }
@@ -975,8 +950,7 @@ describeForAllEngines(
     // Known limit: the setting is persisted only with a suspension. When the call resumed with the override finishes
     // instead of pausing again, nothing records the override, and a resume from another instance reads the value the
     // other call persisted when it paused. Keeping it needs run-level state in the snapshot. (#30190)
-    // The engines that refuse the cold resume never reach that limit, so for them this asserts the refusal.
-    (engine === 'inngest' ? it.skip : refusesColdResume ? it : it.fails)(
+    (engine === 'inngest' ? it.skip : it.fails)(
       'with two questions pending, resuming one with autoResumeSuspendedTools false keeps that setting after it finishes and the other is resumed from another Mastra instance (#30190)',
       () =>
         resumeSiblingsAcrossInstances({
@@ -1227,15 +1201,16 @@ describeForAllEngines(
         // The ids of the stored signals each run took.
         const claimPendingSignals = InMemoryMemory.prototype.claimPendingSignals;
         const taken = new Map<string, Set<string>>();
-        const claim = vi
-          .spyOn(InMemoryMemory.prototype, 'claimPendingSignals')
-          .mockImplementation(async function (this: InMemoryMemory, args) {
-            const claimed = await claimPendingSignals.call(this, args);
-            for (const message of claimed) {
-              taken.set(args.runId, (taken.get(args.runId) ?? new Set()).add(message.id));
-            }
-            return claimed;
-          });
+        const claim = vi.spyOn(InMemoryMemory.prototype, 'claimPendingSignals').mockImplementation(async function (
+          this: InMemoryMemory,
+          args,
+        ) {
+          const claimed = await claimPendingSignals.call(this, args);
+          for (const message of claimed) {
+            taken.set(args.runId, (taken.get(args.runId) ?? new Set()).add(message.id));
+          }
+          return claimed;
+        });
         onTestFinished(() => claim.mockRestore());
         // The release's close of the parked run's signals waits once it has read the run's snapshot.
         const closeSignalRun = InMemoryMemory.prototype.closeSignalRun;
@@ -1246,18 +1221,19 @@ describeForAllEngines(
         onTestFinished(() => letCloseCommit());
         let closeCommitted!: () => void;
         const closeCommit = new Promise<void>(resolve => (closeCommitted = resolve));
-        const close = vi
-          .spyOn(InMemoryMemory.prototype, 'closeSignalRun')
-          .mockImplementationOnce(async function (this: InMemoryMemory, args) {
-            closing.push(args.runId);
-            signalStore = this;
-            await closeMayCommit;
-            try {
-              return await closeSignalRun.call(this, args);
-            } finally {
-              closeCommitted();
-            }
-          });
+        const close = vi.spyOn(InMemoryMemory.prototype, 'closeSignalRun').mockImplementationOnce(async function (
+          this: InMemoryMemory,
+          args,
+        ) {
+          closing.push(args.runId);
+          signalStore = this;
+          await closeMayCommit;
+          try {
+            return await closeSignalRun.call(this, args);
+          } finally {
+            closeCommitted();
+          }
+        });
         onTestFinished(() => close.mockRestore());
 
         await shared.agent.sendMessage(ANSWER_FOLLOW_UP, { resourceId, threadId }).accepted;
