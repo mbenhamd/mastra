@@ -182,13 +182,15 @@ describe('smoothStream', () => {
     expect(output[6]).toBe(metadata);
   });
 
-  it('preserves chunk and provider metadata without duplicating it across emitted chunks', async () => {
+  it('preserves chunk and provider metadata across a split word without duplicating it', async () => {
     const output = await collect(
       [
-        textDelta('one two ', 'text-1', {
+        textDelta('o', 'text-1', {
           metadata: { source: 'model' },
           payload: { providerMetadata: { test: { signature: 'signature-1' } } },
         }),
+        textDelta('n'),
+        textDelta('e two '),
       ],
       { delayInMs: null },
     );
@@ -250,6 +252,27 @@ describe('smoothStream', () => {
     await expect(collect([textDelta('buffer')], { chunking: /^/, delayInMs: null })).rejects.toThrow(
       'The chunking RegExp must match a non-empty string.',
     );
+  });
+
+  it('propagates cancellation to the provider while the next word is delayed', async () => {
+    vi.useFakeTimers();
+    let cancelledWith: unknown;
+    const source = new ReadableStream<ChunkType>({
+      start(controller) {
+        controller.enqueue(textDelta('on'));
+        controller.enqueue(textDelta('e two '));
+      },
+      cancel(reason) {
+        cancelledWith = reason;
+      },
+    });
+    const reader = source.pipeThrough(smoothStream({ delayInMs: 20 })).getReader();
+    expect((await reader.read()).value).toEqual(textDelta('one '));
+    await reader.cancel('stopped');
+    await vi.advanceTimersByTimeAsync(20);
+
+    expect(cancelledWith).toBe('stopped');
+    await expect(reader.read()).resolves.toEqual({ done: true, value: undefined });
   });
 
   it('uses configured delays between emitted chunks', async () => {
