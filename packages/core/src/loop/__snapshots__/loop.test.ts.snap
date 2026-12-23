@@ -1010,7 +1010,20 @@ exports[`Loop Tests > AISDK v5 > result.fullStream > should send delayed asynchr
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -1353,7 +1366,20 @@ exports[`Loop Tests > AISDK v5 > result.fullStream > should send delayed asynchr
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -1646,7 +1672,20 @@ exports[`Loop Tests > AISDK v5 > result.fullStream > should send delayed asynchr
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -4964,7 +5003,20 @@ exports[`Loop Tests > AISDK v5 > result.fullStream > should send tool results 1`
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -5307,7 +5359,20 @@ exports[`Loop Tests > AISDK v5 > result.fullStream > should send tool results 1`
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -5600,7 +5665,20 @@ exports[`Loop Tests > AISDK v5 > result.fullStream > should send tool results 1`
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -7914,7 +7992,20 @@ exports[`Loop Tests > AISDK v6 (V3 models) > result.fullStream > should send del
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -8275,7 +8366,20 @@ exports[`Loop Tests > AISDK v6 (V3 models) > result.fullStream > should send del
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -8586,7 +8690,20 @@ exports[`Loop Tests > AISDK v6 (V3 models) > result.fullStream > should send del
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -12066,7 +12183,20 @@ exports[`Loop Tests > AISDK v6 (V3 models) > result.fullStream > should send too
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -12427,7 +12557,20 @@ exports[`Loop Tests > AISDK v6 (V3 models) > result.fullStream > should send too
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
@@ -12738,7 +12881,20 @@ exports[`Loop Tests > AISDK v6 (V3 models) > result.fullStream > should send too
                   "role": "assistant",
                 },
                 {
-                  "content": [],
+                  "content": [
+                    {
+                      "input": {
+                        "value": "value",
+                      },
+                      "output": {
+                        "type": "text",
+                        "value": "value-result",
+                      },
+                      "toolCallId": "call-1",
+                      "toolName": "tool1",
+                      "type": "tool-result",
+                    },
+                  ],
                   "role": "tool",
                 },
               ],
