@@ -679,11 +679,12 @@ describe('a background task that has just suspended (#30226)', () => {
     finishHook();
     await new Promise(resolve => setTimeout(resolve, 50));
 
-    // The heartbeat (every second) still renews the resumed run's lease...
+    // The heartbeat (every second) still renews the resumed run's lease. A dropped lease never moves again, so
+    // the wait leaves room for a busy machine that delays the heartbeat.
     const leaseAfterHooks = (await manager.getTask(task.id))!.leaseExpiresAt!.getTime();
     await vi.waitFor(
       async () => expect((await manager.getTask(task.id))!.leaseExpiresAt!.getTime()).toBeGreaterThan(leaseAfterHooks),
-      { timeout: 2500, interval: 100 },
+      { timeout: 10_000, interval: 100 },
     );
     // ...and it still holds the only slot.
     const { task: queued } = await manager.enqueue(
@@ -696,7 +697,7 @@ describe('a background task that has just suspended (#30226)', () => {
     finishWork();
     expect((await settled(manager, task.id)).status).toBe('completed');
     expect((await settled(manager, queued.id)).status).toBe('completed');
-  }, 15000);
+  }, 30_000);
 
   it('keeps the concurrency limit for a task answered while its suspend hooks still run', async () => {
     const storage = new InMemoryStore();

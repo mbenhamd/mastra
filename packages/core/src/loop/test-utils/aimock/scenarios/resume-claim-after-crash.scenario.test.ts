@@ -183,6 +183,8 @@ describe('AIMock loop scenario: resume claim after the claimant dies', () => {
   // takeover), so a stranded claim is recovered only through the fenced restart path (PF-6181).
   // Each upstream case below keeps its setup and asserts the fork refusal instead of a takeover.
   const FORK_REFUSAL = 'AGENT_RESUME_RUN_NOT_SUSPENDED';
+  const recoveryOutcome = (worker: ReturnType<typeof createWorker>, runId: string) =>
+    outcome(worker.agent.recoverResume({ runId }).then(r => r.getFullOutput()));
 
   it('refuses a later resume of the claim of a resume whose process died (PF-6739)', async () => {
     const { storage, runId, workerA } = await setup();
@@ -195,96 +197,48 @@ describe('AIMock loop scenario: resume claim after the claimant dies', () => {
     expect(workerB.executions).toEqual([]);
   }, 30_000);
 
-  // Technical: the resume data is persisted with the claim, and `recoverResume()` replays it when it
-  // takes over the abandoned claim. (#30285)
-  it('finishes an approval whose process died, without asking for the decision again (#30285)', async () => {
+  // Upstream #30285 replays the dead resume's decision here. The fork's `recoverResume()` claims under the same
+  // rules as a resume, so it is refused too.
+  it('refuses to recover an approval whose process died while the resumed run executed (PF-6739)', async () => {
     const { storage, runId, workerA } = await setup();
     const workerB = createWorker(storage, 'B', async () => {});
 
     workerA.die();
     await advance(AGENT_RESUME_CLAIM_STALE_MS + 1);
 
-    const recovered = await (await workerB.agent.recoverResume({ runId })).getFullOutput();
-
-    expect(recovered.text).toBe('Found Ada.');
-    expect(workerB.resumedWith).toEqual(['Ada:Ada']);
-    expect([...workerA.executions, ...workerB.executions]).toEqual(['A', 'B']);
+    await expect(recoveryOutcome(workerB, runId)).resolves.toBe(FORK_REFUSAL);
+    expect([...workerA.executions, ...workerB.executions]).toEqual(['A']);
   }, 30_000);
 
-  // Technical: the replay must resume the tool call the dead resume targeted, not every suspended
-  // call, since a resume without a target resumes them all. (#30285)
-  it('recovers the decision only for the tool call it answered when several are waiting (#30285)', async () => {
+  it('refuses to recover a decision when several calls are waiting, and answers none of them (PF-6739)', async () => {
     const { storage, runId, workerA } = await setup({ parallel: true });
     const workerB = createWorker(storage, 'B', async () => {}, { parallel: true });
 
     workerA.die();
     await advance(AGENT_RESUME_CLAIM_STALE_MS + 1);
 
-    const recovered = await workerB.agent.recoverResume({ runId });
-    // The run parks again on call-2. Drained rather than `getFullOutput()`, which rejects when a
-    // resume re-suspends on a sibling call that is still parked.
-    for await (const _chunk of recovered.fullStream) {
-      // Consume the stream so the run settles.
-    }
-
-    expect(workerB.resumedWith).toEqual(['Ada:Ada']);
-    const { runs } = await workerB.agent.listSuspendedRuns();
-    expect(runs.find(run => run.runId === runId)?.toolCalls.map(call => call.toolCallId)).toEqual(['call-2']);
+    await expect(recoveryOutcome(workerB, runId)).resolves.toBe(FORK_REFUSAL);
+    expect(workerB.resumedWith).toEqual([]);
   }, 30_000);
 
-  // Technical: a recovery only takes over the claim whose intent it read; a newer claim persisted
-  // its own intent, which a later recovery replays instead. C stalls either before it checks the
-  // claim, or after checking it and before taking the lease. (#30285)
-  it.each([
-    [
-      'before it checks the claim',
-      (method: string, args: any) => method === 'updateWorkflowState' && args.opts.status === 'pending',
-    ],
-    ['after it checks the claim', (method: string) => method === 'getRunOwnership'],
-  ])(
-    'never replaces a newer decision with an older one when recovery stalls %s (#30285)',
-    async (_when, stallsAt) => {
-      const { storage, runId, workerA } = await setup();
-      const cRead = deferred();
-      const cContinue = deferred();
-      let stalled = false;
-      const workerC = createWorker(storage, 'C', async () => {}, {
-        holdWrite: (method, args, phase) => {
-          if (stalled || phase !== 'before' || !stallsAt(method, args)) return undefined;
-          stalled = true;
-          cRead.resolve();
-          return cContinue.promise;
-        },
-      });
-      const bEntered = deferred();
-      const workerB = createWorker(storage, 'B', () => {
-        bEntered.resolve();
-        return new Promise(() => {});
-      });
-      const workerD = createWorker(storage, 'D', async () => {});
+  // Upstream #30285 checks that a stalled recovery can't replace a newer decision. With the running claim refused
+  // to every later answer, neither a recovery nor a different decision can follow the first one.
+  it('lets neither a recovery nor a different decision follow a running claim (PF-6739)', async () => {
+    const { storage, runId, workerA } = await setup();
+    const workerB = createWorker(storage, 'B', async () => {});
+    const workerC = createWorker(storage, 'C', async () => {});
 
-      workerA.die();
-      await advance(AGENT_RESUME_CLAIM_STALE_MS + 1);
+    workerA.die();
+    await advance(AGENT_RESUME_CLAIM_STALE_MS + 1);
 
-      // C reads A's claim and its decision, then stalls before taking it over.
-      const recoverC = outcome(workerC.agent.recoverResume({ runId }).then(r => r.getFullOutput()));
-      await cRead.promise;
+    const outcomes = await Promise.all([
+      recoveryOutcome(workerC, runId),
+      outcome(workerB.agent.resumeGenerate({ name: 'Grace' }, { runId })),
+    ]);
 
-      // Meanwhile someone answers again with a different decision, and that process dies too.
-      void workerB.agent.resumeGenerate({ name: 'Grace' }, { runId }).catch(() => {});
-      await bEntered.promise;
-      workerB.die();
-      await advance(AGENT_RESUME_CLAIM_STALE_MS + 1);
-
-      cContinue.resolve();
-      await expect(recoverC).resolves.toBe('AGENT_RESUME_ALREADY_CLAIMED');
-
-      const recovered = await (await workerD.agent.recoverResume({ runId })).getFullOutput();
-      expect(recovered.text).toBe('Found Ada.');
-      expect([...workerC.resumedWith, ...workerD.resumedWith]).toEqual(['Ada:Grace']);
-    },
-    60_000,
-  );
+    expect(outcomes).toEqual([FORK_REFUSAL, FORK_REFUSAL]);
+    expect([...workerB.resumedWith, ...workerC.resumedWith]).toEqual([]);
+  }, 30_000);
 
   /**
    * On storage without run fencing only a claim that never started is taken over. Each worker
@@ -373,9 +327,7 @@ describe('AIMock loop scenario: resume claim after the claimant dies', () => {
 
     await advance(AGENT_RESUME_CLAIM_STALE_MS * 2);
 
-    await expect(outcome(workerB.agent.recoverResume({ runId }).then(r => r.getFullOutput()))).resolves.toBe(
-      'AGENT_RESUME_ALREADY_CLAIMED',
-    );
+    await expect(recoveryOutcome(workerB, runId)).resolves.toBe(FORK_REFUSAL);
 
     finishA();
     expect((await resumeA).text).toBe('Found Ada.');
