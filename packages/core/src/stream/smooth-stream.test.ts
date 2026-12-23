@@ -99,6 +99,31 @@ describe('smoothStream', () => {
     expect(deltas(output).map(chunk => chunk.text)).toEqual(['first\n', 'second\n', 'third']);
   });
 
+  it('groups a long word split across deltas with leading space and a Unicode delimiter', async () => {
+    const pieces = Array.from({ length: 2_000 }, () => textDelta('x'));
+    const output = await collect(
+      [textDelta('  '), ...pieces, textDelta('\u2003next word'), reasoningDelta('thought')],
+      { delayInMs: null },
+    );
+
+    expect(deltas(output)).toEqual([
+      { type: 'text-delta', id: 'text-1', text: '  ' + 'x'.repeat(pieces.length) + '\u2003' },
+      { type: 'text-delta', id: 'text-1', text: 'next ' },
+      { type: 'text-delta', id: 'text-1', text: 'word' },
+      { type: 'reasoning-delta', id: 'reasoning-1', text: 'thought' },
+    ]);
+  });
+
+  it('keeps metadata from a line split before the newline arrives', async () => {
+    const output = await collect(
+      [textDelta('a'), textDelta('b', 'text-1', { metadata: { origin: 'second' } }), textDelta('\nend')],
+      { chunking: 'line', delayInMs: null },
+    );
+
+    expect(deltas(output).map(chunk => chunk.text)).toEqual(['ab\n', 'end']);
+    expect(output[0]?.metadata).toEqual({ origin: 'second' });
+  });
+
   it('supports regular expression chunking', async () => {
     const output = await collect([textDelta('first, second, third')], {
       chunking: /[^,]*,\s*/,
