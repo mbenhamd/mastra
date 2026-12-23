@@ -105,10 +105,13 @@ describe('cold rebuild on a worker new to the run', () => {
     const storage = new InMemoryStore();
     const memory = new MockMemory();
     const starter = createProcess(storage, memory);
-    const { runId, workflowInput } = await starter.durableAgent.prepare('Hello', {
+    const { runId, workflowInput: prepared } = await starter.durableAgent.prepare('Hello', {
       requestContext: new RequestContext(),
       memory: { thread: 'thread-1', resource: 'resource-1' },
     });
+    // A DurableAgent run may only be rebuilt through its recovery checks (`registry-required`). These
+    // cases cover the rebuild itself, which runs without that marker have.
+    const workflowInput = { ...prepared, runtimeResolution: undefined };
     return { runId, workflowInput, worker: createProcess(storage, memory, worker) };
   }
 
@@ -122,6 +125,7 @@ describe('cold rebuild on a worker new to the run', () => {
       runId,
       agentId: AGENT_ID,
       state: workflowInput.state,
+      toolsMetadata: workflowInput.toolsMetadata,
       options: workflowInput.options,
       requestContextEntries: workflowInput.requestContextEntries,
       rehydrateProcessors: true,
@@ -181,13 +185,13 @@ describe('cold rebuild on a worker new to the run', () => {
     { step: 'tool step', rebuild: 'tool' },
   ] as const)('on a $step', ({ rebuild }) => {
     const run = async (worker: Parameters<typeof createProcess>[2]) => {
-      const { runId, workflowInput, worker: process } = await prepareRun(worker);
+      const { runId, workflowInput, worker: prepared } = await prepareRun(worker);
       if (rebuild === 'model') {
-        await resolveRuntimeDependencies({ mastra: process.mastra, runId, agentId: AGENT_ID, input: workflowInput });
+        await resolveRuntimeDependencies({ mastra: prepared.mastra, runId, agentId: AGENT_ID, input: workflowInput });
       } else {
-        await rebuildToolStep(process, runId, workflowInput);
+        await rebuildToolStep(prepared, runId, workflowInput);
       }
-      return process;
+      return prepared;
     };
 
     // The `tools` function runs first in tool assembly, so every lookup comes after its write and

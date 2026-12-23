@@ -184,14 +184,18 @@ describe('EventedAgent native suspension receipt', () => {
     // proves the public handle does not wait for the receipt.
     const started = await agent.stream('run it', streamOptions(runId));
 
+    // A suspension is shown only once it is saved (#26589), so the reader must not see it while held.
     let suspendedChunk = false;
-    for await (const chunk of started.fullStream as AsyncIterable<any>) {
-      if (chunk.type === 'tool-call-suspended' || chunk.type === 'tool-call-approval') {
-        suspendedChunk = true;
-        break;
+    const reading = (async () => {
+      for await (const chunk of started.fullStream as AsyncIterable<any>) {
+        if (chunk.type === 'tool-call-suspended' || chunk.type === 'tool-call-approval') {
+          suspendedChunk = true;
+          break;
+        }
       }
-    }
-    expect(suspendedChunk).toBe(true);
+    })();
+    await vi.waitFor(() => expect(barrier.held()).toBeGreaterThanOrEqual(1));
+    expect(suspendedChunk).toBe(false);
     // Do NOT clean up the suspended stream here: cleanup would tear down
     // the run before the held suspension receipt lands (the harness skips
     // cleanup for suspended drains for the same reason). Both handles are
@@ -212,6 +216,8 @@ describe('EventedAgent native suspension receipt', () => {
     expect(execute).not.toHaveBeenCalled();
 
     barrier.release();
+    await reading;
+    expect(suspendedChunk).toBe(true);
     const resumed = await resumePromise;
     await resumed.output.consumeStream();
     expect(await resumed.output.text).toContain('recovered.');

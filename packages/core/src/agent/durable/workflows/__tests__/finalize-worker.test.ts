@@ -8,6 +8,7 @@ import { InMemoryStore } from '../../../../storage';
 import { createMockModel } from '../../../../test-utils/llm-mock';
 import { Agent } from '../../../agent';
 import { MessageList } from '../../../message-list';
+import { serializeToolsMetadata } from '../../utils/serialize-state';
 import { runDurableFinishSideEffects } from '../finalize-run';
 
 it('saves the reply when a cold finalizer rebuilds the controller toolset', async () => {
@@ -47,6 +48,20 @@ it('saves the reply when a cold finalizer rebuilds the controller toolset', asyn
       new AbortController().signal,
       runId,
     );
+    // The tool binding the starting process stored: the toolset tool the controller handed the run.
+    const { ask_user } = Object.assign(
+      {},
+      ...Object.values((await controller.__restoreWorkerToolsets(requestContext))!),
+    );
+    const toolsMetadata = serializeToolsMetadata(
+      await agent.getToolsForExecution({
+        runId,
+        threadId,
+        resourceId,
+        requestContext,
+        toolsets: { controller: { ask_user } },
+      }),
+    );
     const list = new MessageList({ threadId, resourceId });
     list.add({ role: 'user', content: 'Finish this turn.' }, 'user');
     list.add({ role: 'assistant', content: 'Finished on the cold worker.' }, 'response');
@@ -62,7 +77,7 @@ it('saves the reply when a cold finalizer rebuilds the controller toolset', asyn
         runId,
         messageId: 'reply',
         messageListState,
-        toolsMetadata: [],
+        toolsMetadata,
         modelConfig: { provider: 'openai', modelId: 'gpt-4o' },
         options: { toolsetToolNames: ['ask_user'] },
         requestContextEntries: { controller: { controllerId: controller.id } },

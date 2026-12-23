@@ -95,15 +95,15 @@ describe('DurableAgent crash after the accepted input is saved (#30791)', () => 
       expect(prompts).toEqual([]);
 
       const checkpoint = await original.checkpoint();
-      const recovered = await scenario.restart(checkpoint);
-
-      expect(recovered.streamErrors).toEqual([]);
-      expect(recovered.executionError).toBeUndefined();
-      expect(recovered.text).toBe('Reply to: hello');
-      expect(prompts).toEqual([['hello']]);
+      // Fork (PF-1875): memory brings request-local processors, whose state is not persisted, so the
+      // run is refused. The accepted message stays in the thread, once.
+      await expect(scenario.restart(checkpoint)).rejects.toMatchObject({
+        id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+      });
+      expect(prompts).toEqual([]);
 
       const { messages } = await memories.get(2).recall({ threadId, resourceId });
-      expect(messages.map((message: { role: string }) => message.role)).toEqual(['user', 'assistant']);
+      expect(messages.map((message: { role: string }) => message.role)).toEqual(['user']);
     },
   );
 });

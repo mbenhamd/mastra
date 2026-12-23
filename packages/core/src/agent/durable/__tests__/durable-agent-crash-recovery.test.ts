@@ -229,6 +229,7 @@ async function startProcess(
     { createEventedAgent },
     { globalRunRegistry },
     { releaseRunMessageRefs },
+    { clearRunEnded },
   ] = await Promise.all([
     import('../../../mastra'),
     import('../../../storage'),
@@ -237,6 +238,7 @@ async function startProcess(
     import('../create-evented-agent'),
     import('../run-registry'),
     import('../run-message-refs'),
+    import('../workflows/shared/background-results'),
   ]);
 
   const agent = new Agent({
@@ -283,6 +285,7 @@ async function startProcess(
   // moves on to the next one. Empty them once the process is done with the run.
   const release = (runId: string) => {
     releaseRunMessageRefs(runId);
+    clearRunEnded(runId, mastra);
     globalRunRegistry.clear();
   };
   return { durableAgent, workflows, globalRunRegistry, pubsub: mastra.pubsub, release };
@@ -345,7 +348,7 @@ async function captureCheckpoints(
   const capture = (rows: SnapshotRow[]) => {
     checkpoints.push({
       outer: rows.find(row => row.workflowName === DurableStepIds.AGENTIC_LOOP)?.snapshot,
-      inner: rows.find(row => row.workflowName !== DurableStepIds.AGENTIC_LOOP)?.snapshot,
+      inner: rows.findLast(row => row.workflowName !== DurableStepIds.AGENTIC_LOOP)?.snapshot,
       rows,
       endedSpanCount: observability?.ended.length ?? 0,
     });
@@ -525,7 +528,7 @@ async function recoverFrom(
 describe('DurableAgent crash recovery', () => {
   describe.each(['durable', 'evented'] as const)('%s checkpoint scopes', kind => {
     it.each([false, true])(
-      'restores the checked grant in a fresh process (cleared: %s)',
+      'restores the checked grant in a fresh process, or refuses when a processor changed it (cleared: %s)',
       async clear => {
         const runId = `checkpoint-scope-${kind}-${clear}`;
         const recoveredScopes: unknown[] = [];
@@ -582,12 +585,20 @@ describe('DurableAgent crash recovery', () => {
           let held = false;
           void original.held.then(() => (held = true));
           await vi.waitFor(() => expect(held).toBe(true), { timeout: RECOVERY_TIMEOUT_MS });
+          if (clear) {
+            // Fork (PF-1875): request-local processor state is not persisted, so the run is refused
+            // instead of resuming with a grant the processor may have changed.
+            await expect(scenario.restart(await original.checkpoint())).rejects.toMatchObject({
+              id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+            });
+            return;
+          }
           const recovered = await scenario.restart(await original.checkpoint());
           expect(recovered.executionError).toBeUndefined();
           expect(recovered.streamErrors).toEqual([]);
           expect(recovered.text).toBe('done');
           expect(recoveredScopes).not.toHaveLength(0);
-          expect(recoveredScopes[0]).toEqual(clear ? undefined : ['org:a']);
+          expect(recoveredScopes[0]).toEqual(['org:a']);
         } finally {
           original.releaseHold();
           await scenario.stop();

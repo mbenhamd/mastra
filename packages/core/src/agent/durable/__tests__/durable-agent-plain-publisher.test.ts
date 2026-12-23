@@ -17,7 +17,7 @@ function countControlPublishes(pubsub: PubSub, runId: string): () => number {
   let count = 0;
   const publish = pubsub.publish.bind(pubsub);
   pubsub.publish = async (topic, event) => {
-    if (topic === AGENT_CONTROL_TOPIC(runId)) count++;
+    if (topic.startsWith(AGENT_CONTROL_TOPIC(runId))) count++;
     return publish(topic, event);
   };
   return () => count;
@@ -49,7 +49,7 @@ describe('DurableAgent shares the run publisher transport and records', () => {
     await Promise.all(mastras.splice(0).map(m => m.shutdown?.()));
   });
 
-  it('publishes a single abort request for a run executing elsewhere', async () => {
+  it('does not publish an abort for a run it cannot bind to an execution', async () => {
     const { pubsub, durableAgent, mastra } = setup();
     mastras.push(mastra);
     const runId = 'remote-run';
@@ -58,7 +58,8 @@ describe('DurableAgent shares the run publisher transport and records', () => {
     expect(durableAgent.abortRunStream(runId)).toBe(false);
     await new Promise(resolve => setTimeout(resolve, 20));
 
-    expect(published()).toBe(1);
+    // Aborts go to the run's exact runtime binding; without a local or stored binding there is none to name.
+    expect(published()).toBe(0);
   });
 
   it('reads shared run ownership records at the existing durable key for cross-server authorization', async () => {

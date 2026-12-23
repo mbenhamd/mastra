@@ -11,8 +11,9 @@ import { FGADeniedError } from '../../../auth/ee/fga-check';
 import type { IFGAProvider } from '../../../auth/ee/interfaces/fga';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
-import { RequestContext } from '../../../request-context';
+import { MASTRA_RESOURCE_ID_KEY, MASTRA_THREAD_ID_KEY, RequestContext } from '../../../request-context';
 import { InMemoryStore } from '../../../storage';
+import type { WorkflowsStorage } from '../../../storage';
 import type { ChunkType } from '../../../stream/types';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
@@ -27,6 +28,8 @@ type AgentOverrides = Pick<AgentConfig, 'tools' | 'inputProcessors'>;
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const pubsubs: EventEmitterPubSub[] = [];
+/** Proof that the resuming caller owns the run; a process new to the run refuses a resume without it. */
+const memory = { thread: 'thread-1', resource: 'user-1' };
 const fga: IFGAProvider = {
   check: async () => true,
   require: async (user, input) => {
@@ -88,13 +91,42 @@ function startProcess(
   });
   const pubsub = new EventEmitterPubSub();
   pubsubs.push(pubsub);
-  const durable = engine === 'durable' ? createDurableAgent({ agent, pubsub }) : createEventedAgent({ agent, pubsub });
+  // Only context keys the agent names are stored with a run (PF-6182).
+  const options = { agent, pubsub, durableRequestContextKeys: ['tenant'] };
+  const durable = engine === 'durable' ? createDurableAgent(options) : createEventedAgent(options);
   new Mastra({ agents: { confirmer: durable }, storage, logger: false, server: withFga ? { fga } : undefined });
   return durable;
 }
 
 function tenant(name: string, userId?: string) {
-  return new RequestContext<unknown>([['tenant', name], ...(userId ? [['user', { id: userId }] as const] : [])]);
+  // Authorization reads the run's thread and resource from the verified context, never from call options.
+  const verified = [
+    ['user', { id: userId }],
+    [MASTRA_THREAD_ID_KEY, memory.thread],
+    [MASTRA_RESOURCE_ID_KEY, memory.resource],
+  ] as const;
+  return new RequestContext<unknown>([['tenant', name], ...(userId ? verified : [])]);
+}
+
+/** A point one caller waits at (`hold`) until the test releases it. */
+function gate() {
+  const reached = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  let entered = false;
+  const pass = () => {
+    entered = true;
+    reached.resolve();
+  };
+  return {
+    reached: reached.promise,
+    entered: () => entered,
+    pass,
+    hold: () => {
+      pass();
+      return released.promise;
+    },
+    release: () => released.resolve(),
+  };
 }
 
 async function drain(stream: { fullStream: AsyncIterable<ChunkType> }) {
@@ -110,6 +142,7 @@ async function suspend(engine: Engine, overrides?: (seen: unknown[]) => AgentOve
   const agent = startProcess(engine, storage, seen, overrides?.(seen), withFga);
   const started = await agent.stream('go', {
     requestContext: tenant('original', withFga ? 'allowed' : undefined),
+    memory,
     closeOnSuspend: true,
   });
   await drain(started);
@@ -132,6 +165,7 @@ async function suspendIn(mode: 'warm' | 'cold', engine: Engine, withFga = false)
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   globalRunRegistry.clear();
   await Promise.allSettled(pubsubs.splice(0).map(pubsub => pubsub.close()));
 });
@@ -149,13 +183,15 @@ describe.each(['durable', 'evented'] as const)(
         const requestContext = mode === 'cold' ? tenant('rejected') : undefined;
 
         await expect(
-          run.agent.resume(run.runId, { confirmed: 'yes' }, { untilIdle, requestContext }),
+          run.agent.resume(run.runId, { confirmed: 'yes' }, { untilIdle, requestContext, memory }),
         ).rejects.toMatchObject({ id: 'AGENT_RESUME_INVALID_DATA' });
         expect(run.seen).toEqual([]);
         if (mode === 'warm') expect(globalRunRegistry.get(run.runId)?.requestContext?.get('tenant')).toBe('original');
         else expect(globalRunRegistry.get(run.runId)).toBeUndefined();
 
-        expect(await drain(await run.agent.resumeStream({ confirmed: true }, { runId: run.runId }))).toBe('done');
+        expect(await drain(await run.agent.resumeStream({ confirmed: true }, { runId: run.runId, memory }))).toBe(
+          'done',
+        );
         expect(run.seen).toEqual([{ confirmed: true, tenant: 'original' }]);
       },
     );
@@ -167,8 +203,8 @@ describe.each(['durable', 'evented'] as const)(
 
         for (const toolCallId of ['call-unknown', 'toString', '__proto__']) {
           for (const resumeData of [{ confirmed: 'yes' }, { confirmed: true }]) {
-            await expect(run.agent.resume(run.runId, resumeData, { toolCallId })).rejects.toMatchObject({
-              id: 'AGENT_RESUME_TOOL_CALL_NOT_SUSPENDED',
+            await expect(run.agent.resume(run.runId, resumeData, { toolCallId, memory })).rejects.toMatchObject({
+              id: 'DURABLE_AGENT_RESUME_TOOL_CALL_MISMATCH',
             });
           }
         }
@@ -176,21 +212,121 @@ describe.each(['durable', 'evented'] as const)(
         if (mode === 'warm') expect(globalRunRegistry.get(run.runId)?.requestContext?.get('tenant')).toBe('original');
         else expect(globalRunRegistry.get(run.runId)).toBeUndefined();
 
-        const retried = await run.agent.resumeStream({ confirmed: true }, { runId: run.runId, toolCallId: 'call-1' });
+        const retried = await run.agent.resumeStream(
+          { confirmed: true },
+          { runId: run.runId, toolCallId: 'call-1', memory },
+        );
         expect(await drain(retried)).toBe('done');
         expect(run.seen).toEqual([{ confirmed: true, tenant: 'original' }]);
       },
     );
 
+    // Concurrent cold resumes of one run share the state the first of them rebuilt from storage.
+    describe('a refused cold resume while another one uses the state it rebuilt', () => {
+      async function suspendForRestart() {
+        const run = await suspend(engine);
+        globalRunRegistry.clear();
+        return { ...run, workflows: (await run.storage.getStore('workflows'))! };
+      }
+
+      /** Holds the first resume that looks its tool call up after it rebuilt the run's state. */
+      function holdFirstLabelLookup(workflows: WorkflowsStorage, runId: string) {
+        const labelLookup = gate();
+        const getWorkflowRunById = workflows.getWorkflowRunById.bind(workflows);
+        vi.spyOn(workflows, 'getWorkflowRunById').mockImplementation(async args => {
+          if (!labelLookup.entered() && globalRunRegistry.get(runId)) await labelLookup.hold();
+          return getWorkflowRunById(args);
+        });
+        return labelLookup;
+      }
+
+      it('an unknown toolCallId leaves the state to a resume that has claimed the run', async () => {
+        const { runId, storage, seen, workflows } = await suspendForRestart();
+        const labelLookup = holdFirstLabelLookup(workflows, runId);
+        const toolBuild = gate();
+        const agent = startProcess(engine, storage, seen, {
+          tools: async () => {
+            // The valid resume builds its caller's tools after it claimed the run.
+            if (labelLookup.entered()) await toolBuild.hold();
+            return { confirm: confirmTool(seen) };
+          },
+        });
+
+        const refused = agent.resume(runId, { confirmed: true }, { toolCallId: 'call-unknown', memory });
+        await labelLookup.reached;
+        const accepted = agent.resumeStream({ confirmed: true }, { runId, toolCallId: 'call-1', memory });
+        await toolBuild.reached;
+        labelLookup.release();
+        await expect(refused).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_TOOL_CALL_MISMATCH' });
+        toolBuild.release();
+
+        expect(await drain(await accepted)).toBe('done');
+        expect(seen).toEqual([{ confirmed: true, tenant: 'original' }]);
+      });
+
+      it('invalid resume data leaves the state to a resume that waits for the claim', async () => {
+        const { runId, storage, seen, workflows } = await suspendForRestart();
+        const agent = startProcess(engine, storage, seen);
+        const validation = gate();
+        const claimWait = gate();
+        let claimed = false;
+        const claimRunOwnership = workflows.claimRunOwnership.bind(workflows);
+        vi.spyOn(workflows, 'claimRunOwnership').mockImplementation(async args => {
+          const result = await claimRunOwnership(args);
+          if (result.acquired) claimed = true;
+          else claimWait.pass();
+          return result;
+        });
+        const loadWorkflowSnapshot = workflows.loadWorkflowSnapshot.bind(workflows);
+        vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(async args => {
+          if (claimed && !validation.entered()) await validation.hold();
+          return loadWorkflowSnapshot(args);
+        });
+
+        const refused = agent.resume(runId, { confirmed: 'yes' }, { memory });
+        await validation.reached;
+        const accepted = agent.resumeStream({ confirmed: true }, { runId, toolCallId: 'call-1', memory });
+        await claimWait.reached;
+        validation.release();
+        await expect(refused).rejects.toMatchObject({ id: 'AGENT_RESUME_INVALID_DATA' });
+
+        expect(await drain(await accepted)).toBe('done');
+        expect(seen).toEqual([{ confirmed: true, tenant: 'original' }]);
+      });
+
+      it('drops the state once every resume that used it was refused', async () => {
+        const { runId, storage, seen, workflows } = await suspendForRestart();
+        const agent = startProcess(engine, storage, seen);
+        const labelLookup = holdFirstLabelLookup(workflows, runId);
+        const mismatch = { id: 'DURABLE_AGENT_RESUME_TOOL_CALL_MISMATCH' };
+
+        const first = agent.resume(runId, { confirmed: true }, { toolCallId: 'call-unknown', memory });
+        await labelLookup.reached;
+        await expect(
+          agent.resume(runId, { confirmed: true }, { toolCallId: 'call-other', memory }),
+        ).rejects.toMatchObject(mismatch);
+        expect(globalRunRegistry.get(runId)).toBeDefined();
+        labelLookup.release();
+        await expect(first).rejects.toMatchObject(mismatch);
+        expect(globalRunRegistry.get(runId)).toBeUndefined();
+
+        expect(await drain(await agent.resumeStream({ confirmed: true }, { runId, memory }))).toBe('done');
+        expect(seen).toEqual([{ confirmed: true, tenant: 'original' }]);
+      });
+    });
+
     it.each(['warm', 'cold'] as const)('%s: reports an authorization denial before invalid resume data', async mode => {
       const run = await suspendIn(mode, engine, true);
 
       await expect(
-        run.agent.resumeStream({ confirmed: 'yes' }, { runId: run.runId, requestContext: tenant('other', 'denied') }),
+        run.agent.resumeStream(
+          { confirmed: 'yes' },
+          { runId: run.runId, requestContext: tenant('other', 'denied'), memory },
+        ),
       ).rejects.toThrow(FGADeniedError);
     });
 
-    it('cold untilIdle: leaves a resume whose re-entry rebuilds the tool to the tool-call step', async () => {
+    it('cold untilIdle: validates against the tool it rebuilt for the run, and refuses a later rebuild with another schema', async () => {
       const run = await suspend(engine);
       globalRunRegistry.clear();
       let resolved = 0;
@@ -200,14 +336,16 @@ describe.each(['durable', 'evented'] as const)(
             resolved++ === 0 ? confirmTool(run.seen) : confirmTool(run.seen, z.object({ confirmed: z.string() })),
         }),
       });
+      const resume = () =>
+        agent.resume(run.runId, { confirmed: 'yes' }, { untilIdle: true, requestContext: tenant('strict'), memory });
 
-      const result = await agent.resume(
-        run.runId,
-        { confirmed: 'yes' },
-        { untilIdle: true, requestContext: tenant('strict') },
-      );
-      expect(result.runId).toBe(run.runId);
-      result.cleanup();
+      // A cold resume rebuilds the tools once and runs that build, so its schema decides.
+      await expect(resume()).rejects.toMatchObject({ id: 'AGENT_RESUME_INVALID_DATA' });
+      expect(run.seen).toEqual([]);
+
+      // The run stays bound to the tools it started with.
+      await expect(resume()).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_TOOL_BINDING_MISMATCH' });
+      expect(run.seen).toEqual([]);
     });
 
     describe('warm resumes validate the tools rebuilt for the resuming call (#31588)', () => {
@@ -302,8 +440,10 @@ describe.each(['durable', 'evented'] as const)(
         expect(run.seen).toEqual([{ confirmed: true, tenant: 'original' }]);
       });
 
-      it('a processor that replaces an assigned tool under the same name', async () => {
-        const run = await suspend(engine, seen => ({
+      // A durable run's tools must be rebuildable from the registered agent, so there is no such run to resume.
+      it('refuses a processor that replaces an assigned tool under the same name', async () => {
+        const seen: unknown[] = [];
+        const agent = startProcess(engine, new InMemoryStore(), seen, {
           tools: { confirm: confirmTool(seen, z.object({ confirmed: z.string() })) },
           inputProcessors: [
             {
@@ -313,10 +453,17 @@ describe.each(['durable', 'evented'] as const)(
               }),
             },
           ],
-        }));
+        });
 
-        expect(await drain(await run.agent.resumeStream({ confirmed: true }, { runId: run.runId }))).toBe('done');
-        expect(run.seen).toEqual([{ confirmed: true, tenant: 'original' }]);
+        const errors: unknown[] = [];
+        const started = await agent.stream('go', { closeOnSuspend: true });
+        for await (const chunk of started.fullStream) if (chunk.type === 'error') errors.push(chunk.payload.error);
+        expect(errors).toEqual([
+          expect.objectContaining({
+            message: expect.stringContaining('cannot replace executable tool "confirm"'),
+          }),
+        ]);
+        expect(seen).toEqual([]);
       });
     });
   },

@@ -80,7 +80,8 @@ export function createDurableBackgroundTaskCheckStep() {
         });
       }
 
-      if (pubsub) {
+      // Fork: only a bound run hears bound aborts here; an unbound run listens from its model and tool steps.
+      if (pubsub && runtimeBindingId) {
         try {
           await ensureRemoteAbortListener(pubsub, runId, runtimeBindingId, params.mastra);
         } catch (error) {

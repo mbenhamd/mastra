@@ -108,6 +108,7 @@ describe.each([
     });
     const toolSeen: unknown[] = [];
     const instructionsSeen: unknown[] = [];
+    const defaultsSeen: unknown[] = [];
     // Scorers get the run's context entries; output processors get a RequestContext.
     const completionSeen: Record<string, unknown[]> = { goal: [], isTaskComplete: [], outputProcessor: [] };
     const recordingScorer = (id: 'goal' | 'isTaskComplete') => ({
@@ -144,7 +145,10 @@ describe.each([
       tools: { approve },
       goal: { judge: 'mock-judge', maxRuns: 5, scorer: recordingScorer('goal') as any },
       // Agent defaults, so a fresh process can restore the policy too.
-      defaultOptions: { isTaskComplete: { scorers: [recordingScorer('isTaskComplete') as any] } },
+      defaultOptions: ({ requestContext }) => {
+        defaultsSeen.push(Object.fromEntries(USER_KEYS.map(key => [key, requestContext.get(key)])));
+        return { isTaskComplete: { scorers: [recordingScorer('isTaskComplete') as any] } };
+      },
       outputProcessors: [
         {
           id: 'record-user',
@@ -159,19 +163,24 @@ describe.each([
       agent: createAgent({ agent: baseAgent, pubsub }),
       toolSeen,
       instructionsSeen,
+      defaultsSeen,
       completionSeen,
     };
   }
 
   /** Starts a run as alice and waits for it to suspend on the approval. */
-  async function suspendAsAlice(storage: InstanceType<typeof MockStore>, memory: MockMemory) {
+  async function suspendAsAlice(
+    storage: InstanceType<typeof MockStore>,
+    memory: MockMemory,
+    requestContext = contextFor(alice),
+  ) {
     const built = approvalAgent(memory);
     new Mastra({ logger: false, storage, agents: { resumeAgent: built.agent } });
     // An active objective makes the goal step grade the resumed run.
     await built.agent.setObjective('Approve the request', { threadId: THREAD, resourceId: RESOURCE });
     let suspended = false;
     const initial = await built.agent.stream('go', {
-      requestContext: contextFor(alice),
+      requestContext,
       memory: { thread: THREAD, resource: RESOURCE },
       onSuspended: () => {
         suspended = true;
@@ -180,6 +189,7 @@ describe.each([
     await vi.waitFor(() => expect(suspended).toBe(true));
     expect(built.instructionsSeen).toContainEqual(alice);
     built.instructionsSeen.length = 0;
+    built.defaultsSeen.length = 0;
     for (const seen of Object.values(built.completionSeen)) seen.length = 0;
     return { ...built, initial };
   }
@@ -220,7 +230,7 @@ describe.each([
     ['a context without a user', () => contextFor(undefined)],
     ['no request context', () => undefined],
   ])('a same-process resume with %s does not act as the starting user', async (_label, resumeContext) => {
-    const { agent, initial, toolSeen, completionSeen } = await suspendAsAlice(
+    const { agent, initial, toolSeen, defaultsSeen, completionSeen } = await suspendAsAlice(
       new MockStore(),
       new MockMemory({ storage: new InMemoryStore() }),
     );
@@ -228,6 +238,8 @@ describe.each([
     await resume(agent, initial.runId, resumeContext());
 
     expect(toolSeen).toEqual([{ user: userKeysFor(undefined), tenant: 'acme' }]);
+    // The defaults choose the resume's actor and scorers, so they must not see the starting user either.
+    expect(defaultsSeen).toEqual([userKeysFor(undefined)]);
     expectCompletionCallbacksSaw(completionSeen, undefined);
     initial.cleanup();
   });
@@ -245,27 +257,64 @@ describe.each([
     initial.cleanup();
   });
 
+  it('a same-process resume that passes the starting context itself keeps its user', async () => {
+    const requestContext = contextFor(alice);
+    const { agent, initial, toolSeen, completionSeen } = await suspendAsAlice(
+      new MockStore(),
+      new MockMemory({ storage: new InMemoryStore() }),
+      requestContext,
+    );
+
+    await resume(agent, initial.runId, requestContext);
+
+    expect(toolSeen).toEqual([{ user: userKeysFor(alice), tenant: 'acme' }]);
+    expectCompletionCallbacksSaw(completionSeen, alice);
+    initial.cleanup();
+  });
+
+  it('a same-process resume without a context is not authorized as the starting user', async () => {
+    const fga = { check: vi.fn(async () => true), require: vi.fn(async () => {}), filterAccessible: vi.fn() };
+    const { agent, toolSeen } = approvalAgent(new MockMemory({ storage: new InMemoryStore() }));
+    new Mastra({ logger: false, storage: new MockStore(), agents: { resumeAgent: agent }, server: { fga } as any });
+    let suspended = false;
+    // Without a thread there is no owner to verify, so the authorization check is the only gate.
+    const initial = await agent.stream('go', {
+      requestContext: contextFor(alice),
+      onSuspended: () => {
+        suspended = true;
+      },
+    });
+    await vi.waitFor(() => expect(suspended).toBe(true));
+    fga.require.mockClear();
+
+    await expect(agent.resume(initial.runId, { approved: true })).rejects.toMatchObject({ name: 'FGADeniedError' });
+    expect(fga.require).not.toHaveBeenCalled();
+    expect(toolSeen).toEqual([]);
+
+    // The refused call leaves the run resumable by a caller of its own.
+    await resume(agent, initial.runId, contextFor(bob));
+    expect(toolSeen).toEqual([{ user: userKeysFor(bob), tenant: 'acme' }]);
+    initial.cleanup();
+  });
+
+  // Fork (PF-1875): a fresh process must prove the run's thread and resource, and never rebuilds
+  // request-local processors (memory brings its own), so it refuses the run before anything acts for any user.
   it.each([
     ['a context without a user', () => contextFor(undefined)],
     ['no request context', () => undefined],
-  ])('a fresh-process resume with %s does not act as the starting user', async (_label, resumeContext) => {
-    const { agent, runId, toolSeen, instructionsSeen, completionSeen } = await suspendThenRestartProcess();
-
-    await resume(agent, runId, resumeContext());
-
-    expect(toolSeen).toEqual([{ user: userKeysFor(undefined), tenant: 'acme' }]);
-    expectCompletionCallbacksSaw(completionSeen, undefined);
-    // A fresh process resolves the instructions again, without the starting user.
-    expect(instructionsSeen).not.toHaveLength(0);
-    expect(instructionsSeen.every(user => user === undefined)).toBe(true);
-  });
-
-  it('a fresh-process resume uses the resuming user', async () => {
+    ['another user', () => contextFor(bob)],
+  ])('a fresh-process resume with %s is refused before anything runs', async (_label, resumeContext) => {
     const { agent, runId, toolSeen, completionSeen } = await suspendThenRestartProcess();
+    const options = () => ({ requestContext: resumeContext() });
 
-    await resume(agent, runId, contextFor(bob));
-    expectCompletionCallbacksSaw(completionSeen, bob);
+    await expect(agent.resume(runId, { approved: true }, options())).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_OWNER_MISMATCH',
+    });
+    await expect(
+      agent.resume(runId, { approved: true }, { ...options(), memory: { thread: THREAD, resource: RESOURCE } }),
+    ).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE' });
 
-    expect(toolSeen).toEqual([{ user: userKeysFor(bob), tenant: 'acme' }]);
+    expect(toolSeen).toEqual([]);
+    expect(Object.values(completionSeen).flat()).toEqual([]);
   });
 });

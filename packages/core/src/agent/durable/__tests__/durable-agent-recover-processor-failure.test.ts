@@ -146,7 +146,7 @@ async function crashBetweenModelCalls(broken: Broken) {
 
 describe('DurableAgent.recover() with failing resolvers', () => {
   it.each<Broken>(['processors', 'memory'])(
-    'rejects before calling the model when %s cannot be resolved, then recovers on retry',
+    'rejects before calling the model when %s cannot be resolved, and refuses the run once it can',
     async broken => {
       const { runId, checkpoint } = await crashBetweenModelCalls(broken);
 
@@ -158,16 +158,19 @@ describe('DurableAgent.recover() with failing resolvers', () => {
         () => undefined,
         error => error,
       );
-      expect(failure).toBeInstanceOf(restarted.DurableProcessorRebuildError);
-      expect(String(failure?.message)).toContain('RESOLVER_DOWN');
+      expect(failure).toBeInstanceOf(Error);
+      expect(JSON.stringify([failure?.message, failure?.cause?.message])).toContain('RESOLVER_DOWN');
       expect(llm.getRequests()).toHaveLength(0);
       expect(restarted.state.outputProcessorRuns).toBe(0);
 
-      // The failed attempt released its claim and left the run recoverable.
+      // The failed attempt released its claim. Fork (PF-1875): a run with processors is still refused
+      // once they resolve, because their request-local state was not persisted.
       restarted.state.down = false;
-      await drain(await restarted.durableAgent.recover(runId));
-      expect(llm.getRequests()).toHaveLength(1);
-      expect(restarted.state.outputProcessorRuns).toBe(1);
+      await expect(restarted.durableAgent.recover(runId)).rejects.toMatchObject({
+        id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+      });
+      expect(llm.getRequests()).toHaveLength(0);
+      expect(restarted.state.outputProcessorRuns).toBe(0);
     },
     60_000,
   );

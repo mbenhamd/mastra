@@ -25,7 +25,8 @@ function recordingProcessor(generation: number, calls: HookCall[]) {
 }
 
 describe('DurableAgent.recover() processor agent', () => {
-  it.each(['durable', 'evented'] as const)('passes the recovered Agent to processor hooks on %s', async kind => {
+  // Fork (PF-1875): processor state is request-local and not persisted, so recovery is refused before any hook runs.
+  it.each(['durable', 'evented'] as const)('refuses to recover a run with processors on %s', async kind => {
     const gate = createGate();
     const calls: HookCall[] = [];
     const agents = new Map<number, unknown>();
@@ -94,13 +95,14 @@ describe('DurableAgent.recover() processor agent', () => {
         return originalText;
       });
       await gate.reached;
-      const recovered = await scenario.restart(await original.checkpoint());
-      expect(recovered.executionError).toBeUndefined();
-      expect(recovered.text).toBe('done');
-
-      const recoveredCalls = calls.filter(call => call.generation === 2);
-      expect(new Set(recoveredCalls.map(call => call.hook))).toEqual(new Set(HOOKS));
-      for (const call of recoveredCalls) expect(call.agent, call.hook).toBe(agents.get(2));
+      await expect(scenario.restart(await original.checkpoint())).rejects.toMatchObject({
+        id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+      });
+      // The first process did pass its running agent to the hooks; the second ran none.
+      const [first, second] = [1, 2].map(generation => calls.filter(call => call.generation === generation));
+      expect(first).not.toHaveLength(0);
+      for (const call of first!) expect(call.agent, call.hook).toBe(agents.get(1));
+      expect(second).toEqual([]);
     } finally {
       gate.release();
       await originalText;

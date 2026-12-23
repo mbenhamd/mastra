@@ -137,7 +137,10 @@ type Run = Awaited<ReturnType<typeof prepareRun>>;
 
 /** The ids of the processors a step runs; the agent combines them into one workflow of processor steps. */
 function processorIds(processors: unknown[] | undefined): string[] {
-  return (processors ?? []).flatMap(processor => Object.keys((processor as { steps?: object }).steps ?? {}));
+  return (processors ?? []).flatMap(processor => [
+    ...Object.keys((processor as { steps?: object }).steps ?? {}),
+    `processor:${(processor as { id?: string }).id}`,
+  ]);
 }
 
 function segmentContext(segment: string) {

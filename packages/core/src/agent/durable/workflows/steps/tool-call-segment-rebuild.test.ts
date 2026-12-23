@@ -9,6 +9,7 @@ import { createTool } from '../../../../tools';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { Agent } from '../../../agent';
 import { DURABLE_CONTEXT_SEGMENT_KEY, globalRunRegistry } from '../../run-registry';
+import { serializeToolsMetadata } from '../../utils/serialize-state';
 import { createDurableToolCallStep } from './tool-call';
 
 vi.mock('../../stream-adapter', () => ({
@@ -54,6 +55,8 @@ describe('durable tool call in a newer run segment', () => {
         },
       });
       const mastra = new Mastra({ agents: { delegator: agent }, logger: false });
+      const toolsMetadata = serializeToolsMetadata(await agent.getToolsForExecution({ runId }));
+      built.length = 0;
       const staleExecute = vi.fn();
       globalRunRegistry.set(runId, {
         tools: {
@@ -81,6 +84,7 @@ describe('durable tool call in a newer run segment', () => {
           getInitData: () => ({
             runId,
             agentId: 'delegator',
+            toolsMetadata,
             options: {},
             // The snapshot from the starting request, so the rebuild gets a context of its own.
             requestContextEntries: { tenant: 'acme', mastra__user: { id: 'starter' } },
@@ -135,6 +139,7 @@ describe('durable tool call that rebuilds tools in the cross-process fallback', 
       }),
     });
     const mastra = new Mastra({ agents: { delegator: agent }, logger: false });
+    const toolsMetadata = serializeToolsMetadata(await agent.getToolsForExecution({ runId }));
     // A placeholder entry that already holds a live context, as the Inngest adapter seeds on resume.
     globalRunRegistry.set(runId, {
       isPlaceholder: true,
@@ -154,6 +159,7 @@ describe('durable tool call that rebuilds tools in the cross-process fallback', 
         getInitData: () => ({
           runId,
           agentId: 'delegator',
+          toolsMetadata,
           options: {},
           requestContextEntries: { tenant: 'acme', mastra__user: { id: 'starter' } },
           state: {},

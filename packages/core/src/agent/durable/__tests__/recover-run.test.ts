@@ -2040,7 +2040,7 @@ describe('DurableAgent.recover(runId) tracing', () => {
 
   async function recoverTraced(
     contextExtras: Record<string, unknown> = {},
-    run: { agent?: Agent; modelList?: SerializableModelListEntry[] } = {},
+    run: { agent?: Agent; modelList?: SerializableModelListEntry[]; agentSpanData?: Record<string, unknown> } = {},
   ) {
     const endedSpans: Array<{ id: string; output: unknown }> = [];
     const recordedSpan = (id: string): any => ({
@@ -2088,7 +2088,7 @@ describe('DurableAgent.recover(runId) tracing', () => {
     for (const workflowName of [DurableStepIds.AGENTIC_LOOP, DurableStepIds.AGENTIC_EXECUTION]) {
       const snapshot = makeSnapshot(runId, 'running', 'agent-traced', {}, {}, { userId: 'u-1' }, run.modelList);
       Object.assign(snapshot.context.input as any, {
-        agentSpanData: { traceId: 'trace-orig', id: 'span-orig' },
+        agentSpanData: run.agentSpanData ?? { traceId: 'trace-orig', id: 'span-orig' },
         modelSpanData: { traceId: 'trace-orig', id: 'model-orig' },
       });
       Object.assign(snapshot.context, contextExtras);
@@ -2114,6 +2114,43 @@ describe('DurableAgent.recover(runId) tracing', () => {
     expect(recoveredCall.parentSpanId).toBe('span-orig');
     expect(recoveredCall.traceId).toBe('trace-orig');
     expect(recoveredCall.metadata?.recoveredFromSpanId).toBe('span-orig');
+  });
+
+  it("keeps a resumed run's original invocation and external parent on the recovered span", async () => {
+    const { instance } = await recoverTraced(
+      {},
+      {
+        agentSpanData: {
+          traceId: 'trace-orig',
+          id: 'span-resumed',
+          resumedFromSpanId: 'span-first',
+          externalParentSpanId: 'span-caller',
+        },
+      },
+    );
+
+    const recoveredCall = vi
+      .mocked(instance.startSpan)
+      .mock.calls.map(([opts]) => opts as any)
+      .find(opts => opts.name?.includes('(recovered)'));
+    expect(recoveredCall).toMatchObject({
+      traceId: 'trace-orig',
+      parentSpanId: 'span-resumed',
+      resumedFromSpanId: 'span-first',
+      externalParentSpanId: 'span-caller',
+    });
+  });
+
+  it('starts a trace of its own when the crashed run was not sampled', async () => {
+    const { instance } = await recoverTraced({}, { agentSpanData: { traceId: 'no-op-trace', id: 'no-op' } });
+
+    const recoveredCall = vi
+      .mocked(instance.startSpan)
+      .mock.calls.map(([opts]) => opts as any)
+      .find(opts => opts.name?.includes('(recovered)'));
+    expect(recoveredCall).toBeDefined();
+    expect(recoveredCall.traceId).toBeUndefined();
+    expect(recoveredCall.parentSpanId).toBeUndefined();
   });
 
   it('names the model the recovered run continues with on the recovered span', async () => {

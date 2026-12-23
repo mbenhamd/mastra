@@ -852,13 +852,14 @@ describe('DurableAgent suspended-run discovery', () => {
   });
 
   it('rejects a colliding run id while the original runtime is pinned outside the TTL cache', async () => {
-    const first = createSetup({ storage: new InMemoryStore(), model: textModel(), agentId: 'first-pinned-agent' });
+    const storage = new InMemoryStore();
+    const first = createSetup({ storage, model: textModel(), agentId: 'first-pinned-agent' });
     const prepared = await first.agent.prepare('prepared message', { runId: 'pinned-runtime-collision' });
     const entry = globalRunRegistry.get(prepared.runId)!;
     expect(pinGlobalRunRegistryEntry(prepared.runId)).toBe(entry);
     globalRunRegistry.delete(prepared.runId);
 
-    const second = createSetup({ storage: new InMemoryStore(), model: textModel(), agentId: 'second-pinned-agent' });
+    const second = createSetup({ storage, model: textModel(), agentId: 'second-pinned-agent' });
     await expect(second.agent.prepare('different run', { runId: prepared.runId })).rejects.toMatchObject({
       id: 'DURABLE_AGENT_RUN_ID_CONFLICT',
     });
