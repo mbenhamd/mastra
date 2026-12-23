@@ -3774,7 +3774,13 @@ export class AgentThreadStreamRuntime {
         const current = state.threadRunsById.get(data.runId);
         if (current?.registrationSeen) {
           current.registeredElsewhere = data.streamId;
-          this.#stopLeaseRenewal(resolvedPubSub, data.runId);
+          // A discardable registration may still fail and roll back via `run-discarded`;
+          // keep the parked run's lease renewal alive until it genuinely loses the lease
+          // (renewal self-stops when another owner takes the key). Non-discardable
+          // registrations have already transferred the lease before publishing.
+          if (!data.discardable) {
+            this.#stopLeaseRenewal(resolvedPubSub, data.runId);
+          }
         }
         // Queued work held here behind the run waits for this execution now. (#30190, #32093)
         if (state.activeThreadRunIds.get(key) === data.runId) {
@@ -3790,6 +3796,11 @@ export class AgentThreadStreamRuntime {
         this.#releaseRunSupersededBy(state, resolvedPubSub, key, subscription, data.runId);
         if (data.type === 'run-aborted') {
           this.#retireRunEndedElsewhere(state, resolvedPubSub, key, data.runId, data.streamId);
+        } else if (data.type === 'run-discarded') {
+          const current = state.threadRunsById.get(data.runId);
+          if (current && data.streamId !== undefined && current.registeredElsewhere === data.streamId) {
+            current.registeredElsewhere = undefined;
+          }
         }
         // A discarded run never starts, so it admits nothing. Upstream: a stopped run still admits until its stream
         // ends and then completes. Fork (PF-11637 sync): a stopped run publishes no completion; its `run-aborted`
@@ -6927,6 +6938,7 @@ export class AgentThreadStreamRuntime {
             : `Agent thread run id "${runId}" is already reserved for another thread`,
         );
       }
+      this.#forgetRejectedRunError(state, runId);
       return () => {
         this.#releaseReservedRun(state, pubsub, key, runId, {
           cleanupPrepared: true,
@@ -7095,6 +7107,8 @@ export class AgentThreadStreamRuntime {
       fenceResume?: boolean;
       /** Closes the stored signals of a parked run this call releases; only called for a storage-backed run. */
       closeStoredRun?: (runId: string) => Promise<unknown> | undefined;
+      /** Also clear queued pending signals on a remote owner when forwarding an abort request. */
+      clearPendingSignals?: boolean;
     } = {},
   ): boolean {
     const fenceResume = options.fenceResume ?? true;
@@ -7152,6 +7166,32 @@ export class AgentThreadStreamRuntime {
       return false;
     }
     if (!preparedRun) {
+      if (
+        registeredRecord?.registeredElsewhere !== undefined &&
+        !registeredRecord.produced &&
+        !registeredRecord.storedWatcher
+      ) {
+        const remoteKey = state.threadKeysByRunId.get(runId);
+        if (!remoteKey) return false;
+        const remoteStreamId = registeredRecord.registeredElsewhere;
+        // Another process resumed this run and owns its live segment. Forward
+        // an authenticated abort request to that process instead of locally
+        // tearing down the stale parked record or mutating storage.
+        void this.#leaseOwnerNamingRun(this.#getLeaseProvider(resolvedPubSub), remoteKey, runId)
+          .then(leaseOwner => {
+            if (leaseOwner) {
+              this.#publish(resolvedPubSub, remoteKey, {
+                type: 'run-abort-requested',
+                runId,
+                streamId: remoteStreamId,
+                leaseOwner,
+                ...(options.clearPendingSignals ? { clearPendingSignals: true } : {}),
+              });
+            }
+          })
+          .catch(() => {});
+        return true;
+      }
       state.abortedRunIds.add(runId);
       if (this.#isParkedRun(state, runId)) state.parkedAbortRunIds.add(runId);
       if (fenceResume) this.#fenceResume(state, runId);
@@ -7332,8 +7372,10 @@ export class AgentThreadStreamRuntime {
   #isParkedRun(state: AgentThreadRuntimeState, runId: string): boolean {
     const record = state.threadRunsById.get(runId);
     // Fork (PF-11637): a partly resumed run is executing while its sibling suspensions stay pending (the resume set it
-    // running), so a stop must reach its executor, not release it as parked.
-    if (record?.lifecycle === 'running') return false;
+    // running), so a stop must reach its executor, not release it as parked. Likewise, once another process registered
+    // a resume of this run (`registeredElsewhere`), this record no longer owns the live parked run — stops must reach
+    // the remote execution instead of locally releasing or deleting storage.
+    if (record?.lifecycle === 'running' || record?.registeredElsewhere !== undefined) return false;
     return state.suspendedRunIds.has(runId) || record?.lifecycle === 'suspended' || record?.lifecycle === 'suspending';
   }
 
@@ -7568,6 +7610,17 @@ export class AgentThreadStreamRuntime {
     }
     this.#resolveReservationWaiters(state, runId);
     this.#notifyThreadEvents(state);
+    if (!this.#isStorageBacked(record) && this.#hasPendingThreadWork(state, key)) {
+      // Wait for the executing process to release the thread lease before draining
+      // local input that was queued here before or during that remote segment.
+      void this.#waitForSuccessorLeaseRelease(pubsub, key, runId)
+        .then(() => {
+          if (!state.activeThreadRunIds.has(key) && this.#hasPendingThreadWork(state, key)) {
+            this.#startDrainingPendingSignals(state, pubsub, key, record, { freshLease: true });
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   /** Release the local run that `runId` superseded, if it superseded one. */
@@ -7869,6 +7922,27 @@ export class AgentThreadStreamRuntime {
   }
 
   /**
+   * Whether `runId` is currently projected as the thread's active run from a remote
+   * process (no local record or local thread reservation owns it).
+   */
+  hasRemoteActiveRun(
+    runId: string | undefined,
+    options: { memory?: AgentExecutionOptions<any>['memory']; requestContext?: RequestContext },
+    pubsub?: PubSub,
+  ): boolean {
+    if (!runId || hasReadOnlyMemory(options)) return false;
+    const { threadId, resourceId } = this.#getThreadTarget(options);
+    if (!threadId) return false;
+    const state = this.#getState(pubsub);
+    const key = this.#threadKey(resourceId, threadId);
+    return (
+      state.activeThreadRunIds.get(key) === runId &&
+      !state.threadRunsById.has(runId) &&
+      state.threadKeysByRunId.get(runId) !== key
+    );
+  }
+
+  /**
    * Resolves once a retained same-run segment whose provider output already
    * finished as `suspended` has finished its own terminal delivery (published
    * `run-suspended` and parked, or been finalized otherwise).
@@ -8056,7 +8130,11 @@ export class AgentThreadStreamRuntime {
         this.#releaseSupersededParkedRun(state, resolvedPubSub, key, runId);
         return true;
       }
-      const abortOptions = { fenceResume: !options.localOnly, closeStoredRun };
+      const abortOptions = {
+        fenceResume: !options.localOnly,
+        closeStoredRun,
+        clearPendingSignals: options.clearPendingSignals,
+      };
       if (state.preparedRunsById.has(runId)) return this.abortRun(runId, resolvedPubSub, abortOptions);
       const parkedProduced = this.#isParkedRun(state, runId) ? state.threadRunsById.get(runId) : undefined;
       if (
@@ -8069,10 +8147,13 @@ export class AgentThreadStreamRuntime {
         return parkedProduced.agent.abortRunStream(runId);
       }
       if (state.threadKeysByRunId.get(runId) === key) {
+        // A remote owner's run is only stopped when the abort is meant for it (local teardown
+        // such as `/new` must not kill another process's live execution).
+        const startedDurable = state.threadRunsById.get(runId);
+        if (options.localOnly && startedDurable?.registeredElsewhere !== undefined) return false;
         // A durable run that already started, from a wake the session did not send (an agent-level signal or
         // notification), reads no recorded abort: its agent's stop ends it here or on the worker executing it.
         // A local teardown leaves it running.
-        const startedDurable = state.threadRunsById.get(runId);
         if (
           !options.localOnly &&
           startedDurable?.agent.__hasDurableExecution?.() &&
@@ -9892,6 +9973,10 @@ export class AgentThreadStreamRuntime {
     const state = this.#getState(pubsub);
     const record = state.threadRunsById.get(runId);
     if (!record) return;
+    // Another process resumed this run and owns the thread lease under its own
+    // token; let the returning resume claim storage and transfer the lease on
+    // registration rather than failing to reacquire under this stale token.
+    if (generation === undefined && record.registeredElsewhere !== undefined) return;
     // Workers of a produced run renew the thread lease under the resume's claim, so the lease has to move to it even
     // when this process has not yet read the run's suspension (its reader lags the stored snapshot the resume
     // claimed), or a sibling suspension is still settling. A relayed run's workers never check that lease.
@@ -10598,9 +10683,11 @@ export class AgentThreadStreamRuntime {
         // Cross-process resume after winning the atomic storage claim: transfer the
         // parked run's exact lease token to this process's new owner token so the
         // parking process stops renewing and retires once this resumed turn ends.
+        // Match `acquireLease`'s fail-open handling on a transient backend throw
+        // (a genuine `false` refusal still rejects the registration).
         const transferred = await this.#getLeaseProvider(resolvedPubSub)
           .transferLease(key, lease.owner, leaseOwner, AGENT_THREAD_LEASE_TTL_MS)
-          .catch(() => false);
+          .catch(() => true);
         if (transferred) {
           lease = { acquired: true, owner: leaseOwner };
         }
@@ -14301,6 +14388,7 @@ export class AgentThreadStreamRuntime {
         }
         // Plain calls make their own reservation with reserveRun once this wait ends.
         if (ownsReservation === undefined && options.runId) {
+          this.#forgetRejectedRunError(state, options.runId);
           state.activeThreadRunIds.set(key, options.runId);
           state.threadKeysByRunId.set(options.runId, key);
           return 'reserved';
@@ -14457,6 +14545,7 @@ export class AgentThreadStreamRuntime {
             continue;
           }
 
+          this.#forgetRejectedRunError(state, requestedRunId);
           state.activeThreadRunIds.set(key, requestedRunId);
           if (state.activeThreadStreamIds.get(key) === activeRecord.streamId) {
             state.activeThreadStreamIds.delete(key);

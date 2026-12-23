@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { convertArrayToReadableStream, MockLanguageModelV2 } from '@internal/ai-sdk-v5/test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -129,6 +130,24 @@ function createCountingAbortController() {
     return remove(type, listener, opts);
   }) as typeof controller.signal.removeEventListener;
   return { controller, liveListeners };
+}
+
+function createCrossProcessPubSub() {
+  const pubsub = new EventEmitterPubSub();
+  const wrappedCallbacks = new WeakMap<Function, Function>();
+  const originalSubscribe = pubsub.subscribe.bind(pubsub);
+  const originalUnsubscribe = pubsub.unsubscribe.bind(pubsub);
+  pubsub.subscribe = ((topic: string, cb: any) => {
+    const runInSubscriberContext = AsyncLocalStorage.snapshot();
+    const wrapped = (...args: any[]) => runInSubscriberContext(() => cb(...args));
+    wrappedCallbacks.set(cb, wrapped);
+    return originalSubscribe(topic, wrapped as any);
+  }) as typeof pubsub.subscribe;
+  pubsub.unsubscribe = ((topic: string, cb: any) => {
+    const wrapped = wrappedCallbacks.get(cb) ?? cb;
+    return originalUnsubscribe(topic, wrapped as any);
+  }) as typeof pubsub.unsubscribe;
+  return pubsub;
 }
 
 describe('generate() thread lifecycle, resumeGenerate(), and early-failure cleanup', () => {
@@ -667,5 +686,358 @@ describe('generate() thread lifecycle, resumeGenerate(), and early-failure clean
     await vi.waitFor(() => {
       expect(liveListeners.size).toBe(0);
     });
+  });
+
+  it.each(['generate', 'stream'] as const)(
+    'returns a second %s approval to the original parking runtime after another runtime handled the first (A -> B -> A)',
+    async mode => {
+      const pubsub = new EventEmitterPubSub();
+      const firstSide = makeAgent('approval', { pubsub, twoTools: true });
+      const secondSide = makeAgent('approval', { pubsub, storage: firstSide.storage, twoTools: true });
+      const otherRuntime = new AgentThreadStreamRuntime();
+      const other = agentInOtherProcess(secondSide.agent, otherRuntime);
+      try {
+        let runId: string;
+        if (mode === 'generate') {
+          const res = await firstSide.agent.generate('NEEDTOOL', { memory });
+          expect(res.finishReason).toBe('suspended');
+          runId = res.runId;
+        } else {
+          const s = await firstSide.agent.stream('NEEDTOOL', { memory });
+          await s.consumeStream();
+          expect(await s.finishReason).toBe('suspended');
+          runId = s.runId;
+        }
+
+        // First approval goes to B and re-parks on c2.
+        if (mode === 'generate') {
+          const step2 = await other.agent.approveToolCallGenerate({ runId, toolCallId: 'c1' });
+          expect(step2.finishReason).toBe('suspended');
+        } else {
+          const step2 = await other.agent.approveToolCall({ runId, toolCallId: 'c1' });
+          await step2.consumeStream();
+          expect(await step2.finishReason).toBe('suspended');
+        }
+        expect(secondSide.getToolRuns()).toBe(1);
+
+        // Second approval returns to A (which still holds the stale parked record with registeredElsewhere).
+        if (mode === 'generate') {
+          const final = await firstSide.agent.approveToolCallGenerate({ runId, toolCallId: 'c2' });
+          expect(final.finishReason).toBe('stop');
+          expect(final.text).toMatch(/^reply \d+$/);
+        } else {
+          const final = await firstSide.agent.approveToolCall({ runId, toolCallId: 'c2' });
+          await final.consumeStream();
+          expect(await final.finishReason).toBe('stop');
+          expect(await final.text).toMatch(/^reply \d+$/);
+        }
+        expect(firstSide.getToolRuns()).toBe(1);
+
+        await vi.waitFor(async () => {
+          expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+          expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, firstSide.agent.getPubSub())).toBeUndefined();
+          expect(otherRuntime.getActiveThreadRunId(thread, secondSide.agent.getPubSub())).toBeUndefined();
+        });
+
+        const beforeFollowUp = firstSide.prompts.length;
+        const followUp = firstSide.agent.sendSignal(
+          { type: 'user-message', contents: 'AFTER_ABA_APPROVAL' },
+          { ...thread, ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'wake' } },
+        );
+        expect((await followUp.accepted).action).toBe('wake');
+        await vi.waitFor(() => {
+          expect(firstSide.prompts.slice(beforeFollowUp).some(p => p.includes('AFTER_ABA_APPROVAL'))).toBe(true);
+        });
+      } finally {
+        other.restore();
+      }
+    },
+  );
+
+  it.each(['abortRunStream', 'abortThreadStream'] as const)(
+    'forwards %s from the parking runtime to the remote runtime executing a resumed approval',
+    async abortMethod => {
+      const pubsub = new EventEmitterPubSub();
+      const firstSide = makeAgent('approval', { pubsub });
+      let toolStarted!: () => void;
+      const toolRunning = new Promise<void>(resolve => {
+        toolStarted = resolve;
+      });
+      let toolSawAbort = false;
+      const slowAbortableTool = createTool({
+        id: 'work',
+        description: 'abortable work tool',
+        inputSchema: z.object({}),
+        requireApproval: true,
+        execute: async (_input: any, ctx: any) => {
+          toolStarted();
+          await new Promise<void>(resolve => {
+            const sig: AbortSignal | undefined = ctx?.abortSignal;
+            if (sig?.aborted) {
+              toolSawAbort = true;
+              resolve();
+              return;
+            }
+            const onAbort = () => {
+              toolSawAbort = true;
+              resolve();
+            };
+            sig?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(resolve, 4_000);
+          });
+          return { done: !toolSawAbort };
+        },
+      } as any);
+      const secondSide = makeAgent('approval', {
+        pubsub,
+        storage: firstSide.storage,
+        agentOverrides: { tools: { work: slowAbortableTool } },
+      });
+      const otherRuntime = new AgentThreadStreamRuntime();
+      const other = agentInOtherProcess(secondSide.agent, otherRuntime);
+      try {
+        const parked = await firstSide.agent.generate('NEEDTOOL', { memory });
+        expect(parked.finishReason).toBe('suspended');
+        const runId = parked.runId;
+
+        const resumedPromise = other.agent.approveToolCall({ runId, toolCallId: 'c1' }).then(async s => {
+          await s.consumeStream();
+          return { finishReason: await s.finishReason };
+        });
+
+        await toolRunning;
+        // Wait for A to observe B's `run-registered` (setting registeredElsewhere).
+        await vi.waitFor(async () => {
+          expect(agentThreadStreamRuntime.isRunParked(runId, firstSide.agent.getPubSub())).toBe(false);
+        });
+
+        const stopped =
+          abortMethod === 'abortRunStream'
+            ? firstSide.agent.abortRunStream(runId)
+            : firstSide.agent.abortThreadStream(thread);
+        expect(stopped).toBe(true);
+
+        const resumedOutcome = await resumedPromise;
+        expect(toolSawAbort).toBe(true);
+        expect(resumedOutcome.finishReason).not.toBe('stop');
+
+        await vi.waitFor(async () => {
+          expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+          expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, firstSide.agent.getPubSub())).toBeUndefined();
+          expect(otherRuntime.getActiveThreadRunId(thread, secondSide.agent.getPubSub())).toBeUndefined();
+        });
+      } finally {
+        other.restore();
+      }
+    },
+  );
+
+  it('allows retrying a generate approval after an earlier wait behind another turn was aborted', async () => {
+    let releaseSecondTurn!: () => void;
+    const secondTurnGate = new Promise<void>(resolve => {
+      releaseSecondTurn = resolve;
+    });
+    let secondTurnEntered!: () => void;
+    const secondTurnRunning = new Promise<void>(resolve => {
+      secondTurnEntered = resolve;
+    });
+    let toolRuns = 0;
+    const model = new MockLanguageModelV2({
+      doGenerate: async ({ prompt }: any) => {
+        const text = JSON.stringify(prompt);
+        const hasResult = text.includes('"tool-result"');
+        if (text.includes('TURN_Y') && !hasResult) {
+          secondTurnEntered();
+          await secondTurnGate;
+          return {
+            content: [{ type: 'tool-call' as const, toolCallId: 'cy', toolName: 'work', input: '{}' }],
+            finishReason: 'tool-calls' as const,
+            usage,
+            warnings: [],
+          };
+        }
+        if (text.includes('TURN_X') && !hasResult) {
+          return {
+            content: [{ type: 'tool-call' as const, toolCallId: 'cx', toolName: 'work', input: '{}' }],
+            finishReason: 'tool-calls' as const,
+            usage,
+            warnings: [],
+          };
+        }
+        return {
+          content: [{ type: 'text' as const, text: 'resumed ok' }],
+          finishReason: 'stop' as const,
+          usage,
+          warnings: [],
+        };
+      },
+      doStream: async ({ prompt }: any) => {
+        const text = JSON.stringify(prompt);
+        const hasResult = text.includes('"tool-result"');
+        if (text.includes('TURN_Y') && !hasResult) {
+          secondTurnEntered();
+          await secondTurnGate;
+          return {
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              { type: 'tool-call', toolCallId: 'cy', toolName: 'work', input: '{}' },
+              { type: 'finish', finishReason: 'tool-calls', usage },
+            ]),
+          };
+        }
+        return {
+          stream: convertArrayToReadableStream([
+            { type: 'stream-start', warnings: [] },
+            { type: 'text-start', id: 't' },
+            { type: 'text-delta', id: 't', delta: 'resumed ok' },
+            { type: 'text-end', id: 't' },
+            { type: 'finish', finishReason: 'stop', usage },
+          ]),
+        };
+      },
+    });
+    const work = createTool({
+      id: 'work',
+      description: 'work',
+      inputSchema: z.object({}),
+      requireApproval: true,
+      execute: async () => {
+        toolRuns++;
+        return { ok: true };
+      },
+    });
+    const pubsub = new EventEmitterPubSub();
+    const storage = new InMemoryStore();
+    const mastra = new Mastra({
+      agents: {
+        a: new Agent({
+          id: 'retry-after-abort-agent',
+          name: 'retry-after-abort-agent',
+          instructions: 'Work.',
+          model,
+          memory: new MockMemory({ storage }),
+          tools: { work },
+        }),
+      },
+      storage,
+      pubsub,
+      logger: false,
+    });
+    const agent = mastra.getAgent('a');
+
+    // Park run X on approval.
+    const runX = await agent.generate('TURN_X', { memory });
+    expect(runX.finishReason).toBe('suspended');
+
+    // Start turn Y on the same thread; it holds the thread while running, then parks on approval.
+    const runYPromise = agent.stream('TURN_Y', { memory }).then(async s => {
+      await s.consumeStream();
+      return s;
+    });
+    await secondTurnRunning;
+
+    // Attempt to approve X while Y is running, and abort the wait.
+    const controller = new AbortController();
+    const abortedApprove = agent.approveToolCallGenerate({
+      runId: runX.runId,
+      toolCallId: 'cx',
+      abortSignal: controller.signal,
+    });
+    setTimeout(() => controller.abort(new Error('cancel wait')), 30);
+    await expect(abortedApprove).rejects.toThrow('cancel wait');
+
+    // Let Y park on its own approval.
+    releaseSecondTurn();
+    const runY = await runYPromise;
+    expect(await runY.finishReason).toBe('suspended');
+
+    // Retry approving X: must rotate past parked Y, clear any stale rejection error, and complete cleanly.
+    const retried = await agent.approveToolCallGenerate({ runId: runX.runId, toolCallId: 'cx' });
+    expect(retried.finishReason).toBe('stop');
+    expect(retried.text).toBe('resumed ok');
+    expect(toolRuns).toBe(1);
+  });
+
+  it('does not hang approveToolCall() on a subscribed runtime when run-suspended lags behind storage', async () => {
+    const pubsub = new EventEmitterPubSub();
+    const originalPublish = pubsub.publish.bind(pubsub);
+    pubsub.publish = (async (topic: string, event: any) => {
+      if (event?.data?.type === 'run-suspended') {
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
+      return originalPublish(topic, event);
+    }) as typeof pubsub.publish;
+
+    const firstSide = makeAgent('approval', { pubsub });
+    const secondSide = makeAgent('approval', { pubsub, storage: firstSide.storage });
+    const otherRuntime = new AgentThreadStreamRuntime();
+    const other = agentInOtherProcess(secondSide.agent, otherRuntime);
+    let subscription: Awaited<ReturnType<typeof secondSide.agent.subscribeToThread>> | undefined;
+    try {
+      subscription = await other.agent.subscribeToThread(thread);
+      void (async () => {
+        try {
+          for await (const _chunk of subscription!.stream) {
+            void _chunk;
+          }
+        } catch {
+          // ignore teardown
+        }
+      })();
+
+      const parked = await firstSide.agent.generate('NEEDTOOL', { memory });
+      expect(parked.finishReason).toBe('suspended');
+
+      // Immediately approve via stream() on subscribed B even while run-suspended is delayed.
+      const resumed = await other.agent.approveToolCall({ runId: parked.runId, toolCallId: 'c1' });
+      await resumed.consumeStream();
+      expect(await resumed.finishReason).toBe('stop');
+      expect(await resumed.text).toMatch(/^reply \d+$/);
+      expect(secondSide.getToolRuns()).toBe(1);
+
+      await vi.waitFor(async () => {
+        expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+      });
+    } finally {
+      subscription?.unsubscribe();
+      other.restore();
+    }
+  });
+
+  it('drains input queued on the parking runtime after another runtime finishes the resumed run', async () => {
+    const pubsub = createCrossProcessPubSub();
+    const firstSide = makeAgent('approval', { pubsub });
+    const secondSide = makeAgent('approval', { pubsub, storage: firstSide.storage });
+    const otherRuntime = new AgentThreadStreamRuntime();
+    const other = agentInOtherProcess(secondSide.agent, otherRuntime);
+    try {
+      const parked = await firstSide.agent.generate('NEEDTOOL', { memory });
+      expect(parked.finishReason).toBe('suspended');
+
+      // Queue user input on A while the run is parked on A (before B resumes it).
+      const queued = firstSide.agent.sendSignal(
+        { type: 'user-message', contents: 'QUEUED_BEFORE_REMOTE_RESUME' },
+        { ...thread, ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'wake' } },
+      );
+      expect((await queued.accepted).action).toBe('deliver');
+
+      // Approve and finish on B.
+      const resumed = await other.agent.approveToolCallGenerate({ runId: parked.runId, toolCallId: 'c1' });
+      expect(resumed.finishReason).toBe('stop');
+
+      // A must drain its queued input once B finishes and releases the lease.
+      await vi.waitFor(
+        () => {
+          expect(firstSide.prompts.some(p => p.includes('QUEUED_BEFORE_REMOTE_RESUME'))).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+
+      await vi.waitFor(async () => {
+        expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+      });
+    } finally {
+      other.restore();
+    }
   });
 });

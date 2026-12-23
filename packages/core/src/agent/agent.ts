@@ -15998,6 +15998,49 @@ export class Agent<
         });
       }
 
+      let preflightRan = false;
+      if (
+        !ownsReservation &&
+        !isReadOnlyThreadRun &&
+        runId &&
+        agentThreadStreamRuntime.hasRemoteActiveRun(runId, mergedStreamOptions, pubsub)
+      ) {
+        // Another process holds the active thread slot for this same run (e.g. `run-suspended`
+        // lagged behind storage). Run fork preflight and claim the suspended row atomically
+        // before reserving so we do not deadlock waiting on our own parked run.
+        await this.#assertAgentExecutionPreflight(mergedStreamOptions.requestContext, {
+          memory: mergedStreamOptions.memory,
+          runId,
+          snapshotMemoryInfo: snapshotMemoryInfo ?? undefined,
+          actor: mergedStreamOptions.actor,
+        });
+        preflightRan = true;
+        resumeClaim = await this.#claimSuspendedAgenticLoopRun({
+          resumeData,
+          snapshot: existingSnapshot,
+          runId,
+          toolCallId: requestedToolCallId,
+          recoverClaimedAt,
+          method: 'resumeStream',
+        });
+        releaseReservedRun = agentThreadStreamRuntime.reserveRun(
+          mergedStreamOptions as unknown as AgentExecutionOptions<OUTPUT>,
+          pubsub,
+          this.id,
+          { claimedResume: true },
+        );
+        ownsReservation = Boolean(releaseReservedRun);
+        if (ownsReservation) {
+          reservedThreadTarget = this.#getThreadTarget(mergedStreamOptions);
+          this.#rememberThreadStreamPubSub(mergedStreamOptions, pubsub);
+          trackedThreadStreamPubSubTarget = {
+            runId: (mergedStreamOptions as { runId?: string }).runId,
+            resourceId: reservedThreadTarget.resourceId,
+            threadId: reservedThreadTarget.threadId,
+          };
+        }
+      }
+
       await agentThreadStreamRuntime.waitForCrossAgentThreadRun(
         this as Agent<any, any, any, any>,
         mergedStreamOptions as unknown as AgentExecutionOptions<OUTPUT>,
@@ -16009,6 +16052,7 @@ export class Agent<
           mergedStreamOptions as unknown as AgentExecutionOptions<OUTPUT>,
           pubsub,
           this.id,
+          resumeClaim ? { claimedResume: true } : undefined,
         );
         ownsReservation = Boolean(releaseReservedRun);
         if (ownsReservation) {
@@ -16085,12 +16129,14 @@ export class Agent<
         ...this.#getThreadTarget(preparedOptionsWithPubSub),
       };
 
-      await this.#assertAgentExecutionPreflight(preparedOptionsWithPubSub.requestContext, {
-        memory: preparedOptionsWithPubSub.memory,
-        runId: preparedOptionsWithPubSub.runId,
-        snapshotMemoryInfo: snapshotMemoryInfo ?? undefined,
-        actor: preparedOptionsWithPubSub.actor,
-      });
+      if (!preflightRan) {
+        await this.#assertAgentExecutionPreflight(preparedOptionsWithPubSub.requestContext, {
+          memory: preparedOptionsWithPubSub.memory,
+          runId: preparedOptionsWithPubSub.runId,
+          snapshotMemoryInfo: snapshotMemoryInfo ?? undefined,
+          actor: preparedOptionsWithPubSub.actor,
+        });
+      }
       if (persistedToolSurfaceFence && fenceRequestContext) {
         stageToolSurfaceFenceRestore(fenceRequestContext, runId, persistedToolSurfaceFence);
         stagedToolSurfaceFenceRestore = true;
@@ -16099,14 +16145,16 @@ export class Agent<
       // Upstream (#26688): claim the suspended agentic-loop row for exactly one resume, after every
       // fork admission check above and immediately before the resumed loop starts. The claim is
       // released on any failure below and by the loop when the resumed run ends.
-      resumeClaim = await this.#claimSuspendedAgenticLoopRun({
-        resumeData,
-        snapshot: existingSnapshot,
-        runId,
-        toolCallId: requestedToolCallId,
-        recoverClaimedAt,
-        method: 'resumeStream',
-      });
+      if (!resumeClaim) {
+        resumeClaim = await this.#claimSuspendedAgenticLoopRun({
+          resumeData,
+          snapshot: existingSnapshot,
+          runId,
+          toolCallId: requestedToolCallId,
+          recoverClaimedAt,
+          method: 'resumeStream',
+        });
+      }
 
       const result = await this.#execute(
         {
