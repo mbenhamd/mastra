@@ -84,10 +84,22 @@ export function carrySegmentSpans(target: CarrierTarget, runId: string, segment:
 
 /**
  * Record the `autoResumeSuspendedTools` a resumed execution of `runId` runs with on the request context it hands the
- * engine, which carries it to every step of the segment wherever it runs. (#30190)
+ * engine, which carries it to every step of the segment wherever it runs. Passing `undefined` clears any value an
+ * earlier segment carried for `runId`. (#30190)
  */
-export function carrySegmentAutoResume(requestContext: RequestContext, runId: string, value: boolean): void {
+export function carrySegmentAutoResume(
+  requestContext: RequestContext,
+  runId: string,
+  value: boolean | undefined,
+): void {
   const current = requestContext.getRaw(MASTRA_DURABLE_AUTO_RESUME_KEY);
+  if (value === undefined) {
+    if (!current || typeof current !== 'object' || !(runId in current)) return;
+    const next = { ...(current as Record<string, unknown>) };
+    delete next[runId];
+    requestContext.setRaw(MASTRA_DURABLE_AUTO_RESUME_KEY, next);
+    return;
+  }
   requestContext.setRaw(MASTRA_DURABLE_AUTO_RESUME_KEY, {
     ...(current && typeof current === 'object' ? current : {}),
     [runId]: value,
@@ -249,6 +261,33 @@ export async function claimSegmentEnd({
     return acquired || (owner ? false : undefined);
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Whether a tool call that suspends must leave the MODEL_GENERATION and AGENT_RUN to a failure stored before it. A
+ * failed foreach waits for the calls beside the failed one, so such a call still owns the run when it suspends. Only
+ * without storage fencing does the process that streams the run end those spans, and it can't tell that the
+ * suspension did. `iteration` names the workflow run of the calls.
+ */
+export async function unfencedRunFailed({
+  mastra,
+  requestContext,
+  runId,
+  iteration,
+}: {
+  mastra: Mastra | undefined;
+  requestContext: RequestContext<any>;
+  runId: string;
+  iteration: { workflowName: string; runId: string };
+}): Promise<boolean> {
+  if (getExecutionClaim(requestContext, runId)?.generation !== undefined) return false;
+  try {
+    const store = await mastra?.getStorage()?.getStore('workflows');
+    const stored = await store?.loadWorkflowSnapshot(iteration);
+    return stored?.context?.[DurableStepIds.TOOL_CALL]?.status === 'failed';
+  } catch {
+    return false;
   }
 }
 

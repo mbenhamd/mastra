@@ -345,11 +345,21 @@ function getInitialSignalEchoes(messageList: MessageList): CreatedAgentSignal[] 
     .map(mastraDBMessageToSignal);
 }
 
+/** The Agent methods that reach the queued signals of the runs on an agent's bus. */
+interface SignalBusAgent {
+  __getDrainPendingSignals(): (runId: string, scope?: 'pending' | 'pre-run') => CreatedAgentSignal[];
+  __getSubscribePendingSignals(): (runId: string, listener: () => void) => () => void;
+  __getEnqueuePendingSignal(): (
+    target: { runId: string; resourceId?: string; threadId?: string },
+    signalInput: AgentSignalInput,
+  ) => Promise<CreatedAgentSignal>;
+}
+
 /**
  * Interface for the Agent methods needed during durable preparation.
  * This provides proper typing for the public Agent methods we call.
  */
-interface DurablePreparationAgent {
+interface DurablePreparationAgent extends SignalBusAgent {
   __openPreparationScope?(requestContext: RequestContext): () => void;
   __pausePreparationScope?(requestContext: RequestContext): () => void;
   listTools: Agent['listTools'];
@@ -432,12 +442,6 @@ interface DurablePreparationAgent {
     actor?: AgentExecutionOptions<any>['actor'];
   }): Promise<void>;
   getToolPayloadTransform?(): ToolPayloadTransformPolicy | undefined;
-  __getDrainPendingSignals(): (runId: string, scope?: 'pending' | 'pre-run') => CreatedAgentSignal[];
-  __getSubscribePendingSignals(): (runId: string, listener: () => void) => () => void;
-  __getEnqueuePendingSignal(): (
-    target: { runId: string; resourceId?: string; threadId?: string },
-    signalInput: AgentSignalInput,
-  ) => Promise<CreatedAgentSignal>;
   __getGoalConfig(): GoalConfig | undefined;
   __hasFixedMemory(): boolean;
   __getMaxRetriesConfigured?(): boolean;
@@ -488,6 +492,8 @@ export interface PreparationResult<_OUTPUT = undefined> {
   threadId?: string;
   /** Resource ID if using memory */
   resourceId?: string;
+  /** The agent defaults this run was prepared with. Callbacks on them apply to the call that starts the run. */
+  defaultOptions?: AgentExecutionOptions<_OUTPUT>;
 }
 
 /**
@@ -544,6 +550,12 @@ export interface PreparationOptions<OUTPUT = undefined> {
    * Falls back to `agent.name` if not provided.
    */
   durableAgentName?: string;
+  /**
+   * The agent whose bus holds the run's thread record, where its queued signals wait: the
+   * DurableAgent wrapper, whose bus the wrapped agent doesn't know when neither was given one.
+   * Falls back to `agent` if not provided.
+   */
+  signalAgent?: SignalBusAgent;
   signalsStored?: boolean;
   resumedSignalsStored?: boolean;
   resumedRuntimeBindingId?: string;
@@ -666,6 +678,7 @@ async function prepareInScope<OUTPUT>(
   const publicAgentName = durableAgentName ?? agent.name ?? agent.id;
 
   const typedAgent = agent as unknown as DurablePreparationAgent;
+  const signalAgent: SignalBusAgent = options.signalAgent ?? typedAgent;
   // 2. Get request context
   let requestContext = providedRequestContext ?? new RequestContext();
 
@@ -1325,6 +1338,9 @@ async function prepareInScope<OUTPUT>(
       );
       throw toolResolutionError;
     }
+    // A cold resume reuses the first segment's span, which already lists its tools.
+    const availableTools = Object.keys(tools);
+    if (!resumedSpans && availableTools.length > 0) agentSpan?.update({ attributes: { availableTools } });
     const replacementFence = readToolSurfaceFence(requestContext, runId);
     const ownsReplacementFence = replacementFence
       ? clearToolSurfaceFence(requestContext, runId, toolSurfaceFenceOwnerId)
@@ -1502,10 +1518,13 @@ async function prepareInScope<OUTPUT>(
         });
 
     const modelSnapshot = modelSpan?.snapshot?.() ?? modelSpan?.exportSpan();
+    // The key is left out, not set to undefined: steps copy these attributes back onto the live span,
+    // where an undefined value would erase its tools.
+    const { tools: _tools, ...modelSnapshotAttributes } = modelSnapshot?.attributes ?? {};
     const modelSnapshotWithoutPromptOrTools = modelSnapshot && {
       ...modelSnapshot,
       input: undefined,
-      attributes: { ...modelSnapshot.attributes, tools: undefined },
+      attributes: modelSnapshotAttributes,
     };
 
     // 13. Create serialized workflow input
@@ -1704,13 +1723,14 @@ async function prepareInScope<OUTPUT>(
       ...(signalsStored
         ? {}
         : {
-            drainPendingSignals: (scope?: 'pending' | 'pre-run') => typedAgent.__getDrainPendingSignals()(runId, scope),
+            drainPendingSignals: (scope?: 'pending' | 'pre-run') =>
+              signalAgent.__getDrainPendingSignals()(runId, scope),
             enqueuePendingSignal: (signalInput: AgentSignalInput) =>
-              typedAgent.__getEnqueuePendingSignal()({ runId, resourceId, threadId }, signalInput),
+              signalAgent.__getEnqueuePendingSignal()({ runId, resourceId, threadId }, signalInput),
           }),
       ...(signalsStore ? { pendingSignalsStore: signalsStore } : {}),
       // The in-process interrupt for a run executing where its signals are sent.
-      subscribePendingSignals: listener => typedAgent.__getSubscribePendingSignals()(runId, listener),
+      subscribePendingSignals: listener => signalAgent.__getSubscribePendingSignals()(runId, listener),
       // Thread title generation — mirrors the non-durable `#executeOnFinish` branch,
       // which was never ported to the durable finish step (so `generateTitle` never
       // fired for durable/evented agents). Parked here because the agent instance is
@@ -1771,6 +1791,7 @@ async function prepareInScope<OUTPUT>(
       messageList,
       threadId,
       resourceId,
+      defaultOptions,
     };
   } catch (error) {
     if (toolSurfaceFenceOwnerId) {

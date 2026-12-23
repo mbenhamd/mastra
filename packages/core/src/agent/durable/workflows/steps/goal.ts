@@ -60,9 +60,11 @@ export function createDurableGoalStep() {
         agentName?: string;
         state?: { threadId?: string; resourceId?: string };
         requestContextEntries?: Record<string, unknown>;
+        inputTripwire?: unknown;
       };
 
       if (state.terminalToolResult) return state;
+      if (initData.inputTripwire) return state;
 
       const registryEntry = getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
       // This is shared agent configuration (judge, scorer, tools, defaults), not per-goal state.

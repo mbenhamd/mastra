@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { z } from 'zod/v4';
 import { Agent } from '../../../../agent';
 import { DurableAgent, EventedAgent } from '../../../../agent/durable';
+import { allowWorkerRebuild } from '../../../../agent/durable/test-utils/allow-worker-rebuild';
 import type { MastraDBMessage } from '../../../../agent/message-list';
 import { InMemoryServerCache } from '../../../../cache/inmemory';
 import { EventEmitterPubSub } from '../../../../events';
@@ -22,8 +23,11 @@ describeForAllEngines(
   'AIMock loop scenario: observer ownership and state',
   engine => {
     const getMock = useLoopScenarioAimock();
-    const wrap = (agent: Agent, pubsub: PubSub) =>
-      engine === 'evented' ? new EventedAgent({ agent, pubsub }) : new DurableAgent({ agent, pubsub });
+    // The fork stores only the request context keys an agent lists (PF-6182), so another host sees no other.
+    const wrap = (agent: Agent, pubsub: PubSub) => {
+      const options = { agent, pubsub, durableRequestContextKeys: ['tenantId'] };
+      return engine === 'evented' ? new EventedAgent(options) : new DurableAgent(options);
+    };
     const model = () => createOpenAI({ apiKey: 'aimock-test-key', baseURL: `${getMock().url}/v1` })(SCENARIO_MODEL_ID);
 
     // #27353: a foreign wrapper on the SAME host must not expose the live transcript.
@@ -405,7 +409,8 @@ describeForAllEngines(
         let worker!: Mastra;
         let apiAgent!: DurableAgent;
         const { llm, release, transport } = startLookupRun((build, pubsub, storage) => {
-          apiAgent = build();
+          // The fork refuses a run on a process that didn't prepare it, unless the run allows a rebuild.
+          apiAgent = allowWorkerRebuild(build());
           api = new Mastra({ agents: { apiAgent }, storage, pubsub, workers: false, logger: false });
           worker = new Mastra({ agents: { workerAgent: build() }, storage, pubsub, logger: false });
         });

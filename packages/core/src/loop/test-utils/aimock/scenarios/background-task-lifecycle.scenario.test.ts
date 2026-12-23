@@ -900,10 +900,9 @@ describeForAllEngines(
 
     // Technical: one turn dispatches a deferred tool and also calls a tool that needs approval.
     // Approving it resumes the same run under a new claim generation, and only then does the
-    // deferred tool call suspend(). The durable engine parks it. Known limit: the evented engine
-    // counts the resume's claim as another execution's, so the task fails with "lost its
-    // execution lease", as it does on main. Telling this resume from a real takeover would widen
-    // this fix, so the evented result is pinned. Inngest isn't covered here. (#30182)
+    // deferred tool call suspend(). The resume continues the execution that dispatched the tool, so
+    // the task parks; a claim by any other execution still fails it, as the next tests check.
+    // Inngest isn't covered here. (#30182)
     it.runIf(engine === 'durable' || engine === 'evented')(
       'parks a deferred tool that asks for input after an approval in the same turn resumed the run (#30182)',
       async () => {
@@ -986,16 +985,11 @@ describeForAllEngines(
           () => shared.mastra.backgroundTaskManager!.getTask(taskId),
           (t: any) => t?.status !== 'pending' && t?.status !== 'running',
         )) as any;
-        if (engine === 'durable') {
-          expect({ status: parked.status, error: parked.error?.message }).toEqual({
-            status: 'suspended',
-            error: undefined,
-          });
-          expect(parked.suspendPayload).toEqual({ awaiting: 'analyst-approval', topic: 'near' });
-        } else {
-          expect(parked.status).toBe('failed');
-          expect(parked.error?.message).toContain('lost its execution lease');
-        }
+        expect({ status: parked.status, error: parked.error?.message }).toEqual({
+          status: 'suspended',
+          error: undefined,
+        });
+        expect(parked.suspendPayload).toEqual({ awaiting: 'analyst-approval', topic: 'near' });
         const lookupResult = (await resumedChunks).find(
           c => c.type === 'tool-result' && c.payload?.toolName === 'lookup',
         );

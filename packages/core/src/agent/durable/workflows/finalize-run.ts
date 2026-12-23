@@ -171,6 +171,15 @@ export async function runDurableFinishSideEffects({
   const effectiveLogger = logger ?? mastra?.getLogger?.() ?? noopLogger;
   const durableState = initData.state;
 
+  // An input processor rejected this run's input before any model step. Nothing of the turn may reach memory:
+  // not through the output processors (MessageHistory saves the whole turn), the save queue, a new thread or
+  // its title. This reads the persisted input, because the first step clears the registry's tripwire once it
+  // has reported it, and a worker without the entry never had it.
+  if (initData.inputTripwire) {
+    await assertExecutionOwned({ runId, agentId: initData.agentId, requestContext, mastra });
+    return { messageListState, outputText: '', outputTextChanged: false };
+  }
+
   // A connect() worker has a separate process-local registry. Rebuild the
   // agent's runtime dependencies when the terminal step cannot see the
   // processor pipeline or the memory save queue prepared by stream().
@@ -759,7 +768,7 @@ export async function runDurableDeadlineOutputPass({
   runId: string;
   initData: Pick<
     DurableAgenticWorkflowInput,
-    'runId' | 'agentId' | 'agentName' | 'messageId' | 'state' | 'options' | 'requestContextEntries'
+    'runId' | 'agentId' | 'agentName' | 'messageId' | 'state' | 'options' | 'requestContextEntries' | 'inputTripwire'
   >;
   messageListState: SerializedMessageListState;
   cutOffText?: string;
@@ -770,6 +779,9 @@ export async function runDurableDeadlineOutputPass({
   tracingContext?: TracingContext;
   logger: IMastraLogger;
 }): Promise<void> {
+  // As at finish: input an input processor rejected is never saved. The registry's own tripwire may already be
+  // cleared when the deadline fires.
+  if (initData.inputTripwire) return;
   const durableState = initData.state;
   const requestContext = mergeRequestContextForFinalization(
     initData.requestContextEntries,

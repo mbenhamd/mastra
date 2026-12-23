@@ -148,4 +148,34 @@ describe('output stream processor hookDurationMs', () => {
     // The bookkeeping key must not outlive the span it belongs to.
     expect(workflowState.customState).toEqual({});
   });
+
+  it('resets hookDurationMs when opening a new segment span after teardown while preserving processor state', async () => {
+    const clock = installClock();
+    const processor: Processor = {
+      id: 'segment-timer',
+      processOutputStream: async ({ part, state }) => {
+        state.seen = ((state.seen as number | undefined) ?? 0) + 1;
+        clock.advance(5);
+        return part;
+      },
+    };
+    const runner = createRunner([processor]);
+    const { tracingContext, spans } = createTracingContext();
+    const processorStates = new Map<string, ProcessorState>();
+
+    await runner.processPart(textDelta('first'), processorStates, { tracingContext });
+    await runner.processPart(textDelta('second'), processorStates, { tracingContext });
+    runner.endStreamProcessorSpans(processorStates);
+
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.end).toHaveBeenCalledWith(expect.objectContaining({ attributes: { hookDurationMs: 10 } }));
+
+    await runner.processPart(textDelta('third'), processorStates, { tracingContext });
+    runner.endStreamProcessorSpans(processorStates);
+
+    expect(spans).toHaveLength(2);
+    expect(spans[1]!.end).toHaveBeenCalledWith(expect.objectContaining({ attributes: { hookDurationMs: 5 } }));
+    expect(processorStates.get('segment-timer')?.customState.seen).toBe(3);
+    expect(processorStates.get('segment-timer')?.streamParts).toHaveLength(3);
+  });
 });

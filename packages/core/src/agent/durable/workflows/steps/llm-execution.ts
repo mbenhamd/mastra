@@ -2718,11 +2718,16 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
                       },
                       onProviderAttemptError: ({ error, aborted }) => {
                         const providerError = asDurableModelError(error, 'Provider attempt failed');
-                        runTracingSafely(() =>
-                          aborted
-                            ? modelSpanTracker?.reportInferenceAbort?.({ error: providerError })
-                            : modelSpanTracker?.reportInferenceError?.({ error: providerError }),
-                        );
+                        runTracingSafely(() => {
+                          if (!aborted) {
+                            modelSpanTracker?.reportInferenceError?.({ error: providerError });
+                          } else if (interruption.signal.aborted && !providerRunAbortSignal?.aborted) {
+                            // A queued signal replaced this request; nobody cancelled the run.
+                            modelSpanTracker?.interruptInference?.(interruptionOutcome);
+                          } else {
+                            modelSpanTracker?.reportInferenceAbort?.({ error: providerError });
+                          }
+                        });
                         snapshotLatestModelSpanData(modelSpan);
                       },
                       onProviderFirstContent: () => {
@@ -4610,9 +4615,10 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
             // NOTE: We NEVER close the model span here - it stays open for the entire agent run
             // and is closed in map-final-output after the agentic loop completes
             // The deferred step-finish skips the processors, and the step's tool results can run on another
-            // worker, so the processor spans under this step end with its model stream.
+            // worker, so the processor spans end with this step's model stream. That includes the spans under the
+            // agent run: a reader in this process ends those when its stream closes, but it can be in another one.
             if (effectiveOutputProcessors.length > 0 && registryEntry?.processorStates) {
-              getToolResultRunner().endStreamProcessorSpans(registryEntry.processorStates, { stepScopedOnly: true });
+              getToolResultRunner().endStreamProcessorSpans(registryEntry.processorStates);
             }
             if (!hasToolCalls || processOutputStepTripwire) {
               // Close the step span with usage/finish info

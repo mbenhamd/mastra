@@ -14,6 +14,7 @@ import { createTool } from '../../tools';
 import { Agent } from '../agent';
 import { createDurableAgent } from '../durable/create-durable-agent';
 import { globalRunRegistry } from '../durable/run-registry';
+import { allowWorkerRebuild } from '../durable/test-utils/allow-worker-rebuild';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 
@@ -65,15 +66,18 @@ function createAgent(
     instructions: 'Look it up, then answer.',
     model: toolThenAnswer() as LanguageModelV2,
     tools: globalTool ? {} : { lookup: lookupTool(toolSaw) },
-    inputProcessors: [
-      {
-        id: 'record-run-id',
-        processInputStep: async ({ runId }) => {
-          seen.push(runId);
-          return undefined;
-        },
-      },
-    ],
+    // The fork offers a step with input processors only the tools the agent itself holds (PF-2040).
+    inputProcessors: globalTool
+      ? []
+      : [
+          {
+            id: 'record-run-id',
+            processInputStep: async ({ runId }) => {
+              seen.push(runId);
+              return undefined;
+            },
+          },
+        ],
   });
 }
 
@@ -114,19 +118,24 @@ describe('processors and tools receive the run id', () => {
 
   // A cold worker's run registry holds no tool snapshot, so a tool the agent
   // doesn't hold is resolved from the Mastra-wide registry and runs without the
-  // tool builder.
+  // tool builder. The fork lets only runs that allow a rebuild use that registry.
   it('when a durable run resolves the tool from the Mastra-wide registry', async () => {
     const seen: Array<string | undefined> = [];
     const toolSaw: Array<string | undefined> = [];
-    const durable = createDurableAgent({
-      agent: createAgent(seen, toolSaw, { globalTool: true }),
-      pubsub: new EventEmitterPubSub(),
-    });
+    const durable = allowWorkerRebuild(
+      createDurableAgent({
+        agent: createAgent(seen, toolSaw, { globalTool: true }),
+        pubsub: new EventEmitterPubSub(),
+      }),
+    );
     new Mastra({ agents: { durable }, tools: { lookup: lookupTool(toolSaw) }, logger: false });
+    // Changed in place, and for good: the fork tells runs that share an id apart by their entry (PF-5928), so it
+    // refuses a copy as another run's, and it reads an active run's entry without asking the registry again.
+    const noTools = { get: () => undefined, set: () => {}, configurable: true, enumerable: true };
     const get = globalRunRegistry.get.bind(globalRunRegistry);
     const coldWorker = vi.spyOn(globalRunRegistry, 'get').mockImplementation((id, owner) => {
       const entry = get(id, owner);
-      return entry && { ...entry, tools: undefined, baseTools: undefined };
+      return entry && Object.defineProperties(entry, { tools: noTools, baseTools: noTools });
     });
 
     try {

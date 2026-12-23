@@ -97,7 +97,7 @@ describeForAllEngines('AIMock loop scenario: supervisor delegation limits', engi
     // The aborted sub-agent never asks its model to continue after the probe.
     expect(workerRequestCount(requests)).toBe(1);
     // A cancelled delegation is not reported as a success (#32324).
-    expect(completed).toEqual({ success: false, finishReason: 'aborted' });
+    expect(completed).toEqual({ success: false, finishReason: 'abort' });
   });
 
   // The worker model always calls its tool, so the number of worker requests is

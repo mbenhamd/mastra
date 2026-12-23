@@ -146,4 +146,32 @@ describe('createDurableSignalDrainStep', () => {
       await pubsub.close();
     }
   });
+
+  it('skips draining queued signals when the run ended on an input tripwire', async () => {
+    const drainPendingSignals = vi.fn(() => [{ id: 'sig-1', type: 'user-message', contents: 'follow-up' }]);
+    const input = { stepResult: { reason: 'tripwire', isContinued: false } };
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: 'tripwire-binding',
+      tools: {},
+      model: {} as any,
+      drainPendingSignals,
+    } as any);
+
+    try {
+      const step = createDurableSignalDrainStep();
+      const result = await (step as any).execute({
+        inputData: input,
+        getInitData: () => ({
+          runId: RUN_ID,
+          runtimeBindingId: 'tripwire-binding',
+          inputTripwire: { reason: 'Policy violation' },
+        }),
+      });
+
+      expect(result).toBe(input);
+      expect(drainPendingSignals).not.toHaveBeenCalled();
+    } finally {
+      globalRunRegistry.delete(RUN_ID);
+    }
+  });
 });

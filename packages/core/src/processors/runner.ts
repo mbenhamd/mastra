@@ -557,6 +557,7 @@ export class ProcessorState<OUTPUT = undefined> {
     this.inputChunkCount = 0;
     this.outputAccumulatedText = '';
     this.outputChunkCount = 0;
+    this.hookDurationMs = 0;
     this.span = span;
     this.spanEnded = false;
   }

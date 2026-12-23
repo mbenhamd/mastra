@@ -905,14 +905,19 @@ export class CoreToolBuilder extends MastraBase {
         let result;
         let suspendValidationError: ValidationError | undefined;
 
-        const finishValidationFailure = (kind: 'suspension data' | 'output', error: ValidationError) => {
+        const finishValidationFailure = (kind: 'suspend data' | 'output', error: ValidationError) => {
           logger?.warn(`Tool ${kind} validation failed`, {
             ...logData,
-            issuePaths: kind === 'output'
-              ? getValidationIssuePaths(error, this.getOutputSchema() ?? undefined, 'output')
-              : getValidationIssuePaths(error, this.getSuspendSchema() ?? undefined),
+            issuePaths:
+              kind === 'output'
+                ? getValidationIssuePaths(error, this.getOutputSchema() ?? undefined, 'output')
+                : getValidationIssuePaths(error, this.getSuspendSchema() ?? undefined),
           });
-          toolSpan?.end({ output: { error: true }, ...executionFailureTermination(error), attributes: { success: false } });
+          toolSpan?.end({
+            output: { error: true },
+            ...executionFailureTermination(error),
+            attributes: { success: false },
+          });
           return error;
         };
 
@@ -1118,7 +1123,7 @@ export class CoreToolBuilder extends MastraBase {
         }
 
         if (suspendValidationError) {
-          return finishValidationFailure('suspension data', suspendValidationError) as any;
+          return finishValidationFailure('suspend data', suspendValidationError) as any;
         }
 
         // Skip validation if suspend was called without a result
@@ -1304,8 +1309,15 @@ export class CoreToolBuilder extends MastraBase {
               )
             : { data, error };
           if (validated.error) {
-            logger.warn('Tool input validation failed', { ...logData, issuePaths: getValidationIssuePaths(validated.error, parameters) });
-            toolSpan?.end({ output: { error: true }, ...executionFailureTermination(validated.error), attributes: { success: false } });
+            logger.warn('Tool input validation failed', {
+              ...logData,
+              issuePaths: getValidationIssuePaths(validated.error, parameters),
+            });
+            toolSpan?.end({
+              output: { error: true },
+              ...executionFailureTermination(validated.error),
+              attributes: { success: false },
+            });
             return validated.error;
           }
           // Use validated/transformed data
@@ -1328,8 +1340,15 @@ export class CoreToolBuilder extends MastraBase {
         if (isResuming && !isVercelTool(tool)) {
           const resumeValidation = validateToolInput(this.getResumeSchema(), execOptions?.resumeData, options.name);
           if (resumeValidation.error) {
-            logger.warn('Tool resume data validation failed', { ...logData, issuePaths: getValidationIssuePaths(resumeValidation.error, this.getResumeSchema() ?? undefined) });
-            toolSpan?.end({ output: { error: true }, ...executionFailureTermination(resumeValidation.error), attributes: { success: false } });
+            logger.warn('Tool resume data validation failed', {
+              ...logData,
+              issuePaths: getValidationIssuePaths(resumeValidation.error, this.getResumeSchema() ?? undefined),
+            });
+            toolSpan?.end({
+              output: { error: true },
+              ...executionFailureTermination(resumeValidation.error),
+              attributes: { success: false },
+            });
             return resumeValidation.error;
           }
         }
@@ -1340,7 +1359,11 @@ export class CoreToolBuilder extends MastraBase {
           const outputSchemaRefusal = refuseUnusableToolOutputSchema(this.getOutputSchema(), options.name);
           if (outputSchemaRefusal) {
             logger.warn('Tool output schema refused', logData);
-            toolSpan?.end({ output: { error: true }, ...executionFailureTermination(outputSchemaRefusal), attributes: { success: false } });
+            toolSpan?.end({
+              output: { error: true },
+              ...executionFailureTermination(outputSchemaRefusal),
+              attributes: { success: false },
+            });
             return outputSchemaRefusal;
           }
         }

@@ -992,6 +992,16 @@ export interface RunRegistryEntry {
    */
   autoResumeSuspendedTools?: boolean;
   /**
+   * Committed override value and exact set of untouched pending sibling suspension fingerprints left
+   * parked after a same-host resume finished another sibling without re-suspending. Only when the
+   * snapshot's suspended entries match `tokens` exactly does `value` supersede
+   * `findLatestSuspendedAutoResume(snapshot)`. (#30190)
+   */
+  autoResumePendingSiblings?: {
+    value: boolean;
+    tokens: ReadonlySet<string>;
+  };
+  /**
    * Resolved tools with execute functions.
    *
    * After a durable LLM step runs input processors this holds the per-step

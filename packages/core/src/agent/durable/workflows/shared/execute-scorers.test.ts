@@ -146,6 +146,21 @@ describe('executeDurableAgentScorers', () => {
     });
   });
 
+  describe('when the run ended on an input tripwire', () => {
+    it('skips scoring without invoking configured scorers', async () => {
+      const mastra = new Mastra({ scorers: { myScorer: buildScorer() }, logger: false });
+
+      await executeDurableAgentScorers({
+        initData: buildInitData({ inputTripwire: { reason: 'Policy violation' } }),
+        finalOutput: buildFinalOutput(),
+        mastra,
+      });
+      await new Promise(resolve => setTimeout(resolve, 50));
+
+      expect(payloads).toHaveLength(0);
+    });
+  });
+
   describe('when there is no Mastra instance to resolve scorers from', () => {
     it('skips scoring instead of failing the run', async () => {
       expect(() =>

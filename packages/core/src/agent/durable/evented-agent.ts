@@ -179,6 +179,14 @@ export class EventedAgent<
     return this.resolveWorkflowEngine() === 'default';
   }
 
+  // Workers elsewhere run the steps when this process runs none (e.g. `workers: false`).
+  // Read after the run started its local workers, if it has any.
+  protected override get executesStepsLocally(): boolean {
+    return (
+      this.resolveWorkflowEngine() === 'default' || (this.getMastraInstance()?.__hasLocalWorkflowExecution() ?? true)
+    );
+  }
+
   #warnedUnfencedSharedExecution = false;
 
   protected override async executeWorkflow(

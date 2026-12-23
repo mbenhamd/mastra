@@ -21,7 +21,8 @@ vi.mock('../../utils/resolve-runtime', async importOriginal => ({
   resolveRuntimeDependencies: (...args: any[]) => resolveRuntimeDependencies(...args),
 }));
 
-const { runDurableFinishSideEffects, generateDurableThreadTitle } = await import('../finalize-run');
+const { runDurableFinishSideEffects, runDurableDeadlineOutputPass, generateDurableThreadTitle } =
+  await import('../finalize-run');
 
 function makeInitData(
   state: Record<string, unknown>,
@@ -80,6 +81,63 @@ describe('runDurableFinishSideEffects', () => {
     });
 
     expect(flushMessages).toHaveBeenCalledTimes(1);
+  });
+
+  describe('when an input processor rejected the input', () => {
+    // The first step clears the entry's tripwire once it has reported it, so only the persisted input still has it.
+    const rejectedRun = () => {
+      const processOutputResult = vi.fn(async ({ messages }: { messages: unknown[] }) => messages);
+      const flushMessages = vi.fn().mockResolvedValue(undefined);
+      const createThread = vi.fn().mockResolvedValue(undefined);
+      const generateThreadTitle = vi.fn().mockResolvedValue('A title');
+      const entry = {
+        runtimeBindingId: 'binding-1',
+        isPlaceholder: false,
+        outputProcessors: [{ id: 'saves-the-turn', processOutputResult }],
+        saveQueueManager: { flushMessages },
+        memory: { createThread },
+        generateThreadTitle,
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set('run-1', entry);
+      const list = new MessageList({ threadId: 'thread-1', resourceId: 'resource-1' });
+      list.add({ role: 'user', content: 'rejected by policy' }, 'user');
+      const initData = {
+        ...makeInitData({ threadId: 'thread-1', resourceId: 'resource-1', threadExists: false }),
+        inputTripwire: { reason: 'Request rejected by policy.' },
+      };
+      const writers = [processOutputResult, flushMessages, createThread, generateThreadTitle];
+      return { entry, initData, messageListState: list.serialize(), writers };
+    };
+
+    it('saves nothing at the finish step', async () => {
+      const { initData, messageListState, writers } = rejectedRun();
+
+      const result = await runDurableFinishSideEffects({
+        runId: 'run-1',
+        initData,
+        messageListState,
+        outputResult: { text: '', usage: {}, finishReason: 'tripwire', steps: [] } as any,
+      });
+
+      for (const writer of writers) expect(writer).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ messageListState, outputText: '', outputTextChanged: false });
+      expect(result.titleGeneration).toBeUndefined();
+    });
+
+    it('saves nothing when the total deadline ends the run', async () => {
+      const { entry, initData, messageListState, writers } = rejectedRun();
+
+      await runDurableDeadlineOutputPass({
+        runId: 'run-1',
+        initData,
+        messageListState,
+        entry,
+        executionId: 'execution-1',
+        logger: { warn: vi.fn(), error: vi.fn() } as any,
+      });
+
+      for (const writer of writers) expect(writer).not.toHaveBeenCalled();
+    });
   });
 
   it('forwards the serialized source guard when recreating a missing durable thread', async () => {

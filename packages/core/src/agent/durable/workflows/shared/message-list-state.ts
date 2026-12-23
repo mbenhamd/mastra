@@ -116,7 +116,8 @@ export async function openMessageListState(
       current = next;
       // The messages the run recalled were restored (or verified) on the way
       // in, and saved ones were recorded when saved, so storing needs no reads.
-      workflowState.messageListState = state?.fixedMemory ? run.refs.dehydrate(next) : next;
+      const storable = withoutMetadataFunctions(next);
+      workflowState.messageListState = state?.fixedMemory ? run.refs.dehydrate(storable) : storable;
       writeState(extraState);
     },
   };
@@ -164,8 +165,60 @@ async function hydrateMidRun(
   }
 }
 
+/**
+ * The transcript without the functions its messages carry in their metadata, such as a signal's `onDelivered`
+ * callback. No store can keep one, and the evented engine refuses to start an iteration whose state holds one.
+ * Copy-on-write: the caller's message, and the chunk that echoes it to the stream, keep theirs.
+ */
+function withoutMetadataFunctions(state: SerializedMessageListState): SerializedMessageListState {
+  if (!state?.messages?.length) return state;
+  let changed = false;
+  const messages = state.messages.map(message => {
+    const metadata = message.content?.metadata;
+    const kept = withoutFunctions(metadata, new Set());
+    if (kept === metadata) return message;
+    changed = true;
+    return { ...message, content: { ...message.content, metadata: kept } };
+  });
+  return changed ? { ...state, messages } : state;
+}
+
+/** Drops functions from plain objects, and leaves `null` for one in an array, as JSON does. */
+function withoutFunctions<T>(value: T, ancestors: Set<object>): T {
+  if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
+  if (Array.isArray(value)) {
+    ancestors.add(value);
+    let changed = false;
+    const next = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      if (!(i in value)) continue;
+      const item = value[i];
+      const kept = typeof item === 'function' ? null : withoutFunctions(item, ancestors);
+      if (kept !== item) changed = true;
+      next[i] = kept;
+    }
+    ancestors.delete(value);
+    return (changed ? next : value) as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  ancestors.add(value);
+  let changed = false;
+  const entries = Object.entries(value).flatMap(([key, item]): [string, unknown][] => {
+    const kept = typeof item === 'function' ? null : withoutFunctions(item, ancestors);
+    changed ||= kept !== item;
+    return typeof item === 'function' ? [] : [[key, kept]];
+  });
+  ancestors.delete(value);
+  if (!changed) return value;
+  return (
+    proto === null ? Object.assign(Object.create(null), Object.fromEntries(entries)) : Object.fromEntries(entries)
+  ) as T;
+}
+
 /** The transcript as workflow state stores it. */
-export async function dehydrateMessageListState(params: RunParams, messageListState: SerializedMessageListState) {
+export async function dehydrateMessageListState(params: RunParams, transcript: SerializedMessageListState) {
+  const messageListState = withoutMetadataFunctions(transcript);
   // Function or inherited memory can resolve to another store on resume, where refs would not
   // resolve, so only fixed memory gets refs.
   const { state } = (params.getInitData() ?? {}) as RunIdentity;

@@ -62,7 +62,6 @@ import type {
 import { RegisteredLogger } from '../logger';
 import { AGENTIC_EXECUTION_WORKFLOW_ID, AGENTIC_LOOP_WORKFLOW_ID } from '../loop/loop-builder';
 import { networkLoop } from '../loop/network';
-import { LOCAL_MODEL_REQUEST_KEY } from '../loop/run-scope-keys';
 import { recordDelegationFailure } from '../loop/shared/delegation-outcome';
 import { executionFailureTermination } from '../loop/shared/execution-outcome';
 import {
@@ -70,12 +69,11 @@ import {
   getScopeStreamSlot,
   untilIdleHandlesBackgroundTask,
 } from '../loop/shared/stream-until-idle-helpers';
-import { findLatestSuspendedAutoResume } from '../loop/suspended-run-auto-resume';
+import { findLatestSuspendedAutoResume, listSuspendedAutoResumeEntries } from '../loop/suspended-run-auto-resume';
 import type { AgenticLoopEditedApprovalResumeLoader, AgentLoopResumeClaim } from '../loop/types';
 import { withDefaultToolCallConcurrencyLimit } from '../loop/workflows/agentic-execution/tool-call-concurrency';
 import type { Mastra } from '../mastra';
 import { mastraCtorHolder } from '../mastra/mastra-ctor-holder';
-import { createRunScope } from '../mastra/run-scope';
 import { DEFAULT_RESTART_CONCURRENCY, runWithConcurrency } from '../mastra/run-with-concurrency';
 import type { VersionOverrides } from '../mastra/types';
 import { persistGeneratedMessages } from '../memory/internal';
@@ -271,6 +269,7 @@ import {
   writeProducedThreadParts,
 } from './durable/execution-stream-publisher';
 import type { ProducedThreadWrite } from './durable/execution-stream-publisher';
+import { createLocalRequestReader } from './durable/local-request-reader';
 import { detachFullStreamOnEnd } from './durable/observe-full-stream';
 import type { PreparationOptions, PreparationResult } from './durable/preparation';
 import {
@@ -295,6 +294,7 @@ import {
 import { DurableRunRuntime } from './durable/run-runtime';
 import {
   carrySegmentAutoResume,
+  segmentAutoResume,
   carrySegmentCallOutputProcessors,
   carrySegmentSpans,
   openedSegment,
@@ -616,17 +616,6 @@ function idleContinuationOptions(
       thread: runThread && runThreadId === resolved.threadId ? runThread : resolved.threadId,
       resource: resolved.resourceId,
     },
-  };
-}
-
-function createLocalRequestReader(runId: string, entry: RunRegistryEntry, mastra: Mastra | undefined) {
-  const scope = (entry.runScope ??= createRunScope());
-  scope.delete(LOCAL_MODEL_REQUEST_KEY);
-  const fence = entry.executionFence;
-  return () => {
-    const current = getRunRegistryEntry(runId, mastra);
-    if (current?.runScope !== scope || current.executionFence !== fence || fence?.isLost()) return undefined;
-    return scope.get(LOCAL_MODEL_REQUEST_KEY);
   };
 }
 
@@ -8918,7 +8907,10 @@ export class Agent<
                     result,
                     duration: Date.now() - startTime,
                     // A cancelled child did not complete its work (#32324).
-                    success: result.finishReason !== 'error' && result.finishReason !== 'aborted',
+                    success:
+                      result.finishReason !== 'error' &&
+                      result.finishReason !== 'aborted' &&
+                      result.finishReason !== 'abort',
                     iteration: derivedIteration,
                     runId: runId || globalThis.crypto.randomUUID(),
                     toolCallId,
@@ -11710,7 +11702,7 @@ export class Agent<
    */
   #getRecoverableResumeIntent(snapshot: WorkflowRunState, runId: string) {
     const intent = snapshot.resumeClaimIntent;
-    if (intent && RESUME_SNAPSHOT_WAIT_STATUSES.has(snapshot.status) && intent.claimedAt === snapshot.resumeClaimedAt) {
+    if (intent && snapshot.status === 'suspended' && intent.claimedAt === snapshot.resumeClaimedAt) {
       return intent;
     }
     throw new MastraError({
@@ -19988,17 +19980,17 @@ export class Agent<
     const resumeTracingOptions = { ...resolvedOptions.tracingOptions, hideInput, hideOutput, requestContextKeys };
     // Scoped runs execute on a run-scoped copy of the request context.
     resumeRequestContext = (resolvedOptions.requestContext as typeof resumeRequestContext) ?? resumeRequestContext;
-    // The segment's `autoResumeSuspendedTools`: the resume's own value, else the run's latest, never the agent default
-    // merged into `resolvedOptions`. Its next suspension persists it, and the thread runtime keeps it for the run.
-    // Left unset, the run keeps the value in its workflow input. (#30190)
-    const runAutoResume =
-      options?.autoResumeSuspendedTools ?? (coldSnapshot ? coldRunAutoResume : entry.autoResumeSuspendedTools);
+    // Explicit resume override (or cold snapshot value) forwarded through the idle-loop wrapper; warm fallback
+    // is resolved after `executionFence` and `current` are loaded so a stale warm entry cannot override a newer
+    // suspension written by another host. (#30190)
+    const explicitOrColdAutoResume =
+      options?.autoResumeSuspendedTools ?? (coldSnapshot ? coldRunAutoResume : undefined);
 
     // Delegate to the idle-loop wrapper when `untilIdle` is set. Strip
     // `untilIdle` before passing to the wrapper so the inner agent.resume()
     // call (and subsequent agent.stream([]) continuations) don't recurse.
     if (resolvedOptions.untilIdle) {
-      const { untilIdle, ...rest } = { ...resolvedOptions, autoResumeSuspendedTools: runAutoResume };
+      const { untilIdle, ...rest } = { ...resolvedOptions, autoResumeSuspendedTools: explicitOrColdAutoResume };
       const maxIdleMs = typeof untilIdle === 'object' ? untilIdle.maxIdleMs : undefined;
       // The idle-loop wrapper re-enters resume() for this same tool call.
       releaseResumeMarker();
@@ -20012,10 +20004,16 @@ export class Agent<
             tracingOptions: resumeTracingOptions,
           } as DurableAgentResumeOptions<TOutput>),
         // Legacy wrappers route continuations through their public stream() so subclass overrides still run.
-        stream: this.returnsDurableStreamResult
-          ? this.stream.bind(this)
-          : (innerMessages: MessageListInput, innerOptions?: DurableAgentStreamOptions<TOutput>) =>
-              this.#streamDurable(innerMessages, innerOptions),
+        // A follow-up turn keeps the value the resumed segment resolved, which that segment left on the entry.
+        stream: (innerMessages: MessageListInput, innerOptions?: DurableAgentStreamOptions<TOutput>) => {
+          const followUpOptions = {
+            ...innerOptions,
+            autoResumeSuspendedTools: innerOptions?.autoResumeSuspendedTools ?? entry.autoResumeSuspendedTools,
+          } as DurableAgentStreamOptions<TOutput>;
+          return this.returnsDurableStreamResult
+            ? this.stream(innerMessages as any, followUpOptions as any)
+            : this.#streamDurable(innerMessages, followUpOptions);
+        },
       } as unknown as DurableAgent<any, any, TOutput>;
       return runResumeDurableStreamUntilIdle<TOutput>(
         resolvedOptionsAgent,
@@ -20068,6 +20066,28 @@ export class Agent<
         workflowName: DurableStepIds.AGENTIC_LOOP,
         runId,
       });
+      persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
+      const currentSuspendedEntries = current ? listSuspendedAutoResumeEntries(current) : [];
+      const currentSuspendedTokens = new Set(currentSuspendedEntries.map(item => item.token));
+      const pendingSiblings = entry.autoResumePendingSiblings;
+      const entryCoversPendingSiblings =
+        !coldSnapshot &&
+        pendingSiblings !== undefined &&
+        pendingSiblings.tokens.size > 0 &&
+        currentSuspendedTokens.size === pendingSiblings.tokens.size &&
+        [...currentSuspendedTokens].every(token => pendingSiblings.tokens.has(token));
+      const ownAutoResume =
+        options?.autoResumeSuspendedTools ?? (entryCoversPendingSiblings ? pendingSiblings.value : undefined);
+      const effectiveRunAutoResume =
+        ownAutoResume ??
+        (current ? findLatestSuspendedAutoResume(current) : undefined) ??
+        (coldSnapshot ? coldRunAutoResume : undefined) ??
+        persistedInput?.options?.autoResumeSuspendedTools;
+      const resumedTargetId = options?.toolCallId ?? currentSuspendedEntries[0]?.toolCallId;
+      const remainingSiblingTokens =
+        effectiveRunAutoResume !== undefined && currentSuspendedEntries.length > 1
+          ? new Set(currentSuspendedEntries.filter(item => item.toolCallId !== resumedTargetId).map(item => item.token))
+          : undefined;
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
       // row means there is nothing left to resume; resuming anyway would write a
@@ -20131,7 +20151,7 @@ export class Agent<
             requestContext: resumeRequestContext,
             isResume: true,
             memoryConfig: resolvedOptions.memory?.options,
-            autoResumeSuspendedTools: resolvedOptions.autoResumeSuspendedTools,
+            autoResumeSuspendedTools: effectiveRunAutoResume ?? resolvedOptions.autoResumeSuspendedTools,
             // resolvedOptions always carries defaultOptions.delegation, so only a delegation passed
             // to this resume may replace the one the first call parked on the entry.
             delegation: options?.delegation
@@ -20193,7 +20213,6 @@ export class Agent<
         this.#executionStreamBus.forRun(this.__usesSharedRunLog()).pubsub,
         runId,
       );
-      persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
       suspendedToolCallIds = Object.keys(current?.resumeLabels ?? {});
       // A parked run that lost its thread lease must hold it again before the segment runs. Later
       // registration fails open, so take it here: a successor that now holds the thread refuses this
@@ -20238,10 +20257,12 @@ export class Agent<
         globalEntryForContext.requestContext = resumeRequestContext;
         globalEntryForContext.requestContextRebuilt = false;
       }
+      const prevAutoResume = entry.autoResumeSuspendedTools;
+      const prevCarriedAutoResume = segmentAutoResume(resumeRequestContext, runId);
       const resumeProcessorStates = resumeOutputProcessors !== undefined ? new Map() : undefined;
       for (const reg of new Set([entry, globalEntryForContext])) {
         if (!reg) continue;
-        if (runAutoResume !== undefined) reg.autoResumeSuspendedTools = runAutoResume;
+        if (effectiveRunAutoResume !== undefined || current) reg.autoResumeSuspendedTools = effectiveRunAutoResume;
         if (resumeOutputProcessors !== undefined) {
           reg.outputProcessors = resumeOutputProcessors;
           reg.processorStates = resumeProcessorStates;
@@ -20249,6 +20270,7 @@ export class Agent<
           reg.holdsCallOutputProcessors = true;
         }
       }
+      executionFence.continueFrom(entry.executionFence);
       setExecutionClaim(resumeRequestContext, runId, executionFence.claim);
       for (const reg of [entry, getRunRegistryEntry(runId, this.#mastra)]) {
         if (!reg) continue;
@@ -20402,7 +20424,9 @@ export class Agent<
         }
       }
       carrySegmentSpans(resumeRequestContext, runId, resumeSegment);
-      if (runAutoResume !== undefined) carrySegmentAutoResume(resumeRequestContext, runId, runAutoResume);
+      if (effectiveRunAutoResume !== undefined || current) {
+        carrySegmentAutoResume(resumeRequestContext, runId, effectiveRunAutoResume);
+      }
       // A cold resume prepared the run again with the resume's options, so this entry says whether this
       // process's reader applies output processors passed with the resume.
       carrySegmentCallOutputProcessors(resumeRequestContext, runId, entry.holdsCallOutputProcessors === true);
@@ -20478,7 +20502,7 @@ export class Agent<
       const resumeStreamOptions: AgentExecutionOptions<TOutput> = {
         ...resolvedOptions,
         runId,
-        autoResumeSuspendedTools: runAutoResume,
+        autoResumeSuspendedTools: effectiveRunAutoResume ?? resolvedOptions.autoResumeSuspendedTools,
       } as AgentExecutionOptions<TOutput>;
       // Continue or register the thread stream before the workflow is dispatched, as a first start does: a worker in
       // another process can publish the resumed segment's first event as soon as the resume is dispatched, and the
@@ -20548,6 +20572,39 @@ export class Agent<
         registrationFailure = { error };
         throw error;
       });
+
+      const ownSiblings =
+        effectiveRunAutoResume !== undefined && remainingSiblingTokens && remainingSiblingTokens.size > 0
+          ? { value: effectiveRunAutoResume, tokens: remainingSiblingTokens }
+          : undefined;
+      /** The siblings of the resumed call, when they are exactly what the stored run is still suspended on. */
+      const siblingsLeftParked = async (
+        settledResult: { steps?: unknown; resumeLabels?: unknown } | undefined,
+        fallbackOnReadError: boolean,
+      ): Promise<{ value: boolean; tokens: ReadonlySet<string> } | undefined> => {
+        if (!ownSiblings) return undefined;
+        const matchesOwn = (snapshot: unknown) => {
+          const tokens = new Set(snapshot ? listSuspendedAutoResumeEntries(snapshot).map(item => item.token) : []);
+          return tokens.size === ownSiblings.tokens.size && [...tokens].every(token => ownSiblings.tokens.has(token));
+        };
+        try {
+          const settled = await workflowsStore?.loadWorkflowSnapshot({
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            runId,
+          });
+          return matchesOwn(settled) ? ownSiblings : undefined;
+        } catch {
+          if (settledResult && 'steps' in settledResult) {
+            try {
+              const context = residentStepResults(settledResult.steps) ?? (await loadStepResults(settledResult.steps));
+              return matchesOwn({ context, resumeLabels: settledResult.resumeLabels }) ? ownSiblings : undefined;
+            } catch {
+              // Fall back below if step extraction also fails.
+            }
+          }
+          return fallbackOnReadError ? ownSiblings : undefined;
+        }
+      };
 
       const workflowExecution = executionFence.run(() =>
         Promise.all([ready, threadRegistration])
@@ -20633,6 +20690,12 @@ export class Agent<
                   details: { agentName: this.name, runId },
                 });
                 lostResumeRace = true;
+                carrySegmentAutoResume(resumeRequestContext, runId, prevCarriedAutoResume);
+                for (const reg of new Set([entry, getRunRegistryEntry(runId, this.#mastra)])) {
+                  if (!reg || reg.executionFence !== executionFence) continue;
+                  reg.autoResumeSuspendedTools = prevAutoResume;
+                  reg.autoResumePendingSiblings = undefined;
+                }
                 await executionFence.settle(async () => {});
                 for (const span of ownResumeSpans) span?.error({ error: lost, endSpan: true });
                 await failResumeStream(lost);
@@ -20643,6 +20706,14 @@ export class Agent<
               await stopGoalActivity({ agentId: this.id, runId });
               if (result?.status !== 'suspended' && workflow.runs.get(runId) === run) {
                 workflow.runs.delete(runId);
+              }
+            }
+            if (result?.status === 'suspended' || result?.status === 'success') {
+              const nextPendingSiblings =
+                result.status === 'suspended' ? await siblingsLeftParked(result as any, true) : undefined;
+              for (const reg of new Set([entry, getRunRegistryEntry(runId, this.#mastra)])) {
+                if (!reg || reg.executionFence !== executionFence) continue;
+                reg.autoResumePendingSiblings = nextPendingSiblings;
               }
             }
             await this.settleExecution(runId, executionFence, {
@@ -20667,6 +20738,14 @@ export class Agent<
             }
           })
           .catch(async error => {
+            // The resumed call can have finished before the failure; its siblings then keep this segment's value.
+            const nextPendingSiblings = registrationFailure ? undefined : await siblingsLeftParked(undefined, false);
+            carrySegmentAutoResume(resumeRequestContext, runId, prevCarriedAutoResume);
+            for (const reg of new Set([entry, getRunRegistryEntry(runId, this.#mastra)])) {
+              if (!reg || reg.executionFence !== executionFence) continue;
+              reg.autoResumeSuspendedTools = prevAutoResume;
+              if (nextPendingSiblings) reg.autoResumePendingSiblings = nextPendingSiblings;
+            }
             // Dispatch runs only once the registration succeeded, so a failure recorded by the registration itself means
             // nothing was dispatched. The marker decides, not the rejection value: a value such as NaN equals nothing.
             if (registrationFailure) {
