@@ -3,22 +3,22 @@
  *
  * The suspension for an approval-gated tool call is written to the nested
  * `executionWorkflow` row first and only later to the parent `agentic-loop` row
- * that resume hydration reads. The `tool-call-approval` chunk is emitted before
- * either row is durable, so a client can approve immediately — before the parent
- * row carries the suspension. Because snapshot write time scales with snapshot
- * size, a fixed 2s validation deadline wrongly rejected large, genuinely-suspended
+ * that resume hydration reads. Because snapshot write time scales with snapshot
+ * size, a client that approved before the parent row carried the suspension could
+ * outlast the validation deadline, which wrongly rejected large, genuinely-suspended
  * runs with `AGENT_RESUME_TOOL_CALL_NOT_SUSPENDED`.
  *
- * These tests pin the fixed behavior: the validator waits for the parent row to
- * become durable (keyed to observed persistence, not a fixed deadline) while still
- * rejecting a stale/non-suspended tool call promptly.
+ * Fork: a run holds its `tool-call-approval` chunk back until the parent row is
+ * stored suspended, however long that write takes, so no client can approve early
+ * and the validator's bounded wait never runs out on a genuine approval. These
+ * tests pin that, along with rejecting a stale/non-suspended tool call promptly and
+ * marking a rejection whose tool call may still suspend.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 import { Mastra } from '../../mastra';
 import { InMemoryStore } from '../../storage';
 import { createTool } from '../../tools';
-import type { WorkflowRunState } from '../../workflows/types';
 import { Agent } from '../agent';
 import { convertArrayToReadableStream, MockLanguageModelV2 } from './mock-model';
 
@@ -86,21 +86,27 @@ function createApprovalModel(toolCallId = 'call-1') {
  * large snapshot whose write outlasts the old fixed deadline. The initial
  * `running` persist stays fast, so the run is observably progressing toward
  * suspension while the suspended snapshot write is in flight.
+ *
+ * Resolves `stored()` to whether that write has landed.
  */
 async function delayAgenticLoopSuspendWrite(storage: InMemoryStore, delayMs: number) {
   const workflows = (await storage.getStore('workflows'))!;
-  const originalPersist = workflows.persistWorkflowSnapshot.bind(workflows);
-  workflows.persistWorkflowSnapshot = async (args: {
-    workflowName: string;
-    runId: string;
-    snapshot: WorkflowRunState;
-    [key: string]: unknown;
-  }) => {
-    if (args.workflowName === 'agentic-loop' && args.snapshot?.status === 'suspended') {
-      await new Promise(resolve => setTimeout(resolve, delayMs));
-    }
-    return originalPersist(args as any);
-  };
+  let stored = false;
+  const delayed =
+    <Args extends { workflowName: string; snapshot?: { status?: string } }, Result>(
+      write: (args: Args) => Promise<Result>,
+    ) =>
+    async (args: Args) => {
+      const suspends = args.workflowName === 'agentic-loop' && args.snapshot?.status === 'suspended';
+      if (suspends) await new Promise(resolve => setTimeout(resolve, delayMs));
+      const result = await write(args);
+      if (suspends) stored = true;
+      return result;
+    };
+  // The fork writes a suspended row together with its step's output, in one step update.
+  workflows.persistWorkflowStepUpdate = delayed(workflows.persistWorkflowStepUpdate.bind(workflows));
+  workflows.persistWorkflowSnapshot = delayed(workflows.persistWorkflowSnapshot.bind(workflows));
+  return { stored: () => stored };
 }
 
 function createSetup(storage: InMemoryStore, toolCallId?: string) {
@@ -136,11 +142,13 @@ describe('approveToolCall with a slow-to-persist (large) suspend snapshot (#2241
     const storage = new InMemoryStore();
     // Must exceed main's combined wait budget (2s in #loadAgenticLoopSnapshotOrThrow +
     // 2s in the old validator poll), otherwise the old code passes by accident.
-    await delayAgenticLoopSuspendWrite(storage, 6000);
+    const parentRow = await delayAgenticLoopSuspendWrite(storage, 6000);
     const { agent } = createSetup(storage);
 
     const { runId, toolCallId } = await streamToApproval(agent);
     expect(toolCallId).toBeTruthy();
+    // The client learns of the approval only once the row its answer resumes from is stored.
+    expect(parentRow.stored()).toBe(true);
 
     const resumeStream = await agent.approveToolCall({ runId, toolCallId });
     for await (const _chunk of resumeStream.fullStream) {
@@ -161,7 +169,10 @@ describe('approveToolCall with a slow-to-persist (large) suspend snapshot (#2241
     expect(toolCallId).toBeTruthy();
 
     const start = Date.now();
-    await expect(agent.approveToolCall({ runId, toolCallId: 'does-not-exist' })).rejects.toThrow(/not suspended/i);
+    const rejection = await agent.approveToolCall({ runId, toolCallId: 'does-not-exist' }).catch(error => error);
+    expect(rejection).toMatchObject({ message: expect.stringMatching(/not suspended/i) });
+    // Waiting longer cannot change it, so it isn't marked as a timeout.
+    expect(rejection.details).not.toHaveProperty('timedOut');
     // Must not hang to the safety ceiling: a different tool call is suspended, so
     // this is a genuine (fast) rejection.
     expect(Date.now() - start).toBeLessThan(2000);
@@ -171,21 +182,21 @@ describe('approveToolCall with a slow-to-persist (large) suspend snapshot (#2241
 
   it('marks a rejection that only timed out waiting for the suspension to persist', async () => {
     const storage = new InMemoryStore();
-    await delayAgenticLoopSuspendWrite(storage, 3000);
     const { agent } = createSetup(storage);
-    const { runId, toolCallId } = await streamToApproval(agent);
+    const { runId } = await streamToApproval(agent);
 
-    // Each snapshot read moves the clock 5s, so the durability wait runs out
-    // before the delayed parent write lands.
+    // The run is parked on one tool call while its execution still works on another that may suspend too. Each
+    // snapshot read moves the clock 5s, so the wait for that suspension runs out before it lands.
     const workflows = (await storage.getStore('workflows'))!;
     const load = workflows.loadWorkflowSnapshot.bind(workflows);
     vi.useFakeTimers({ toFake: ['Date'] });
     workflows.loadWorkflowSnapshot = async args => {
       vi.setSystemTime(Date.now() + 5000);
-      return load(args);
+      const snapshot = await load(args);
+      return snapshot && args.workflowName === 'executionWorkflow' ? { ...snapshot, status: 'running' } : snapshot;
     };
     try {
-      await expect(agent.approveToolCall({ runId, toolCallId })).rejects.toMatchObject({
+      await expect(agent.approveToolCall({ runId, toolCallId: 'call-2' })).rejects.toMatchObject({
         id: 'AGENT_RESUME_TOOL_CALL_NOT_SUSPENDED',
         details: { timedOut: true },
       });

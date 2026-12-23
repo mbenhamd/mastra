@@ -943,6 +943,19 @@ type ProcessorLoadedToolsProvider = {
   }) => Record<string, ToolToConvert> | Promise<Record<string, ToolToConvert>>;
 };
 
+/** What a plain run holds of its thread until it is registered there. */
+interface ThreadTurnReservation {
+  owned: boolean;
+  /** Frees the reservation. Unset when a caller made the reservation, or there is none. */
+  release?: () => void;
+  /** The thread `release` frees. */
+  target?: { resourceId?: string; threadId?: string };
+  /** The run whose stream PubSub is remembered, to forget it when the run fails to start. */
+  trackedPubSub?: { runId?: string; resourceId?: string; threadId?: string };
+  /** The prepared run's abort signal, so early failures without a reservation still release its listener and entry. */
+  preparedAbortSignal?: AbortSignal;
+}
+
 function isReadOnlyMemoryExecution(memory: AgentExecutionOptions<any>['memory']): boolean {
   return Boolean(memory && typeof memory === 'object' && 'options' in memory && memory.options?.readOnly);
 }
@@ -2021,11 +2034,159 @@ export class Agent<
   #trackThreadStreamPubSub(
     output: MastraModelOutput<any>,
     options: AgentExecutionOptionsBase<any> & { runId?: string },
-    completion?: Promise<void>,
+    completion?: Promise<unknown>,
   ) {
     void (completion ?? output._waitUntilFinished())
       .finally(() => this.#forgetThreadStreamPubSub(options))
       .catch(() => {});
+  }
+
+  /**
+   * Waits for a plain run's turn on its thread, reserves the thread for it and prepares its options. Read-only and
+   * threadless runs neither wait nor reserve. `reservation` is updated as this moves on, so that the caller can give
+   * the turn up when this or a later step fails.
+   */
+  async #takeThreadTurn<OPTIONS extends AgentExecutionOptions<any>>(
+    options: OPTIONS,
+    pubsub: PubSub,
+    reservation: ThreadTurnReservation,
+    turnOptions?: { isResume?: boolean; claimedResume?: boolean },
+  ): Promise<OPTIONS & { _pubsub: PubSub }> {
+    const isReadOnlyThreadRun = isReadOnlyMemoryExecution(options.memory);
+    if (
+      turnOptions?.isResume &&
+      !reservation.owned &&
+      !isReadOnlyThreadRun &&
+      this.#getThreadTarget(options).threadId
+    ) {
+      reservation.release = agentThreadStreamRuntime.reserveRun(
+        options,
+        pubsub,
+        this.id,
+        turnOptions.claimedResume ? { claimedResume: true } : undefined,
+      );
+      reservation.owned = Boolean(reservation.release);
+      if (reservation.owned) {
+        reservation.target = this.#getThreadTarget(options);
+        this.#rememberThreadStreamPubSub(options, pubsub);
+        reservation.trackedPubSub = { runId: options.runId, ...reservation.target };
+      }
+    }
+    await agentThreadStreamRuntime.waitForCrossAgentThreadRun(
+      this as Agent<any, any, any, any>,
+      options,
+      pubsub,
+      reservation.owned,
+    );
+    while (!reservation.owned && !isReadOnlyThreadRun && this.#getThreadTarget(options).threadId) {
+      reservation.release = agentThreadStreamRuntime.reserveRun(
+        options,
+        pubsub,
+        this.id,
+        turnOptions?.claimedResume ? { claimedResume: true } : undefined,
+      );
+      reservation.owned = Boolean(reservation.release);
+      if (reservation.owned) {
+        reservation.target = this.#getThreadTarget(options);
+        this.#rememberThreadStreamPubSub(options, pubsub);
+        reservation.trackedPubSub = { runId: options.runId, ...reservation.target };
+        break;
+      }
+      await agentThreadStreamRuntime.waitForThreadRunReservation(options, pubsub, this.id);
+    }
+    if (reservation.owned && reservation.target) {
+      const preparedThreadTarget = this.#getThreadTarget(options);
+      if (!this.#sameThreadTarget(reservation.target, preparedThreadTarget)) {
+        const retargetedReservation = agentThreadStreamRuntime.retargetReservedRun(
+          options.runId,
+          reservation.target,
+          preparedThreadTarget,
+          pubsub,
+          this.id,
+        );
+        if (!retargetedReservation) {
+          throw new Error(`Agent thread run id "${options.runId}" could not be retargeted`);
+        }
+        this.#forgetThreadStreamPubSubForTarget({ runId: options.runId, ...reservation.target });
+        reservation.release = () =>
+          agentThreadStreamRuntime.releaseRunReservation(options.runId, pubsub, {
+            cleanupPrepared: true,
+            clearAbort: true,
+            rejectOutputWaiters: true,
+          });
+        reservation.target = preparedThreadTarget;
+        reservation.trackedPubSub = { runId: options.runId, ...preparedThreadTarget };
+        this.#rememberThreadStreamPubSubForTarget(reservation.trackedPubSub, pubsub);
+      }
+    }
+    if (reservation.owned && !isReadOnlyThreadRun) {
+      // Upstream parity: the thread control listener must be live before the
+      // run prepares, so remote enqueues/cancellations cannot slip past it. The
+      // fork's same-agent cross-agent wait no longer installs it, and the
+      // owned reservation makes this wait return as soon as it is ready.
+      await agentThreadStreamRuntime.waitForThreadRunReservation(options, pubsub, this.id);
+    }
+    if (turnOptions?.isResume && options.runId) {
+      // PF-5928 (upstream #26871 over fork PF-513): resuming a parked suspension is a new attempt.
+      agentThreadStreamRuntime.admitParkedRunResume(options.runId, pubsub);
+    }
+    const preparedOptions = {
+      ...agentThreadStreamRuntime.prepareRunOptions(
+        options,
+        pubsub,
+        turnOptions?.isResume ? undefined : (this as Agent<any, any, any, any>),
+        // Upstream (#27791): an abort that fences this run's suspension drops its stored rows.
+        this.#abortedSuspendedRunCleanup(options.runId!),
+      ),
+      _pubsub: pubsub,
+    } as OPTIONS & { _pubsub: PubSub };
+    reservation.preparedAbortSignal = preparedOptions.abortSignal;
+    this.#rememberThreadStreamPubSub(preparedOptions, pubsub);
+    reservation.trackedPubSub = { runId: preparedOptions.runId, ...this.#getThreadTarget(preparedOptions) };
+    return preparedOptions;
+  }
+
+  /** Registers a started run on the thread `#takeThreadTurn` reserved for it. Registration settles when the run ends. */
+  #registerThreadTurn(
+    output: MastraModelOutput<any>,
+    options: AgentExecutionOptionsBase<any> & { runId?: string; _pubsub: PubSub },
+    reservation: ThreadTurnReservation,
+    registrationOptions?: { resumes?: boolean },
+  ) {
+    if (reservation.release && agentThreadStreamRuntime.isRunAborted(output.runId, options._pubsub)) {
+      // PF-4402: the thread aborted this run while it was still preparing.
+      // The aborted attempt is never registered (fail-closed); releasing its
+      // held reservation hands the thread's queued input to a fresh follow-up
+      // run (upstream parity), and the caller still gets its aborted output.
+      this.#forgetThreadStreamPubSub(options);
+      reservation.release();
+      reservation.release = undefined;
+      reservation.preparedAbortSignal = undefined;
+      return;
+    }
+
+    const completion = agentThreadStreamRuntime.registerRun(
+      this as Agent<any, any, any, any>,
+      output,
+      options as unknown as AgentExecutionOptions<any>,
+      options._pubsub,
+      registrationOptions?.resumes ? { resumes: true } : undefined,
+    );
+    reservation.preparedAbortSignal = undefined;
+    this.#trackThreadStreamPubSub(output, options, completion);
+  }
+
+  /** Frees the thread of a run that failed before it was registered. */
+  #giveUpThreadTurn(reservation: ThreadTurnReservation, runId: string | undefined, pubsub: PubSub) {
+    if (reservation.trackedPubSub) this.#forgetThreadStreamPubSubForTarget(reservation.trackedPubSub);
+    if (reservation.release) {
+      reservation.release();
+    } else {
+      if (runId && reservation.preparedAbortSignal) {
+        agentThreadStreamRuntime.releaseThreadRunReservation(runId, pubsub, undefined, reservation.preparedAbortSignal);
+      }
+      agentThreadStreamRuntime.rejectUnregisteredRun(runId, pubsub);
+    }
   }
 
   #resolveThreadStreamPubSub(options: { runId?: string; threadId?: string; resourceId?: string }): PubSub | undefined {
@@ -2871,9 +3032,9 @@ export class Agent<
 
     const parentSpan = tracingContext?.currentSpan ?? resolveCurrentSpan();
     const skillsSpan = parentSpan?.createChildSpan({
-      type: SpanType.SKILL_RESOLUTION,
-      name: 'resolve-skills',
-      attributes: { agentId: this.id },
+      type: SpanType.SKILL_ACTION,
+      name: 'skill:resolve',
+      attributes: { operation: 'resolve' as const, agentId: this.id },
     });
 
     const resolution = executeWithContext({
@@ -3145,12 +3306,62 @@ export class Agent<
     return processors;
   }
 
-  #extractClientObservability(messages: MessageListInput): void {
-    if (!Array.isArray(messages)) return;
+  /**
+   * Finds the tool results that carry client observability data. This reads caller-provided messages, which can run
+   * code that registers an execution engine, so it comes before the execution policy freezes.
+   */
+  #collectClientObservability(messages: MessageListInput): Record<string, unknown>[] {
+    const collected: Record<string, unknown>[] = [];
+    if (!Array.isArray(messages)) return collected;
 
+    const collect = (block: Record<string, unknown>) => {
+      if ('__mastraObservability' in block) collected.push(block);
+    };
+
+    for (const msg of messages) {
+      if (!msg || typeof msg !== 'object' || !('role' in msg)) continue;
+
+      const parts = (msg as { parts?: unknown }).parts;
+      if (Array.isArray(parts)) {
+        for (const part of parts) {
+          if (!part || typeof part !== 'object') continue;
+          const block = part as Record<string, unknown>;
+          if (block.type === 'tool-invocation') {
+            const toolInvocation = block.toolInvocation;
+            if (!toolInvocation || typeof toolInvocation !== 'object') continue;
+            collect(toolInvocation as Record<string, unknown>);
+            continue;
+          }
+
+          // AI SDK v6 UIMessage tool parts carry arbitrary `toolMetadata` that survives the
+          // full useChat round-trip. We use it as the transport for the W3C carrier and
+          // buffered OTLP payload emitted during client-side tool execution.
+          const toolMetadata = block.toolMetadata;
+          if (!toolMetadata || typeof toolMetadata !== 'object') continue;
+          collect(toolMetadata as Record<string, unknown>);
+        }
+      }
+
+      const content = (msg as { content?: unknown }).content;
+      if (!Array.isArray(content)) continue;
+
+      for (const part of content) {
+        if (!part || typeof part !== 'object') continue;
+        const block = part as Record<string, unknown>;
+        if (block.type !== 'tool-result') continue;
+        collect(block);
+      }
+    }
+    return collected;
+  }
+
+  /**
+   * Forwards collected client observability data and removes it from the messages before they reach the loop. Only for
+   * a call that passed its execution preflight: a denied call forwards nothing.
+   */
+  #forwardClientObservability(collected: Record<string, unknown>[]): void {
     const proxy = this.#mastra?.observability?.getClientObservabilityProxy?.();
-
-    const handleObservabilityBlock = (block: Record<string, unknown>) => {
+    for (const block of collected) {
       const obs = block.__mastraObservability as
         | {
             parentContext?: { traceparent: string; tracestate?: string; baggage?: string };
@@ -3172,41 +3383,6 @@ export class Agent<
       }
 
       delete block.__mastraObservability;
-    };
-
-    for (const msg of messages) {
-      if (!msg || typeof msg !== 'object' || !('role' in msg)) continue;
-
-      const parts = (msg as { parts?: unknown }).parts;
-      if (Array.isArray(parts)) {
-        for (const part of parts) {
-          if (!part || typeof part !== 'object') continue;
-          const block = part as Record<string, unknown>;
-          if (block.type === 'tool-invocation') {
-            const toolInvocation = block.toolInvocation;
-            if (!toolInvocation || typeof toolInvocation !== 'object') continue;
-            handleObservabilityBlock(toolInvocation as Record<string, unknown>);
-            continue;
-          }
-
-          // AI SDK v6 UIMessage tool parts carry arbitrary `toolMetadata` that survives the
-          // full useChat round-trip. We use it as the transport for the W3C carrier and
-          // buffered OTLP payload emitted during client-side tool execution.
-          const toolMetadata = block.toolMetadata;
-          if (!toolMetadata || typeof toolMetadata !== 'object') continue;
-          handleObservabilityBlock(toolMetadata as Record<string, unknown>);
-        }
-      }
-
-      const content = (msg as { content?: unknown }).content;
-      if (!Array.isArray(content)) continue;
-
-      for (const part of content) {
-        if (!part || typeof part !== 'object') continue;
-        const block = part as Record<string, unknown>;
-        if (block.type !== 'tool-result') continue;
-        handleObservabilityBlock(block);
-      }
     }
   }
 
@@ -3574,7 +3750,20 @@ export class Agent<
           (processorWorkflowHasPhaseRestrictions(processor) || processorWorkflowRequiresDurableExecution(processor)),
       )
     ) {
-      for (const [index, processor] of validProcessors.entries()) {
+      // A combined workflow computes its state signals once all its processors have run. A top-level processor computes
+      // its signal in its own turn, so a signal provider's processor that does nothing else goes last to see what the
+      // others left in context. The caller's own processors keep the order they were configured in.
+      const isProviderStateSignal = (processor: (typeof validProcessors)[number]) =>
+        !isProcessorWorkflow(processor) &&
+        !!processor.computeStateSignal &&
+        !processor.processInputStep &&
+        getProcessorWorkflowPhases(processor).length === 1 &&
+        this.#signalProviderProcessors.includes(processor);
+      const orderedProcessors = [
+        ...validProcessors.filter(processor => !isProviderStateSignal(processor)),
+        ...validProcessors.filter(isProviderStateSignal),
+      ];
+      for (const [index, processor] of orderedProcessors.entries()) {
         if (isProcessorWorkflow(processor)) {
           if (!processor.type) {
             processor.type = 'processor';
@@ -3586,7 +3775,7 @@ export class Agent<
           processor.processorIndex = index;
         }
       }
-      return validProcessors as T[];
+      return orderedProcessors as T[];
     }
 
     // A single processor already has direct phase dispatch, shared state, tracing,
@@ -7877,8 +8066,10 @@ export class Agent<
                 : {};
             const resolvedHasOwnMemoryConfig = resolvedDefaultOptions?.memory !== undefined;
             // The supervisor's own memory becomes the sub-agent's memory for this run
-            // only, handed over through `#createResolvedMemoryHandoff` below.
-            const inheritParentMemory = resolvedAgent instanceof Agent && !resolvedAgent.hasOwnMemory();
+            // only, handed over through `#createResolvedMemoryHandoff` below. A memory
+            // this agent itself inherited is not its own, so it goes no further down.
+            const inheritParentMemory =
+              resolvedAgent instanceof Agent && !resolvedAgent.hasOwnMemory() && this.hasOwnMemory();
 
             // Propagate parent memory to the resolved agent if it doesn't have its own.
             // This must happen before rejection handling so the rejection path can
@@ -10793,20 +10984,28 @@ export class Agent<
   async #isSettledStaleToolCallTarget(runId: string, parentSnapshot: unknown, toolCallId: string): Promise<boolean> {
     if ((parentSnapshot as { status?: unknown } | undefined)?.status !== 'suspended') return false;
     if (this.#getAgenticLoopSuspendedToolCalls(parentSnapshot).toolCalls.length === 0) return false;
+    return (await this.#mayStillSuspendOnToolCall(runId, toolCallId)) === false;
+  }
+
+  /**
+   * Whether the run's nested execution row carries a suspension on `toolCallId`, or is still progressing, so the
+   * parent row resume reads may yet get it. `undefined` when there is no workflows store to ask.
+   */
+  async #mayStillSuspendOnToolCall(runId: string, toolCallId: string): Promise<boolean | undefined> {
     const effectiveMastra = this.#mastra ?? (await this.#getOrCreateEphemeralMastra());
     const workflowsStore = await effectiveMastra?.getStorage()?.getStore('workflows');
-    if (!workflowsStore) return false;
+    if (!workflowsStore) return undefined;
     for (const workflowName of ['executionWorkflow', DurableStepIds.AGENTIC_EXECUTION]) {
       const nested = await workflowsStore.loadWorkflowSnapshot({ workflowName, runId });
       if (!nested) continue;
-      if (RESUME_SNAPSHOT_WAIT_STATUSES.has(nested.status)) return false;
+      if (RESUME_SNAPSHOT_WAIT_STATUSES.has(nested.status)) return true;
       if (
         this.#getAgenticLoopSuspendedToolCalls(nested).toolCalls.some(toolCall => toolCall.toolCallId === toolCallId)
       ) {
-        return false;
+        return true;
       }
     }
-    return true;
+    return false;
   }
 
   #getSuspendedForeachIterations(
@@ -10840,7 +11039,16 @@ export class Agent<
     return toolCalls;
   }
 
-  #assertAgenticLoopSuspendedToolCall(snapshot: any, runId: string, requestedToolCallId?: string): void {
+  /**
+   * `timedOut` marks a wait for the target's suspension that ran out while the run may still suspend on it, so callers
+   * can retry it instead of treating the tool call as answered (upstream #29618).
+   */
+  #assertAgenticLoopSuspendedToolCall(
+    snapshot: any,
+    runId: string,
+    requestedToolCallId?: string,
+    timedOut = false,
+  ): void {
     const toolCalls = this.#assertAgenticLoopResumeLabelIntegrity(snapshot, runId);
     if (requestedToolCallId !== undefined) {
       const matchingCalls = toolCalls.filter(toolCall => toolCall.toolCallId === requestedToolCallId);
@@ -10850,7 +11058,12 @@ export class Agent<
           domain: ErrorDomain.AGENT,
           category: ErrorCategory.USER,
           text: `Agent "${this.name}" cannot resume tool call "${requestedToolCallId}" because it is not suspended.`,
-          details: { runId, agentName: this.name, toolCallId: requestedToolCallId },
+          details: {
+            runId,
+            agentName: this.name,
+            toolCallId: requestedToolCallId,
+            ...(timedOut && matchingCalls.length === 0 ? { timedOut } : {}),
+          },
         });
       }
     } else if (toolCalls.length > 1) {
@@ -12834,9 +13047,10 @@ export class Agent<
     executionMemoryId?: string,
   ): Promise<FullOutput<OUTPUT>> {
     assertNotMessagesWrapper(messages, { agentName: this.name, method: 'generate' });
+    const clientObservability = this.#collectClientObservability(messages);
     this.#beginExecutionPolicy();
     if (this.#resolveExecutionEngine()) {
-      this.#extractClientObservability(messages);
+      this.#forwardClientObservability(clientObservability);
       return this.#generateDurable(messages, options as DurableAgentStreamOptions<TOutput>) as unknown as Promise<
         FullOutput<OUTPUT>
       >;
@@ -12892,17 +13106,13 @@ export class Agent<
         }) || randomUUID();
     }
 
-    const loopOptions = { ...mergedOptions };
-    const actor = mergedOptions.actor;
-    delete loopOptions.actor;
-
     await this.requireAgentExecutionFGA({
       requestContext: mergedOptions.requestContext,
       memory: mergedOptions.memory,
       runId: mergedOptions.runId,
-      actor,
+      actor: mergedOptions.actor,
     });
-    this.#extractClientObservability(messages);
+    this.#forwardClientObservability(clientObservability);
 
     const llm = await this.getLLM({
       requestContext: mergedOptions.requestContext,
@@ -12933,70 +13143,74 @@ export class Agent<
       });
     }
 
-    const executeOptions = {
-      ...loopOptions,
-      actor,
-      structuredOutput: mergedOptions.structuredOutput
-        ? {
-            ...mergedOptions.structuredOutput,
-            // Convert PublicSchema to StandardSchemaWithJSON at API boundary
-            // This follows the same pattern as Tool/Workflow constructors
-            schema: toStandardSchema(mergedOptions.structuredOutput.schema),
-            // PF-7309: recorded once from the caller's schema, before any normalization (or kept from upstream).
-            sourceDecision: structuredOutputSourceDecision(mergedOptions.structuredOutput as { schema: unknown }),
-          }
-        : undefined,
-      messages,
-      resolvedScopes: resolvedScopes.scopes,
-      methodType: 'generate',
-      _toolSurfaceFenceOwnerId: toolSurfaceFenceOwnerId,
-      // Use agent's maxProcessorRetries as default, allow options to override
-      maxProcessorRetries: mergedOptions.maxProcessorRetries ?? this.#maxProcessorRetries,
-    } as unknown as InnerAgentExecutionOptions<any> & { _threadStreamPubSub?: PubSub };
-
-    let result;
+    const pubsub =
+      (options as { _pubsub?: PubSub } | undefined)?._pubsub ?? this.getPubSub() ?? defaultAgentThreadPubSub;
+    const reservation: ThreadTurnReservation = { owned: false };
+    let output: MastraModelOutput<OUTPUT>;
     try {
-      result = await this.#execute(executeOptions, executionMemoryId);
+      const preparedOptions = await this.#takeThreadTurn(mergedOptions, pubsub, reservation);
+      const executeOptions = {
+        ...preparedOptions,
+        structuredOutput: mergedOptions.structuredOutput
+          ? {
+              ...mergedOptions.structuredOutput,
+              // Convert PublicSchema to StandardSchemaWithJSON at API boundary
+              // This follows the same pattern as Tool/Workflow constructors
+              schema: toStandardSchema(mergedOptions.structuredOutput.schema),
+              // PF-7309: recorded once from the caller's schema, before any normalization (or kept from upstream).
+              sourceDecision: structuredOutputSourceDecision(mergedOptions.structuredOutput as { schema: unknown }),
+            }
+          : undefined,
+        messages,
+        resolvedScopes: resolvedScopes.scopes,
+        methodType: 'generate',
+        _toolSurfaceFenceOwnerId: toolSurfaceFenceOwnerId,
+        // Use agent's maxProcessorRetries as default, allow options to override
+        maxProcessorRetries: mergedOptions.maxProcessorRetries ?? this.#maxProcessorRetries,
+      } as unknown as InnerAgentExecutionOptions<any>;
+
+      const result = await this.#execute(executeOptions, executionMemoryId);
+
+      if (result.status !== 'success') {
+        if (result.status === 'failed') {
+          throw new MastraError(
+            {
+              id: 'AGENT_GENERATE_FAILED',
+              domain: ErrorDomain.AGENT,
+              category: ErrorCategory.USER,
+            },
+            // pass original error to preserve stack trace
+            result.error,
+          );
+        }
+        throw new MastraError({
+          id: 'AGENT_GENERATE_UNKNOWN_ERROR',
+          domain: ErrorDomain.AGENT,
+          category: ErrorCategory.USER,
+          text: 'An unknown error occurred while streaming',
+        });
+      }
+
+      if (typeof result.result?.getFullOutput !== 'function') {
+        throw new MastraError({
+          id: 'AGENT_GENERATE_MALFORMED_RESULT',
+          domain: ErrorDomain.AGENT,
+          category: ErrorCategory.SYSTEM,
+          text: 'Execution workflow produced a result without getFullOutput — this usually means the evented engine failed to deliver events (e.g. socket publish failure)',
+        });
+      }
+
+      output = result.result as MastraModelOutput<OUTPUT>;
+      // Not awaited: the registration settles when the run ends, and reading the output below is what ends it.
+      this.#registerThreadTurn(output, preparedOptions, reservation);
     } catch (error) {
       if (mergedOptions.requestContext) {
         clearToolSurfaceFence(mergedOptions.requestContext, mergedOptions.runId, toolSurfaceFenceOwnerId);
       }
+      this.#giveUpThreadTurn(reservation, mergedOptions.runId, pubsub);
       throw error;
     }
 
-    if (result.status !== 'success') {
-      if (mergedOptions.requestContext) {
-        clearToolSurfaceFence(mergedOptions.requestContext, mergedOptions.runId, toolSurfaceFenceOwnerId);
-      }
-      if (result.status === 'failed') {
-        throw new MastraError(
-          {
-            id: 'AGENT_GENERATE_FAILED',
-            domain: ErrorDomain.AGENT,
-            category: ErrorCategory.USER,
-          },
-          // pass original error to preserve stack trace
-          result.error,
-        );
-      }
-      throw new MastraError({
-        id: 'AGENT_GENERATE_UNKNOWN_ERROR',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.USER,
-        text: 'An unknown error occurred while streaming',
-      });
-    }
-
-    if (typeof result.result?.getFullOutput !== 'function') {
-      throw new MastraError({
-        id: 'AGENT_GENERATE_MALFORMED_RESULT',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.SYSTEM,
-        text: 'Execution workflow produced a result without getFullOutput — this usually means the evented engine failed to deliver events (e.g. socket publish failure)',
-      });
-    }
-
-    const output = result.result as MastraModelOutput<OUTPUT>;
     let fullOutput: FullOutput<OUTPUT>;
     try {
       fullOutput = await output.getFullOutput();
@@ -13567,6 +13781,12 @@ export class Agent<
       options,
       this.getPubSub(),
       options.localOnly ? undefined : parkedRunId => (closing = this.#closeParkedRunSignals(parkedRunId)),
+      options.localOnly || !runId
+        ? undefined
+        : () =>
+            this.#producesThreadStream(false)
+              ? this.#stopParkedProducedRun(runId, closing)
+              : this.#deleteAbortedSuspendedRun(runId, closing),
     );
     // A parked produced run, held here or by another process, is canceled in storage, so a concurrent resume elsewhere
     // either wins or finds it canceled, and its thread gets the abort and its end from the cancel's announcement.
@@ -13718,7 +13938,13 @@ export class Agent<
 
   abortRunStream(runId: string): boolean {
     const aborted = this.__abortLocalRun(runId);
-    if (aborted) return true;
+    if (aborted) {
+      // A durable run parked here may have been resumed by another process (where
+      // __abortLocalRun forwarded a thread-topic stop and returned true). Always
+      // notify remote durable executors as well so an executing resume stops.
+      if (this.#engine().abortsRemoteExecutors) void this.requestRemoteAbort(runId);
+      return true;
+    }
     // A published run may be executing in another process; it listens on its
     // control topic.
     void this.requestRemoteAbort(runId);
@@ -13735,8 +13961,11 @@ export class Agent<
     );
   }
 
-  /** Abort `runId` if this process executes it or holds it parked. */
-  private __abortLocalRun(runId: string): boolean {
+  /**
+   * Abort `runId` if this process executes it or holds it parked.
+   * @internal Also called by the thread runtime when a remote abort targets a parked run here.
+   */
+  __abortLocalRun(runId: string): boolean {
     const wrapperClose = getRunStreamSlot(this.activeStreamUntilIdle, runId);
     wrapperClose?.();
     if (wrapperClose !== undefined) return true;
@@ -13745,6 +13974,10 @@ export class Agent<
     let closing: Promise<unknown> | undefined;
     const aborted = agentThreadStreamRuntime.abortRun(runId, pubsub, {
       closeStoredRun: parkedRunId => (closing = this.#closeParkedRunSignals(parkedRunId)),
+      onLocalFallback: () =>
+        this.#producesThreadStream(false)
+          ? this.#stopParkedProducedRun(runId, closing)
+          : this.#deleteAbortedSuspendedRun(runId, closing),
     });
     if (aborted && parked) {
       if (this.#producesThreadStream(false)) void this.#stopParkedProducedRun(runId, closing);
@@ -14578,12 +14811,12 @@ export class Agent<
     executionMemoryId?: string,
   ): Promise<MastraModelOutput<OUTPUT> | MastraModelOutput<TOutput> | DurableAgentStreamResult<TOutput>> {
     assertNotMessagesWrapper(messages, { agentName: this.name, method: 'stream' });
-    // Extract and forward any client observability data attached to
-    // tool-result messages before they reach the loop/model.
-
+    // Client observability data attached to tool-result messages is forwarded
+    // and removed before they reach the loop/model.
+    const clientObservability = this.#collectClientObservability(messages);
     this.#beginExecutionPolicy();
     if (this.#resolveExecutionEngine()) {
-      this.#extractClientObservability(messages);
+      this.#forwardClientObservability(clientObservability);
       const result = await this.#streamDurable(messages, streamOptions as DurableAgentStreamOptions<TOutput>);
       if (this.returnsDurableStreamResult) return result;
       return Object.assign(result.output, {
@@ -14639,23 +14872,25 @@ export class Agent<
     };
     const ownsExternalReservation = Boolean((streamOptionsWithRunId as any)._threadRunReservationOwner);
     const canReserveBeforePreflight = canReserveBeforeDefaults && !hasExecutionPreflight;
-    let releaseReservedRun = canReserveBeforePreflight
+    const releaseReservedRun = canReserveBeforePreflight
       ? agentThreadStreamRuntime.reserveRun(streamOptionsWithRunId as AgentExecutionOptions<OUTPUT>, pubsub, this.id)
       : undefined;
-    let reservedThreadTarget = releaseReservedRun ? initialThreadTarget : undefined;
-    let ownsReservation = Boolean(releaseReservedRun) || ownsExternalReservation;
-    let trackedThreadStreamPubSubTarget: { runId?: string; resourceId?: string; threadId?: string } | undefined;
+    const reservation: ThreadTurnReservation = {
+      owned: Boolean(releaseReservedRun) || ownsExternalReservation,
+      release: releaseReservedRun,
+      target: releaseReservedRun ? initialThreadTarget : undefined,
+    };
     let attemptedRunId = streamOptionsWithRunId.runId;
-    if (ownsReservation) {
+    if (reservation.owned) {
       this.#rememberThreadStreamPubSub(streamOptionsWithRunId, pubsub);
-      trackedThreadStreamPubSubTarget = {
+      reservation.trackedPubSub = {
         runId: streamOptionsWithRunId.runId,
         resourceId: initialThreadTarget.resourceId,
         threadId: initialThreadTarget.threadId,
       };
     } else if (hasExecutionPreflight && streamOptionsWithRunId.runId) {
       this.#threadStreamPubSubsByRunId.set(streamOptionsWithRunId.runId, pubsub);
-      trackedThreadStreamPubSubTarget = { runId: streamOptionsWithRunId.runId };
+      reservation.trackedPubSub = { runId: streamOptionsWithRunId.runId };
     }
     let preparedOptionsWithPubSub: (AgentExecutionOptionsBase<any> & { runId?: string; _pubsub: PubSub }) | undefined;
     let preflightedRequestContext: RequestContext | undefined = skipExecutionPreflight
@@ -14664,17 +14899,17 @@ export class Agent<
     let hasPreflightedRequestContext = skipExecutionPreflight;
     let fenceRequestContext = requestContextToUse ?? staticDefaultOptions?.requestContext;
     const reserveAdmittedRun = () => {
-      if (ownsReservation || !canReserveBeforeDefaults) return;
-      releaseReservedRun = agentThreadStreamRuntime.reserveRun(
+      if (reservation.owned || !canReserveBeforeDefaults) return;
+      reservation.release = agentThreadStreamRuntime.reserveRun(
         streamOptionsWithRunId as AgentExecutionOptions<OUTPUT>,
         pubsub,
         this.id,
       );
-      ownsReservation = Boolean(releaseReservedRun);
-      if (!ownsReservation) return;
-      reservedThreadTarget = initialThreadTarget;
+      reservation.owned = Boolean(reservation.release);
+      if (!reservation.owned) return;
+      reservation.target = initialThreadTarget;
       this.#rememberThreadStreamPubSub(streamOptionsWithRunId, pubsub);
-      trackedThreadStreamPubSubTarget = {
+      reservation.trackedPubSub = {
         runId: streamOptionsWithRunId.runId,
         resourceId: initialThreadTarget.resourceId,
         threadId: initialThreadTarget.threadId,
@@ -14717,13 +14952,13 @@ export class Agent<
         !(STREAM_UNTIL_IDLE_DEFAULT_OPTIONS in streamOptionsBase) &&
         defaultUntilIdle
       ) {
-        if (trackedThreadStreamPubSubTarget) {
-          this.#forgetThreadStreamPubSubForTarget(trackedThreadStreamPubSubTarget);
+        if (reservation.trackedPubSub) {
+          this.#forgetThreadStreamPubSubForTarget(reservation.trackedPubSub);
         } else {
           this.#forgetThreadStreamPubSub(streamOptionsWithRunId);
         }
-        if (releaseReservedRun && !ownsExternalReservation) releaseReservedRun();
-        releaseReservedRun = undefined;
+        if (reservation.release && !ownsExternalReservation) reservation.release();
+        reservation.release = undefined;
         const maxIdleMs = typeof defaultUntilIdle === 'object' ? defaultUntilIdle.maxIdleMs : undefined;
         return (this.streamUntilIdle as any)(
           messages,
@@ -14783,19 +15018,19 @@ export class Agent<
       fenceRequestContext = mergedOptions.requestContext;
       const isReadOnlyThreadRun = isReadOnlyMemoryExecution(mergedOptions.memory);
 
-      if (isReadOnlyThreadRun && releaseReservedRun && !ownsExternalReservation) {
-        if (reservedThreadTarget) {
+      if (isReadOnlyThreadRun && reservation.release && !ownsExternalReservation) {
+        if (reservation.target) {
           this.#forgetThreadStreamPubSubForTarget({
             runId: streamOptionsWithRunId.runId,
-            resourceId: reservedThreadTarget.resourceId,
-            threadId: reservedThreadTarget.threadId,
+            resourceId: reservation.target.resourceId,
+            threadId: reservation.target.threadId,
           });
         }
-        releaseReservedRun();
-        releaseReservedRun = undefined;
-        ownsReservation = false;
-        reservedThreadTarget = undefined;
-        trackedThreadStreamPubSubTarget = undefined;
+        reservation.release();
+        reservation.release = undefined;
+        reservation.owned = false;
+        reservation.target = undefined;
+        reservation.trackedPubSub = undefined;
       }
 
       const mergedThreadTarget = this.#getThreadTarget(mergedOptions);
@@ -14803,11 +15038,11 @@ export class Agent<
         mergedOptions.runId = this.#generateStreamRunId(mergedThreadTarget);
       }
       attemptedRunId = mergedOptions.runId;
-      if (ownsReservation && reservedThreadTarget) {
-        if (!this.#sameThreadTarget(reservedThreadTarget, mergedThreadTarget)) {
+      if (reservation.owned && reservation.target) {
+        if (!this.#sameThreadTarget(reservation.target, mergedThreadTarget)) {
           const retargetedReservation = agentThreadStreamRuntime.retargetReservedRun(
             streamOptionsWithRunId.runId,
-            reservedThreadTarget,
+            reservation.target,
             mergedThreadTarget,
             pubsub,
             this.id,
@@ -14815,16 +15050,16 @@ export class Agent<
           if (retargetedReservation) {
             this.#forgetThreadStreamPubSubForTarget({
               runId: streamOptionsWithRunId.runId,
-              resourceId: reservedThreadTarget.resourceId,
-              threadId: reservedThreadTarget.threadId,
+              resourceId: reservation.target.resourceId,
+              threadId: reservation.target.threadId,
             });
-            releaseReservedRun = () =>
+            reservation.release = () =>
               agentThreadStreamRuntime.releaseRunReservation(mergedOptions.runId, pubsub, {
                 cleanupPrepared: true,
                 clearAbort: true,
                 rejectOutputWaiters: true,
               });
-            reservedThreadTarget = mergedThreadTarget;
+            reservation.target = mergedThreadTarget;
             this.#rememberThreadStreamPubSubForTarget(
               {
                 runId: mergedOptions.runId,
@@ -14833,7 +15068,7 @@ export class Agent<
               },
               pubsub,
             );
-            trackedThreadStreamPubSubTarget = {
+            reservation.trackedPubSub = {
               runId: mergedOptions.runId,
               resourceId: mergedThreadTarget.resourceId,
               threadId: mergedThreadTarget.threadId,
@@ -14841,33 +15076,33 @@ export class Agent<
           } else if (!callerProvidedRunId) {
             this.#forgetThreadStreamPubSubForTarget({
               runId: streamOptionsWithRunId.runId,
-              resourceId: reservedThreadTarget.resourceId,
-              threadId: reservedThreadTarget.threadId,
+              resourceId: reservation.target.resourceId,
+              threadId: reservation.target.threadId,
             });
-            releaseReservedRun?.();
-            releaseReservedRun = undefined;
-            ownsReservation = false;
-            reservedThreadTarget = undefined;
-            trackedThreadStreamPubSubTarget = undefined;
+            reservation.release?.();
+            reservation.release = undefined;
+            reservation.owned = false;
+            reservation.target = undefined;
+            reservation.trackedPubSub = undefined;
             mergedOptions.runId = this.#generateStreamRunId(mergedThreadTarget);
           }
         }
       }
-      if (!ownsReservation && !isReadOnlyThreadRun) {
-        releaseReservedRun = agentThreadStreamRuntime.reserveRun(mergedOptions, pubsub, this.id);
-        ownsReservation = Boolean(releaseReservedRun);
-        if (ownsReservation) {
-          reservedThreadTarget = this.#getThreadTarget(mergedOptions);
+      if (!reservation.owned && !isReadOnlyThreadRun) {
+        reservation.release = agentThreadStreamRuntime.reserveRun(mergedOptions, pubsub, this.id);
+        reservation.owned = Boolean(reservation.release);
+        if (reservation.owned) {
+          reservation.target = this.#getThreadTarget(mergedOptions);
           this.#rememberThreadStreamPubSub(mergedOptions, pubsub);
-          trackedThreadStreamPubSubTarget = {
+          reservation.trackedPubSub = {
             runId: mergedOptions.runId,
-            resourceId: reservedThreadTarget.resourceId,
-            threadId: reservedThreadTarget.threadId,
+            resourceId: reservation.target.resourceId,
+            threadId: reservation.target.threadId,
           };
         }
       }
 
-      this.#extractClientObservability(messages);
+      this.#forwardClientObservability(clientObservability);
 
       const llm = await this.getLLM({
         requestContext: mergedOptions.requestContext,
@@ -14898,87 +15133,7 @@ export class Agent<
         });
       }
 
-      await agentThreadStreamRuntime.waitForCrossAgentThreadRun(
-        this as Agent<any, any, any, any>,
-        mergedOptions,
-        pubsub,
-        ownsReservation,
-      );
-      while (!ownsReservation && !isReadOnlyThreadRun && this.#getThreadTarget(mergedOptions).threadId) {
-        releaseReservedRun = agentThreadStreamRuntime.reserveRun(mergedOptions, pubsub, this.id);
-        ownsReservation = Boolean(releaseReservedRun);
-        if (ownsReservation) {
-          reservedThreadTarget = this.#getThreadTarget(mergedOptions);
-          this.#rememberThreadStreamPubSub(mergedOptions, pubsub);
-          trackedThreadStreamPubSubTarget = {
-            runId: mergedOptions.runId,
-            resourceId: reservedThreadTarget.resourceId,
-            threadId: reservedThreadTarget.threadId,
-          };
-          break;
-        }
-        await agentThreadStreamRuntime.waitForThreadRunReservation(mergedOptions, pubsub, this.id);
-      }
-      if (ownsReservation && reservedThreadTarget) {
-        const preparedThreadTarget = this.#getThreadTarget(mergedOptions);
-        if (!this.#sameThreadTarget(reservedThreadTarget, preparedThreadTarget)) {
-          const retargetedReservation = agentThreadStreamRuntime.retargetReservedRun(
-            mergedOptions.runId,
-            reservedThreadTarget,
-            preparedThreadTarget,
-            pubsub,
-            this.id,
-          );
-          if (!retargetedReservation) {
-            throw new Error(`Agent thread run id "${mergedOptions.runId}" could not be retargeted`);
-          }
-          this.#forgetThreadStreamPubSubForTarget({
-            runId: mergedOptions.runId,
-            resourceId: reservedThreadTarget.resourceId,
-            threadId: reservedThreadTarget.threadId,
-          });
-          releaseReservedRun = () =>
-            agentThreadStreamRuntime.releaseRunReservation(mergedOptions.runId, pubsub, {
-              cleanupPrepared: true,
-              clearAbort: true,
-              rejectOutputWaiters: true,
-            });
-          reservedThreadTarget = preparedThreadTarget;
-          this.#rememberThreadStreamPubSubForTarget(
-            {
-              runId: mergedOptions.runId,
-              resourceId: preparedThreadTarget.resourceId,
-              threadId: preparedThreadTarget.threadId,
-            },
-            pubsub,
-          );
-          trackedThreadStreamPubSubTarget = {
-            runId: mergedOptions.runId,
-            resourceId: preparedThreadTarget.resourceId,
-            threadId: preparedThreadTarget.threadId,
-          };
-        }
-      }
-      if (ownsReservation && !isReadOnlyThreadRun) {
-        // Upstream parity: the thread control listener must be live before the
-        // run prepares, so remote enqueues/cancellations cannot slip past it. The
-        // fork's same-agent cross-agent wait no longer installs it, and the
-        // owned reservation makes this wait return as soon as it is ready.
-        await agentThreadStreamRuntime.waitForThreadRunReservation(mergedOptions, pubsub, this.id);
-      }
-      const preparedOptions = agentThreadStreamRuntime.prepareRunOptions(
-        mergedOptions,
-        pubsub,
-        this as Agent<any, any, any, any>,
-        // Upstream (#27791): an abort that fences this run's suspension drops its stored rows.
-        this.#abortedSuspendedRunCleanup(mergedOptions.runId!),
-      );
-      preparedOptionsWithPubSub = { ...preparedOptions, _pubsub: pubsub };
-      this.#rememberThreadStreamPubSub(preparedOptionsWithPubSub, pubsub);
-      trackedThreadStreamPubSubTarget = {
-        runId: preparedOptionsWithPubSub.runId,
-        ...this.#getThreadTarget(preparedOptionsWithPubSub),
-      };
+      preparedOptionsWithPubSub = await this.#takeThreadTurn(mergedOptions, pubsub, reservation);
 
       const executeOptions = {
         ...preparedOptionsWithPubSub,
@@ -15004,8 +15159,6 @@ export class Agent<
       const result = await this.#execute(executeOptions, executionMemoryId);
 
       if (result.status !== 'success') {
-        this.#forgetThreadStreamPubSub(preparedOptionsWithPubSub);
-        releaseReservedRun?.();
         if (result.status === 'failed') {
           throw new MastraError(
             {
@@ -15043,42 +15196,14 @@ export class Agent<
         );
       }
 
-      if (releaseReservedRun && agentThreadStreamRuntime.isRunAborted(output.runId, pubsub)) {
-        // PF-4402: the thread aborted this run while it was still preparing.
-        // The aborted attempt is never registered (fail-closed); releasing its
-        // held reservation hands the thread's queued input to a fresh follow-up
-        // run (upstream parity), and the caller still gets its aborted stream.
-        this.#forgetThreadStreamPubSub(preparedOptionsWithPubSub);
-        releaseReservedRun();
-        releaseReservedRun = undefined;
-        return output;
-      }
-
-      const completion = agentThreadStreamRuntime.registerRun(
-        this as Agent<any, any, any, any>,
-        output,
-        preparedOptionsWithPubSub as unknown as AgentExecutionOptions<OUTPUT>,
-        pubsub,
-      );
-      this.#trackThreadStreamPubSub(output, preparedOptionsWithPubSub, completion);
-
+      this.#registerThreadTurn(output, preparedOptionsWithPubSub, reservation);
       return output;
     } catch (error) {
       if (fenceRequestContext) {
         clearToolSurfaceFence(fenceRequestContext, attemptedRunId, toolSurfaceFenceOwnerId);
       }
-      if (preparedOptionsWithPubSub) {
-        this.#forgetThreadStreamPubSub(preparedOptionsWithPubSub);
-      } else if (trackedThreadStreamPubSubTarget) {
-        this.#forgetThreadStreamPubSubForTarget(trackedThreadStreamPubSubTarget);
-      } else {
-        this.#forgetThreadStreamPubSub(streamOptionsWithRunId);
-      }
-      if (releaseReservedRun) {
-        releaseReservedRun();
-      } else {
-        agentThreadStreamRuntime.rejectUnregisteredRun(attemptedRunId, pubsub);
-      }
+      if (!reservation.trackedPubSub) this.#forgetThreadStreamPubSub(streamOptionsWithRunId);
+      this.#giveUpThreadTurn(reservation, attemptedRunId, pubsub);
       throw error;
     }
   }
@@ -15157,6 +15282,7 @@ export class Agent<
     } & { model?: DynamicArgument<MastraModelConfig> },
     executionMemoryId?: string,
   ): Promise<MastraModelOutput<OUTPUT>> {
+    assertNotMessagesWrapper(messages, { agentName: this.name, method: 'streamUntilIdle' });
     if (this.#resolveExecutionEngine()) {
       const { maxIdleMs, ...opts } = streamOptions ?? {};
       return (this.stream as any)(messages, { ...opts, untilIdle: maxIdleMs === undefined ? true : { maxIdleMs } });
@@ -15669,6 +15795,7 @@ export class Agent<
       !this.#getAgenticLoopSuspendedToolCalls(existingSnapshot).toolCalls.some(
         toolCall => toolCall.toolCallId === requestedToolCallId,
       );
+    let targetWaitTimedOut = false;
     if (
       targetIsNotYetSuspended &&
       !(await this.#isSettledStaleToolCallTarget(runId, existingSnapshot, requestedToolCallId))
@@ -15688,8 +15815,12 @@ export class Agent<
         requestContext: ownershipOptions.requestContext,
         options: ownershipOptions,
       });
+      targetWaitTimedOut =
+        !this.#getAgenticLoopSuspendedToolCalls(existingSnapshot).toolCalls.some(
+          toolCall => toolCall.toolCallId === requestedToolCallId,
+        ) && (await this.#mayStillSuspendOnToolCall(runId, requestedToolCallId)) === true;
     }
-    this.#assertAgenticLoopSuspendedToolCall(existingSnapshot, runId, requestedToolCallId);
+    this.#assertAgenticLoopSuspendedToolCall(existingSnapshot, runId, requestedToolCallId, targetWaitTimedOut);
     const persistedToolSurfaceFence = this.#getAgenticLoopSnapshotToolSurfaceFence(existingSnapshot);
     const streamOptionsWithSnapshotTarget = this.#withSnapshotThreadTarget(streamOptionsWithPubSub, snapshotMemoryInfo);
     const initialThreadTarget = this.#getThreadTarget(streamOptionsWithSnapshotTarget);
@@ -15886,6 +16017,49 @@ export class Agent<
         });
       }
 
+      let preflightRan = false;
+      if (
+        !ownsReservation &&
+        !isReadOnlyThreadRun &&
+        runId &&
+        agentThreadStreamRuntime.hasRemoteActiveRun(runId, mergedStreamOptions, pubsub)
+      ) {
+        // Another process holds the active thread slot for this same run (e.g. `run-suspended`
+        // lagged behind storage). Run fork preflight and claim the suspended row atomically
+        // before reserving so we do not deadlock waiting on our own parked run.
+        await this.#assertAgentExecutionPreflight(mergedStreamOptions.requestContext, {
+          memory: mergedStreamOptions.memory,
+          runId,
+          snapshotMemoryInfo: snapshotMemoryInfo ?? undefined,
+          actor: mergedStreamOptions.actor,
+        });
+        preflightRan = true;
+        resumeClaim = await this.#claimSuspendedAgenticLoopRun({
+          resumeData,
+          snapshot: existingSnapshot,
+          runId,
+          toolCallId: requestedToolCallId,
+          recoverClaimedAt,
+          method: 'resumeStream',
+        });
+        releaseReservedRun = agentThreadStreamRuntime.reserveRun(
+          mergedStreamOptions as unknown as AgentExecutionOptions<OUTPUT>,
+          pubsub,
+          this.id,
+          { claimedResume: true },
+        );
+        ownsReservation = Boolean(releaseReservedRun);
+        if (ownsReservation) {
+          reservedThreadTarget = this.#getThreadTarget(mergedStreamOptions);
+          this.#rememberThreadStreamPubSub(mergedStreamOptions, pubsub);
+          trackedThreadStreamPubSubTarget = {
+            runId: (mergedStreamOptions as { runId?: string }).runId,
+            resourceId: reservedThreadTarget.resourceId,
+            threadId: reservedThreadTarget.threadId,
+          };
+        }
+      }
+
       await agentThreadStreamRuntime.waitForCrossAgentThreadRun(
         this as Agent<any, any, any, any>,
         mergedStreamOptions as unknown as AgentExecutionOptions<OUTPUT>,
@@ -15897,6 +16071,7 @@ export class Agent<
           mergedStreamOptions as unknown as AgentExecutionOptions<OUTPUT>,
           pubsub,
           this.id,
+          resumeClaim ? { claimedResume: true } : undefined,
         );
         ownsReservation = Boolean(releaseReservedRun);
         if (ownsReservation) {
@@ -15973,12 +16148,14 @@ export class Agent<
         ...this.#getThreadTarget(preparedOptionsWithPubSub),
       };
 
-      await this.#assertAgentExecutionPreflight(preparedOptionsWithPubSub.requestContext, {
-        memory: preparedOptionsWithPubSub.memory,
-        runId: preparedOptionsWithPubSub.runId,
-        snapshotMemoryInfo: snapshotMemoryInfo ?? undefined,
-        actor: preparedOptionsWithPubSub.actor,
-      });
+      if (!preflightRan) {
+        await this.#assertAgentExecutionPreflight(preparedOptionsWithPubSub.requestContext, {
+          memory: preparedOptionsWithPubSub.memory,
+          runId: preparedOptionsWithPubSub.runId,
+          snapshotMemoryInfo: snapshotMemoryInfo ?? undefined,
+          actor: preparedOptionsWithPubSub.actor,
+        });
+      }
       if (persistedToolSurfaceFence && fenceRequestContext) {
         stageToolSurfaceFenceRestore(fenceRequestContext, runId, persistedToolSurfaceFence);
         stagedToolSurfaceFenceRestore = true;
@@ -15987,14 +16164,16 @@ export class Agent<
       // Upstream (#26688): claim the suspended agentic-loop row for exactly one resume, after every
       // fork admission check above and immediately before the resumed loop starts. The claim is
       // released on any failure below and by the loop when the resumed run ends.
-      resumeClaim = await this.#claimSuspendedAgenticLoopRun({
-        resumeData,
-        snapshot: existingSnapshot,
-        runId,
-        toolCallId: requestedToolCallId,
-        recoverClaimedAt,
-        method: 'resumeStream',
-      });
+      if (!resumeClaim) {
+        resumeClaim = await this.#claimSuspendedAgenticLoopRun({
+          resumeData,
+          snapshot: existingSnapshot,
+          runId,
+          toolCallId: requestedToolCallId,
+          recoverClaimedAt,
+          method: 'resumeStream',
+        });
+      }
 
       const result = await this.#execute(
         {
@@ -16027,7 +16206,16 @@ export class Agent<
 
       if (result.status !== 'success') {
         this.#forgetThreadStreamPubSub(preparedOptionsWithPubSub);
-        releaseReservedRun?.();
+        if (releaseReservedRun) {
+          releaseReservedRun();
+        } else if (runId && preparedOptionsWithPubSub.abortSignal) {
+          agentThreadStreamRuntime.releaseThreadRunReservation(
+            runId,
+            pubsub,
+            undefined,
+            preparedOptionsWithPubSub.abortSignal,
+          );
+        }
         if (result.status === 'failed') {
           throw new MastraError(
             {
@@ -16052,6 +16240,7 @@ export class Agent<
         result.result as unknown as MastraModelOutput<OUTPUT>,
         preparedOptionsWithPubSub as unknown as AgentExecutionOptions<OUTPUT>,
         pubsub,
+        { resumes: true },
       );
       this.#trackThreadStreamPubSub(
         result.result as unknown as MastraModelOutput<OUTPUT>,
@@ -16089,7 +16278,16 @@ export class Agent<
       } else {
         this.#forgetThreadStreamPubSub(streamOptionsWithSnapshotTarget ?? {});
       }
-      releaseReservedRun?.();
+      if (releaseReservedRun) {
+        releaseReservedRun();
+      } else if (runId && preparedOptionsWithPubSub?.abortSignal) {
+        agentThreadStreamRuntime.releaseThreadRunReservation(
+          runId,
+          pubsub,
+          undefined,
+          preparedOptionsWithPubSub.abortSignal,
+        );
+      }
       throw error;
     }
   }
@@ -16141,14 +16339,12 @@ export class Agent<
   ): Promise<FullOutput<OUTPUT>> {
     if (this.#resolveExecutionEngine())
       return this.#resumeDurableGenerate(Array.from(arguments)) as unknown as Promise<FullOutput<OUTPUT>>;
-    const releaseResumeHold = agentThreadStreamRuntime.holdParkedRunForResume(options?.runId ?? '', this.getPubSub());
-    let completed = false;
+    const pubsub = (options as { _pubsub?: PubSub } | undefined)?._pubsub ?? this.getPubSub();
+    const releaseResumeHold = agentThreadStreamRuntime.holdParkedRunForResume(options?.runId ?? '', pubsub);
     try {
-      const result = await this.#resumePlainGenerate<OUTPUT>(resumeData, options, executionMemoryId);
-      completed = result.finishReason !== 'suspended';
-      return result;
+      return await this.#resumePlainGenerate<OUTPUT>(resumeData, options, executionMemoryId);
     } finally {
-      releaseResumeHold({ startQueuedTurn: completed });
+      releaseResumeHold();
     }
   }
 
@@ -16242,6 +16438,7 @@ export class Agent<
       !this.#getAgenticLoopSuspendedToolCalls(existingSnapshot).toolCalls.some(
         toolCall => toolCall.toolCallId === requestedToolCallId,
       );
+    let targetWaitTimedOut = false;
     if (
       targetIsNotYetSuspended &&
       !(await this.#isSettledStaleToolCallTarget(runId, existingSnapshot, requestedToolCallId))
@@ -16261,8 +16458,12 @@ export class Agent<
         requestContext: mergedBaseOptions.requestContext,
         options: mergedBaseOptions,
       });
+      targetWaitTimedOut =
+        !this.#getAgenticLoopSuspendedToolCalls(existingSnapshot).toolCalls.some(
+          toolCall => toolCall.toolCallId === requestedToolCallId,
+        ) && (await this.#mayStillSuspendOnToolCall(runId, requestedToolCallId)) === true;
     }
-    this.#assertAgenticLoopSuspendedToolCall(existingSnapshot, runId, requestedToolCallId);
+    this.#assertAgenticLoopSuspendedToolCall(existingSnapshot, runId, requestedToolCallId, targetWaitTimedOut);
     const persistedToolSurfaceFence = this.#getAgenticLoopSnapshotToolSurfaceFence(existingSnapshot);
     // Upstream (#27747): precedence is resume call > the run's own flag > defaultOptions (merged above).
     const persistedReturnScorerData =
@@ -16271,14 +16472,21 @@ export class Agent<
     const runAutoResume = options?.autoResumeSuspendedTools ?? findLatestSuspendedAutoResume(existingSnapshot);
     if (runAutoResume !== undefined) mergedBaseOptions.autoResumeSuspendedTools = runAutoResume;
     // Upstream (#26593): a resumed run keeps the scopes it suspended with. Ownership above is
-    // verified against the caller's own options; execution uses the run-scoped copy.
-    const { options: mergedOptions, resolved: resolvedScopes } = await this.#resolveRunScopes(mergedBaseOptions, {
-      callScopes: options?.scopes,
-      defaultScopes: defaultOptions?.scopes,
-      existingSnapshot,
-    });
+    // verified against the caller's own options; execution uses the run-scoped copy and carries
+    // the snapshot's thread/resource target when the caller omitted memory.
+    const mergedBaseWithSnapshotTarget =
+      this.#withSnapshotThreadTarget(mergedBaseOptions, snapshotMemoryInfo) ?? mergedBaseOptions;
+    const { options: mergedOptions, resolved: resolvedScopes } = await this.#resolveRunScopes(
+      mergedBaseWithSnapshotTarget,
+      {
+        callScopes: options?.scopes,
+        defaultScopes: defaultOptions?.scopes,
+        existingSnapshot,
+      },
+    );
     // Scope resolution keeps (or replaces with a run-scoped copy) the context set above.
     mergedOptions.requestContext ??= mergedBaseOptions.requestContext;
+    if (runId) mergedOptions.runId = runId;
     // Upstream (#27130): reject resume data that fails the tool's resumeSchema while still suspended.
     await this.#validateToolResumeData({
       snapshot: existingSnapshot,
@@ -16290,9 +16498,7 @@ export class Agent<
       runId,
       method: 'resumeGenerate',
     });
-    const loopOptions = { ...mergedOptions };
     const actor = mergedOptions.actor;
-    delete loopOptions.actor;
 
     await this.#assertAgentExecutionPreflight(mergedOptions.requestContext, {
       memory: mergedOptions.memory,
@@ -16329,19 +16535,26 @@ export class Agent<
       });
     }
 
-    let result;
+    const pubsub =
+      (options as { _pubsub?: PubSub } | undefined)?._pubsub ?? this.getPubSub() ?? defaultAgentThreadPubSub;
+    const reservation: ThreadTurnReservation = { owned: false };
+    let fenceRequestContext = mergedOptions.requestContext;
+    let output: MastraModelOutput<OUTPUT>;
     let stagedToolSurfaceFenceRestore = false;
     let resumeClaim: AgentLoopResumeClaim | undefined;
     try {
-      // Generation resumes must also refuse a thread taken by a successor.
-      await agentThreadStreamRuntime.reacquireParkedRunLease(runId, this.getPubSub());
-      if (persistedToolSurfaceFence) {
-        stageToolSurfaceFenceRestore(mergedOptions.requestContext, runId, persistedToolSurfaceFence);
-        stagedToolSurfaceFenceRestore = true;
+      if (runId && this.#getThreadTarget(mergedOptions).threadId && !isReadOnlyMemoryExecution(mergedOptions.memory)) {
+        // The suspended segment's terminal delivery can lag its provider; let it
+        // park before this same-run resume reserves the thread.
+        const priorSegmentSettlement = agentThreadStreamRuntime.waitForSuspendedSegmentSettlement(runId, pubsub);
+        if (priorSegmentSettlement) await priorSegmentSettlement;
       }
-      // Upstream (#26688): claim the suspended agentic-loop row for exactly one resume, after every
-      // fork admission check above and immediately before the resumed loop starts. Released on any
-      // failure below (a no-op once the resumed run started executing) and by the loop at its end.
+      // Generation resumes must also refuse a thread taken by a successor, before
+      // claiming or reserving the thread clears the parked record.
+      await agentThreadStreamRuntime.reacquireParkedRunLease(runId, pubsub);
+      // Upstream (#26688): claim the suspended agentic-loop row for exactly one resume BEFORE
+      // taking thread ownership from the parked run, so a lost/failed claim leaves the parked
+      // run intact and only the winning process transfers the thread lease.
       resumeClaim = await this.#claimSuspendedAgenticLoopRun({
         resumeData,
         snapshot: existingSnapshot,
@@ -16349,9 +16562,18 @@ export class Agent<
         toolCallId: requestedToolCallId,
         method: 'resumeGenerate',
       });
-      result = await this.#execute(
+      const preparedOptions = await this.#takeThreadTurn(mergedOptions, pubsub, reservation, {
+        isResume: true,
+        claimedResume: true,
+      });
+      fenceRequestContext = preparedOptions.requestContext ?? mergedOptions.requestContext;
+      if (persistedToolSurfaceFence && fenceRequestContext) {
+        stageToolSurfaceFenceRestore(fenceRequestContext, runId, persistedToolSurfaceFence);
+        stagedToolSurfaceFenceRestore = true;
+      }
+      const result = await this.#execute(
         {
-          ...loopOptions,
+          ...preparedOptions,
           actor,
           structuredOutput: mergedOptions.structuredOutput
             ? {
@@ -16369,64 +16591,71 @@ export class Agent<
             claim: resumeClaim,
           },
           methodType: 'generate',
+          _pubsub: pubsub,
           _toolSurfaceFenceOwnerId: toolSurfaceFenceOwnerId,
           // Use agent's maxProcessorRetries as default, allow options to override
           maxProcessorRetries: mergedOptions.maxProcessorRetries ?? this.#maxProcessorRetries,
         } as unknown as InnerAgentExecutionOptions<OUTPUT> & { _threadStreamPubSub?: PubSub },
         executionMemoryId,
       );
+
+      if (result.status !== 'success') {
+        if (result.status === 'failed') {
+          throw new MastraError(
+            {
+              id: 'AGENT_GENERATE_FAILED',
+              domain: ErrorDomain.AGENT,
+              category: ErrorCategory.USER,
+            },
+            // pass original error to preserve stack trace
+            result.error,
+          );
+        }
+        throw new MastraError({
+          id: 'AGENT_GENERATE_UNKNOWN_ERROR',
+          domain: ErrorDomain.AGENT,
+          category: ErrorCategory.USER,
+          text: 'An unknown error occurred while generating',
+        });
+      }
+
+      if (typeof result.result?.getFullOutput !== 'function') {
+        throw new MastraError({
+          id: 'AGENT_GENERATE_MALFORMED_RESULT',
+          domain: ErrorDomain.AGENT,
+          category: ErrorCategory.SYSTEM,
+          text: 'Execution workflow produced a result without getFullOutput — this usually means the evented engine failed to deliver events (e.g. socket publish failure)',
+        });
+      }
+
+      output = result.result as MastraModelOutput<OUTPUT>;
+      // Replace the parked thread record (or take over the same-run lease from another process)
+      // so completion releases the thread lease and drains queued input (and a re-suspension stays tracked).
+      this.#registerThreadTurn(output, preparedOptions, reservation, { resumes: true });
     } catch (error) {
       await resumeClaim?.release();
-      if (stagedToolSurfaceFenceRestore) {
-        consumeToolSurfaceFenceRestore(mergedOptions.requestContext, runId);
+      if (stagedToolSurfaceFenceRestore && fenceRequestContext) {
+        consumeToolSurfaceFenceRestore(fenceRequestContext, runId);
       }
-      if (mergedOptions.requestContext) {
+      if (fenceRequestContext) {
+        clearToolSurfaceFence(fenceRequestContext, runId, toolSurfaceFenceOwnerId);
+      }
+      if (mergedOptions.requestContext && mergedOptions.requestContext !== fenceRequestContext) {
         clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
       }
+      this.#giveUpThreadTurn(reservation, runId, pubsub);
       throw error;
     }
 
-    if (result.status !== 'success') {
-      await resumeClaim?.release();
-      if (mergedOptions.requestContext) {
-        clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
-      }
-      if (result.status === 'failed') {
-        throw new MastraError(
-          {
-            id: 'AGENT_GENERATE_FAILED',
-            domain: ErrorDomain.AGENT,
-            category: ErrorCategory.USER,
-          },
-          // pass original error to preserve stack trace
-          result.error,
-        );
-      }
-      throw new MastraError({
-        id: 'AGENT_GENERATE_UNKNOWN_ERROR',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.USER,
-        text: 'An unknown error occurred while generating',
-      });
-    }
-
-    if (typeof result.result?.getFullOutput !== 'function') {
-      await resumeClaim?.release();
-      throw new MastraError({
-        id: 'AGENT_GENERATE_MALFORMED_RESULT',
-        domain: ErrorDomain.AGENT,
-        category: ErrorCategory.SYSTEM,
-        text: 'Execution workflow produced a result without getFullOutput — this usually means the evented engine failed to deliver events (e.g. socket publish failure)',
-      });
-    }
-
-    const output = result.result as MastraModelOutput<OUTPUT>;
     let fullOutput: Awaited<ReturnType<MastraModelOutput<OUTPUT>['getFullOutput']>>;
     try {
       fullOutput = (await output.getFullOutput()) as Awaited<ReturnType<MastraModelOutput<OUTPUT>['getFullOutput']>>;
     } catch (error) {
       await resumeClaim?.release();
-      if (mergedOptions.requestContext) {
+      if (fenceRequestContext) {
+        clearToolSurfaceFence(fenceRequestContext, runId, toolSurfaceFenceOwnerId);
+      }
+      if (mergedOptions.requestContext && mergedOptions.requestContext !== fenceRequestContext) {
         clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
       }
       throw error;
@@ -16434,18 +16663,25 @@ export class Agent<
     const error = fullOutput.error;
 
     if (error) {
-      if (mergedOptions.requestContext) {
+      if (fenceRequestContext) {
+        clearToolSurfaceFence(fenceRequestContext, runId, toolSurfaceFenceOwnerId);
+      }
+      if (mergedOptions.requestContext && mergedOptions.requestContext !== fenceRequestContext) {
         clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
       }
       throw error;
     }
 
-    if (mergedOptions.requestContext) {
+    const fenceTarget = fenceRequestContext ?? mergedOptions.requestContext;
+    if (fenceTarget) {
       if (fullOutput.finishReason === 'suspended') {
-        suspendToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
+        suspendToolSurfaceFence(fenceTarget, runId, toolSurfaceFenceOwnerId);
       } else {
-        clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
+        clearToolSurfaceFence(fenceTarget, runId, toolSurfaceFenceOwnerId);
       }
+    }
+    if (mergedOptions.requestContext && mergedOptions.requestContext !== fenceTarget) {
+      clearToolSurfaceFence(mergedOptions.requestContext, runId, toolSurfaceFenceOwnerId);
     }
 
     return fullOutput;

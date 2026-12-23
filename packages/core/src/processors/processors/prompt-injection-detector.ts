@@ -11,6 +11,7 @@ import type { RequestContext } from '../../request-context';
 import type { PublicSchema } from '../../schema';
 import { toStandardSchema, standardSchemaToJSONSchema } from '../../schema';
 import type { Processor } from '../index';
+import { guardRequestContext } from './guard-request-context';
 import { selectMessagesToCheck } from './message-selection';
 import type { LastMessageOnlyOption } from './message-selection';
 import { handleModelError } from './model-error-strategy';
@@ -316,7 +317,7 @@ export class PromptInjectionDetector implements Processor<'prompt-injection-dete
             temperature: 0,
           },
           providerOptions: this.providerOptions,
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 
@@ -330,7 +331,7 @@ export class PromptInjectionDetector implements Processor<'prompt-injection-dete
           output: standardSchemaToJSONSchema(standardSchema),
           temperature: 0,
           providerOptions: this.providerOptions as SharedV2ProviderOptions,
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 

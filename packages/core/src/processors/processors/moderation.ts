@@ -12,6 +12,7 @@ import type { PublicSchema } from '../../schema';
 import { toStandardSchema, standardSchemaToJSONSchema } from '../../schema';
 import type { ChunkType } from '../../stream';
 import type { Processor } from '../index';
+import { guardRequestContext } from './guard-request-context';
 import { processBufferedTextStream } from './llm-stream-buffer';
 import { selectMessagesToCheck } from './message-selection';
 import type { LastMessageOnlyOption } from './message-selection';
@@ -380,7 +381,7 @@ export class ModerationProcessor implements Processor<'moderation'> {
             temperature: 0,
           },
           providerOptions: this.providerOptions,
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 
@@ -394,7 +395,7 @@ export class ModerationProcessor implements Processor<'moderation'> {
           output: standardSchemaToJSONSchema(standardSchema),
           temperature: 0,
           providerOptions: this.providerOptions as SharedV2ProviderOptions,
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 

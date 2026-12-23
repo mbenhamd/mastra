@@ -5360,12 +5360,17 @@ describe('Supervisor Pattern - AbortSignal forwarding', () => {
 
   it('should forward the parent abortSignal to a delegated sub-agent (generate)', async () => {
     let capturedSignal: AbortSignal | undefined;
+    let releaseProbe!: () => void;
+    const probeReleased = new Promise<void>(resolve => {
+      releaseProbe = resolve;
+    });
     const probe = createTool({
       id: 'probe',
       description: 'Records the abortSignal it receives from the execution context.',
       inputSchema: z.object({}),
       execute: async (_input: unknown, ctx: any) => {
         capturedSignal = ctx?.abortSignal;
+        await probeReleased;
         return { ok: true };
       },
     });
@@ -5389,13 +5394,19 @@ describe('Supervisor Pattern - AbortSignal forwarding', () => {
     });
 
     const controller = new AbortController();
-    await supervisor.generate('go', { abortSignal: controller.signal, maxSteps: 5 });
+    const run = supervisor.generate('go', { abortSignal: controller.signal, maxSteps: 5 });
 
-    expect(capturedSignal).toBeDefined();
-    expect(capturedSignal!.aborted).toBe(false);
+    // The abort reaches the sub-agent while it works: a run lets go of the caller's signal once it has ended.
+    try {
+      await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+      expect(capturedSignal!.aborted).toBe(false);
 
-    controller.abort();
-    expect(capturedSignal!.aborted).toBe(true);
+      controller.abort();
+      expect(capturedSignal!.aborted).toBe(true);
+    } finally {
+      releaseProbe();
+    }
+    await run;
   });
 });
 

@@ -254,7 +254,12 @@ function isRetakeOwner(owner: string): boolean {
  * (`openTools`, closed again with `closeTools`); a tool called in a process named in `hangIn` never returns. With
  * `retainThreadTopics` the broker keeps thread topics and replays them to a new subscriber.
  */
-async function cluster({ approval = false, hangIn = [] as string[], retainThreadTopics = false } = {}) {
+async function cluster({
+  approval = false,
+  twoApprovals = false,
+  hangIn = [] as string[],
+  retainThreadTopics = false,
+} = {}) {
   const emitter = new EventEmitter();
   emitter.setMaxListeners(0);
   const leases = new EventEmitterPubSub();
@@ -269,12 +274,21 @@ async function cluster({ approval = false, hangIn = [] as string[], retainThread
       const results = prompt.flatMap(message =>
         message.role === 'tool' ? message.content.filter(part => part.type === 'tool-result') : [],
       ).length;
-      const toolName = results === 0 ? 'inspect' : approval && results === 1 ? 'step' : undefined;
+      const toolName =
+        results === 0
+          ? 'inspect'
+          : (approval || twoApprovals) && results === 1
+            ? 'step'
+            : twoApprovals && results === 2
+              ? 'step'
+              : undefined;
+      const toolCallId =
+        toolName === 'step' && results === 2 ? 'call-step-2' : toolName ? `call-${toolName}` : undefined;
       return {
         stream: convertArrayToReadableStream([
           { type: 'stream-start', warnings: [] },
-          ...(toolName
-            ? [{ type: 'tool-call' as const, toolCallId: `call-${toolName}`, toolName, input: '{}' }]
+          ...(toolName && toolCallId
+            ? [{ type: 'tool-call' as const, toolCallId, toolName, input: '{}' }]
             : [
                 { type: 'text-start' as const, id: 'text' },
                 { type: 'text-delta' as const, id: 'text', delta: ANSWER },
@@ -409,6 +423,7 @@ async function cluster({ approval = false, hangIn = [] as string[], retainThread
     leaseHistory,
     /** The broker's lease table, for a test that plays another holder of the thread lease. */
     leases,
+    storage,
     threadKey,
     /** The run's status in the shared storage. */
     runStatus: async (runId: string) => {
@@ -1755,5 +1770,142 @@ describe('thread identity on durable execution claims', () => {
     await reader.done;
     expectAnswered(reader);
     await vi.waitFor(async () => expect(await c.leaseOwner()).toBeUndefined(), { timeout: 5_000 });
+  }, 30_000);
+
+  it('abortThreadStream on A cancels an evented durable run parked again on B and refuses late approval on C', async () => {
+    const c = await cluster({ twoApprovals: true });
+    const apiA = await c.boot('api-a', { workers: false });
+    const apiB = await c.boot('api-b', { workers: false });
+    const apiC = await c.boot('api-c', { workers: false });
+    await c.boot('worker', { workers: true });
+
+    const { runId } = await parkRun(c, apiA);
+    const resumed = drain(await apiB.agent.approveToolCall({ runId, toolCallId: 'call-step' }));
+    await vi.waitFor(
+      () =>
+        expect(
+          resumed.parts.some(part => part.type === 'tool-call-approval' && part.payload?.toolCallId === 'call-step-2'),
+        ).toBe(true),
+      { timeout: 10_000 },
+    );
+    await vi.waitFor(
+      () => {
+        expect(apiA.holdsParked(runId)).toBe(false);
+        expect(apiB.holdsParked(runId)).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
+
+    expect(apiA.agent.abortThreadStream({ resourceId: RESOURCE, threadId: c.threadId })).toBe(true);
+
+    await vi.waitFor(
+      async () => {
+        const status = await c.runStatus(runId);
+        expect(status === undefined || status === 'canceled').toBe(true);
+      },
+      { timeout: 5_000 },
+    );
+
+    const stepRunsBeforeLate = c.executions.filter(execution => execution.tool === 'step').length;
+    await expect(apiC.agent.approveToolCall({ runId, toolCallId: 'call-step-2' })).rejects.toThrow();
+    expect(c.executions.filter(execution => execution.tool === 'step').length).toBe(stepRunsBeforeLate);
+  }, 30_000);
+
+  it('abortThreadStream on A closes a plain run parked on B when B dies with its lease still held and refuses late approval on C', async () => {
+    const c = await cluster({ twoApprovals: true });
+    const apiA = await c.boot('api-a', { workers: false, durable: false });
+    const apiB = await c.boot('api-b', { workers: false, durable: false });
+    const apiC = await c.boot('api-c', { workers: false, durable: false });
+
+    c.openTools();
+    const first = await apiA.agent.stream(PROMPT, { memory: { thread: c.threadId, resource: RESOURCE } });
+    const firstReader = drain(first);
+    await firstReader.done;
+    expect(firstReader.parts.some(part => part.type === 'tool-call-approval')).toBe(true);
+    const runId = first.runId as string;
+    await vi.waitFor(() => expect(apiA.holdsParked(runId)).toBe(true));
+
+    const second = drain(await apiB.agent.approveToolCall({ runId, toolCallId: 'call-step' }));
+    await second.done;
+    expect(
+      second.parts.some(part => part.type === 'tool-call-approval' && part.payload?.toolCallId === 'call-step-2'),
+    ).toBe(true);
+    await vi.waitFor(() => {
+      expect(apiA.holdsParked(runId)).toBe(false);
+      expect(apiB.holdsParked(runId)).toBe(true);
+    });
+
+    // Kill B while B's lease is STILL HELD (not yet expired).
+    const leaseBeforeStop = await c.leaseOwner();
+    expect(leaseBeforeStop).toBeTruthy();
+    apiB.kill();
+    expect(await c.leaseOwner()).toBe(leaseBeforeStop);
+
+    // Stop is pressed on A while dead B's lease is still held; once B's lease expires
+    // naturally (300ms TTL) without a terminal from B, A must fall back and close storage.
+    expect(apiA.agent.abortThreadStream({ resourceId: RESOURCE, threadId: c.threadId })).toBe(true);
+
+    await vi.waitFor(
+      async () => {
+        expect(await c.leaseOwner()).toBeUndefined();
+        const snap = await (await c.storage.getStore('workflows'))!.getWorkflowRunById({
+          runId,
+          workflowName: 'agentic-loop',
+        });
+        expect(snap).toBeNull();
+      },
+      { timeout: 5_000 },
+    );
+
+    const stepRunsBeforeLate = c.executions.filter(execution => execution.tool === 'step').length;
+    await expect(apiC.agent.approveToolCall({ runId, toolCallId: 'call-step-2' })).rejects.toThrow();
+    expect(c.executions.filter(execution => execution.tool === 'step').length).toBe(stepRunsBeforeLate);
+  }, 30_000);
+
+  it('abortThreadStream on A stops a live B parked on c2 even when B had a brief lease gap at Stop time', async () => {
+    const c = await cluster({ twoApprovals: true });
+    const apiA = await c.boot('api-a', { workers: false, durable: false });
+    const apiB = await c.boot('api-b', { workers: false, durable: false });
+    const apiC = await c.boot('api-c', { workers: false, durable: false });
+
+    c.openTools();
+    const first = await apiA.agent.stream(PROMPT, { memory: { thread: c.threadId, resource: RESOURCE } });
+    const firstReader = drain(first);
+    await firstReader.done;
+    expect(firstReader.parts.some(part => part.type === 'tool-call-approval')).toBe(true);
+    const runId = first.runId as string;
+    await vi.waitFor(() => expect(apiA.holdsParked(runId)).toBe(true));
+
+    const second = drain(await apiB.agent.approveToolCall({ runId, toolCallId: 'call-step' }));
+    await second.done;
+    expect(
+      second.parts.some(part => part.type === 'tool-call-approval' && part.payload?.toolCallId === 'call-step-2'),
+    ).toBe(true);
+    await vi.waitFor(() => {
+      expect(apiA.holdsParked(runId)).toBe(false);
+      expect(apiB.holdsParked(runId)).toBe(true);
+    });
+
+    // Clear B's lease briefly while B stays alive; B's renewal timer will retake it.
+    const ownerB = await c.leaseOwner();
+    expect(ownerB).toBeTruthy();
+    await c.leases.releaseLease(c.threadKey, ownerB!);
+    expect(await c.leaseOwner()).toBeUndefined();
+
+    expect(apiA.agent.abortThreadStream({ resourceId: RESOURCE, threadId: c.threadId })).toBe(true);
+
+    // Wait past B's retake cycle: A's background retake watch must forward run-abort-requested
+    // so live B drops its parked run and releases the retaken lease instead of keeping it.
+    await vi.waitFor(
+      async () => {
+        expect(apiB.holdsParked(runId)).toBe(false);
+        expect(await c.leaseOwner()).toBeUndefined();
+      },
+      { timeout: 5_000 },
+    );
+
+    const stepRunsBeforeLate = c.executions.filter(execution => execution.tool === 'step').length;
+    await expect(apiC.agent.approveToolCall({ runId, toolCallId: 'call-step-2' })).rejects.toThrow();
+    expect(c.executions.filter(execution => execution.tool === 'step').length).toBe(stepRunsBeforeLate);
   }, 30_000);
 });

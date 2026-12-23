@@ -165,6 +165,7 @@ describe('GoalStateProcessor', () => {
     await beginGoalActivity({
       mastra,
       agentId: 'goal-agent',
+      resourceId: RESOURCE_ID,
       threadId: THREAD_ID,
       runId: 'cached-objective-run',
       requestContext,
@@ -186,6 +187,7 @@ describe('GoalStateProcessor', () => {
     await beginGoalActivity({
       mastra,
       agentId: 'goal-agent',
+      resourceId: RESOURCE_ID,
       threadId: THREAD_ID,
       runId: 'cached-stale-run',
       requestContext,
@@ -233,6 +235,7 @@ describe('GoalStateProcessor', () => {
     await beginGoalActivity({
       mastra,
       agentId: 'goal-agent',
+      resourceId: RESOURCE_ID,
       threadId: THREAD_ID,
       runId: 'cached-empty-run',
       requestContext,
@@ -252,6 +255,7 @@ describe('GoalStateProcessor', () => {
     await beginGoalActivity({
       mastra,
       agentId: 'goal-agent',
+      resourceId: RESOURCE_ID,
       threadId: THREAD_ID,
       runId: 'cached-hit-run',
       requestContext,

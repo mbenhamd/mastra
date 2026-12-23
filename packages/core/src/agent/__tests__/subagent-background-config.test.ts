@@ -13,7 +13,7 @@ describe('sub-agent background config derivation', () => {
       instructions: 'Help the parent.',
       model,
     });
-    const getChildTools = vi.spyOn(child, 'getToolsForExecution');
+    const getChildTools = vi.spyOn(child, 'listTools');
     const parent = new Agent({
       id: 'parent',
       name: 'parent',
@@ -46,7 +46,7 @@ describe('sub-agent background config derivation', () => {
         }),
       },
     });
-    const getChildTools = vi.spyOn(child, 'getToolsForExecution');
+    const prepareChild = vi.spyOn(child, 'getToolsForExecution');
     const parent = new Agent({
       id: 'parent',
       name: 'parent',
@@ -57,7 +57,9 @@ describe('sub-agent background config derivation', () => {
 
     const tools = await parent.getToolsForExecution({ backgroundTaskEnabled: true });
 
-    expect(getChildTools).toHaveBeenCalledWith(expect.objectContaining({ backgroundTaskEnabled: true }));
     expect(tools['agent-child']).toMatchObject({ backgroundConfig: { enabled: true } });
+    // Only the child's configured tools are read. Preparing its whole tool set would
+    // resolve its model, memory and workspace before it is delegated to.
+    expect(prepareChild).not.toHaveBeenCalled();
   });
 });

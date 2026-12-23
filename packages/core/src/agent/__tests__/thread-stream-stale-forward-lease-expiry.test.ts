@@ -19,6 +19,11 @@ import { AgentThreadStreamRuntime } from '../thread-stream-runtime';
 class LeasePubSub extends EventEmitterPubSub {
   owners = new Map<string, string>();
 
+  // The runtimes sharing it stand in for processes, so claims take part in who may hold a lease.
+  override get deliversAcrossProcesses(): boolean {
+    return true;
+  }
+
   async acquireLease(key: string, owner: string): Promise<{ acquired: boolean; owner?: string }> {
     const current = this.owners.get(key);
     if (current && current !== owner) return { acquired: false, owner: current };
@@ -77,7 +82,8 @@ it('runs a follow-up sent to the process that parked a run once when the process
         const turn = makeStream({ runId: turnOptions.runId });
         streams.push(turn);
         await turn.ready;
-        await runtime.registerRun(agent, turn.output, turnOptions as any, pubsub);
+        // registerRun's promise settles when the run ends, and rejects once the run loses its lease.
+        void runtime.registerRun(agent, turn.output, turnOptions as any, pubsub)?.catch(() => {});
         return turn.output;
       }),
     } as unknown as Agent<any, any, any, any>;
@@ -94,7 +100,8 @@ it('runs a follow-up sent to the process that parked a run once when the process
     const first = makeStream({ closeOnSuspend: true });
     streams.push(first);
     await first.ready;
-    await parking.registerRun(agent, first.output, options, pubsub);
+    void parking.registerRun(agent, first.output, options, pubsub)?.catch(() => {});
+    await vi.waitFor(() => expect(events('run-registered')).toHaveLength(1));
     await emitChunkEvent(pubsub, runId, {
       type: 'tool-call-suspended',
       payload: { toolCallId: 'call-1', toolName: 'ask', suspendPayload: {} },
@@ -104,16 +111,17 @@ it('runs a follow-up sent to the process that parked a run once when the process
     await vi.waitFor(() => expect(first.output.status).toBe('suspended'));
     first.detach();
 
-    // Another process resumes the run; its resumed tool call is still running.
+    // Another process resumes the run; its resumed tool call is still running. PF-6640: the parking process holds the
+    // thread under its own attempt's token, so only a later claim of the run takes the lease over, never the run id.
     const resumed = makeStream();
     streams.push(resumed);
     await resumed.ready;
-    await resuming.registerRun(
+    void resuming.registerRun(
       agentInProcess(resuming, true),
       resumed.output,
       { ...options, toolCallId: 'call-1' } as any,
       pubsub,
-      { continuation: 'across-suspension', stepOwner: () => resumedStep },
+      { continuation: 'across-suspension', generation: 1, stepOwner: () => resumedStep },
     );
     await vi.waitFor(() => expect(events('run-registered')).toHaveLength(2));
 
@@ -145,8 +153,9 @@ it('runs a follow-up sent to the process that parked a run once when the process
     const recovered = makeStream();
     streams.push(recovered);
     await recovered.ready;
-    await recovering.registerRun(agentInProcess(recovering, true), recovered.output, options as any, pubsub, {
+    void recovering.registerRun(agentInProcess(recovering, true), recovered.output, options as any, pubsub, {
       continuation: 'across-suspension',
+      generation: 2,
     });
     await vi.waitFor(() => expect(events('run-registered')).toHaveLength(3));
     await emitFinishEvent(pubsub, runId, {

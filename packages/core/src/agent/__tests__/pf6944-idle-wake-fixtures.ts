@@ -270,6 +270,7 @@ export async function startIdleWakeWithFollowUps(
   expect(runtime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe(wake.runId);
 
   const followUpIds = Array.from({ length: followUpCount }, (_, index) => `${prefix}-follow-up-${index + 1}`);
+  const followUpsAccepted: ReturnType<typeof runtime.sendSignal>['accepted'][] = [];
   for (const id of followUpIds) {
     const followUp = runtime.sendSignal(
       agent,
@@ -278,8 +279,9 @@ export async function startIdleWakeWithFollowUps(
       pubsub,
     );
     expect(followUp.runId).toBe(wake.runId);
-    // Unchanged by this fix: the acknowledgement is still immediate.
-    await expect(followUp.accepted).resolves.toMatchObject({ action: 'deliver', runId: wake.runId });
+    // The acknowledgement waits for the wake's lease attempt, which says which run takes the follow-up.
+    void followUp.accepted.catch(() => {});
+    followUpsAccepted.push(followUp.accepted);
   }
   const sibling = options.queuedIdleSibling
     ? runtime.queueMessage(agent, `${prefix} sibling`, { resourceId, threadId }, pubsub)
@@ -323,6 +325,7 @@ export async function startIdleWakeWithFollowUps(
     wake,
     wakeId,
     followUpIds,
+    followUpsAccepted,
     sibling,
     winnerRunId,
     winnerToken,
@@ -360,8 +363,16 @@ export async function queueFollowUpBehindSiblingDrain(ctx: IdleWakeContext) {
   const followUpSignal = { id: `${ctx.wakeId}-sibling-follow-up`, type: 'user-message', contents: 'f' } as const;
   const followUp = ctx.runtime.sendSignal(ctx.agent, followUpSignal, scope, ctx.pubsub);
   expect(followUp.runId).toBe(sibling.runId);
-  await expect(followUp.accepted).resolves.toMatchObject({ action: 'deliver', runId: sibling.runId });
-  return { sibling, scope, followUpSignal, releaseSiblingAcquire, failSiblingAcquire };
+  // As above: answered once the sibling's own lease attempt settles.
+  void followUp.accepted.catch(() => {});
+  return {
+    sibling,
+    scope,
+    followUpSignal,
+    followUpAccepted: followUp.accepted,
+    releaseSiblingAcquire,
+    failSiblingAcquire,
+  };
 }
 
 // How often a follow-up reached the winner plus how often the next local run takes it.
@@ -431,8 +442,9 @@ export async function runRealWinnerFollowUp(retry: boolean) {
     } as const;
     const followUp = sender.sendSignal(agent, followUpSignal, scope, pubsub);
     expect(followUp.runId).toBe(wake.runId);
-    await expect(followUp.accepted).resolves.toMatchObject({ action: 'deliver', runId: wake.runId });
     await expect(wake.accepted).resolves.toMatchObject({ action: 'deliver', runId: winnerRunId });
+    // The winner runs the follow-up too, so its acknowledgement names the winner.
+    await expect(followUp.accepted).resolves.toMatchObject({ action: 'deliver', runId: winnerRunId });
     if (retry) {
       await vi.waitFor(() =>
         expect(

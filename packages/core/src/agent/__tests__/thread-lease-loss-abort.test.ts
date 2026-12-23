@@ -2355,7 +2355,9 @@ function threadLeaseLoss(engine: EngineVariant) {
         return super.renewLease(k, owner, ttlMs);
       }
       override async transferLease(k: string, from: string, to: string) {
-        if (k === key && isRetakeLeaseOwner(from)) {
+        // Only the first handover is slow. On a loaded machine the 300 ms lease can lapse once more after it, and
+        // nothing would release a second one.
+        if (k === key && isRetakeLeaseOwner(from) && !releaseHandover) {
           handoverStarted?.();
           await new Promise<void>(resolve => (releaseHandover = resolve));
         }
@@ -2751,13 +2753,13 @@ function threadLeaseLoss(engine: EngineVariant) {
         published.mockRestore();
       }
       expect(accepted).toMatchObject({ action: stuck ? 'blocked' : 'deliver', runId });
-      // PF-6997 (PF-6640 sync, split A): #28298 ack timing deferred. Fork main acknowledges input sent while the
-      // first wake still holds its local reservation at once (`deliver` to that reservation); upstream waits for
-      // the reservation's admission and names the winner or reports the thread blocked. Either way the
-      // acknowledged input must not be lost: it reaches the winner below, or stays queued for the next local run.
+      // Input sent while the first wake still holds its local reservation is acknowledged once that wake's lease
+      // attempt settled, and names the run that took it. PF-6997 (PF-6640 sync, split A): when the retake token keeps
+      // the thread, upstream reports the thread blocked; the fork keeps the input queued for the next local run and
+      // still names the reservation. Either way the acknowledged input is not lost.
       expect(concurrentReservation).toBeDefined();
       expect(concurrentReservation).not.toBe(runId);
-      expect(concurrentAccepted).toEqual({ action: 'deliver', runId: concurrentReservation });
+      expect(concurrentAccepted).toEqual({ action: 'deliver', runId: stuck ? concurrentReservation : runId });
       expect(performance.now() - startedAt).toBeLessThan(2_000);
       // A handoff that doesn't answer while the run's tool is running is waited for, not taken as a loss: the run
       // goes on once it lands. Signals sent meanwhile are still never acknowledged to the temporary token.
@@ -2970,12 +2972,15 @@ function threadLeaseLoss(engine: EngineVariant) {
                 // reservation that acknowledged it; that is not a forward.
                 event.runId !== concurrent!.runId,
             );
-        // PF-6997 (PF-6640 sync, split A): #28298 ack timing deferred. Fork main acknowledges input sent while
-        // the drain's wake still holds its local reservation at once (`deliver` to that reservation); upstream
-        // waits for the reservation's admission and names the successor or reports the thread blocked. The
-        // acknowledged input is still never lost: it reaches the successor, or stays queued here.
+        // PF-6997 (PF-6640 sync, split A): upstream reports the thread blocked while the token keeps it, and names the
+        // successor otherwise. The fork names the successor for input that joined a wake. Input that stays queued
+        // here, or that joined the drain of a queued message, is acknowledged to the reservation. It is still never
+        // lost: it reaches the successor, or stays queued here.
         expect(concurrent.runId).not.toBe(successor);
-        expect(concurrentAccepted).toEqual({ action: 'deliver', runId: concurrent.runId });
+        expect(concurrentAccepted).toEqual({
+          action: 'deliver',
+          runId: queue === 'follow-up' && !stuck ? successor : concurrent.runId,
+        });
         if (stuck) {
           await new Promise(resolve => setTimeout(resolve, 200));
           expect(forwarded()).toEqual([]);
@@ -3024,7 +3029,8 @@ function threadLeaseLoss(engine: EngineVariant) {
     // A real event-loop pause must not expire the separate execution claim while testing thread-lease retakes.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     const advanceUntil = async (done: () => boolean) => {
-      const deadline = performance.now() + 10_000;
+      // Bounded by real time: on a loaded host the evented engine needs about 100ms for each 10ms fake-clock step.
+      const deadline = performance.now() + 30_000;
       while (!done()) {
         if (performance.now() > deadline) throw new Error('timed out waiting for the run');
         await vi.advanceTimersByTimeAsync(10);
@@ -3098,7 +3104,7 @@ function threadLeaseLoss(engine: EngineVariant) {
     } finally {
       vi.useRealTimers();
     }
-  }, 20_000);
+  }, 60_000);
 
   it('frees the thread when a retake it gave up on is granted after the run stopped', async () => {
     // Every lease deadline here is 300ms. On real timers an event-loop stall that long (a loaded CI runner) lapses
@@ -3645,10 +3651,9 @@ function threadLeaseLoss(engine: EngineVariant) {
       ids = [first.signal.id, second.signal.id];
       senderPubSub.release.release();
       await expect(first.accepted).resolves.toEqual({ action: 'deliver', runId });
-      // PF-6997 (fork): input sent while the wake still holds its local reservation is acknowledged at once to
-      // that reservation; it still reaches the run holding the thread exactly once (requests checked below).
+      // Input sent while the wake still holds its local reservation is acknowledged to the run that took it.
       expect(second.runId).not.toBe(runId);
-      await expect(second.accepted).resolves.toEqual({ action: 'deliver', runId: second.runId });
+      await expect(second.accepted).resolves.toEqual({ action: 'deliver', runId });
       await admitted;
     } finally {
       toolGate.release();

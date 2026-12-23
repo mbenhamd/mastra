@@ -91,11 +91,15 @@ async function countPersistedRequestCopies(stepsBeforeSuspend: number): Promise<
   const storage = new InMemoryStore();
   const persisted: string[] = [];
   const workflowsStore: any = await storage.getStore('workflows');
-  const originalPersist = workflowsStore.persistWorkflowSnapshot.bind(workflowsStore);
-  vi.spyOn(workflowsStore, 'persistWorkflowSnapshot').mockImplementation(async (args: any) => {
-    persisted.push(JSON.stringify(args.snapshot));
-    return originalPersist(args);
-  });
+  // The engine saves a step's state with `persistWorkflowStepUpdate` where the store supports it. The
+  // lifecycle events of that write land in the same row.
+  for (const method of ['persistWorkflowSnapshot', 'persistWorkflowStepUpdate']) {
+    const originalPersist = workflowsStore[method].bind(workflowsStore);
+    vi.spyOn(workflowsStore, method as any).mockImplementation(async (args: any) => {
+      persisted.push(JSON.stringify([args.snapshot, args.lifecycleEvents]));
+      return originalPersist(args);
+    });
+  }
 
   const agent = new Agent({
     id: 'hitl',

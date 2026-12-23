@@ -277,6 +277,8 @@ describe('UnsupportedFileHandler, a default error processor of every agent', () 
 
     // A status that asks to try again later says nothing about the files: the retry processor resends the request as is.
     // Concurrent, since each case waits for the retry processor's delay.
+    // Each case has its own thread and run id: a thread runs one call at a time, and the generated test ids repeat in
+    // concurrent cases.
     it.concurrent.for([408, 409, 429, 503, 504])(
       'leaves a %i to the retry processor, which sends the file again',
       async (statusCode, { expect }) => {
@@ -293,7 +295,10 @@ describe('UnsupportedFileHandler, a default error processor of every agent', () 
           });
         });
 
-        const result = await agent.generate(turnWith(file('PK workbook', 'leads.xlsx', XLSX)), { memory: MEMORY });
+        const result = await agent.generate(turnWith(file('PK workbook', 'leads.xlsx', XLSX)), {
+          runId: `retry-${statusCode}`,
+          memory: { ...MEMORY, thread: `${MEMORY.thread}-${statusCode}` },
+        });
 
         expect(result.text).toBe('ok');
         expect(prompts).toHaveLength(2);

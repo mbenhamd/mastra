@@ -22761,6 +22761,7 @@ describe('Agent signals', () => {
     });
     ctx.loseLease();
     await expect(ctx.wake.accepted).rejects.toThrow('injected wake publish failure before delivery');
+    await expect(ctx.followUpsAccepted[0]).rejects.toThrow('injected wake publish failure before delivery');
     await vi.waitFor(() => expect(ctx.forwardedTo(ctx.winnerRunId)).toContain(ctx.sibling!.signal.id));
     await new Promise(resolve => setTimeout(resolve, 50));
     publishSpy.mockRestore();
@@ -22825,7 +22826,8 @@ describe('Agent signals', () => {
     const { startIdleWakeWithFollowUps, queueFollowUpBehindSiblingDrain, deliveriesOf } =
       await import('./pf6944-idle-wake-fixtures');
     const ctx = await startIdleWakeWithFollowUps('pf6944-min-sibling-publish-fails', 0, { queuedIdleSibling: true });
-    const { sibling, followUpSignal, releaseSiblingAcquire } = await queueFollowUpBehindSiblingDrain(ctx);
+    const { sibling, followUpSignal, followUpAccepted, releaseSiblingAcquire } =
+      await queueFollowUpBehindSiblingDrain(ctx);
     const realPublish = ctx.pubsub.publish.bind(ctx.pubsub);
     const publishSpy = vi.spyOn(ctx.pubsub, 'publish').mockImplementation(async (topic, event) => {
       if (event.data?.type === 'signal-enqueued' && event.data?.signal?.id === sibling.signal.id) {
@@ -22834,6 +22836,7 @@ describe('Agent signals', () => {
       await realPublish(topic, event);
     });
     releaseSiblingAcquire();
+    await expect(followUpAccepted).resolves.toMatchObject({ action: 'deliver', runId: sibling.runId });
     await new Promise(resolve => setTimeout(resolve, 100));
     publishSpy.mockRestore();
     expect(ctx.forwardedTo(ctx.winnerRunId)).toEqual([ctx.wakeId]);
@@ -22908,8 +22911,9 @@ describe('Agent signals', () => {
     const { startIdleWakeWithFollowUps, queueFollowUpBehindSiblingDrain, deliveriesOf } =
       await import('./pf6944-idle-wake-fixtures');
     const ctx = await startIdleWakeWithFollowUps('pf6944-min-sibling-lease-error', 0, { queuedIdleSibling: true });
-    const { followUpSignal, failSiblingAcquire } = await queueFollowUpBehindSiblingDrain(ctx);
+    const { followUpSignal, followUpAccepted, failSiblingAcquire } = await queueFollowUpBehindSiblingDrain(ctx);
     failSiblingAcquire(new Error('injected lease operation failure'));
+    await expect(followUpAccepted).resolves.toMatchObject({ action: 'deliver' });
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(await deliveriesOf(ctx, followUpSignal.id)).toBe(1);
   });

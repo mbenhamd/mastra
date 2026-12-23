@@ -15,6 +15,7 @@ import { ChunkFrom } from '../../stream/types';
 import type { Processor } from '../index';
 import { FLUSH_HELD_PARTS_KEY, REPROCESS_PART_KEY } from '../stream-reprocess';
 import type { FlushHeldParts } from '../stream-reprocess';
+import { guardRequestContext } from './guard-request-context';
 import { selectMessagesToCheck } from './message-selection';
 import type { LastMessageOnlyOption } from './message-selection';
 import { handleModelError } from './model-error-strategy';
@@ -449,7 +450,7 @@ export class PIIDetector implements Processor<'pii-detector'> {
             temperature: 0,
           },
           providerOptions: this.providerOptions,
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
         if (!response.object) {
@@ -462,7 +463,7 @@ export class PIIDetector implements Processor<'pii-detector'> {
           output: standardSchemaToJSONSchema(standardSchema),
           temperature: 0,
           providerOptions: this.providerOptions as SharedV2ProviderOptions,
-          requestContext,
+          requestContext: guardRequestContext(requestContext),
           ...observabilityContext,
         });
 
