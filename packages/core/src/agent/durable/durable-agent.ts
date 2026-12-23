@@ -6010,16 +6010,20 @@ export class DurableAgent<
         runId,
       });
       persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
-      // The segment's `autoResumeSuspendedTools`: explicit resume option, else the latest persisted suspension
-      // (which another host may have updated), else the warm entry / persisted initial value — never the agent
-      // default merged into `resolvedOptions`. (#30190)
+      // The segment's `autoResumeSuspendedTools`: explicit resume option, else this host's cached resume
+      // override if no other execution claimed the run in between, else the latest persisted suspension /
+      // workflow input — never the agent default merged into `resolvedOptions`. (#30190)
+      const sameHostContinuation =
+        executionFence.generation === undefined ||
+        entry.executionFence?.generation === undefined ||
+        executionFence.generation === entry.executionFence.generation + 1;
+      const entryAutoResume = sameHostContinuation ? entry.autoResumeSuspendedTools : undefined;
+      const ownAutoResume = options?.autoResumeSuspendedTools ?? (coldSnapshot ? undefined : entryAutoResume);
       const runAutoResume =
-        options?.autoResumeSuspendedTools ??
-        (coldSnapshot
-          ? (findLatestSuspendedAutoResume(coldSnapshot) ?? persistedInput?.options?.autoResumeSuspendedTools)
-          : ((current ? findLatestSuspendedAutoResume(current) : undefined) ??
-            entry.autoResumeSuspendedTools ??
-            persistedInput?.options?.autoResumeSuspendedTools));
+        ownAutoResume ??
+        (current ? findLatestSuspendedAutoResume(current) : undefined) ??
+        (coldSnapshot ? findLatestSuspendedAutoResume(coldSnapshot) : undefined) ??
+        persistedInput?.options?.autoResumeSuspendedTools;
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
       // row means there is nothing left to resume; resuming anyway would write a
@@ -6197,7 +6201,11 @@ export class DurableAgent<
         // Upstream #27379: the tool call this resume drives; its in-flight marker is
         // cleared when the resumed segment suspends again.
         reg.resumeToolCallId = resolvedOptions.toolCallId;
-        if (runAutoResume !== undefined) reg.autoResumeSuspendedTools = runAutoResume;
+        if (ownAutoResume !== undefined) {
+          reg.autoResumeSuspendedTools = ownAutoResume;
+        } else if (!sameHostContinuation && reg.autoResumeSuspendedTools !== undefined) {
+          reg.autoResumeSuspendedTools = undefined;
+        }
         // Upstream #31588: this process holds the resume's live request, so its steps adopt
         // the tools built here instead of rebuilding them from the snapshot.
         if (!coldSnapshot) {

@@ -19743,16 +19743,17 @@ export class Agent<
     const resumeTracingOptions = { ...resolvedOptions.tracingOptions, hideInput, hideOutput, requestContextKeys };
     // Scoped runs execute on a run-scoped copy of the request context.
     resumeRequestContext = (resolvedOptions.requestContext as typeof resumeRequestContext) ?? resumeRequestContext;
-    // The segment's `autoResumeSuspendedTools`: explicit resume option (or cold snapshot value). On a warm
-    // resume we defer fallback to `current` / `entry` until `current` is loaded below so a stale warm entry
-    // cannot overwrite a newer suspension value persisted by another host (or leak into `untilIdle` re-entry).
-    const runAutoResume = options?.autoResumeSuspendedTools ?? (coldSnapshot ? coldRunAutoResume : undefined);
+    // Explicit resume override (or cold snapshot value) forwarded through the idle-loop wrapper; warm fallback
+    // is resolved after `executionFence` and `current` are loaded so a stale warm entry cannot override a newer
+    // suspension written by another host. (#30190)
+    const explicitOrColdAutoResume =
+      options?.autoResumeSuspendedTools ?? (coldSnapshot ? coldRunAutoResume : undefined);
 
     // Delegate to the idle-loop wrapper when `untilIdle` is set. Strip
     // `untilIdle` before passing to the wrapper so the inner agent.resume()
     // call (and subsequent agent.stream([]) continuations) don't recurse.
     if (resolvedOptions.untilIdle) {
-      const { untilIdle, ...rest } = { ...resolvedOptions, autoResumeSuspendedTools: runAutoResume };
+      const { untilIdle, ...rest } = { ...resolvedOptions, autoResumeSuspendedTools: explicitOrColdAutoResume };
       const maxIdleMs = typeof untilIdle === 'object' ? untilIdle.maxIdleMs : undefined;
       // The idle-loop wrapper re-enters resume() for this same tool call.
       releaseResumeMarker();
@@ -19823,10 +19824,16 @@ export class Agent<
         runId,
       });
       persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
+      const sameHostContinuation =
+        executionFence.generation === undefined ||
+        entry.executionFence?.generation === undefined ||
+        executionFence.generation === entry.executionFence.generation + 1;
+      const entryAutoResume = sameHostContinuation ? entry.autoResumeSuspendedTools : undefined;
+      const ownAutoResume = options?.autoResumeSuspendedTools ?? (coldSnapshot ? undefined : entryAutoResume);
       const effectiveRunAutoResume =
-        runAutoResume ??
+        ownAutoResume ??
         (current ? findLatestSuspendedAutoResume(current) : undefined) ??
-        entry.autoResumeSuspendedTools ??
+        (coldSnapshot ? coldRunAutoResume : undefined) ??
         persistedInput?.options?.autoResumeSuspendedTools;
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
@@ -19953,7 +19960,6 @@ export class Agent<
         this.#executionStreamBus.forRun(this.__usesSharedRunLog()).pubsub,
         runId,
       );
-      persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
       suspendedToolCallIds = Object.keys(current?.resumeLabels ?? {});
       // A parked run that lost its thread lease must hold it again before the segment runs. Later
       // registration fails open, so take it here: a successor that now holds the thread refuses this
@@ -20001,7 +20007,11 @@ export class Agent<
       const resumeProcessorStates = resumeOutputProcessors !== undefined ? new Map() : undefined;
       for (const reg of new Set([entry, globalEntryForContext])) {
         if (!reg) continue;
-        if (effectiveRunAutoResume !== undefined) reg.autoResumeSuspendedTools = effectiveRunAutoResume;
+        if (ownAutoResume !== undefined) {
+          reg.autoResumeSuspendedTools = ownAutoResume;
+        } else if (!sameHostContinuation && reg.autoResumeSuspendedTools !== undefined) {
+          reg.autoResumeSuspendedTools = undefined;
+        }
         if (resumeOutputProcessors !== undefined) {
           reg.outputProcessors = resumeOutputProcessors;
           reg.processorStates = resumeProcessorStates;
