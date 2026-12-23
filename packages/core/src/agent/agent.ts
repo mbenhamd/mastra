@@ -19427,7 +19427,7 @@ export class Agent<
     const toolCallId = options?.toolCallId;
     let releaseResumeMarker = () => {};
     if (toolCallId !== undefined) {
-      const release = markResumeInFlight(runId, toolCallId);
+      const release = markResumeInFlight(runId, toolCallId, this.#mastra);
       if (!release) {
         throw new MastraError({
           id: 'AGENT_RESUME_ALREADY_CLAIMED',

@@ -1403,7 +1403,7 @@ export class DurableAgent<
       }
       if (getGlobalRunRegistryEntry(runId, this.#mastra) === registryEntry) {
         clearPinnedRunRegistryEntry(runId, registryEntry);
-        deleteBoundRunRegistryEntry(runId, registryEntry.runtimeBindingId);
+        deleteBoundRunRegistryEntry(runId, registryEntry.runtimeBindingId, registryEntry);
       }
       if (settlement !== 'superseded') {
         await this.#reportRecoveryFailure(runId, error, executionFence.generation);
@@ -3761,7 +3761,7 @@ export class DurableAgent<
         }
         if (getGlobalRunRegistryEntry(runId, this.#mastra) === entry) {
           clearPinnedRunRegistryEntry(runId, entry);
-          deleteBoundRunRegistryEntry(runId, entry.runtimeBindingId);
+          deleteBoundRunRegistryEntry(runId, entry.runtimeBindingId, entry);
         }
         existingCleanup?.();
       } finally {
@@ -5439,7 +5439,7 @@ export class DurableAgent<
     const toolCallId = options?.toolCallId;
     let releaseResumeMarker = () => {};
     if (toolCallId !== undefined) {
-      const release = markResumeInFlight(runId, toolCallId);
+      const release = markResumeInFlight(runId, toolCallId, this.#mastra);
       if (!release) {
         throw new MastraError({
           id: 'AGENT_RESUME_ALREADY_CLAIMED',

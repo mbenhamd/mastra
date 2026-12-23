@@ -14,7 +14,7 @@ import { Agent } from '../../agent';
 import type { AgentConfig } from '../../types';
 import { createDurableAgent } from '../create-durable-agent';
 import { createEventedAgent } from '../create-evented-agent';
-import { globalRunRegistry } from '../run-registry';
+import { globalRunRegistry, markResumeInFlight } from '../run-registry';
 
 const pubsubs: EventEmitterPubSub[] = [];
 
@@ -112,5 +112,51 @@ describe.each([
     await expect(moving.agent.stream('go', { runId: 'moved-run' })).rejects.toThrow('instructions unavailable');
 
     expect(await answerOf(await staying.agent.stream('go', { runId: 'moved-run' }))).toBe('staying');
+  });
+
+  it('cleans up one prepared same-ID run on a separate store without stranding its global entry or affecting the other', async () => {
+    const firstStorage = new InMemoryStore();
+    const secondStorage = new InMemoryStore();
+    const firstMastra = new Mastra({ agents: {}, storage: firstStorage, logger: false });
+    const secondMastra = new Mastra({ agents: {}, storage: secondStorage, logger: false });
+    const first = buildAgent('first');
+    const second = buildAgent('second');
+    firstMastra.addAgent(first.agent, 'answerer');
+    secondMastra.addAgent(second.agent, 'answerer');
+
+    const preparedFirst = await first.agent.prepare('go', { runId: 'cleanup-shared-id' });
+    const preparedSecond = await second.agent.prepare('go', { runId: 'cleanup-shared-id' });
+
+    expect(globalRunRegistry.get('cleanup-shared-id', firstMastra)).toBeDefined();
+    expect(globalRunRegistry.get('cleanup-shared-id', secondMastra)).toBeDefined();
+
+    preparedFirst.cleanup();
+    expect(globalRunRegistry.get('cleanup-shared-id', firstMastra)).toBeUndefined();
+    expect(globalRunRegistry.get('cleanup-shared-id', secondMastra)).toBeDefined();
+
+    // The released ID on the first instance can be prepared again immediately without DURABLE_AGENT_RUN_ID_CONFLICT.
+    const preparedFirstAgain = await first.agent.prepare('go again', { runId: 'cleanup-shared-id' });
+    expect(globalRunRegistry.get('cleanup-shared-id', firstMastra)).toBeDefined();
+    preparedFirstAgain.cleanup();
+    preparedSecond.cleanup();
+  });
+
+  it('scopes in-flight resume markers by workflow store so separate-store same-ID runs do not block each other', () => {
+    const sharedStorage = new InMemoryStore();
+    const otherStorage = new InMemoryStore();
+    const mastraA1 = new Mastra({ agents: {}, storage: sharedStorage, logger: false });
+    const mastraA2 = new Mastra({ agents: {}, storage: sharedStorage, logger: false });
+    const mastraB = new Mastra({ agents: {}, storage: otherStorage, logger: false });
+
+    const releaseA1 = markResumeInFlight('same-run', 'call-1', mastraA1);
+    expect(releaseA1).toBeTypeOf('function');
+    // Same store must still reject concurrent duplicate resumes.
+    expect(markResumeInFlight('same-run', 'call-1', mastraA2)).toBeUndefined();
+    // Separate store must stay independent.
+    const releaseB = markResumeInFlight('same-run', 'call-1', mastraB);
+    expect(releaseB).toBeTypeOf('function');
+
+    releaseA1?.();
+    releaseB?.();
   });
 });

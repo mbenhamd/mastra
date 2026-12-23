@@ -1563,7 +1563,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         // of the previous gate approve the new one (#27365).
         const resumedToolCallId = entry?.resumeToolCallId;
         const clearAndPublish = async (target = pubsub) => {
-          if (resumedToolCallId !== undefined) clearResumeInFlight(runId, resumedToolCallId);
+          if (resumedToolCallId !== undefined)
+            clearResumeInFlight(runId, resumedToolCallId, mastra as Mastra | undefined);
           if (target) await publish(target);
         };
         // The native evented engine saves the suspension after this step returns, maybe in another

@@ -407,27 +407,39 @@ function runActivityHeartbeat(): void {
   }
 }
 
-const inFlightResumes = new Map<string, Map<string, symbol>>();
+const DEFAULT_RESUME_SCOPE = {};
+let inFlightResumes = new WeakMap<object, Map<string, Map<string, symbol>>>();
+
+function resumeMarkerScope(mastra?: Mastra): object {
+  return mastra?.getStorage()?.stores?.workflows ?? (mastra ? unwrapMastraTracingProxy(mastra) : DEFAULT_RESUME_SCOPE);
+}
 
 /**
  * Marks a resume of `toolCallId` on `runId` as in flight in this process,
  * synchronously, so a concurrent resume of the same tool call can fail fast
- * instead of queueing on the execution claim (#27365).
+ * instead of queueing on the execution claim (#27365). Scoped by workflow
+ * store (or unwrapped Mastra instance when storeless) so independent same-ID
+ * runs on separate stores do not block each other's resumes.
  *
  * @returns A release function, or `undefined` when that tool call already has
  * a resume in flight. Release is idempotent and only clears its own marker.
  */
-export function markResumeInFlight(runId: string, toolCallId: string): (() => void) | undefined {
-  let byToolCall = inFlightResumes.get(runId);
+export function markResumeInFlight(runId: string, toolCallId: string, mastra?: Mastra): (() => void) | undefined {
+  const scope = resumeMarkerScope(mastra);
+  let byRun = inFlightResumes.get(scope);
+  if (!byRun) inFlightResumes.set(scope, (byRun = new Map()));
+  let byToolCall = byRun.get(runId);
   if (byToolCall?.has(toolCallId)) return undefined;
-  if (!byToolCall) inFlightResumes.set(runId, (byToolCall = new Map()));
+  if (!byToolCall) byRun.set(runId, (byToolCall = new Map()));
   const token = Symbol(toolCallId);
   byToolCall.set(toolCallId, token);
   return () => {
-    const current = inFlightResumes.get(runId);
+    const currentByRun = inFlightResumes.get(scope);
+    const current = currentByRun?.get(runId);
     if (current?.get(toolCallId) !== token) return;
     current.delete(toolCallId);
-    if (current.size === 0) inFlightResumes.delete(runId);
+    if (current.size === 0) currentByRun?.delete(runId);
+    if (currentByRun?.size === 0) inFlightResumes.delete(scope);
   };
 }
 
@@ -435,11 +447,14 @@ export function markResumeInFlight(runId: string, toolCallId: string): (() => vo
  * Clears the in-flight marker for a tool call whose resumed segment is
  * suspending again, so a later resume of it is not treated as a duplicate.
  */
-export function clearResumeInFlight(runId: string, toolCallId: string): void {
-  const current = inFlightResumes.get(runId);
+export function clearResumeInFlight(runId: string, toolCallId: string, mastra?: Mastra): void {
+  const scope = resumeMarkerScope(mastra);
+  const byRun = inFlightResumes.get(scope);
+  const current = byRun?.get(runId);
   if (!current) return;
   current.delete(toolCallId);
-  if (current.size === 0) inFlightResumes.delete(runId);
+  if (current.size === 0) byRun?.delete(runId);
+  if (byRun?.size === 0) inFlightResumes.delete(scope);
 }
 
 interface PendingColdBuild {
@@ -585,6 +600,7 @@ export function markRunActive(runId: string): () => void {
  */
 export function __resetRunRegistryActivityForTests(): void {
   activeRuns.clear();
+  inFlightResumes = new WeakMap();
   if (activityHeartbeat) {
     clearInterval(activityHeartbeat);
     activityHeartbeat = undefined;
