@@ -182,14 +182,18 @@ describe('issue #17218: tool approval decisions round-trip on recall', () => {
     const { fullStreamChunks, stored, toolResults, v6 } = await runApprovalFlow('decline');
     expect(mockFindUser).toHaveBeenCalledTimes(0);
 
-    // Public result access remains compatible even though persisted history uses output-denied.
-    const isDenialResult = (chunk: (typeof toolResults)[number]) =>
-      chunk.type === 'tool-result' &&
-      chunk.payload.toolCallId === TOOL_CALL_ID &&
-      chunk.payload.toolName === 'findUserTool' &&
-      chunk.payload.result === DECLINE_REASON;
-    expect(toolResults.filter(isDenialResult)).toHaveLength(1);
-    expect(fullStreamChunks.filter(isDenialResult)).toHaveLength(1);
+    // The resumed stream reports the denial once, and never as a result of the tool.
+    const forCall = fullStreamChunks.filter(
+      chunk => 'toolCallId' in chunk.payload && chunk.payload.toolCallId === TOOL_CALL_ID,
+    );
+    expect(forCall.filter(chunk => chunk.type === 'tool-output-denied').map(chunk => chunk.payload)).toEqual([
+      expect.objectContaining({
+        toolName: 'findUserTool',
+        approval: expect.objectContaining({ approved: false, reason: DECLINE_REASON }),
+      }),
+    ]);
+    expect(forCall.filter(chunk => chunk.type === 'tool-result')).toEqual([]);
+    expect(toolResults).toEqual([]);
 
     // Stored MastraToolInvocation should be a denial, not a plain successful result.
     expect(stored).toBeDefined();

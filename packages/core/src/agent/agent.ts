@@ -2971,9 +2971,9 @@ export class Agent<
 
     const parentSpan = tracingContext?.currentSpan ?? resolveCurrentSpan();
     const skillsSpan = parentSpan?.createChildSpan({
-      type: SpanType.SKILL_RESOLUTION,
-      name: 'resolve-skills',
-      attributes: { agentId: this.id },
+      type: SpanType.SKILL_ACTION,
+      name: 'skill:resolve',
+      attributes: { operation: 'resolve' as const, agentId: this.id },
     });
 
     const resolution = executeWithContext({
@@ -3689,7 +3689,20 @@ export class Agent<
           (processorWorkflowHasPhaseRestrictions(processor) || processorWorkflowRequiresDurableExecution(processor)),
       )
     ) {
-      for (const [index, processor] of validProcessors.entries()) {
+      // A combined workflow computes its state signals once all its processors have run. A top-level processor computes
+      // its signal in its own turn, so a signal provider's processor that does nothing else goes last to see what the
+      // others left in context. The caller's own processors keep the order they were configured in.
+      const isProviderStateSignal = (processor: (typeof validProcessors)[number]) =>
+        !isProcessorWorkflow(processor) &&
+        !!processor.computeStateSignal &&
+        !processor.processInputStep &&
+        getProcessorWorkflowPhases(processor).length === 1 &&
+        this.#signalProviderProcessors.includes(processor);
+      const orderedProcessors = [
+        ...validProcessors.filter(processor => !isProviderStateSignal(processor)),
+        ...validProcessors.filter(isProviderStateSignal),
+      ];
+      for (const [index, processor] of orderedProcessors.entries()) {
         if (isProcessorWorkflow(processor)) {
           if (!processor.type) {
             processor.type = 'processor';
@@ -3701,7 +3714,7 @@ export class Agent<
           processor.processorIndex = index;
         }
       }
-      return validProcessors as T[];
+      return orderedProcessors as T[];
     }
 
     // A single processor already has direct phase dispatch, shared state, tracing,
@@ -7992,8 +8005,10 @@ export class Agent<
                 : {};
             const resolvedHasOwnMemoryConfig = resolvedDefaultOptions?.memory !== undefined;
             // The supervisor's own memory becomes the sub-agent's memory for this run
-            // only, handed over through `#createResolvedMemoryHandoff` below.
-            const inheritParentMemory = resolvedAgent instanceof Agent && !resolvedAgent.hasOwnMemory();
+            // only, handed over through `#createResolvedMemoryHandoff` below. A memory
+            // this agent itself inherited is not its own, so it goes no further down.
+            const inheritParentMemory =
+              resolvedAgent instanceof Agent && !resolvedAgent.hasOwnMemory() && this.hasOwnMemory();
 
             // Propagate parent memory to the resolved agent if it doesn't have its own.
             // This must happen before rejection handling so the rejection path can

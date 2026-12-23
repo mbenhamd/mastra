@@ -20,6 +20,7 @@ import { Mastra } from '../../mastra';
 import { InMemoryStore } from '../../storage';
 import { createTool } from '../../tools';
 import { Agent } from '../agent';
+import { agentThreadStreamTopic } from '../thread-stream-topic';
 import { convertArrayToReadableStream, MockLanguageModelV2 } from './mock-model';
 
 // The thread-stream runtime and this registry both read `MASTRA_SUSPENDED_RUN_TTL_MS`
@@ -124,6 +125,13 @@ function createSetup() {
 }
 
 async function suspendRun(agent: Agent) {
+  // The run parks, which starts its TTL, only after its stream has ended. A caller that moved the
+  // clock before that would have the run park at the moved time.
+  const parked = new Promise<void>(resolve => {
+    void agent.getPubSub()!.subscribe(agentThreadStreamTopic(RESOURCE_ID, SUSPENDED_THREAD_ID), event => {
+      if (event.data.type === 'run-suspended') resolve();
+    });
+  });
   const stream = await agent.stream('Find the user with name - Dero Israel', {
     requireToolApproval: true,
     memory: { thread: SUSPENDED_THREAD_ID, resource: RESOURCE_ID },
@@ -135,6 +143,7 @@ async function suspendRun(agent: Agent) {
     }
   }
   expect(toolCallId).toBeTruthy();
+  await parked;
   return { runId: stream.runId, toolCallId };
 }
 
