@@ -6010,14 +6010,15 @@ export class DurableAgent<
         runId,
       });
       persistedInput = current?.context?.input as DurableAgenticWorkflowInput | undefined;
-      // The segment's `autoResumeSuspendedTools`: the resume's own value, else the run's latest, never the agent
-      // default merged into `resolvedOptions`. Left unset, the run keeps the value in its workflow input. (#30190)
+      // The segment's `autoResumeSuspendedTools`: explicit resume option, else the latest persisted suspension
+      // (which another host may have updated), else the warm entry / persisted initial value — never the agent
+      // default merged into `resolvedOptions`. (#30190)
       const runAutoResume =
         options?.autoResumeSuspendedTools ??
         (coldSnapshot
           ? (findLatestSuspendedAutoResume(coldSnapshot) ?? persistedInput?.options?.autoResumeSuspendedTools)
-          : (entry.autoResumeSuspendedTools ??
-            (current ? findLatestSuspendedAutoResume(current) : undefined) ??
+          : ((current ? findLatestSuspendedAutoResume(current) : undefined) ??
+            entry.autoResumeSuspendedTools ??
             persistedInput?.options?.autoResumeSuspendedTools));
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing

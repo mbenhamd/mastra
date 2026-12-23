@@ -19743,11 +19743,10 @@ export class Agent<
     const resumeTracingOptions = { ...resolvedOptions.tracingOptions, hideInput, hideOutput, requestContextKeys };
     // Scoped runs execute on a run-scoped copy of the request context.
     resumeRequestContext = (resolvedOptions.requestContext as typeof resumeRequestContext) ?? resumeRequestContext;
-    // The segment's `autoResumeSuspendedTools`: the resume's own value, else the run's latest, never the agent default
-    // merged into `resolvedOptions`. Its next suspension persists it, and the thread runtime keeps it for the run.
-    // Left unset, the run keeps the value in its workflow input. (#30190)
-    const runAutoResume =
-      options?.autoResumeSuspendedTools ?? (coldSnapshot ? coldRunAutoResume : entry.autoResumeSuspendedTools);
+    // The segment's `autoResumeSuspendedTools`: explicit resume option (or cold snapshot value). On a warm
+    // resume we defer fallback to `current` / `entry` until `current` is loaded below so a stale warm entry
+    // cannot overwrite a newer suspension value persisted by another host (or leak into `untilIdle` re-entry).
+    const runAutoResume = options?.autoResumeSuspendedTools ?? (coldSnapshot ? coldRunAutoResume : undefined);
 
     // Delegate to the idle-loop wrapper when `untilIdle` is set. Strip
     // `untilIdle` before passing to the wrapper so the inner agent.resume()
@@ -19827,6 +19826,7 @@ export class Agent<
       const effectiveRunAutoResume =
         runAutoResume ??
         (current ? findLatestSuspendedAutoResume(current) : undefined) ??
+        entry.autoResumeSuspendedTools ??
         persistedInput?.options?.autoResumeSuspendedTools;
       // The row is gone once a run finishes (possibly in another process). When
       // this process already ran a segment of the run (settled above), a missing
