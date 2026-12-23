@@ -2570,15 +2570,18 @@ export class MemoryPG extends MemoryStorage {
       const tableName = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
       const query = `
         ${selectStatement} FROM ${tableName}
-        WHERE id IN (${inPlaceholders(messageIds.length)})
+        WHERE id = ANY($1::text[])
         ORDER BY "createdAt" DESC
       `;
-      const resultRows = await this.#db.readClient.manyOrNone(query, messageIds);
+      const resultRows = await this.#db.readClient.manyOrNone(query, [messageIds]);
 
-      const list = new MessageList().add(
-        resultRows.map(row => this.parseRow(row)) as (MastraMessageV1 | MastraDBMessage)[],
-        'memory',
-      );
+      const messages = resultRows.map(row => this.parseRow(row));
+      // MessageList re-sorts after each out-of-order insertion. Sort format-2 rows once, stably.
+      // Legacy tool results consult previously added calls, so preserve their input order.
+      if (messages.every(message => message.content?.format === 2)) {
+        messages.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      }
+      const list = new MessageList().add(messages, 'memory');
       return { messages: list.get.all.db() };
     } catch (rawError) {
       throw this.createAndTrackSafeStorageError({

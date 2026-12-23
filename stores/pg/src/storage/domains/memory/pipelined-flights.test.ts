@@ -501,22 +501,49 @@ describe.each([
     });
   });
 
+  it('does not fill a legacy tool result with arguments from an older call in another thread', async () => {
+    const call = message(await storedThread(), new Date('2026-02-01T00:00:00Z'));
+    const result = message(await storedThread(), new Date('2026-02-02T00:00:00Z'));
+    const tool = { toolName: 'weather', toolCallId: 'call-1' };
+    call.role = 'assistant';
+    call.content.parts = [
+      { type: 'tool-invocation', toolInvocation: { ...tool, state: 'call', args: { city: 'Berlin' } } },
+    ];
+    await memory.saveMessages({ messages: [call, result] });
+    // Older rows stored the tool result as an array without its original arguments.
+    await store.db.none(`UPDATE ${messagesTable} SET role = 'tool', type = 'tool-result', content = $1 WHERE id = $2`, [
+      JSON.stringify([{ ...tool, type: 'tool-result', result: 'clear' }]),
+      result.id,
+    ]);
+
+    const { messages } = await memory.listMessagesById({ messageIds: [call.id, result.id] });
+    expect(messages.map(row => row.id)).toEqual([call.id, result.id]);
+    const part = messages[1]!.content.parts.find(part => part.type === 'tool-invocation');
+    expect(part?.toolInvocation.args).toEqual({});
+  });
+
   describe('updateMessages', () => {
     const messageWrites = () => sent.filter(({ sql }) => /^UPDATE\s+\S*mastra_messages"/.test(sql));
 
-    it('updates existing messages among more than 65,535 distinct IDs', async () => {
+    it('reads and updates existing messages among more than 65,535 distinct IDs', async () => {
       const thread = await storedThread();
-      const first = message(thread);
-      const last = message(thread);
+      const first = message(thread, new Date('2026-02-02T00:00:00Z'));
+      const last = message(thread, new Date('2026-02-01T00:00:00Z'));
       await memory.saveMessages({ messages: [first, last] });
       const missing = Array.from({ length: 65_534 }, (_, i) => ({ id: `missing-${i}`, role: 'user' as const }));
 
-      const updated = await memory.updateMessages({
-        messages: [{ id: first.id, role: 'assistant' }, ...missing, { id: last.id, role: 'assistant' }],
-      });
-
+      const edits = [
+        { id: first.id, role: 'assistant' as const },
+        ...missing,
+        { id: last.id, role: 'assistant' as const },
+      ];
+      const updated = await memory.updateMessages({ messages: edits });
+      // Memory.updateMessages also looks up the full set of requested IDs outside the write transaction.
+      const persisted = await memory.listMessagesById({ messageIds: edits.map(edit => edit.id) });
       expect(updated.map(row => row.id).sort()).toEqual([first.id, last.id].sort());
       expect(updated.every(row => row.role === 'assistant')).toBe(true);
+      expect(persisted.messages.map(row => row.id)).toEqual([last.id, first.id]);
+      expect(persisted.messages.every(row => row.role === 'assistant')).toBe(true);
     }, 30_000);
 
     it('batches like edits while preserving omitted fields, merged metadata and the last edit per id', async () => {
