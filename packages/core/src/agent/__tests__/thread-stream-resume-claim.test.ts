@@ -254,7 +254,12 @@ function isRetakeOwner(owner: string): boolean {
  * (`openTools`, closed again with `closeTools`); a tool called in a process named in `hangIn` never returns. With
  * `retainThreadTopics` the broker keeps thread topics and replays them to a new subscriber.
  */
-async function cluster({ approval = false, hangIn = [] as string[], retainThreadTopics = false } = {}) {
+async function cluster({
+  approval = false,
+  twoApprovals = false,
+  hangIn = [] as string[],
+  retainThreadTopics = false,
+} = {}) {
   const emitter = new EventEmitter();
   emitter.setMaxListeners(0);
   const leases = new EventEmitterPubSub();
@@ -269,12 +274,21 @@ async function cluster({ approval = false, hangIn = [] as string[], retainThread
       const results = prompt.flatMap(message =>
         message.role === 'tool' ? message.content.filter(part => part.type === 'tool-result') : [],
       ).length;
-      const toolName = results === 0 ? 'inspect' : approval && results === 1 ? 'step' : undefined;
+      const toolName =
+        results === 0
+          ? 'inspect'
+          : (approval || twoApprovals) && results === 1
+            ? 'step'
+            : twoApprovals && results === 2
+              ? 'step'
+              : undefined;
+      const toolCallId =
+        toolName === 'step' && results === 2 ? 'call-step-2' : toolName ? `call-${toolName}` : undefined;
       return {
         stream: convertArrayToReadableStream([
           { type: 'stream-start', warnings: [] },
-          ...(toolName
-            ? [{ type: 'tool-call' as const, toolCallId: `call-${toolName}`, toolName, input: '{}' }]
+          ...(toolName && toolCallId
+            ? [{ type: 'tool-call' as const, toolCallId, toolName, input: '{}' }]
             : [
                 { type: 'text-start' as const, id: 'text' },
                 { type: 'text-delta' as const, id: 'text', delta: ANSWER },
@@ -1755,5 +1769,44 @@ describe('thread identity on durable execution claims', () => {
     await reader.done;
     expectAnswered(reader);
     await vi.waitFor(async () => expect(await c.leaseOwner()).toBeUndefined(), { timeout: 5_000 });
+  }, 30_000);
+
+  it('abortThreadStream on A cancels an evented durable run parked again on B and refuses late approval on C', async () => {
+    const c = await cluster({ twoApprovals: true });
+    const apiA = await c.boot('api-a', { workers: false });
+    const apiB = await c.boot('api-b', { workers: false });
+    const apiC = await c.boot('api-c', { workers: false });
+    await c.boot('worker', { workers: true });
+
+    const { runId } = await parkRun(c, apiA);
+    const resumed = drain(await apiB.agent.approveToolCall({ runId, toolCallId: 'call-step' }));
+    await vi.waitFor(
+      () =>
+        expect(
+          resumed.parts.some(part => part.type === 'tool-call-approval' && part.payload?.toolCallId === 'call-step-2'),
+        ).toBe(true),
+      { timeout: 10_000 },
+    );
+    await vi.waitFor(
+      () => {
+        expect(apiA.holdsParked(runId)).toBe(false);
+        expect(apiB.holdsParked(runId)).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
+
+    expect(apiA.agent.abortThreadStream({ resourceId: RESOURCE, threadId: c.threadId })).toBe(true);
+
+    await vi.waitFor(
+      async () => {
+        const status = await c.runStatus(runId);
+        expect(status === undefined || status === 'canceled').toBe(true);
+      },
+      { timeout: 5_000 },
+    );
+
+    const stepRunsBeforeLate = c.executions.filter(execution => execution.tool === 'step').length;
+    await expect(apiC.agent.approveToolCall({ runId, toolCallId: 'call-step-2' })).rejects.toThrow();
+    expect(c.executions.filter(execution => execution.tool === 'step').length).toBe(stepRunsBeforeLate);
   }, 30_000);
 });

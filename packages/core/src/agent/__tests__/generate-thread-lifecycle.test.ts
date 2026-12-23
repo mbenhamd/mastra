@@ -26,6 +26,7 @@ function makeAgent(
     agentOverrides?: Record<string, unknown>;
     twoTools?: boolean;
     toolDelayMs?: number;
+    modelDelayMs?: number;
   } = {},
 ) {
   const prompts: string[] = [];
@@ -36,7 +37,7 @@ function makeAgent(
     const last = prompt.at(-1) as { role?: string } | undefined;
     const hasC1 = serialized.includes('"c1"') && serialized.includes('"tool-result"');
     const hasC2 = serialized.includes('"c2"') && serialized.includes('"tool-result"');
-    if (last?.role === 'user' && serialized.includes('NEEDTOOL') && !hasC1) return 'call-c1';
+    if (last?.role === 'user' && JSON.stringify(last).includes('NEEDTOOL') && !hasC1) return 'call-c1';
     if (options.twoTools && last?.role !== 'user' && serialized.includes('NEEDTOOL') && hasC1 && !hasC2) {
       return 'call-c2';
     }
@@ -44,6 +45,7 @@ function makeAgent(
   };
   const model = new MockLanguageModelV2({
     doGenerate: async ({ prompt }: any) => {
+      if (options.modelDelayMs) await new Promise(resolve => setTimeout(resolve, options.modelDelayMs));
       const action = nextStep(prompt);
       if (action === 'call-c1' || action === 'call-c2') {
         const toolCallId = action === 'call-c1' ? 'c1' : 'c2';
@@ -62,6 +64,7 @@ function makeAgent(
       };
     },
     doStream: async ({ prompt }: any) => {
+      if (options.modelDelayMs) await new Promise(resolve => setTimeout(resolve, options.modelDelayMs));
       const action = nextStep(prompt);
       const parts: any[] =
         action === 'call-c1' || action === 'call-c2'
@@ -1367,39 +1370,65 @@ describe('generate() thread lifecycle, resumeGenerate(), and early-failure clean
   );
 
   it.each(['abortRunStream', 'abortThreadStream'] as const)(
-    'falls back locally and cleans up storage when %s is called on A after B dies and its lease lapses',
+    'falls back locally and cleans up storage immediately when %s is called on A after B dies and its lease lapses',
     async abortMethod => {
       const pubsub = createCrossProcessPubSub();
       const sideA = makeAgent('approval', { pubsub, twoTools: true });
       const sideB = makeAgent('approval', { pubsub, storage: sideA.storage, twoTools: true });
+      const sideC = makeAgent('approval', { pubsub, storage: sideA.storage, twoTools: true });
       const runtimeB = new AgentThreadStreamRuntime();
-      const otherB = agentInOtherProcess(sideB.agent, runtimeB);
+      const runtimeC = new AgentThreadStreamRuntime();
+      const others = agentsInOtherProcesses([
+        [sideB.agent, runtimeB],
+        [sideC.agent, runtimeC],
+      ]);
+      const [agentB, agentC] = others.agents;
+      const publishedAbortRequests: unknown[] = [];
+      let trackAborts = false;
+      const originalPublish = pubsub.publish.bind(pubsub);
+      pubsub.publish = (async (topic: string, event: any) => {
+        if (trackAborts && event?.data?.type === 'run-abort-requested') {
+          publishedAbortRequests.push(event.data);
+        }
+        return originalPublish(topic, event);
+      }) as typeof pubsub.publish;
       try {
         const parked = await sideA.agent.generate('NEEDTOOL', { memory });
         expect(parked.finishReason).toBe('suspended');
         const runId = parked.runId;
 
-        const step2 = await otherB.agent.approveToolCallGenerate({ runId, toolCallId: 'c1' });
+        const step2 = await agentB!.approveToolCallGenerate({ runId, toolCallId: 'c1' });
         expect(step2.finishReason).toBe('suspended');
 
         await vi.waitFor(() => {
           expect(agentThreadStreamRuntime.isRunParked(runId, sideA.agent.getPubSub())).toBe(false);
         });
 
-        // Simulate B dying and its lease lapsing (without emitting any terminal event).
+        // Genuinely kill B (stop its renewal timers and subscriptions) and lapse its lease.
         const ownerB = await pubsub.getLeaseOwner(threadKey);
         expect(ownerB).toBeTruthy();
+        runtimeB.resetForTests(sideB.agent.getPubSub());
         await pubsub.releaseLease(threadKey, ownerB!);
         expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+        trackAborts = true;
 
+        const t0 = Date.now();
         const stopped =
           abortMethod === 'abortRunStream' ? sideA.agent.abortRunStream(runId) : sideA.agent.abortThreadStream(thread);
         expect(stopped).toBe(true);
 
-        // `#leaseOwnerNamingRun` waits out the lease TTL before confirming B did not retake it.
+        // Immediately send a new message on A without waiting — Stop must still close the
+        // stored run quickly and answer the message without a lease-TTL stall.
+        const before = sideA.prompts.length;
+        const wake = sideA.agent.sendSignal(
+          { type: 'user-message', contents: 'AFTER_DEAD_B_STOP' },
+          { ...thread, ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'wake' } },
+        );
+        await wake.accepted;
+
         await vi.waitFor(
           async () => {
-            expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, sideA.agent.getPubSub())).toBeUndefined();
+            expect(sideA.prompts.slice(before).some(p => p.includes('AFTER_DEAD_B_STOP'))).toBe(true);
             const workflowsStore = await sideA.storage.getStore('workflows');
             const snap = await workflowsStore?.getWorkflowRunById({
               runId,
@@ -1407,24 +1436,22 @@ describe('generate() thread lifecycle, resumeGenerate(), and early-failure clean
             });
             expect(snap).toBeNull();
           },
-          { timeout: 22_000 },
+          { timeout: 5_000 },
         );
+        expect(Date.now() - t0).toBeLessThan(3_000);
+        // Proves local fallback ran rather than forwarding to a live B.
+        expect(publishedAbortRequests).toEqual([]);
 
-        // Thread is immediately usable again on A.
-        const before = sideA.prompts.length;
-        const wake = sideA.agent.sendSignal(
-          { type: 'user-message', contents: 'AFTER_DEAD_B_STOP' },
-          { ...thread, ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'wake' } },
-        );
-        expect((await wake.accepted).action).toBe('wake');
-        await vi.waitFor(() => {
-          expect(sideA.prompts.slice(before).some(p => p.includes('AFTER_DEAD_B_STOP'))).toBe(true);
-        });
+        // Late approval on a third instance C must be refused and never run the tool.
+        const runsBeforeLate = sideC.getToolRuns();
+        await expect(agentC!.approveToolCallGenerate({ runId, toolCallId: 'c2' })).rejects.toThrow();
+        expect(sideC.getToolRuns()).toBe(runsBeforeLate);
       } finally {
-        otherB.restore();
+        runtimeB.resetForTests(sideB.agent.getPubSub());
+        runtimeC.resetForTests(sideC.agent.getPubSub());
+        others.restore();
       }
     },
-    30_000,
   );
 
   it('rejects a remote busy-thread wait immediately when aborted while subscribe() is still pending and unsubscribes once it settles', async () => {
@@ -1503,91 +1530,151 @@ describe('generate() thread lifecycle, resumeGenerate(), and early-failure clean
     }
   });
 
-  it('answers a message sent from a subscribed third instance C while B is taking over an approval exactly once', async () => {
-    const pubsub = createCrossProcessPubSub();
-    const sideA = makeAgent('approval', { pubsub });
-    const sideB = makeAgent('approval', { pubsub, storage: sideA.storage, toolDelayMs: 60 });
-    const sideC = makeAgent('approval', { pubsub, storage: sideA.storage });
-    const runtimeB = new AgentThreadStreamRuntime();
-    const runtimeC = new AgentThreadStreamRuntime();
-    const others = agentsInOtherProcesses([
-      [sideB.agent, runtimeB],
-      [sideC.agent, runtimeC],
-    ]);
-    const [agentB, agentC] = others.agents;
+  it.each(['both-admit-async', 'b-admits-before-a-sees-enqueue'] as const)(
+    'answers a message sent from a subscribed third instance C while B is taking over an approval exactly once (%s)',
+    async raceMode => {
+      const pubsub = createCrossProcessPubSub();
+      const sideA = makeAgent('approval', { pubsub });
+      const sideB = makeAgent('approval', { pubsub, storage: sideA.storage, toolDelayMs: 60 });
+      const sideC = makeAgent('approval', { pubsub, storage: sideA.storage });
+      const runtimeB = new AgentThreadStreamRuntime();
+      const runtimeC = new AgentThreadStreamRuntime();
+      const others = agentsInOtherProcesses([
+        [sideB.agent, runtimeB],
+        [sideC.agent, runtimeC],
+      ]);
+      const [agentB, agentC] = others.agents;
 
-    let enteredReg!: () => void;
-    const hitReg = new Promise<void>(resolve => {
-      enteredReg = resolve;
-    });
-    let releaseReg!: () => void;
-    const regGate = new Promise<void>(resolve => {
-      releaseReg = resolve;
-    });
-    let parkedRunId: string | undefined;
-    let heldOnce = false;
-    const originalPublish = pubsub.publish.bind(pubsub);
-    pubsub.publish = (async (topic: string, event: any) => {
-      if (!heldOnce && parkedRunId && event?.data?.type === 'run-registered' && event?.data?.runId === parkedRunId) {
-        heldOnce = true;
-        enteredReg();
-        await regGate;
-      }
-      return originalPublish(topic, event);
-    }) as typeof pubsub.publish;
-
-    let subC: Awaited<ReturnType<typeof sideC.agent.subscribeToThread>> | undefined;
-    try {
-      subC = await agentC!.subscribeToThread(thread);
-      void (async () => {
-        try {
-          for await (const _chunk of subC!.stream) {
-            void _chunk;
-          }
-        } catch {
-          // ignore
+      let enteredReg!: () => void;
+      const hitReg = new Promise<void>(resolve => {
+        enteredReg = resolve;
+      });
+      let releaseReg!: () => void;
+      const regGate = new Promise<void>(resolve => {
+        releaseReg = resolve;
+      });
+      let parkedRunId: string | undefined;
+      let heldOnce = false;
+      let delayAdmissions = false;
+      const delayedDeliveries: Array<() => void> = [];
+      let aControlCallback: ((event: any, ack?: any) => any) | undefined;
+      let capturingAControl = false;
+      let heldAEnqueue: (() => void) | undefined;
+      let releaseAEnqueue!: () => void;
+      const aSawBAdmission = new Promise<void>(resolve => {
+        releaseAEnqueue = resolve;
+      });
+      const origSubscribe = pubsub.subscribe.bind(pubsub);
+      pubsub.subscribe = (async (topic: string, cb: any) => {
+        if (raceMode === 'b-admits-before-a-sees-enqueue' && topic.startsWith('agent.thread-stream.')) {
+          if (capturingAControl && !aControlCallback) aControlCallback = cb;
+          const wrapped = (event: any, ack?: any) => {
+            if (cb === aControlCallback && event?.data?.type === 'signal-enqueued' && parkedRunId && !heldAEnqueue) {
+              // Defer A's signal-enqueued until B's user-message-admitted has already
+              // reached A while A has no pending thread work.
+              heldAEnqueue = () => cb(event, ack);
+              void aSawBAdmission.then(() => heldAEnqueue?.());
+              return;
+            }
+            const res = cb(event, ack);
+            if (cb === aControlCallback && event?.data?.type === 'user-message-admitted' && heldAEnqueue) {
+              releaseAEnqueue();
+            }
+            return res;
+          };
+          return origSubscribe(topic, wrapped);
         }
-      })();
+        return origSubscribe(topic, cb);
+      }) as typeof pubsub.subscribe;
 
-      const parked = await sideA.agent.generate('NEEDTOOL', { memory });
-      expect(parked.finishReason).toBe('suspended');
-      parkedRunId = parked.runId;
+      const originalPublish = pubsub.publish.bind(pubsub);
+      pubsub.publish = (async (topic: string, event: any) => {
+        if (!heldOnce && parkedRunId && event?.data?.type === 'run-registered' && event?.data?.runId === parkedRunId) {
+          heldOnce = true;
+          enteredReg();
+          await regGate;
+        }
+        if (raceMode === 'both-admit-async' && delayAdmissions && event?.data?.type === 'user-message-admitted') {
+          // Deliver admissions asynchronously after both A and B finish admitting
+          // signal-enqueued, reproducing the cross-process dual-admission race.
+          await new Promise<void>(resolve => {
+            delayedDeliveries.push(resolve);
+            if (delayedDeliveries.length >= 2) {
+              const pending = delayedDeliveries.splice(0);
+              setTimeout(() => pending.forEach(fn => fn()), 10);
+            }
+          });
+        }
+        return originalPublish(topic, event);
+      }) as typeof pubsub.publish;
 
-      await vi.waitFor(() => {
-        expect(runtimeC.getActiveThreadRunId(thread, sideC.agent.getPubSub())).toBe(parked.runId);
-      });
+      let subC: Awaited<ReturnType<typeof sideC.agent.subscribeToThread>> | undefined;
+      try {
+        subC = await agentC!.subscribeToThread(thread);
+        void (async () => {
+          try {
+            for await (const _chunk of subC!.stream) {
+              void _chunk;
+            }
+          } catch {
+            // ignore
+          }
+        })();
 
-      const approvalPromise = agentB!.approveToolCallGenerate({ runId: parked.runId, toolCallId: 'c1' });
-      await hitReg;
+        capturingAControl = true;
+        const parked = await sideA.agent.generate('NEEDTOOL', { memory });
+        capturingAControl = false;
+        expect(parked.finishReason).toBe('suspended');
+        parkedRunId = parked.runId;
 
-      const tag = 'TAKEOVER_FROM_SUBSCRIBED_C';
-      const sent = agentC!.sendSignal(
-        { type: 'user-message', contents: tag },
-        { ...thread, ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'wake' } },
-      );
-      expect((await sent.accepted).action).toBe('deliver');
+        await vi.waitFor(() => {
+          expect(runtimeC.getActiveThreadRunId(thread, sideC.agent.getPubSub())).toBe(parked.runId);
+        });
 
-      releaseReg();
-      const resumed = await approvalPromise;
-      expect(resumed.finishReason).toBe('stop');
+        const approvalPromise = agentB!.approveToolCallGenerate({ runId: parked.runId, toolCallId: 'c1' });
+        await hitReg;
 
-      await vi.waitFor(async () => {
-        expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
-        expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, sideA.agent.getPubSub())).toBeUndefined();
-      });
-      await new Promise(resolve => setTimeout(resolve, 150));
+        delayAdmissions = true;
+        const tag = `TAKEOVER_FROM_SUBSCRIBED_C_${raceMode}`;
+        const sent = agentC!.sendSignal(
+          { type: 'user-message', contents: tag },
+          { ...thread, ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'wake' } },
+        );
+        expect((await sent.accepted).action).toBe('deliver');
+        if (raceMode === 'both-admit-async') {
+          await new Promise(resolve => setTimeout(resolve, 30));
+          delayedDeliveries.splice(0).forEach(fn => fn());
+        } else {
+          await aSawBAdmission;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
 
-      const totalAnswers =
-        sideA.prompts.filter(p => p.includes(tag)).length +
-        sideB.prompts.filter(p => p.includes(tag)).length +
-        sideC.prompts.filter(p => p.includes(tag)).length;
-      expect(totalAnswers).toBe(1);
-    } finally {
-      releaseReg();
-      subC?.unsubscribe();
-      others.restore();
-    }
-  });
+        releaseReg();
+        const resumed = await approvalPromise;
+        expect(resumed.finishReason).toBe('stop');
+
+        await vi.waitFor(async () => {
+          expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+          expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, sideA.agent.getPubSub())).toBeUndefined();
+        });
+        await new Promise(resolve => setTimeout(resolve, 150));
+
+        const totalAnswers =
+          sideA.prompts.filter(p => p.includes(tag)).length +
+          sideB.prompts.filter(p => p.includes(tag)).length +
+          sideC.prompts.filter(p => p.includes(tag)).length;
+        expect(totalAnswers).toBe(1);
+      } finally {
+        releaseAEnqueue();
+        delayedDeliveries.splice(0).forEach(fn => fn());
+        releaseReg();
+        subC?.unsubscribe();
+        runtimeB.resetForTests(sideB.agent.getPubSub());
+        runtimeC.resetForTests(sideC.agent.getPubSub());
+        others.restore();
+      }
+    },
+  );
 
   it('drains input queued on A behind a parked run after B moves on with a new turn', async () => {
     const pubsub = createCrossProcessPubSub();
@@ -1676,152 +1763,38 @@ describe('generate() thread lifecycle, resumeGenerate(), and early-failure clean
     }
   });
 
-  it('cancels an evented durable run parked again on B when abortThreadStream is called on A and refuses late approval on C', async () => {
-    const pubsub = createCrossProcessPubSub();
-    const storage = new InMemoryStore();
-    let toolRuns = 0;
-    const makeEventedSide = (withWorkers: boolean) => {
-      const mem = new MockMemory({ storage });
-      mem.getInputProcessors = async () => [];
-      mem.getOutputProcessors = async () => [];
-      const model = new MockLanguageModelV2({
-        doStream: async ({ prompt }: any) => {
-          const serialized = JSON.stringify(prompt);
-          const hasC1 = serialized.includes('"c1"') && serialized.includes('"tool-result"');
-          const hasC2 = serialized.includes('"c2"') && serialized.includes('"tool-result"');
-          const parts: any[] = !hasC1
-            ? [
-                { type: 'tool-call', toolCallId: 'c1', toolName: 'work', input: '{}' },
-                { type: 'finish', finishReason: 'tool-calls', usage },
-              ]
-            : !hasC2
-              ? [
-                  { type: 'tool-call', toolCallId: 'c2', toolName: 'work', input: '{}' },
-                  { type: 'finish', finishReason: 'tool-calls', usage },
-                ]
-              : [
-                  { type: 'text-start', id: 't' },
-                  { type: 'text-delta', id: 't', delta: 'done' },
-                  { type: 'text-end', id: 't' },
-                  { type: 'finish', finishReason: 'stop', usage },
-                ];
-          return {
-            stream: convertArrayToReadableStream([{ type: 'stream-start', warnings: [] }, ...parts]),
-          };
-        },
-      });
-      const work = createTool({
-        id: 'work',
-        description: 'evented approval tool',
-        inputSchema: z.object({}),
-        requireApproval: true,
-        execute: async () => {
-          toolRuns++;
-          return { ok: true };
-        },
-      } as any);
-      const mastra = new Mastra({
-        agents: {
-          a: new Agent({
-            id: 'evented-abort-agent',
-            name: 'evented-abort-agent',
-            instructions: 'Use work.',
-            model,
-            memory: mem,
-            tools: { work },
-          }),
-        },
-        durable: { executionEngine: 'evented' as const },
-        storage,
-        pubsub,
-        ...(withWorkers ? {} : { workers: false }),
-        logger: false,
-      });
-      return { agent: mastra.getAgent('a'), mastra };
-    };
+  it.each([
+    { first: 'generate' as const, second: 'generate' as const },
+    { first: 'generate' as const, second: 'stream' as const },
+    { first: 'stream' as const, second: 'generate' as const },
+    { first: 'stream' as const, second: 'stream' as const },
+  ])(
+    'wakes a waiting $second turn when the running $first turn parks on approval',
+    async ({ first, second }) => {
+      const { agent } = makeAgent('approval', { modelDelayMs: 80 });
 
-    const sideA = makeEventedSide(true);
-    const sideB = makeEventedSide(false);
-    const sideC = makeEventedSide(false);
-    const runtimeB = new AgentThreadStreamRuntime();
-    const runtimeC = new AgentThreadStreamRuntime();
-    const others = agentsInOtherProcesses([
-      [sideB.agent, runtimeB],
-      [sideC.agent, runtimeC],
-    ]);
-    const [agentB, agentC] = others.agents;
-    const drainParts = (output: { fullStream: AsyncIterable<any> }) => {
-      const parts: any[] = [];
-      void (async () => {
-        try {
-          for await (const part of output.fullStream) parts.push(part);
-        } catch {
-          // ignore
-        }
-      })();
-      return parts;
-    };
-    try {
-      await sideA.mastra.startWorkers();
-      const first = await sideA.agent.stream('NEEDTOOL', { memory });
-      const firstParts = drainParts(first);
-      await vi.waitFor(
-        () => {
-          expect(firstParts.some(part => part.type === 'tool-call-approval')).toBe(true);
-        },
-        { timeout: 5_000 },
-      );
-      const runId = first.runId;
-      await vi.waitFor(
-        () => {
-          expect(agentThreadStreamRuntime.isRunParked(runId, sideA.agent.getPubSub())).toBe(true);
-        },
-        { timeout: 5_000 },
-      );
+      const firstPromise =
+        first === 'generate'
+          ? agent.generate('NEEDTOOL', { memory })
+          : agent.stream('NEEDTOOL', { memory }).then(async out => {
+              await out.consumeStream();
+              return { finishReason: await out.finishReason };
+            });
 
-      const resumed = await agentB!.approveToolCall({ runId, toolCallId: 'c1' });
-      const resumedParts = drainParts(resumed);
-      await vi.waitFor(
-        () => {
-          expect(
-            resumedParts.some(part => part.type === 'tool-call-approval' && part.payload?.toolCallId === 'c2'),
-          ).toBe(true);
-        },
-        { timeout: 5_000 },
-      );
-      await vi.waitFor(
-        () => {
-          expect(agentThreadStreamRuntime.isRunParked(runId, sideA.agent.getPubSub())).toBe(false);
-          expect(runtimeB.isRunParked(runId, sideB.agent.getPubSub())).toBe(true);
-        },
-        { timeout: 5_000 },
-      );
+      // Start the second turn while the first is still running on the thread.
+      await new Promise(resolve => setTimeout(resolve, 25));
+      const secondPromise =
+        second === 'generate'
+          ? agent.generate('SECOND_TURN_WHILE_FIRST_PARKS', { memory })
+          : agent.stream('SECOND_TURN_WHILE_FIRST_PARKS', { memory }).then(async out => {
+              await out.consumeStream();
+              return { finishReason: await out.finishReason };
+            });
 
-      expect(sideA.agent.abortThreadStream(thread)).toBe(true);
-
-      await vi.waitFor(
-        async () => {
-          const workflowsStore = await storage.getStore('workflows');
-          const snap = await workflowsStore?.getWorkflowRunById({
-            runId,
-            workflowName: 'durable-agentic-loop',
-          });
-          const status = typeof snap?.snapshot === 'object' ? snap.snapshot.status : undefined;
-          expect(snap === null || status === 'canceled').toBe(true);
-        },
-        { timeout: 5_000 },
-      );
-
-      const runsBeforeLate = toolRuns;
-      await expect(agentC!.approveToolCall({ runId, toolCallId: 'c2' })).rejects.toThrow();
-      expect(toolRuns).toBe(runsBeforeLate);
-    } finally {
-      others.restore();
-      await Promise.all([
-        sideA.mastra.shutdown().catch(() => {}),
-        sideB.mastra.shutdown().catch(() => {}),
-        sideC.mastra.shutdown().catch(() => {}),
-      ]);
-    }
-  }, 20_000);
+      const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
+      expect(firstResult.finishReason).toBe('suspended');
+      expect(secondResult.finishReason).toBe('stop');
+    },
+    10_000,
+  );
 });
