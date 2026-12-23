@@ -329,6 +329,19 @@ describe.each([
   });
 
   describe('saveMessages', () => {
+    it('returns an omitted or explicit message type as supplied', async () => {
+      const thread = await storedThread();
+      const untyped = message(thread);
+      const typed = { ...message(thread), type: 'text' as const };
+      const { messages } = await memory.saveMessages({ messages: [untyped, typed] });
+
+      expect(messages.find(row => row.id === untyped.id)).toStrictEqual(untyped);
+      expect(messages.find(row => row.id === typed.id)).toStrictEqual(typed);
+      expect(await store.db.one(`SELECT type FROM ${messagesTable} WHERE id = $1`, [untyped.id])).toEqual({
+        type: 'v2',
+      });
+    });
+
     it('BEGIN, the check and the lock, then the writes with COMMIT, without reading the thread first', async () => {
       const { current } = await takenOver();
       const thread = await storedThread();

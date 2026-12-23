@@ -3185,10 +3185,17 @@ export class MemoryPG extends MemoryStorage {
       const threadIds = new Set<string>();
       const preparedMessages: PreparedSaveMessage[] = [];
       for (const message of rawMessages) {
-        const msgId = message.id;
-        const msgThreadId = message.threadId;
+        const {
+          id: msgId,
+          threadId: msgThreadId,
+          resourceId: msgResourceId,
+          role: msgRole,
+          type: msgType,
+          createdAt: messageCreatedAt,
+          content: rawContent,
+          ...otherFields
+        } = message;
         assertNotQueueThreadId(msgThreadId, 'saveMessages');
-        const msgResourceId = message.resourceId;
         if (!msgThreadId) {
           throw new Error(
             `Expected to find a threadId for message, but couldn't find one. An unexpected error has occurred.`,
@@ -3199,12 +3206,9 @@ export class MemoryPG extends MemoryStorage {
             `Expected to find a resourceId for message, but couldn't find one. An unexpected error has occurred.`,
           );
         }
-        const msgRole = message.role;
-        const msgType = message.type || 'v2';
-        const rawCreatedAt = message.createdAt || new Date();
+        const rawCreatedAt = messageCreatedAt || new Date();
         const createdAt = rawCreatedAt instanceof Date ? new Date(rawCreatedAt.getTime()) : new Date(rawCreatedAt);
         const createdAtIso = toUtcISOString(createdAt);
-        const rawContent = message.content;
         const contentJson = typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent);
         let parsedContent: unknown = rawContent;
         if (typeof rawContent === 'string') {
@@ -3222,17 +3226,18 @@ export class MemoryPG extends MemoryStorage {
           threadId: msgThreadId,
           resourceId: msgResourceId,
           role: msgRole,
-          type: msgType,
+          // The column needs a format marker even when the caller supplied no type.
+          type: msgType || 'v2',
           createdAt,
           createdAtIso,
           contentJson,
           returnMessage: {
-            ...message,
+            ...otherFields,
             id: msgId,
             threadId: msgThreadId,
             resourceId: msgResourceId,
             role: msgRole,
-            type: msgType,
+            ...(msgType !== undefined ? { type: msgType } : {}),
             createdAt: new Date(createdAt.getTime()),
             content: parsedContent as MastraDBMessage['content'],
           },
