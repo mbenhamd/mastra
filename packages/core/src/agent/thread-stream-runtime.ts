@@ -883,6 +883,8 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
   abortDelivery?: Promise<void>;
   /** Shutdown owns this stream's terminal and its lease until running steps settle. */
   shutdownDelivery?: Promise<void>;
+  /** Last confirmed thread lease when durable execution abandonment stopped its renewer. */
+  abandonedLease?: { owner: string; confirmedSentAt: number };
   /** Exact process-attempt owner authenticated by the thread lease. */
   leaseOwner: string;
   /** Terminalize this exact registered stream independently of provider settlement. */
@@ -918,6 +920,8 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
   refusedByRunId?: string;
 };
 
+type ObservedAdmission = { sourceId: string; fromParked: boolean; handedOff?: boolean };
+
 type ThreadControlSubscription = {
   ready: Promise<void>;
   references: number;
@@ -925,7 +929,7 @@ type ThreadControlSubscription = {
   ownedRunIds: Set<string>;
   admittedSignalIds: Set<string>;
   /** For each run, the replica that admitted each signal can hand it to a recovering execution. */
-  observedAdmissionsByRun: Map<string, Map<string, string>>;
+  observedAdmissionsByRun: Map<string, Map<string, ObservedAdmission>>;
   liveAdmittedSignalIds: Set<string>;
   parkedAdmittedSignalIds: Set<string>;
   /**
@@ -1327,7 +1331,17 @@ type AgentThreadRuntimeState = {
   /** Bounded stable signal-id admissions retained beyond run termination. */
   signalAdmissionsByThread: Map<
     string,
-    Map<string, { payloadKey: string; runId: string; expiresAt: number; admissionAttemptId?: string }>
+    Map<
+      string,
+      {
+        payloadKey: string;
+        runId: string;
+        expiresAt: number;
+        admissionAttemptId?: string;
+        forwardedOnly?: boolean;
+        admittedBy?: string;
+      }
+    >
   >;
   /** One unref'd sweep timer evicts expired admissions across otherwise-idle threads. */
   signalAdmissionCleanupTimer?: ReturnType<typeof setTimeout>;
@@ -1608,9 +1622,18 @@ type AgentThreadStreamRuntimeEvent =
       admittedRunId: string;
       sourceId?: string;
       fromParked?: boolean;
+      /** The forward a parked replica admitted, to distinguish a late competing copy from a handoff. */
+      receivedFrom?: string;
     }
   // Non-user signals admitted by another process executing the run, so stale copies elsewhere drop them.
-  | { type: 'signal-admitted'; signalId: string; admittedRunId: string; sourceId?: string; fromParked?: boolean }
+  | {
+      type: 'signal-admitted';
+      signalId: string;
+      admittedRunId: string;
+      sourceId?: string;
+      fromParked?: boolean;
+      receivedFrom?: string;
+    }
   | { type: 'run-aborted'; leaseOwner?: string; runId: string; streamId?: string; superseded?: boolean }
   | { type: 'run-failed'; leaseOwner?: string; runId: string; streamId?: string; error: string }
   | {
@@ -1619,6 +1642,8 @@ type AgentThreadStreamRuntimeEvent =
       signal: SerializableAgentSignal;
       sourceId: string;
       preRun?: boolean;
+      /** The displaced execution is transferring its queue to its successor. */
+      handoff?: boolean;
       /** The sender owns a local reservation for this run and already queued the signal in its own pre-run queue. */
       ownerQueued?: boolean;
       /** The sender holds the message until the run admits it, and queues it again if the run ends first. (#30190) */
@@ -2436,7 +2461,13 @@ export class AgentThreadStreamRuntime {
       const executing =
         (!!preparedRun && record.lifecycle !== 'suspended') || stepOwners.some(owner => hasRunningRunStep(owner));
       const abortController = executing ? controller : undefined;
-      if (!state.leaseRenewalTimers.has(runId) || record.registeredElsewhere || record.lateRetakeHandoff) {
+      const renewing = state.leaseRenewalTimers.has(runId);
+      const abandoned = !renewing && !isFallback ? record.abandonedLease : undefined;
+      if (
+        (!renewing && (!abandoned || abandoned.owner !== record.leaseOwner)) ||
+        record.registeredElsewhere ||
+        record.lateRetakeHandoff
+      ) {
         // Another execution has the thread; it ends the run and releases the thread.
         abortController?.abort();
         this.#stopLeaseRenewal(resolved, runId);
@@ -2452,7 +2483,7 @@ export class AgentThreadStreamRuntime {
       abortController?.abort();
       // Abandoning a durable execution stops its next thread renewal. Leave time to announce
       // the interruption before followers see the lease expire, even on a short lease.
-      const lastRenewal = state.leaseDeadlines.get(runId)?.confirmedSentAt;
+      const lastRenewal = state.leaseDeadlines.get(runId)?.confirmedSentAt ?? abandoned?.confirmedSentAt;
       const graceMs =
         !isFallback && lastRenewal !== undefined && record.ownershipLost?.()
           ? Math.min(abortGraceMs, Math.max(0, lastRenewal + AGENT_THREAD_LEASE_TTL_MS - Date.now()) * 0.8)
@@ -2485,6 +2516,18 @@ export class AgentThreadStreamRuntime {
           : true,
       ]);
       state.shutdownStreams.set(streamId, 'ended');
+      // Without a renewer we must still own that exact, unexpired lease. A successor ends its own stream.
+      if (
+        abandoned &&
+        (!holdsLease ||
+          Date.now() >= abandoned.confirmedSentAt + AGENT_THREAD_LEASE_TTL_MS ||
+          state.leaseRenewalTimers.has(runId) ||
+          record.registeredElsewhere ||
+          record.lateRetakeHandoff)
+      ) {
+        deliverShutdown(Promise.resolve());
+        return;
+      }
       const event: AgentThreadStreamRuntimeEvent = this.#isParkedRun(state, runId)
         ? { type: 'run-suspended', runId, streamId }
         : hasDurableExecution(record.agent)
@@ -2825,7 +2868,13 @@ export class AgentThreadStreamRuntime {
     const timer = setInterval(() => {
       // An execution that lost its durable claim stops renewing, so the thread lease lapses to the claim's new
       // execution instead of blocking it until this output ends. (PF-5928)
-      if (state.threadRunsById.get(runId)?.ownershipLost?.()) {
+      const record = state.threadRunsById.get(runId);
+      if (record?.ownershipLost?.()) {
+        // Shutdown may still be waiting for execution abandonment. Remember the exact lease, never extend it.
+        const deadline = state.leaseDeadlines.get(runId);
+        if (deadline && state.leaseRenewalTimers.get(runId) === timer && record.leaseOwner === owner) {
+          record.abandonedLease = { owner, confirmedSentAt: deadline.confirmedSentAt };
+        }
         this.#stopLeaseRenewal(pubsub, runId, timer);
         return;
       }
@@ -3580,11 +3629,14 @@ export class AgentThreadStreamRuntime {
         // A sender on another lease-owner format forwards the lease owner verbatim. Use the literal
         // address when a run here answers to it (a caller run ID may look like an encoded owner).
         const runId = answersTo(data.runId) ? data.runId : forwardedSignalRunId(data.runId);
+        // A sender retry is stale. Once the admitting owner forwards its own queue, a subsequent
+        // admission is a handoff, not a competing parked copy, even on a replica still observing.
+        const admission = subscription.observedAdmissionsByRun.get(runId)?.get(data.signal.id);
+        if (admission) {
+          if (admission.sourceId !== data.sourceId) return;
+          admission.handedOff = true;
+        }
         if (!answersTo(runId)) return;
-        // A retry from the sender is stale, but the admitting owner may be handing its queue
-        // to a new execution of the same run. Local admission fences any duplicate handoff.
-        const admittedBy = subscription.observedAdmissionsByRun.get(runId)?.get(data.signal.id);
-        if (admittedBy !== undefined && admittedBy !== data.sourceId) return;
         if (data.ownerQueued) {
           // The sender already owns a local reservation for this run and queued
           // the signal in its own pre-run queue; do not mirror a second copy here.
@@ -3603,8 +3655,21 @@ export class AgentThreadStreamRuntime {
         // addressed to another run of the thread (one parked on an approval while a later run took the thread). A run
         // parked here with auto-resume on takes it as its next message, as it does from `queueSignal`. With no run in
         // flight, it takes the path below for the thread's next turn.
-        if (this.#rememberSignalPayloadForRun(state, key, runId, createSignal(data.signal)).disposition !== 'accepted')
-          return;
+        // A sender remembers the payload to reject conflicting retries, but it hasn't consumed the input.
+        // Accept that exact payload back from the observed owner, or from an explicit queue handoff
+        // for the original run if our subscription closed before the owner's admission arrived.
+        const retained = state.signalAdmissionsByThread.get(key)?.get(data.signal.id);
+        const incoming = createSignal(data.signal);
+        if (
+          retained?.forwardedOnly &&
+          data.sourceId !== undefined &&
+          data.sourceId !== this.#getSourceId() &&
+          (retained.admittedBy === data.sourceId ||
+            (retained.admittedBy === undefined && data.handoff && retained.runId === runId))
+        ) {
+          this.#forgetSignalAdmission(state, key, retained.runId, incoming);
+        }
+        if (this.#rememberSignalPayloadForRun(state, key, runId, incoming).disposition !== 'accepted') return;
         const activeRunId = data.queued ? state.activeThreadRunIds.get(key) : undefined;
         const live = activeRunId ? state.threadRunsById.get(activeRunId) : undefined;
         if (live && this.#isThreadBlockingRun(state, live)) {
@@ -3621,7 +3686,7 @@ export class AgentThreadStreamRuntime {
                 signalId: signal.id,
                 admittedRunId: runId,
                 sourceId: this.#getSourceId(),
-                ...(fromParked ? { fromParked: true } : {}),
+                ...(fromParked ? { fromParked: true, receivedFrom: data.sourceId } : {}),
               });
             } else {
               this.#publish(pubsub, key, {
@@ -3629,7 +3694,7 @@ export class AgentThreadStreamRuntime {
                 signalId: signal.id,
                 admittedRunId: runId,
                 sourceId: this.#getSourceId(),
-                ...(fromParked ? { fromParked: true } : {}),
+                ...(fromParked ? { fromParked: true, receivedFrom: data.sourceId } : {}),
               });
             }
           };
@@ -3710,7 +3775,7 @@ export class AgentThreadStreamRuntime {
             signalId: signal.id,
             admittedRunId: runId,
             sourceId: this.#getSourceId(),
-            ...(admittedFromParked ? { fromParked: true } : {}),
+            ...(admittedFromParked ? { fromParked: true, receivedFrom: data.sourceId } : {}),
           });
         } else {
           this.#publish(pubsub, key, {
@@ -3718,7 +3783,7 @@ export class AgentThreadStreamRuntime {
             signalId: signal.id,
             admittedRunId: runId,
             sourceId: this.#getSourceId(),
-            ...(admittedFromParked ? { fromParked: true } : {}),
+            ...(admittedFromParked ? { fromParked: true, receivedFrom: data.sourceId } : {}),
           });
         }
         this.#enqueueSignal(state, data.preRun ? 'pre-run' : 'pending', key, signal);
@@ -3760,15 +3825,32 @@ export class AgentThreadStreamRuntime {
           const shouldKeep =
             localAdmittedLive || (localAdmittedParked ? keepOverParked : isLocalLiveExecutor || keepOverParked);
           if (!shouldKeep) {
-            if (localRecord || subscription.ownedRunIds.has(data.admittedRunId) || localAdmittedParked) {
-              subscription.admittedSignalIds.add(data.signalId);
-            } else {
-              const observed =
-                subscription.observedAdmissionsByRun.get(data.admittedRunId) ?? new Map<string, string>();
-              observed.set(data.signalId, data.sourceId);
-              subscription.observedAdmissionsByRun.set(data.admittedRunId, observed);
+            const removed = this.#dropAdmittedLocalSignal(state, key, data.signalId);
+            // Only reopen a parked admission if we actually discarded its queued copy. A consumed or
+            // cancelled signal remains fenced. Its winning owner may later hand the queue back to us.
+            if (localAdmittedParked) {
+              if (!removed) return;
+              subscription.parkedAdmittedSignalIds.delete(data.signalId);
+              subscription.admittedSignalIds.delete(data.signalId);
+              const discarded = state.signalAdmissionsByThread.get(key)?.get(data.signalId);
+              if (discarded?.runId === data.admittedRunId) discarded.forwardedOnly = true;
             }
-            this.#dropAdmittedLocalSignal(state, key, data.signalId);
+            const observed =
+              subscription.observedAdmissionsByRun.get(data.admittedRunId) ?? new Map<string, ObservedAdmission>();
+            const previous = observed.get(data.signalId);
+            // Mirror the admitting replicas' decision above, even when a parked admission arrives last.
+            if (
+              !previous ||
+              (previous.handedOff && (data.receivedFrom === undefined || data.receivedFrom === previous.sourceId)) ||
+              !data.fromParked ||
+              (previous.fromParked && previous.sourceId < data.sourceId)
+            ) {
+              observed.set(data.signalId, { sourceId: data.sourceId, fromParked: data.fromParked === true });
+              subscription.observedAdmissionsByRun.set(data.admittedRunId, observed);
+              // A sender can close its control subscription between forwarding and recovering the run.
+              const sent = state.signalAdmissionsByThread.get(key)?.get(data.signalId);
+              if (sent?.forwardedOnly && sent.runId === data.admittedRunId) sent.admittedBy = data.sourceId;
+            }
           }
         }
       } else if (data?.type === 'user-message-presentation') {
@@ -7872,7 +7954,7 @@ export class AgentThreadStreamRuntime {
     }
   }
 
-  #dropAdmittedLocalSignal(state: AgentThreadRuntimeState, key: string, signalId: string): void {
+  #dropAdmittedLocalSignal(state: AgentThreadRuntimeState, key: string, signalId: string): boolean {
     let removed = false;
     for (const queues of [state.pendingSignalsByThread, state.preRunSignalsByThread]) {
       const queue = queues.get(key);
@@ -7885,6 +7967,7 @@ export class AgentThreadStreamRuntime {
       }
     }
     if (removed) this.#notifyThreadEvents(state);
+    return removed;
   }
 
   /** Release the local run that `runId` superseded, if it superseded one. */
@@ -8784,7 +8867,7 @@ export class AgentThreadStreamRuntime {
     key: string,
     runId: string,
     signal: AgentSignal,
-    options: { admissionAttemptId?: string; allowAttemptSupersede?: boolean } = {},
+    options: { admissionAttemptId?: string; allowAttemptSupersede?: boolean; forwardedOnly?: boolean } = {},
   ): { disposition: 'accepted' | 'duplicate' | 'conflict'; runId: string } {
     const signalId = signal.id;
     const payloadKey = callerSignalPayloadKey(signal);
@@ -8821,6 +8904,7 @@ export class AgentThreadStreamRuntime {
       runId,
       expiresAt: now + SIGNAL_ADMISSION_TOMBSTONE_TTL_MS,
       ...(options.admissionAttemptId !== undefined ? { admissionAttemptId: options.admissionAttemptId } : {}),
+      ...(options.forwardedOnly ? { forwardedOnly: true } : {}),
     });
     while (admissions.size > MAX_SIGNAL_ADMISSION_TOMBSTONES_PER_THREAD) {
       const oldest = admissions.keys().next().value;
@@ -12318,6 +12402,7 @@ export class AgentThreadStreamRuntime {
           runId,
           signal: this.#serializeSignal(signal),
           sourceId: this.#getSourceId(),
+          handoff: true,
           preRun,
         }).catch(() => {});
       }
@@ -18406,7 +18491,7 @@ export class AgentThreadStreamRuntime {
           // delivery, which carries it (the owner's ledger admits the id once); a failed
           // publish restores it.
           const handover = this.#takeQueuedKeptInputForDelivery(state, key, signal);
-          const disposition = this.#rememberSignalPayloadForRun(state, key, runId, signal);
+          const disposition = this.#rememberSignalPayloadForRun(state, key, runId, signal, { forwardedOnly: true });
           if (disposition.disposition === 'conflict') {
             handover.restore();
             throw new Error(`Agent signal id "${signal.id}" was already accepted with a different payload`);

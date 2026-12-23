@@ -7,6 +7,7 @@ vi.hoisted(() => {
 import type { Agent } from '../agent';
 import { createDurableAgentStream, emitChunkEvent, emitFinishEvent } from '../durable/stream-adapter';
 import { verifyRunLease } from '../run-lease-fence';
+import { createSignal } from '../signals';
 import { AgentThreadStreamRuntime } from '../thread-stream-runtime';
 import { LeasePubSub, nextTicks } from './thread-stream-test-utils';
 
@@ -100,6 +101,191 @@ async function setup({ read: startReading = true } = {}) {
 }
 
 describe('thread stream: runs taken over by a later claim generation', () => {
+  it.each(['held', 'absent', 'foreign', 'expired', 'unreadable'] as const)(
+    'checks the exact thread lease after a renewal tick during durable shutdown (%s)',
+    async disposition => {
+      vi.useFakeTimers();
+      const pubsub = new LeasePubSub();
+      const runtime = new AgentThreadStreamRuntime();
+      const owner = {};
+      const durable = {
+        ...agent,
+        getMastraInstance: () => owner,
+        __hasDurableExecution: () => true,
+      } as unknown as typeof agent;
+      const run = controlledOutput('run-1');
+      const key = 'generation-user\u0000generation-thread';
+      let abandoned = false;
+      try {
+        await runtime.registerRun(durable, run.output, options, pubsub, {
+          strict: true,
+          generation: 1,
+          ownershipLost: () => abandoned,
+        });
+        expect(pubsub.owners.get(key)).toBe(runOneOwner(1));
+        // Abandonment marks the durable claim lost before its backend release completes.
+        abandoned = true;
+        await vi.advanceTimersByTimeAsync(disposition === 'expired' ? 301 : 110);
+        if (disposition === 'absent') pubsub.owners.delete(key);
+        if (disposition === 'foreign') pubsub.owners.set(key, runOneOwner(2));
+        if (disposition === 'unreadable')
+          pubsub.getLeaseOwner = async () => {
+            throw new Error('unavailable');
+          };
+        const before = pubsub.owners.get(key);
+        await runtime.shutdown(pubsub, owner, { abortGraceMs: 200 });
+        const terminals = pubsub.deliveries
+          .map(({ event }) => event.data)
+          .filter(data => data?.type === 'run-completed' || data?.type === 'run-suspended');
+        if (disposition === 'held') {
+          expect(terminals).toEqual([
+            expect.objectContaining({
+              type: 'run-completed',
+              runId: 'run-1',
+              status: 'interrupted',
+              leaseOwner: before,
+            }),
+          ]);
+          expect(pubsub.owners.has(key)).toBe(false);
+        } else {
+          expect(terminals).toEqual([]);
+          expect(pubsub.owners.get(key)).toBe(before);
+        }
+      } finally {
+        run.end('failed');
+        runtime.resetForTests(pubsub);
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('can receive the winning owner’s handoff after discarding its competing parked copy', async () => {
+    const pubsub = new LeasePubSub();
+    const runtime = new AgentThreadStreamRuntime();
+    const parked = controlledOutput('run-1');
+    const next = controlledOutput('run-1');
+    try {
+      await registerNonStrict(runtime, parked.output, pubsub, { generation: 1 });
+      parked.push(start);
+      parked.push({ type: 'tool-call-suspended', payload: { toolCallId: 'question', toolName: 'askUser' } });
+      parked.end('suspended');
+      await nextTicks(20);
+      const topic = pubsub.deliveries.find(({ event }) => event.data?.type === 'run-registered')!.topic;
+      const signal = createSignal({ type: 'user-message', contents: 'follow-up' });
+      const enqueue = (sourceId: string) =>
+        pubsub.publish(topic, {
+          data: { type: 'signal-enqueued', runId: 'run-1', signal: signal.toDataPart().data, sourceId },
+        });
+      await enqueue('sender');
+      await nextTicks(10);
+      expect(
+        pubsub.deliveries.some(
+          ({ event }) =>
+            event.data?.type === 'user-message-admitted' && event.data.signalId === signal.id && event.data.fromParked,
+        ),
+      ).toBe(true);
+      await pubsub.publish(topic, {
+        data: { type: 'user-message-admitted', admittedRunId: 'run-1', signalId: signal.id, sourceId: 'live-owner' },
+      });
+      await nextTicks(10);
+      expect(runtime.drainPendingSignals('run-1', pubsub)).toEqual([]);
+      lapseSupersededLease(pubsub);
+      await runtime.registerRun(agent, next.output, options, pubsub, { strict: true, generation: 3 });
+      next.push(start);
+      await enqueue('sender');
+      await nextTicks(10);
+      expect(runtime.drainPendingSignals('run-1', pubsub)).toEqual([]);
+      await enqueue('live-owner');
+      await enqueue('live-owner');
+      await nextTicks(10);
+      expect(runtime.drainPendingSignals('run-1', pubsub).map(entry => entry.contents)).toEqual(['follow-up']);
+    } finally {
+      next.end();
+      runtime.resetForTests(pubsub);
+    }
+  });
+
+  it.each(['observer', 'prior host', 'sender', 'sender missing the admission'])(
+    'keeps one forwarded input when the %s recovers the run',
+    async role => {
+      const pubsub = new LeasePubSub();
+      const owner = new AgentThreadStreamRuntime();
+      const successor = new AgentThreadStreamRuntime();
+      const sender = role.startsWith('sender') ? successor : new AgentThreadStreamRuntime();
+      let missedSource: string | undefined;
+      if (role === 'sender missing the admission') {
+        const publish = pubsub.publish.bind(pubsub);
+        pubsub.publish = async (topic, event) => {
+          if (event.data?.type === 'user-message-admitted' && !missedSource) {
+            missedSource = event.data.sourceId;
+            return;
+          }
+          return publish(topic, event);
+        };
+      }
+      const target = { resourceId: 'generation-user', threadId: 'generation-thread' };
+      const previous = controlledOutput('run-1');
+      const running = controlledOutput('run-1');
+      const next = controlledOutput('run-1');
+      const observer = await successor.subscribeToThread(agent, target, pubsub);
+      let lost = false;
+      try {
+        if (role === 'prior host') {
+          await registerNonStrict(successor, previous.output, pubsub, { generation: 1 });
+          previous.push(start);
+          previous.push({ type: 'tool-call-suspended', payload: { toolCallId: 'question', toolName: 'askUser' } });
+          await nextTicks(20);
+          lapseSupersededLease(pubsub);
+        }
+        await owner.registerRun(agent, running.output, options, pubsub, {
+          strict: true,
+          generation: 2,
+          ownershipLost: () => lost,
+        });
+        running.push(start);
+        await nextTicks(20);
+        expect(observer.activeRunId()).toBe('run-1');
+        const signal = { id: 'follow-up-id', type: 'user-message' as const, contents: 'follow-up' };
+        await sender.sendSignal(agent, signal, target, pubsub).accepted;
+        await nextTicks(20);
+        const admission = pubsub.deliveries.find(
+          ({ event }) => event.data?.type === 'user-message-admitted' && event.data.signalId === signal.id,
+        );
+        if (role === 'sender missing the admission') expect(missedSource).toBeDefined();
+        else expect(admission?.event.data.admittedRunId).toBe('run-1');
+        if (role.startsWith('sender')) {
+          expect(() => sender.sendSignal(agent, { ...signal, contents: 'conflict' }, target, pubsub)).toThrow(
+            'different payload',
+          );
+        }
+
+        lost = true;
+        lapseSupersededLease(pubsub);
+        await successor.registerRun(agent, next.output, options, pubsub, { strict: true, generation: 3 });
+        next.push(start);
+        running.end('failed');
+        await nextTicks(60);
+        const forward = pubsub.deliveries.find(
+          ({ event }) =>
+            event.data?.type === 'signal-enqueued' &&
+            event.data.signal.id === signal.id &&
+            event.data.sourceId === (missedSource ?? admission?.event.data.sourceId),
+        );
+        expect(forward).toBeDefined();
+        await pubsub.redeliver(forward!.topic, forward!.event);
+        await nextTicks(20);
+        expect(successor.drainPendingSignals('run-1', pubsub).map(signal => signal.contents)).toEqual(['follow-up']);
+      } finally {
+        observer.unsubscribe();
+        previous.end('suspended');
+        next.end();
+        owner.resetForTests(pubsub);
+        successor.resetForTests(pubsub);
+        if (sender !== successor) sender.resetForTests(pubsub);
+      }
+    },
+  );
+
   it.each([
     'custom\u0000retake\u000042',
     'custom\u0000retake',

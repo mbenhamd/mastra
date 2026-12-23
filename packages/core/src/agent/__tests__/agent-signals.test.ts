@@ -7260,8 +7260,45 @@ describe('Agent signals', () => {
     );
 
     it('distinguishes a replay from a handoff after observing another replica admit input', async () => {
-      for (const { runId, sourceId, preRun, expected } of [
+      const live = { sourceId: 'owner', fromParked: false };
+      const parked = { sourceId: 'stale', fromParked: true };
+      const otherParked = { sourceId: 'other', fromParked: true };
+      for (const { runId, sourceId, preRun, expected, admissions = [live], handoff = false } of [
+        // A later owner can be parked, even when its predecessor was live or had a higher source ID.
+        {
+          runId: 'previous',
+          sourceId: 'stale',
+          preRun: false,
+          expected: 'pending',
+          admissions: [live, parked],
+          handoff: true,
+        },
+        {
+          runId: 'previous',
+          sourceId: 'other',
+          preRun: false,
+          expected: 'pending',
+          admissions: [parked, otherParked],
+          handoff: true,
+        },
         { runId: 'previous', sourceId: 'sender', preRun: true, expected: 'dropped' },
+        // The parked copy admitted the original sender's event before seeing the live owner's handoff.
+        // Its delayed announcement must not displace the live owner when the broker retries that handoff.
+        {
+          runId: 'previous',
+          sourceId: 'owner',
+          preRun: false,
+          expected: 'pending',
+          admissions: [live, { ...parked, receivedFrom: 'sender' }],
+          handoff: true,
+        },
+        // A live admission wins against a parked copy in either delivery order.
+        { runId: 'previous', sourceId: 'owner', preRun: false, expected: 'pending', admissions: [live, parked] },
+        { runId: 'previous', sourceId: 'stale', preRun: false, expected: 'dropped', admissions: [live, parked] },
+        { runId: 'previous', sourceId: 'owner', preRun: false, expected: 'pending', admissions: [parked, live] },
+        // Two parked copies use the same source-ID tie-break as the admitting replicas.
+        { runId: 'previous', sourceId: 'stale', preRun: false, expected: 'pending', admissions: [parked, otherParked] },
+        { runId: 'previous', sourceId: 'other', preRun: false, expected: 'dropped', admissions: [otherParked, parked] },
         { runId: 'previous', sourceId: 'sender', preRun: false, expected: 'dropped' },
         { runId: 'previous', sourceId: 'owner', preRun: true, expected: 'pre-run' },
         { runId: 'previous', sourceId: 'owner', preRun: false, expected: 'pending' },
@@ -7277,10 +7314,23 @@ describe('Agent signals', () => {
         try {
           // Preparation installed the listener, but this runtime hasn't reserved the thread yet.
           await vi.waitFor(() => expect(pubsub.subscriberCount(topic)).toBe(1));
-          await pubsub.publish(topic, {
-            type: 'user-message-admitted',
-            data: { type: 'user-message-admitted', admittedRunId: 'previous', signalId: signal.id, sourceId: 'owner' },
-          });
+          for (const admission of admissions) {
+            if (handoff && admission !== admissions[0]) {
+              await pubsub.publish(topic, {
+                type: 'signal-enqueued',
+                data: {
+                  type: 'signal-enqueued',
+                  runId,
+                  sourceId: admissions[0]!.sourceId,
+                  signal: signal.toDataPart().data,
+                },
+              });
+            }
+            await pubsub.publish(topic, {
+              type: 'user-message-admitted',
+              data: { type: 'user-message-admitted', admittedRunId: 'previous', signalId: signal.id, ...admission },
+            });
+          }
           await pubsub.flush();
           expect(runtime.reserveRun(prepared, pubsub, 'observer')).toBeDefined();
           for (const input of [signal, signal, fresh]) {
