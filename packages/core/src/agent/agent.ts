@@ -19842,7 +19842,7 @@ export class Agent<
         persistedInput?.options?.autoResumeSuspendedTools;
       const resumedTargetId = options?.toolCallId ?? currentSuspendedEntries[0]?.toolCallId;
       const remainingSiblingTokens =
-        ownAutoResume !== undefined && currentSuspendedEntries.length > 1
+        effectiveRunAutoResume !== undefined && currentSuspendedEntries.length > 1
           ? new Set(currentSuspendedEntries.filter(item => item.toolCallId !== resumedTargetId).map(item => item.token))
           : undefined;
       // The row is gone once a run finishes (possibly in another process). When

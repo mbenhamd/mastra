@@ -553,6 +553,202 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
   );
 
   it.each([
+    ['durable', true, false],
+    ['durable', false, true],
+    ['evented', true, false],
+    ['evented', false, true],
+    ['native-default', true, false],
+    ['native-default', false, true],
+    ['native-evented', true, false],
+    ['native-evented', false, true],
+  ] as const)(
+    '%s keeps sibling override (%s -> %s) when Q1 re-suspends with override, finishes omitted, and Q2 resumes omitted',
+    async (kind, initialAutoResume, overrideAutoResume) => {
+      const pubsub = new EventEmitterPubSub();
+      const storage = new InMemoryStore();
+      const memory = new MockMemory({ storage });
+      const threadId = `warm-sibling-resuspend-${kind}-${initialAutoResume}-${overrideAutoResume}`;
+      const resourceId = 'warm-sibling-resuspend-user';
+      await memory.createThread({ threadId, resourceId });
+
+      const seenToolsByCall: Array<Record<string, any>> = [];
+      let modelCall = 0;
+
+      // Omit suspendSchema so both sibling tool calls suspend in parallel (toolCallConcurrency > 1).
+      const askTool = createTool({
+        id: 'ask_step',
+        description: 'Ask user a question and optionally request clarification before completing',
+        inputSchema: z.object({ step: z.string() }),
+        resumeSchema: z.object({ answer: z.string() }),
+        outputSchema: z.object({ step: z.string(), answer: z.string() }),
+        execute: async (input, context) => {
+          const resumeData = context?.agent?.resumeData as { answer?: string } | undefined;
+          if (!resumeData?.answer) {
+            return context?.agent?.suspend({ step: input.step, stage: 'initial' });
+          }
+          if (resumeData.answer === 'clarify') {
+            return context?.agent?.suspend({ step: input.step, stage: 'clarify' });
+          }
+          return { step: input.step, answer: resumeData.answer };
+        },
+      });
+
+      const model = new MockLanguageModelV2({
+        doStream: async ({ tools }: any) => {
+          modelCall += 1;
+          const toolMap: Record<string, any> = {};
+          for (const t of tools ?? []) {
+            if (t?.name) toolMap[t.name] = t;
+          }
+          seenToolsByCall.push(toolMap);
+
+          if (modelCall === 1) {
+            return {
+              stream: convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                {
+                  type: 'tool-call',
+                  toolCallId: 'call-q1',
+                  toolName: 'ask_step',
+                  input: JSON.stringify({ step: 'q1' }),
+                },
+                {
+                  type: 'tool-call',
+                  toolCallId: 'call-q2',
+                  toolName: 'ask_step',
+                  input: JSON.stringify({ step: 'q2' }),
+                },
+                {
+                  type: 'finish',
+                  finishReason: 'tool-calls',
+                  usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                },
+              ]),
+            };
+          }
+          return {
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              {
+                type: 'tool-call',
+                toolCallId: 'call-q3',
+                toolName: 'ask_step',
+                input: JSON.stringify({ step: 'q3' }),
+              },
+              {
+                type: 'finish',
+                finishReason: 'tool-calls',
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+            ]),
+          };
+        },
+      });
+
+      const baseAgent = new Agent({
+        id: `warm-sibling-resuspend-agent-${kind}-${initialAutoResume}-${overrideAutoResume}`,
+        name: 'Warm Sibling Resuspend Agent',
+        instructions: 'Ask two parallel questions then a third.',
+        model,
+        memory,
+        tools: { ask_step: askTool },
+        defaultOptions: { autoResumeSuspendedTools: initialAutoResume },
+        ...(kind === 'native-default'
+          ? { durable: { executionEngine: 'default' as const } }
+          : kind === 'native-evented'
+            ? { durable: { executionEngine: 'evented' as const } }
+            : {}),
+      });
+
+      const agent: any =
+        kind === 'native-default' || kind === 'native-evented'
+          ? baseAgent
+          : kind === 'durable'
+            ? createDurableAgent({ agent: baseAgent, pubsub })
+            : createEventedAgent({ agent: baseAgent, pubsub });
+
+      const mastra = new Mastra({
+        agents: { a: agent },
+        storage,
+        pubsub,
+        logger: false,
+      });
+
+      try {
+        if (kind === 'evented' || kind === 'native-evented') {
+          await mastra.startWorkers();
+        }
+        const registered: any = mastra.getAgent('a');
+
+        const gen = await registered.generate('Ask two questions', {
+          memory: { thread: threadId, resource: resourceId },
+          maxSteps: 5,
+          autoResumeSuspendedTools: initialAutoResume,
+        });
+        expect(gen.finishReason).toBe('suspended');
+        const runId = gen.runId as string;
+
+        const wfStore = (await storage.getStore('workflows'))!;
+        const readLabels = async () =>
+          Object.keys(
+            (await wfStore.loadWorkflowSnapshot({ workflowName: 'durable-agentic-loop', runId }))?.resumeLabels ?? {},
+          ).sort();
+        expect(await readLabels()).toEqual(['call-q1', 'call-q2']);
+
+        // 1. Resume Q1 with overrideAutoResume; Q1 suspends again for clarification, persisting overrideAutoResume.
+        const resClarify = await registered.resumeStream(
+          { answer: 'clarify' },
+          {
+            runId,
+            toolCallId: 'call-q1',
+            memory: { thread: threadId, resource: resourceId },
+            autoResumeSuspendedTools: overrideAutoResume,
+          },
+        );
+        const clarifyChunks = await drainStream((resClarify.output ?? resClarify).fullStream);
+        expect(clarifyChunks.filter(c => c.type === 'error')).toEqual([]);
+        await vi.waitFor(async () => expect(await readLabels()).toEqual(['call-q1', 'call-q2']), { timeout: 10_000 });
+
+        // 2. Finish Q1 omitting autoResumeSuspendedTools; Q2 stays parked with its older initialAutoResume.
+        const resFinishQ1 = await registered.resumeStream(
+          { answer: 'final-a1' },
+          {
+            runId,
+            toolCallId: 'call-q1',
+            memory: { thread: threadId, resource: resourceId },
+          },
+        );
+        const finishQ1Chunks = await drainStream((resFinishQ1.output ?? resFinishQ1).fullStream);
+        expect(finishQ1Chunks.filter(c => c.type === 'error')).toEqual([]);
+        await vi.waitFor(async () => expect(await readLabels()).toEqual(['call-q2']), { timeout: 10_000 });
+
+        // 3. Resume Q2 omitting autoResumeSuspendedTools; must still keep Q1's overrideAutoResume.
+        const resQ2 = await registered.resumeGenerate(
+          { answer: 'a2' },
+          {
+            runId,
+            toolCallId: 'call-q2',
+            memory: { thread: threadId, resource: resourceId },
+          },
+        );
+        expect(resQ2.finishReason).toBe('suspended');
+
+        expect(seenToolsByCall.length).toBeGreaterThanOrEqual(2);
+        const step2SchemaProps = seenToolsByCall[1]?.ask_step?.inputSchema?.properties ?? {};
+        expect('suspendedToolCallId' in step2SchemaProps).toBe(overrideAutoResume);
+
+        const snap = await wfStore.loadWorkflowSnapshot({ workflowName: 'durable-agentic-loop', runId });
+        const serializedSnap = JSON.stringify(snap);
+        expect(serializedSnap).toContain(`"__autoResumeSuspendedTools":${overrideAutoResume}`);
+      } finally {
+        await mastra.shutdown().catch(() => {});
+        await pubsub.close().catch(() => {});
+      }
+    },
+    20_000,
+  );
+
+  it.each([
     ['default', true, false, true],
     ['default', false, true, true],
     ['evented', true, false, true],
