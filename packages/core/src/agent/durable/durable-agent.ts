@@ -171,7 +171,7 @@ import {
   deleteRunRegistryEntry,
 } from './run-registry';
 import type { ExtendedRunRegistry } from './run-registry';
-import { carrySegmentAutoResume } from './segment-spans';
+import { carrySegmentAutoResume, segmentAutoResume } from './segment-spans';
 import {
   durableSnapshotPairIsConsistent,
   getDurableSuspendedToolCalls,
@@ -6206,13 +6206,14 @@ export class DurableAgent<
       // Background tasks of the parked segment may still suspend or finish; this claim covers their writes.
       executionFence.continueFrom(entry.executionFence);
       const prevAutoResume = entry.autoResumeSuspendedTools;
+      const prevCarriedAutoResume = segmentAutoResume(resumeRequestContext, runId);
       for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
         if (!reg) continue;
         reg.executionFence = executionFence;
         // Upstream #27379: the tool call this resume drives; its in-flight marker is
         // cleared when the resumed segment suspends again.
         reg.resumeToolCallId = resolvedOptions.toolCallId;
-        if (runAutoResume !== undefined) reg.autoResumeSuspendedTools = runAutoResume;
+        if (runAutoResume !== undefined || current) reg.autoResumeSuspendedTools = runAutoResume;
         // Upstream #31588: this process holds the resume's live request, so its steps adopt
         // the tools built here instead of rebuilding them from the snapshot.
         if (!coldSnapshot) {
@@ -6517,6 +6518,40 @@ export class DurableAgent<
         throw error;
       });
 
+      const ownSiblings =
+        runAutoResume !== undefined && remainingSiblingTokens && remainingSiblingTokens.size > 0
+          ? { value: runAutoResume, tokens: remainingSiblingTokens }
+          : undefined;
+      /** The siblings of the resumed call, when they are exactly what the stored run is still suspended on. */
+      const siblingsLeftParked = async (
+        settledResult: { steps?: unknown; resumeLabels?: unknown } | undefined,
+        fallbackOnReadError: boolean,
+      ): Promise<{ value: boolean; tokens: ReadonlySet<string> } | undefined> => {
+        if (!ownSiblings) return undefined;
+        const matchesOwn = (snapshot: unknown) => {
+          const tokens = new Set(snapshot ? listSuspendedAutoResumeEntries(snapshot).map(item => item.token) : []);
+          return tokens.size === ownSiblings.tokens.size && [...tokens].every(token => ownSiblings.tokens.has(token));
+        };
+        try {
+          const settled = await workflowsStore?.loadWorkflowSnapshot({
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            runId,
+          });
+          return matchesOwn(settled) ? ownSiblings : undefined;
+        } catch {
+          if (settledResult && 'steps' in settledResult) {
+            try {
+              const context =
+                typeof settledResult.steps === 'function' ? await settledResult.steps() : settledResult.steps;
+              return matchesOwn({ context, resumeLabels: settledResult.resumeLabels }) ? ownSiblings : undefined;
+            } catch {
+              // Fall back below if step extraction also fails.
+            }
+          }
+          return fallbackOnReadError ? ownSiblings : undefined;
+        }
+      };
+
       // Wait for subscription and thread registration to be ready, then resume
       // workflow. The whole segment runs under the execution fence so its writes
       // carry this claim.
@@ -6549,7 +6584,9 @@ export class DurableAgent<
             }
             if (resumeRequestContext) {
               setExecutionClaim(resumeRequestContext, runId, executionFence.claim);
-              if (runAutoResume !== undefined) carrySegmentAutoResume(resumeRequestContext, runId, runAutoResume);
+              if (runAutoResume !== undefined || current) {
+                carrySegmentAutoResume(resumeRequestContext, runId, runAutoResume);
+              }
             }
             this.#setClaimThreadStream(
               resumeRequestContext,
@@ -6628,6 +6665,7 @@ export class DurableAgent<
                     details: { agentName: this.name, runId },
                   });
                   lostResumeRace = true;
+                  if (resumeRequestContext) carrySegmentAutoResume(resumeRequestContext, runId, prevCarriedAutoResume);
                   for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
                     if (!reg || reg.executionFence !== executionFence) continue;
                     reg.autoResumeSuspendedTools = prevAutoResume;
@@ -6646,32 +6684,8 @@ export class DurableAgent<
               unpinGlobalRunRegistryEntry(runId, activeEntry.runtimeBindingId, activeEntry);
             }
             if (result?.status === 'suspended' || result?.status === 'success') {
-              let nextPendingSiblings: { value: boolean; tokens: ReadonlySet<string> } | undefined;
-              if (
-                result.status === 'suspended' &&
-                runAutoResume !== undefined &&
-                remainingSiblingTokens &&
-                remainingSiblingTokens.size > 0
-              ) {
-                try {
-                  const settledSnapshot = await workflowsStore?.loadWorkflowSnapshot({
-                    workflowName: DurableStepIds.AGENTIC_LOOP,
-                    runId,
-                  });
-                  const settledTokens = settledSnapshot
-                    ? new Set(listSuspendedAutoResumeEntries(settledSnapshot).map(item => item.token))
-                    : undefined;
-                  if (
-                    settledTokens &&
-                    settledTokens.size === remainingSiblingTokens.size &&
-                    [...settledTokens].every(token => remainingSiblingTokens.has(token))
-                  ) {
-                    nextPendingSiblings = { value: runAutoResume, tokens: remainingSiblingTokens };
-                  }
-                } catch {
-                  // Leave nextPendingSiblings unset if post-resume snapshot read fails.
-                }
-              }
+              const nextPendingSiblings =
+                result.status === 'suspended' ? await siblingsLeftParked(result as any, true) : undefined;
               for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
                 if (!reg || reg.executionFence !== executionFence) continue;
                 reg.autoResumePendingSiblings = nextPendingSiblings;
@@ -6696,9 +6710,13 @@ export class DurableAgent<
             }
           })
           .catch(async error => {
+            // The resumed call can have finished before the failure; its siblings then keep this segment's value.
+            const nextPendingSiblings = registrationFailure ? undefined : await siblingsLeftParked(undefined, false);
+            if (resumeRequestContext) carrySegmentAutoResume(resumeRequestContext, runId, prevCarriedAutoResume);
             for (const reg of new Set([entry, getBoundRunRegistryEntry(runId, runtimeBindingId, this.#mastra)])) {
               if (!reg || reg.executionFence !== executionFence) continue;
               reg.autoResumeSuspendedTools = prevAutoResume;
+              if (nextPendingSiblings) reg.autoResumePendingSiblings = nextPendingSiblings;
             }
             if (registrationFailure) {
               // Nothing was dispatched and the run is still parked. Release the

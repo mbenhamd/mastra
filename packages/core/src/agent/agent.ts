@@ -294,6 +294,7 @@ import {
 import { DurableRunRuntime } from './durable/run-runtime';
 import {
   carrySegmentAutoResume,
+  segmentAutoResume,
   carrySegmentCallOutputProcessors,
   carrySegmentSpans,
   openedSegment,
@@ -20021,10 +20022,11 @@ export class Agent<
         globalEntryForContext.requestContextRebuilt = false;
       }
       const prevAutoResume = entry.autoResumeSuspendedTools;
+      const prevCarriedAutoResume = segmentAutoResume(resumeRequestContext, runId);
       const resumeProcessorStates = resumeOutputProcessors !== undefined ? new Map() : undefined;
       for (const reg of new Set([entry, globalEntryForContext])) {
         if (!reg) continue;
-        if (effectiveRunAutoResume !== undefined) reg.autoResumeSuspendedTools = effectiveRunAutoResume;
+        if (effectiveRunAutoResume !== undefined || current) reg.autoResumeSuspendedTools = effectiveRunAutoResume;
         if (resumeOutputProcessors !== undefined) {
           reg.outputProcessors = resumeOutputProcessors;
           reg.processorStates = resumeProcessorStates;
@@ -20186,8 +20188,9 @@ export class Agent<
         }
       }
       carrySegmentSpans(resumeRequestContext, runId, resumeSegment);
-      if (effectiveRunAutoResume !== undefined)
+      if (effectiveRunAutoResume !== undefined || current) {
         carrySegmentAutoResume(resumeRequestContext, runId, effectiveRunAutoResume);
+      }
       // A cold resume prepared the run again with the resume's options, so this entry says whether this
       // process's reader applies output processors passed with the resume.
       carrySegmentCallOutputProcessors(resumeRequestContext, runId, entry.holdsCallOutputProcessors === true);
@@ -20334,6 +20337,40 @@ export class Agent<
         throw error;
       });
 
+      const ownSiblings =
+        effectiveRunAutoResume !== undefined && remainingSiblingTokens && remainingSiblingTokens.size > 0
+          ? { value: effectiveRunAutoResume, tokens: remainingSiblingTokens }
+          : undefined;
+      /** The siblings of the resumed call, when they are exactly what the stored run is still suspended on. */
+      const siblingsLeftParked = async (
+        settledResult: { steps?: unknown; resumeLabels?: unknown } | undefined,
+        fallbackOnReadError: boolean,
+      ): Promise<{ value: boolean; tokens: ReadonlySet<string> } | undefined> => {
+        if (!ownSiblings) return undefined;
+        const matchesOwn = (snapshot: unknown) => {
+          const tokens = new Set(snapshot ? listSuspendedAutoResumeEntries(snapshot).map(item => item.token) : []);
+          return tokens.size === ownSiblings.tokens.size && [...tokens].every(token => ownSiblings.tokens.has(token));
+        };
+        try {
+          const settled = await workflowsStore?.loadWorkflowSnapshot({
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            runId,
+          });
+          return matchesOwn(settled) ? ownSiblings : undefined;
+        } catch {
+          if (settledResult && 'steps' in settledResult) {
+            try {
+              const context =
+                typeof settledResult.steps === 'function' ? await settledResult.steps() : settledResult.steps;
+              return matchesOwn({ context, resumeLabels: settledResult.resumeLabels }) ? ownSiblings : undefined;
+            } catch {
+              // Fall back below if step extraction also fails.
+            }
+          }
+          return fallbackOnReadError ? ownSiblings : undefined;
+        }
+      };
+
       const workflowExecution = executionFence.run(() =>
         Promise.all([ready, threadRegistration])
           .then(async ([, threadStream]) => {
@@ -20418,6 +20455,7 @@ export class Agent<
                   details: { agentName: this.name, runId },
                 });
                 lostResumeRace = true;
+                carrySegmentAutoResume(resumeRequestContext, runId, prevCarriedAutoResume);
                 for (const reg of new Set([entry, getRunRegistryEntry(runId, this.#mastra)])) {
                   if (!reg || reg.executionFence !== executionFence) continue;
                   reg.autoResumeSuspendedTools = prevAutoResume;
@@ -20436,32 +20474,8 @@ export class Agent<
               }
             }
             if (result?.status === 'suspended' || result?.status === 'success') {
-              let nextPendingSiblings: { value: boolean; tokens: ReadonlySet<string> } | undefined;
-              if (
-                result.status === 'suspended' &&
-                effectiveRunAutoResume !== undefined &&
-                remainingSiblingTokens &&
-                remainingSiblingTokens.size > 0
-              ) {
-                try {
-                  const settledSnapshot = await workflowsStore?.loadWorkflowSnapshot({
-                    workflowName: DurableStepIds.AGENTIC_LOOP,
-                    runId,
-                  });
-                  const settledTokens = settledSnapshot
-                    ? new Set(listSuspendedAutoResumeEntries(settledSnapshot).map(item => item.token))
-                    : undefined;
-                  if (
-                    settledTokens &&
-                    settledTokens.size === remainingSiblingTokens.size &&
-                    [...settledTokens].every(token => remainingSiblingTokens.has(token))
-                  ) {
-                    nextPendingSiblings = { value: effectiveRunAutoResume, tokens: remainingSiblingTokens };
-                  }
-                } catch {
-                  // Leave nextPendingSiblings unset if post-resume snapshot read fails.
-                }
-              }
+              const nextPendingSiblings =
+                result.status === 'suspended' ? await siblingsLeftParked(result as any, true) : undefined;
               for (const reg of new Set([entry, getRunRegistryEntry(runId, this.#mastra)])) {
                 if (!reg || reg.executionFence !== executionFence) continue;
                 reg.autoResumePendingSiblings = nextPendingSiblings;
@@ -20489,9 +20503,13 @@ export class Agent<
             }
           })
           .catch(async error => {
+            // The resumed call can have finished before the failure; its siblings then keep this segment's value.
+            const nextPendingSiblings = registrationFailure ? undefined : await siblingsLeftParked(undefined, false);
+            carrySegmentAutoResume(resumeRequestContext, runId, prevCarriedAutoResume);
             for (const reg of new Set([entry, getRunRegistryEntry(runId, this.#mastra)])) {
               if (!reg || reg.executionFence !== executionFence) continue;
               reg.autoResumeSuspendedTools = prevAutoResume;
+              if (nextPendingSiblings) reg.autoResumePendingSiblings = nextPendingSiblings;
             }
             // Dispatch runs only once the registration succeeded, so a failure recorded by the registration itself means
             // nothing was dispatched. The marker decides, not the rejection value: a value such as NaN equals nothing.

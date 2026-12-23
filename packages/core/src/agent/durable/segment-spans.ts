@@ -84,10 +84,22 @@ export function carrySegmentSpans(target: CarrierTarget, runId: string, segment:
 
 /**
  * Record the `autoResumeSuspendedTools` a resumed execution of `runId` runs with on the request context it hands the
- * engine, which carries it to every step of the segment wherever it runs. (#30190)
+ * engine, which carries it to every step of the segment wherever it runs. Passing `undefined` clears any value an
+ * earlier segment carried for `runId`. (#30190)
  */
-export function carrySegmentAutoResume(requestContext: RequestContext, runId: string, value: boolean): void {
+export function carrySegmentAutoResume(
+  requestContext: RequestContext,
+  runId: string,
+  value: boolean | undefined,
+): void {
   const current = requestContext.getRaw(MASTRA_DURABLE_AUTO_RESUME_KEY);
+  if (value === undefined) {
+    if (!current || typeof current !== 'object' || !(runId in current)) return;
+    const next = { ...(current as Record<string, unknown>) };
+    delete next[runId];
+    requestContext.setRaw(MASTRA_DURABLE_AUTO_RESUME_KEY, next);
+    return;
+  }
   requestContext.setRaw(MASTRA_DURABLE_AUTO_RESUME_KEY, {
     ...(current && typeof current === 'object' ? current : {}),
     [runId]: value,

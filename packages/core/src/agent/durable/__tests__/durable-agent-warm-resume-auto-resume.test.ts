@@ -8,6 +8,7 @@ import { MockMemory } from '../../../memory/mock';
 import { InMemoryStore } from '../../../storage';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
+import { agentThreadStreamRuntime } from '../../thread-stream-runtime';
 import { createDurableAgent } from '../create-durable-agent';
 import { createEventedAgent } from '../create-evented-agent';
 
@@ -1349,15 +1350,15 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
         await drainStream((res1.output ?? res1).fullStream);
         await vi.waitFor(async () => expect(await readLabels(runId)).toEqual(['call-q2']), { timeout: 10_000 });
 
-        // Inject a one-shot failure in `getWorkflowRunById` (runs inside `run.resume()` after pre-dispatch publish).
-        const origGetById = wfStore.getWorkflowRunById.bind(wfStore);
+        // Inject a one-shot failure in `continueRun` (runs in threadRegistration AFTER pre-dispatch publish).
+        const origContinue = agentThreadStreamRuntime.continueRun;
         let injected = false;
-        (wfStore as any).getWorkflowRunById = async (...args: any[]) => {
+        agentThreadStreamRuntime.continueRun = function (...args: any[]) {
           if (!injected) {
             injected = true;
-            throw new Error('transient post-publish storage failure');
+            throw new Error('transient post-publish thread registration failure');
           }
-          return origGetById(...args);
+          return (origContinue as any).apply(this, args);
         };
         try {
           const failedQ2 = await registered.resumeStream(
@@ -1372,19 +1373,25 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
         } catch {
           // Expected transient failure.
         } finally {
-          (wfStore as any).getWorkflowRunById = origGetById;
+          agentThreadStreamRuntime.continueRun = origContinue;
         }
         expect(injected).toBe(true);
         expect(await readLabels(runId)).toEqual(['call-q2']);
 
-        // Retry Q2 omitted: must still preserve Q1's overrideAutoResume.
-        const res2 = await registered.resumeGenerate(
-          { answer: 'a2' },
-          {
-            runId,
-            toolCallId: 'call-q2',
-            memory: { thread: threadId, resource: resourceId },
+        // Retry Q2 omitted once the rejected attempt settles its execution claim: must still preserve Q1's overrideAutoResume.
+        let res2: any;
+        await vi.waitFor(
+          async () => {
+            res2 = await registered.resumeGenerate(
+              { answer: 'a2' },
+              {
+                runId,
+                toolCallId: 'call-q2',
+                memory: { thread: threadId, resource: resourceId },
+              },
+            );
           },
+          { timeout: 10_000 },
         );
         expect(res2.finishReason).toBe('suspended');
         const step2SchemaProps = seenToolsByCall[1]?.ask_step?.inputSchema?.properties ?? {};
@@ -1538,16 +1545,341 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
             untilIdle: true,
           },
         );
-        await drainStream(resumed.fullStream);
+        const resumedChunks = await drainStream(resumed.fullStream);
 
-        // Model calls: 1 (initial ask), 2 (resumed turn spawning slow_bg), 3 (resumed turn ack or follow-up),
-        // and final continuation turn after slow_bg finishes — EVERY call must reflect runAutoResume, not defaultAutoResume.
-        expect(seenSchemas.length).toBeGreaterThanOrEqual(3);
+        // Verify the background task completed AND triggered the follow-up continuation turn (call >= 4),
+        // and that EVERY turn (including the follow-up continuation) saw runAutoResume, not defaultAutoResume.
+        expect(resumedChunks.some(c => c.type === 'background-task-completed')).toBe(true);
+        expect(seenSchemas.length).toBeGreaterThanOrEqual(4);
         expect(seenSchemas.every(flag => flag === runAutoResume)).toBe(true);
       } finally {
         await mastra.backgroundTaskManager?.shutdown().catch(() => {});
         await mastra.shutdown().catch(() => {});
         await pubsub.close().catch(() => {});
+      }
+    },
+    20_000,
+  );
+
+  it.each([
+    ['durable', true, false],
+    ['durable', false, true],
+    ['evented', true, false],
+    ['evented', false, true],
+    ['native-default', true, false],
+    ['native-default', false, true],
+    ['native-evented', true, false],
+    ['native-evented', false, true],
+  ] as const)(
+    '%s preserves Q1 sibling override (%s -> %s) even when the post-Q1 snapshot verification read throws once',
+    async (kind, initialAutoResume, overrideAutoResume) => {
+      const pubsub = new EventEmitterPubSub();
+      const storage = new InMemoryStore();
+      const memory = new MockMemory({ storage });
+      const threadId = `warm-postq1-read-fail-${kind}-${initialAutoResume}-${overrideAutoResume}`;
+      const resourceId = 'warm-postq1-read-fail-user';
+      await memory.createThread({ threadId, resourceId });
+
+      const seenToolsByCall: Array<Record<string, any>> = [];
+      let modelCall = 0;
+
+      const askTool = createTool({
+        id: 'ask_step',
+        description: 'Ask a question',
+        inputSchema: z.object({ step: z.string() }),
+        resumeSchema: z.object({ answer: z.string() }),
+        outputSchema: z.object({ step: z.string(), answer: z.string() }),
+        execute: async (input, context) => {
+          const resumeData = context?.agent?.resumeData as { answer?: string } | undefined;
+          if (!resumeData?.answer) return context?.agent?.suspend({ step: input.step });
+          return { step: input.step, answer: resumeData.answer };
+        },
+      });
+
+      const model = new MockLanguageModelV2({
+        doStream: async ({ tools }: any) => {
+          modelCall += 1;
+          const toolMap: Record<string, any> = {};
+          for (const t of tools ?? []) {
+            if (t?.name) toolMap[t.name] = t;
+          }
+          seenToolsByCall.push(toolMap);
+          if (modelCall === 1) {
+            return {
+              stream: convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                {
+                  type: 'tool-call',
+                  toolCallId: 'call-q1',
+                  toolName: 'ask_step',
+                  input: JSON.stringify({ step: 'q1' }),
+                },
+                {
+                  type: 'tool-call',
+                  toolCallId: 'call-q2',
+                  toolName: 'ask_step',
+                  input: JSON.stringify({ step: 'q2' }),
+                },
+                {
+                  type: 'finish',
+                  finishReason: 'tool-calls',
+                  usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                },
+              ]),
+            };
+          }
+          return {
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              {
+                type: 'tool-call',
+                toolCallId: 'call-q3',
+                toolName: 'ask_step',
+                input: JSON.stringify({ step: 'q3' }),
+              },
+              {
+                type: 'finish',
+                finishReason: 'tool-calls',
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+            ]),
+          };
+        },
+      });
+
+      const baseAgent = new Agent({
+        id: `warm-postq1-read-agent-${kind}-${initialAutoResume}-${overrideAutoResume}`,
+        name: 'Warm Post-Q1 Read Fail Agent',
+        instructions: 'Ask parallel questions.',
+        model,
+        memory,
+        tools: { ask_step: askTool },
+        defaultOptions: { autoResumeSuspendedTools: initialAutoResume },
+        ...(kind === 'native-default'
+          ? { durable: { executionEngine: 'default' as const } }
+          : kind === 'native-evented'
+            ? { durable: { executionEngine: 'evented' as const } }
+            : {}),
+      });
+
+      const agent: any =
+        kind === 'native-default' || kind === 'native-evented'
+          ? baseAgent
+          : kind === 'durable'
+            ? createDurableAgent({ agent: baseAgent, pubsub })
+            : createEventedAgent({ agent: baseAgent, pubsub });
+
+      const mastra = new Mastra({ agents: { a: agent }, storage, pubsub, logger: false });
+
+      try {
+        if (kind === 'evented' || kind === 'native-evented') {
+          await mastra.startWorkers();
+        }
+        const registered: any = mastra.getAgent('a');
+        const wfStore = (await storage.getStore('workflows'))!;
+        const origLoad = wfStore.loadWorkflowSnapshot.bind(wfStore);
+        const readLabels = async (runId: string) =>
+          Object.keys((await origLoad({ workflowName: 'durable-agentic-loop', runId }))?.resumeLabels ?? {}).sort();
+
+        const gen = await registered.generate('Ask two questions', {
+          memory: { thread: threadId, resource: resourceId },
+          maxSteps: 5,
+          autoResumeSuspendedTools: initialAutoResume,
+        });
+        expect(gen.finishReason).toBe('suspended');
+        const runId = gen.runId as string;
+        expect(await readLabels(runId)).toEqual(['call-q1', 'call-q2']);
+
+        // Fail the first loadWorkflowSnapshot call once only Q2 remains parked (the post-Q1 verification read).
+        let failedOnce = false;
+        (wfStore as any).loadWorkflowSnapshot = async (...args: any[]) => {
+          const snap = await origLoad(...args);
+          const keys = Object.keys(snap?.resumeLabels ?? {});
+          if (!failedOnce && snap?.status === 'suspended' && keys.length === 1 && keys[0] === 'call-q2') {
+            failedOnce = true;
+            throw new Error('transient post-Q1 snapshot verification read failure');
+          }
+          return snap;
+        };
+
+        try {
+          const res1 = await registered.resumeStream(
+            { answer: 'a1' },
+            {
+              runId,
+              toolCallId: 'call-q1',
+              memory: { thread: threadId, resource: resourceId },
+              autoResumeSuspendedTools: overrideAutoResume,
+            },
+          );
+          await drainStream((res1.output ?? res1).fullStream);
+          await vi.waitFor(async () => expect(await readLabels(runId)).toEqual(['call-q2']), { timeout: 10_000 });
+        } finally {
+          (wfStore as any).loadWorkflowSnapshot = origLoad;
+        }
+        expect(failedOnce).toBe(true);
+
+        const res2 = await registered.resumeGenerate(
+          { answer: 'a2' },
+          {
+            runId,
+            toolCallId: 'call-q2',
+            memory: { thread: threadId, resource: resourceId },
+          },
+        );
+        expect(res2.finishReason).toBe('suspended');
+        const step2SchemaProps = seenToolsByCall[1]?.ask_step?.inputSchema?.properties ?? {};
+        expect('suspendedToolCallId' in step2SchemaProps).toBe(overrideAutoResume);
+      } finally {
+        await mastra.shutdown().catch(() => {});
+        await pubsub.close().catch(() => {});
+      }
+    },
+    20_000,
+  );
+
+  it.each(['default', 'evented'] as const)(
+    'native-%s clears stale entry and carried autoResumeSuspendedTools when default-omitted run returns to host A after B finishes re-suspended Q1',
+    async executionEngine => {
+      const storage = new InMemoryStore();
+      const pubsubA = new EventEmitterPubSub();
+      const pubsubB = new EventEmitterPubSub();
+      const agentId = `warm-omitted-default-clear-${executionEngine}`;
+
+      const seenToolsByCall: Array<Record<string, any>> = [];
+      let modelCall = 0;
+
+      const askTool = createTool({
+        id: 'ask_step',
+        description: 'Ask a question with optional clarification',
+        inputSchema: z.object({ step: z.string() }),
+        resumeSchema: z.object({ answer: z.string() }),
+        outputSchema: z.object({ step: z.string(), answer: z.string() }),
+        execute: async (input, context) => {
+          const resumeData = context?.agent?.resumeData as { answer?: string } | undefined;
+          if (!resumeData?.answer) return context?.agent?.suspend({ step: input.step, stage: 'initial' });
+          if (resumeData.answer === 'clarify') return context?.agent?.suspend({ step: input.step, stage: 'clarify' });
+          return { step: input.step, answer: resumeData.answer };
+        },
+      });
+
+      const makeModel = () =>
+        new MockLanguageModelV2({
+          doStream: async ({ tools }: any) => {
+            modelCall += 1;
+            const toolMap: Record<string, any> = {};
+            for (const t of tools ?? []) {
+              if (t?.name) toolMap[t.name] = t;
+            }
+            seenToolsByCall.push(toolMap);
+            if (modelCall === 1) {
+              return {
+                stream: convertArrayToReadableStream([
+                  { type: 'stream-start', warnings: [] },
+                  {
+                    type: 'tool-call',
+                    toolCallId: 'call-q1',
+                    toolName: 'ask_step',
+                    input: JSON.stringify({ step: 'q1' }),
+                  },
+                  {
+                    type: 'tool-call',
+                    toolCallId: 'call-q2',
+                    toolName: 'ask_step',
+                    input: JSON.stringify({ step: 'q2' }),
+                  },
+                  {
+                    type: 'finish',
+                    finishReason: 'tool-calls',
+                    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                  },
+                ]),
+              };
+            }
+            return {
+              stream: convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                {
+                  type: 'tool-call',
+                  toolCallId: 'call-q3',
+                  toolName: 'ask_step',
+                  input: JSON.stringify({ step: 'q3' }),
+                },
+                {
+                  type: 'finish',
+                  finishReason: 'tool-calls',
+                  usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                },
+              ]),
+            };
+          },
+        });
+
+      // Omit autoResumeSuspendedTools on both defaultOptions and initial start (standard Mastra default).
+      const makeHost = (pubsub: EventEmitterPubSub) => {
+        const agent = new Agent({
+          id: agentId,
+          name: 'Warm Omitted Default Agent',
+          instructions: 'Ask parallel questions.',
+          model: makeModel(),
+          tools: { ask_step: askTool },
+          durable: { executionEngine },
+        });
+        return new Mastra({ agents: { a: agent }, storage, pubsub, logger: false });
+      };
+
+      const mastraA = makeHost(pubsubA);
+      const mastraB = makeHost(pubsubB);
+
+      try {
+        if (executionEngine === 'evented') {
+          await mastraA.startWorkers();
+          await mastraB.startWorkers();
+        }
+        const agentA = mastraA.getAgent('a');
+        const agentB = mastraB.getAgent('a');
+        const wfStore = (await storage.getStore('workflows'))!;
+        const readLabels = async (runId: string) =>
+          Object.keys(
+            (await wfStore.loadWorkflowSnapshot({ workflowName: 'durable-agentic-loop', runId }))?.resumeLabels ?? {},
+          ).sort();
+
+        const gen = await agentA.generate('Ask two questions', { maxSteps: 5 });
+        expect(gen.finishReason).toBe('suspended');
+        const runId = gen.runId as string;
+        expect(await readLabels(runId)).toEqual(['call-q1', 'call-q2']);
+
+        // Host A sets autoResumeSuspendedTools=true and Q1 re-suspends (populates entry & carried key on A).
+        const resA = await agentA.resumeStream(
+          { answer: 'clarify' },
+          { runId, toolCallId: 'call-q1', autoResumeSuspendedTools: true },
+        );
+        await drainStream(resA.fullStream);
+        await vi.waitFor(async () => expect(await readLabels(runId)).toEqual(['call-q1', 'call-q2']), {
+          timeout: 10_000,
+        });
+
+        // Host B finishes Q1 with autoResumeSuspendedTools=false, leaving only Q2 (which has no __autoResumeSuspendedTools).
+        const resB = await agentB.resumeStream(
+          { answer: 'b-done' },
+          { runId, toolCallId: 'call-q1', autoResumeSuspendedTools: false },
+        );
+        await drainStream(resB.fullStream);
+        await vi.waitFor(async () => expect(await readLabels(runId)).toEqual(['call-q2']), { timeout: 10_000 });
+
+        // Returning warm Host A resumes Q2 omitted: resolves undefined and MUST clear stale carried & entry `true`.
+        const resA2 = await agentA.resumeGenerate({ answer: 'a-q2' }, { runId, toolCallId: 'call-q2' });
+        expect(resA2.finishReason).toBe('suspended');
+        const step2SchemaProps = seenToolsByCall[1]?.ask_step?.inputSchema?.properties ?? {};
+        expect('suspendedToolCallId' in step2SchemaProps).toBe(false);
+
+        const snap = await wfStore.loadWorkflowSnapshot({ workflowName: 'durable-agentic-loop', runId });
+        expect(JSON.stringify(snap)).not.toContain('"__autoResumeSuspendedTools":true');
+      } finally {
+        await mastraA.shutdown().catch(() => {});
+        await mastraB.shutdown().catch(() => {});
+        await pubsubA.close().catch(() => {});
+        await pubsubB.close().catch(() => {});
       }
     },
     20_000,

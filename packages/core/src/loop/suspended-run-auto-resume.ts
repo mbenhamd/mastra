@@ -24,17 +24,24 @@ export function findLatestSuspendedAutoResume(snapshot: unknown): boolean | unde
       if (!latest || at >= latest.at) latest = { at, value };
       return true;
     };
-    if (isToolCall && record()) return true;
+    if (isToolCall) return record();
     const meta = isRecord(suspendPayload?.__workflow_meta) ? suspendPayload.__workflow_meta : undefined;
     const perCall = Array.isArray(meta?.foreachOutput)
       ? meta.foreachOutput
-      : Array.isArray(entry.output)
-        ? entry.output
-        : undefined;
+      : isRecord(meta?.foreachOutput)
+        ? Object.values(meta.foreachOutput)
+        : Array.isArray(entry.output)
+          ? entry.output
+          : undefined;
+    let hasSuspendedPerCall = false;
     let found = false;
-    for (const call of perCall ?? []) found = visit(call, true) || found;
-    // The step's own payload is read only when no per-call record carries the value.
-    return found || (!isToolCall && record());
+    for (const call of perCall ?? []) {
+      if (isRecord(call) && call.status === 'suspended') hasSuspendedPerCall = true;
+      found = visit(call, true) || found;
+    }
+    // The step's own payload is read only when there are no suspended per-call records (on the evented engine,
+    // the step-level payload can still mirror an earlier sibling after that sibling has finished).
+    return found || (!hasSuspendedPerCall && record());
   };
   const context = isRecord(snapshot) && isRecord(snapshot.context) ? snapshot.context : undefined;
   for (const step of Object.values(context ?? {})) visit(step, false);
