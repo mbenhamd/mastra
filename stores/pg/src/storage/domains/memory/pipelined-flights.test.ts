@@ -537,6 +537,21 @@ describe.each([
   describe('updateMessages', () => {
     const messageWrites = () => sent.filter(({ sql }) => /^UPDATE\s+\S*mastra_messages"/.test(sql));
 
+    it('updates existing messages among more than 65,535 distinct IDs', async () => {
+      const thread = await storedThread();
+      const first = message(thread);
+      const last = message(thread);
+      await memory.saveMessages({ messages: [first, last] });
+      const missing = Array.from({ length: 65_534 }, (_, i) => ({ id: `missing-${i}`, role: 'user' as const }));
+
+      const updated = await memory.updateMessages({
+        messages: [{ id: first.id, role: 'assistant' }, ...missing, { id: last.id, role: 'assistant' }],
+      });
+
+      expect(updated.map(row => row.id).sort()).toEqual([first.id, last.id].sort());
+      expect(updated.every(row => row.role === 'assistant')).toBe(true);
+    }, 30_000);
+
     it('batches like edits while preserving omitted fields, merged metadata and the last edit per id', async () => {
       const thread = await storedThread();
       const destination = await storedThread();

@@ -3542,9 +3542,11 @@ export class MemoryPG extends MemoryStorage {
       indexName: TABLE_THREADS,
       schemaName: getSchemaName(this.#schema),
     });
+    // Bind ID sets as arrays throughout the transaction. This keeps discovery, ordered locks and
+    // readback in single statements even when the edits span more than 65,535 distinct IDs.
     const selectQuery = `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
       FROM ${messageTableName}
-      WHERE id IN (${inPlaceholders(messageIds.length)})
+      WHERE id = ANY($1::text[])
       ORDER BY id`;
 
     let existingMessages: MastraDBMessage[] = [];
@@ -3557,7 +3559,7 @@ export class MemoryPG extends MemoryStorage {
       // precede thread/message row locks. Shared thread lifecycle locks and the
       // authoritative checks below turn coordinate drift into a rolled-back
       // conflict instead of retracting A and then mutating a message now at B.
-      const discoveredRows = (await t.manyOrNone<MessageRowFromDB>(selectQuery, messageIds)).filter(
+      const discoveredRows = (await t.manyOrNone<MessageRowFromDB>(selectQuery, [messageIds])).filter(
         row => !isQueueThreadId(row.threadId),
       );
       if (discoveredRows.length === 0) {
@@ -3577,7 +3579,7 @@ export class MemoryPG extends MemoryStorage {
       ]);
       await this.lockThreadLifecycles(t, mutationThreadIds);
 
-      const coordinateRows = (await t.manyOrNone<MessageRowFromDB>(selectQuery, messageIds)).filter(
+      const coordinateRows = (await t.manyOrNone<MessageRowFromDB>(selectQuery, [messageIds])).filter(
         row => !isQueueThreadId(row.threadId),
       );
       if (!hasSameMessageCoordinates(discoveredRows, coordinateRows)) {
@@ -3594,9 +3596,9 @@ export class MemoryPG extends MemoryStorage {
           ? []
           : await t.manyOrNone<{ id: string; resourceId: string }>(
               `SELECT id, "resourceId" FROM ${threadTableName}
-               WHERE id IN (${inPlaceholders(mutationThreadIds.length)})
+               WHERE id = ANY($1::text[])
                ORDER BY id`,
-              mutationThreadIds,
+              [mutationThreadIds],
             );
       const threadResources = new Map(discoveredThreadRows.map(thread => [thread.id, thread.resourceId]));
 
@@ -3802,8 +3804,8 @@ export class MemoryPG extends MemoryStorage {
         await t.none(
           `UPDATE ${threadTableName}
            SET "updatedAt" = NOW(), "updatedAtZ" = NOW()
-           WHERE id IN (${inPlaceholders(threadIds.length)})`,
-          threadIds,
+           WHERE id = ANY($1::text[])`,
+          [threadIds],
         );
       }
 
@@ -3812,11 +3814,7 @@ export class MemoryPG extends MemoryStorage {
       // leak into the returned rows or `onUpdatedIds`.
       if (existingMessages.length > 0) {
         const lockedIds = existingMessages.map(message => message.id);
-        const updatedSelectQuery = `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
-          FROM ${messageTableName}
-          WHERE id IN (${inPlaceholders(lockedIds.length)})
-          ORDER BY id`;
-        updatedRowsInTx = await t.manyOrNone<MessageRowFromDB>(updatedSelectQuery, lockedIds);
+        updatedRowsInTx = await t.manyOrNone<MessageRowFromDB>(selectQuery, [lockedIds]);
       }
       updatedMessages = updatedRowsInTx;
     }, READ_COMMITTED);
@@ -5793,10 +5791,10 @@ export class MemoryPG extends MemoryStorage {
         indexName: TABLE_THREADS,
         schemaName: getSchemaName(this.#schema),
       })}
-       WHERE id IN (${inPlaceholders(sortedThreadIds.length)})
+       WHERE id = ANY($1::text[])
        ORDER BY id COLLATE "C"
        FOR UPDATE`,
-      sortedThreadIds,
+      [sortedThreadIds],
     );
   }
 
@@ -5810,10 +5808,10 @@ export class MemoryPG extends MemoryStorage {
     return t.manyOrNone<MessageRowFromDB>(
       `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
        FROM ${messageTableName}
-       WHERE id IN (${inPlaceholders(sortedMessageIds.length)})
+       WHERE id = ANY($1::text[])
        ORDER BY id COLLATE "C"
        FOR UPDATE`,
-      sortedMessageIds,
+      [sortedMessageIds],
     );
   }
 
