@@ -401,6 +401,7 @@ export async function runDurableFinishSideEffects({
   const outputTextBeforeProcessing = resolveOutputText(messageList);
 
   let rewrittenStepTexts: string[] | undefined;
+  let continuedReplyText = '';
   // Keep this MessageList for every later phase. ProcessorRunner applies
   // returned message arrays back onto it, including removals and replacements.
   if (!leavesOutputToCaller && registryEntry?.outputProcessors?.length) {
@@ -464,6 +465,11 @@ export async function runDurableFinishSideEffects({
           );
           const stepTexts = [...earlierSteps.map(step => step.text), current ? resolveMessageText(current) : ''];
           if (stepTexts.some((text, index) => text !== steps?.[index]?.text)) rewrittenStepTexts = stepTexts;
+          // Fork (PF-2246): the run's text is the whole final turn, so keep the start of a continued reply
+          // when the processor gave the rest of it another message id.
+          if (earlier && current && current.id !== split.currentMessageId) {
+            continuedReplyText = resolveMessageText(earlier);
+          }
         }
       } finally {
         if (split) {
@@ -508,7 +514,7 @@ export async function runDurableFinishSideEffects({
 
   // SaveQueueManager may reclassify flushed response messages as persisted
   // memory, so resolve the final response text before persistence runs.
-  const outputText = resolveOutputText(messageList);
+  const outputText = continuedReplyText + resolveOutputText(messageList);
   const sourceWriteGuard =
     initData.options?.observationalMemorySourceWriteGuard ??
     messageListState.memoryInfo?.observationalMemorySourceWriteGuard;

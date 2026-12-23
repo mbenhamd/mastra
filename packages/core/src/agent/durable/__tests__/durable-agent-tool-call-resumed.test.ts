@@ -308,6 +308,71 @@ describe('durable tool-call-resumed chunk (#24280)', () => {
     );
   });
 
+  it.each([
+    ['durable', createDurableAgent],
+    ['evented', createEventedAgent],
+  ] as const)(
+    'keeps the approval on the suspension of an approved tool that asks for input (%s)',
+    async (_engine, createWrappedAgent) => {
+      const storage = new InMemoryStore();
+      const mockMemory = new MockMemory();
+      const memory = { thread: `approved-then-suspended-${_engine}`, resource: 'r' };
+      const agent = new Agent({
+        id: 'approved-asker',
+        name: 'approved-asker',
+        instructions: 'ask',
+        model: makeModel('ask', { question: 'color?' }) as LanguageModelV2,
+        memory: mockMemory,
+        tools: {
+          ask: createTool({
+            id: 'ask',
+            description: 'Asks the user.',
+            inputSchema: z.object({ question: z.string() }),
+            requireApproval: true,
+            suspendSchema: z.object({ question: z.string() }),
+            resumeSchema: z.object({ answer: z.string() }),
+            execute: async (input, context) => {
+              const answer = context?.agent?.resumeData?.answer;
+              return answer ? { answer } : await context?.agent?.suspend(input);
+            },
+          }),
+        },
+      });
+      const wrapped = createWrappedAgent({ agent, pubsub });
+      new Mastra({ agents: { wrapped }, storage, logger: false });
+      const approval = { id: 'tc-1', approved: true };
+
+      const first = await wrapped.stream('ask', { memory, maxSteps: 3, closeOnSuspend: true });
+      await drain(first);
+      const approved = await wrapped.resume(
+        first.runId,
+        { approved: true },
+        { toolCallId: 'tc-1', memory, closeOnSuspend: true },
+      );
+      const suspended = (await drain(approved)).find(chunk => chunk.type === 'tool-call-suspended');
+      expect(suspended?.payload).toMatchObject({ type: 'suspension', toolCallId: 'tc-1', approval });
+
+      const savedAnswer = async () => {
+        const { messages } = await mockMemory.recall({ threadId: memory.thread, resourceId: memory.resource });
+        return messages.find(message => message.role === 'assistant')?.content;
+      };
+      expect((await savedAnswer())?.metadata?.suspendedTools).toMatchObject({
+        'tc-1': { type: 'suspension', toolCallId: 'tc-1', approval },
+      });
+
+      const answered = await wrapped.resume(first.runId, { answer: 'blue' }, { toolCallId: 'tc-1', memory });
+      await drain(answered);
+      expect((await savedAnswer())?.parts.find(part => part.type === 'tool-invocation')).toMatchObject({
+        toolInvocation: { toolCallId: 'tc-1', state: 'result', result: { answer: 'blue' }, approval },
+      });
+
+      await answered.cleanup();
+      await approved.cleanup();
+      await first.cleanup();
+    },
+    30000,
+  );
+
   it('preserves suspension resume data when a cold resume disables approval', async () => {
     const memory = { thread: 'durable-cold-resume', resource: 'r' };
     const store = new InMemoryStore();

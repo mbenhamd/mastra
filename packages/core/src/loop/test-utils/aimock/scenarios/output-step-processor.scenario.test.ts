@@ -586,7 +586,9 @@ describeForAllEngines(
         });
 
         const full = await output.getFullOutput();
-        expect(await output.text).toBe(operation === 'replaces' ? 'MORE' : 'FIRSTMORE');
+        // Fork (PF-2246): the run's text is every reply the processors left, also when one of them
+        // now has another message id.
+        expect(await output.text).toBe('FIRSTMORE');
         expect(full.steps.map(step => step.text)).toEqual(['FIRST', 'MORE']);
         expect(full.text).toBe('FIRSTMORE');
       },
