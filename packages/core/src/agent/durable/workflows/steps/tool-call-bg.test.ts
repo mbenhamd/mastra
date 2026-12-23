@@ -133,11 +133,14 @@ function setupRegistry(overrides: Record<string, any> = {}) {
   return { messageList, saveQueueManager, bgManager, entry };
 }
 
+// One instance for every call of a run: the registry entry belongs to the instance that read it first.
+const testMastra = { getLogger: () => undefined };
+
 function executeStep(pubsub: any, initData: any, input?: any, resumeData?: unknown, suspendData?: unknown) {
   const step = createDurableToolCallStep();
   return (step as any).execute({
     inputData: input ?? baseInput(),
-    mastra: { getLogger: () => undefined },
+    mastra: testMastra,
     suspend: vi.fn(),
     resumeData,
     suspendData,

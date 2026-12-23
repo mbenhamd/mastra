@@ -107,6 +107,9 @@ describe('DurableAgent step records', () => {
     return agent;
   }
 
+  // A cold resume must prove the run's thread and resource (PF-1875).
+  const owner = { thread: 'steps-thread', resource: 'steps-resource' };
+
   async function suspendAtApproval({
     storage = new InMemoryStore(),
     model = createModel() as LanguageModelV2,
@@ -114,7 +117,7 @@ describe('DurableAgent step records', () => {
   }: { storage?: InMemoryStore; model?: LanguageModelV2; storageVersion?: 1 | 2 } = {}) {
     const agent = createAgent(storage, model, storageVersion);
     const onSuspended = vi.fn();
-    const initial = await agent.stream('Go', { onSuspended });
+    const initial = await agent.stream('Go', { onSuspended, memory: owner });
     await vi.waitFor(() => expect(onSuspended).toHaveBeenCalled());
 
     const workflows = (await storage.getStore('workflows'))!;
@@ -125,7 +128,7 @@ describe('DurableAgent step records', () => {
     };
     const resumeToFinish = async (by = agent) => {
       const onFinish = vi.fn();
-      const resumed = await by.resume(initial.runId, { approved: true }, { onFinish });
+      const resumed = await by.resume(initial.runId, { approved: true }, { onFinish, memory: owner });
       await vi.waitFor(() => expect(onFinish).toHaveBeenCalled());
       resumed.cleanup();
       initial.cleanup();
@@ -183,11 +186,20 @@ describe('DurableAgent step records', () => {
     const agent = createAgent(storage, model as LanguageModelV2, false);
     const workflows = (await storage.getStore('workflows'))!;
     const written: WorkflowRunState['value'][] = [];
-    const persist = workflows.persistWorkflowSnapshot.bind(workflows);
-    workflows.persistWorkflowSnapshot = async args => {
-      written.push(JSON.parse(JSON.stringify(args.snapshot.value)));
-      return persist(args);
-    };
+    for (const method of [
+      'persistWorkflowSnapshot',
+      'persistWorkflowStepUpdate',
+      'updateWorkflowResults',
+      'updateWorkflowState',
+    ] as const) {
+      const original = (workflows as any)[method].bind(workflows);
+      (workflows as any)[method] = async (args: any) => {
+        const result = await original(args);
+        const run = await workflows.getWorkflowRunById({ runId: args.runId, workflowName: args.workflowName });
+        if (run) written.push(JSON.parse(JSON.stringify((run.snapshot as WorkflowRunState).value)));
+        return result;
+      };
+    }
     const onAbort = vi.fn();
 
     const { output, abort, cleanup } = await agent.stream('Go', { onAbort });

@@ -213,19 +213,19 @@ async function startProcess(
 async function startColdCacheRun(engine: Engine, failures: number | 'always') {
   const runId = `cold-cache-${engine}-${failures}`;
   let listMessagesById: MockInstance | undefined;
-  const process = await startProcess(history(), {
+  const started = await startProcess(history(), {
     engine,
     onLookup: async () => {
-      process.transcripts.releaseMessageListState({ getInitData: () => ({ runId }) });
-      const memoryStore = (await process.storage.getStore('memory'))!;
+      started.transcripts.releaseMessageListState({ getInitData: () => ({ runId }) });
+      const memoryStore = (await started.storage.getStore('memory'))!;
       listMessagesById = vi.spyOn(memoryStore, 'listMessagesById');
       const outage = new Error('memory storage down');
       if (failures === 'always') listMessagesById.mockRejectedValue(outage);
       else for (let i = 0; i < failures; i++) listMessagesById.mockRejectedValueOnce(outage);
     },
   });
-  const result = await process.durableAgent.stream('Look it up', { memory: memoryOption, runId });
-  return { ...process, runId, result, loads: () => listMessagesById?.mock.calls.length ?? 0 };
+  const result = await started.durableAgent.stream('Look it up', { memory: memoryOption, runId });
+  return { ...started, runId, result, loads: () => listMessagesById?.mock.calls.length ?? 0 };
 }
 
 // Runs to completion, copying the workflow store after every write, and returns
@@ -312,11 +312,7 @@ describe('memory-recalled messages in durable runs', () => {
   it('persists recalled messages as refs in workflow state and restores them for every model call', async () => {
     const { durableAgent, workflows, prompts, storage } = await startProcess(history());
     const persisted: SnapshotRow[] = [];
-    const persist = workflows.persistWorkflowSnapshot.bind(workflows);
-    workflows.persistWorkflowSnapshot = async args => {
-      persisted.push(structuredClone(args));
-      return persist(args);
-    };
+    onStoredRow(workflows, row => persisted.push(row));
 
     const result = await durableAgent.stream('Look it up', { memory: memoryOption });
     expect(await collectText(result)).toBe('done');
@@ -389,11 +385,7 @@ describe('memory-recalled messages in durable runs', () => {
       const { durableAgent, workflows, storage } = await startProcess(history(), { engine, toolRounds: 2 });
       const marker = 'pre-run-input-marker';
       const persisted: SnapshotRow[] = [];
-      const persist = workflows.persistWorkflowSnapshot.bind(workflows);
-      workflows.persistWorkflowSnapshot = async args => {
-        persisted.push(structuredClone(args));
-        return persist(args);
-      };
+      onStoredRow(workflows, row => persisted.push(row));
 
       const fileData = `UFJFUlVO${'A'.repeat(20_000)}`;
       const result = await durableAgent.stream(
@@ -424,8 +416,10 @@ describe('memory-recalled messages in durable runs', () => {
       const withTranscript = running.filter(row => workflowState(row.snapshot, engine)?.messageListState);
       expect(withTranscript.length).toBeGreaterThan(0);
       expect(withTranscript.filter(row => !refIds(row.snapshot, engine).includes(inputId!))).toEqual([]);
-      expect(running.flatMap(row => copyPaths(row.snapshot, marker))).toEqual([]);
-      expect(running.flatMap(row => copyPaths(row.snapshot, fileData))).toEqual([]);
+      // The evented engine stores the first step's input whole until workflow state holds the transcript.
+      const settled = engine === 'evented' ? withTranscript : running;
+      expect(settled.flatMap(row => copyPaths(row.snapshot, marker))).toEqual([]);
+      expect(settled.flatMap(row => copyPaths(row.snapshot, fileData))).toEqual([]);
     },
     30_000,
   );

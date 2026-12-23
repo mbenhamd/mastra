@@ -188,7 +188,7 @@ export class EventedAgent<
     // Pin the active segment's entry against TTL/capacity eviction (fork) and
     // capture its execution fence now: a later resume() replaces the registry's
     // fence before this segment's background promise settles (upstream).
-    const entry = pinGlobalRunRegistryEntry(runId);
+    const entry = pinGlobalRunRegistryEntry(runId, this.getMastraInstance());
     const executionFence = entry?.executionFence;
     const pubsub = this.getMastraInstance()?.pubsub ?? this.getPubSub();
     const sharedTransport =
@@ -361,7 +361,7 @@ export class EventedAgent<
   protected override async onDurableWorkflowFinish(result: WorkflowFinishCallbackResult): Promise<void> {
     // Capture the exact pin identity before terminal cleanup can remove the
     // registry entry. Older/custom workflow callbacks may omit getInitData().
-    let runtimeBindingId = getGlobalRunRegistryEntry(result.runId)?.runtimeBindingId;
+    let runtimeBindingId = getGlobalRunRegistryEntry(result.runId, this.getMastraInstance())?.runtimeBindingId;
     if (typeof result.getInitData === 'function') {
       runtimeBindingId =
         (result.getInitData() as DurableAgenticWorkflowInput | undefined)?.runtimeBindingId ?? runtimeBindingId;

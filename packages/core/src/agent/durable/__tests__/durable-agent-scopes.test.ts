@@ -187,6 +187,9 @@ describe.each([
     return { agent, toolSeen };
   }
 
+  /** The thread and resource a cold resume must prove (PF-1875). */
+  const owner = { thread: 't1', resource: 'u1' };
+
   async function suspendForApproval(
     scopes: string[],
     config: Partial<ConstructorParameters<typeof Agent>[0]> = {},
@@ -195,7 +198,7 @@ describe.each([
     const { agent, toolSeen } = approvalAgent(config);
     new Mastra({ logger: false, storage, agents: { scopedAgent: agent } });
     let suspended: unknown;
-    const initial = await agent.stream('go', { scopes, onSuspended: data => (suspended = data) });
+    const initial = await agent.stream('go', { scopes, memory: owner, onSuspended: data => (suspended = data) });
     await vi.waitFor(() => expect(suspended).toBeDefined());
     return { agent, initial, toolSeen };
   }
@@ -217,6 +220,7 @@ describe.each([
     let suspended: unknown;
     const initial = await initialAgent.agent.stream('go', {
       scopes: ['org:a'],
+      memory: owner,
       onSuspended: data => (suspended = data),
     });
     await vi.waitFor(() => expect(suspended).toBeDefined());
@@ -235,6 +239,7 @@ describe.each([
       initial.runId,
       { approved: true },
       {
+        memory: owner,
         onFinish: () => {
           finished = true;
         },
@@ -379,7 +384,7 @@ describe.each([
       const loadSteps = workflows.loadWorkflowRunSteps.bind(workflows);
       const loadStep = workflows.loadWorkflowRunStep.bind(workflows);
       const loadState = workflows.loadWorkflowRunState.bind(workflows);
-      const legacy = <T,>(snapshot: T): T =>
+      const legacy = <T>(snapshot: T): T =>
         snapshot == null
           ? snapshot
           : JSON.parse(
@@ -420,7 +425,9 @@ describe.each([
       return toolSeen;
     }
     if (first.inputProcessors) {
-      await expect(agent.resume(initial.runId, { approved: true }, { requestContext })).rejects.toMatchObject({
+      await expect(
+        agent.resume(initial.runId, { approved: true }, { requestContext, memory: owner }),
+      ).rejects.toMatchObject({
         id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
       });
       return toolSeen;
@@ -431,6 +438,7 @@ describe.each([
       { approved: true },
       {
         requestContext,
+        memory: owner,
         onFinish: () => {
           finished = true;
         },

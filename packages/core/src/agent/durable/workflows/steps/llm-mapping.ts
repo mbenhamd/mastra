@@ -139,7 +139,8 @@ export function createDurableLLMMappingStep() {
       // one so external consumers holding a reference to it keep seeing state
       // updates.
       const pubsub = (params as any)[PUBSUB_SYMBOL] as PubSub | undefined;
-      if (pubsub) {
+      // Fork: only a bound run hears bound aborts here; an unbound run listens from its model and tool steps.
+      if (pubsub && durableInitData.runtimeBindingId) {
         try {
           await ensureRemoteAbortListener(
             pubsub,

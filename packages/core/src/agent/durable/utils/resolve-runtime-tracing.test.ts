@@ -18,7 +18,7 @@ import { MessageList } from '../../message-list';
 import { getRunRegistryEntry, globalRunRegistry } from '../run-registry';
 import { DurableAgentNotFoundError, rebuildRunToolsFromMastra, resolveRuntimeDependencies } from './resolve-runtime';
 import type { RestoreRuntimeTrace } from './resolve-runtime';
-import { serializeDurableOptions, serializeToolsetToolNames } from './serialize-state';
+import { serializeDurableOptions, serializeToolsetToolNames, serializeToolsMetadata } from './serialize-state';
 
 const RUN_ID = 'run-restore-tracing';
 
@@ -49,6 +49,12 @@ function setup({ failTools = false } = {}) {
   const mastra = new Mastra({ agents: { agent }, logger: false });
   toolAssemblies = 0;
   return mastra;
+}
+
+/** The tool binding a starting process stores with the run: the metadata of the tools it resolved. */
+async function boundTools() {
+  const agent = setup().getAgentById('tracing-agent');
+  return serializeToolsMetadata(await agent.getToolsForExecution({ runId: RUN_ID }));
 }
 
 const tracingError = new Error('exporter down');
@@ -121,13 +127,15 @@ function throwingTrace(
   return trace;
 }
 
-const input = (agentId = 'tracing-agent') => ({
+const input = (agentId = 'tracing-agent', toolsMetadata: Awaited<ReturnType<typeof boundTools>> = []) => ({
   mastra: undefined as unknown as Mastra,
   runId: RUN_ID,
   agentId,
   input: {
     messageListState: new MessageList().serialize(),
     state: { threadId: undefined, resourceId: undefined },
+    toolsMetadata,
+    runtimeBindingId: 'binding-1',
     options: {},
     modelConfig: { provider: 'mock', modelId: 'mock' },
   } as any,
@@ -144,10 +152,15 @@ describe('tracing never changes a cold rebuild', () => {
     { label: 'the context bridge rejects while the work runs', context: 'rejects-after-start' as const },
     { label: 'the context bridge rejects and runs the work later', context: 'runs-late' as const },
   ])('a model-step rebuild still returns its runtime and writes it back when $label', async ({ context }) => {
+    const toolsMetadata = await boundTools();
     const mastra = setup();
     const trace = throwingTrace({ context });
 
-    const resolved = await resolveRuntimeDependencies({ ...input(), mastra, restoreTrace: trace });
+    const resolved = await resolveRuntimeDependencies({
+      ...input('tracing-agent', toolsMetadata),
+      mastra,
+      restoreTrace: trace,
+    });
     // Let a bridge that runs the work late do so before counting.
     await new Promise(resolve => setTimeout(resolve, 10));
 
@@ -165,10 +178,15 @@ describe('tracing never changes a cold rebuild', () => {
     { label: 'creating the tool preparation span throws', prepareSpan: 'create-throws' as const },
     { label: 'the tool preparation span throws when it ends', prepareSpan: 'end-throws' as const },
   ])('a model-step rebuild still returns its runtime and writes it back when $label', async ({ prepareSpan }) => {
+    const toolsMetadata = await boundTools();
     const mastra = setup();
     const trace = throwingTrace({ prepareSpan });
 
-    const resolved = await resolveRuntimeDependencies({ ...input(), mastra, restoreTrace: trace });
+    const resolved = await resolveRuntimeDependencies({
+      ...input('tracing-agent', toolsMetadata),
+      mastra,
+      restoreTrace: trace,
+    });
 
     expect(toolAssemblies).toBe(1);
     expect(Object.keys(resolved.tools)).toContain('lookup');
@@ -258,6 +276,7 @@ describe('tracing never changes a cold rebuild', () => {
   });
 
   it('a tool-step rebuild still returns its tools and writes them back when the span throws as it ends', async () => {
+    const toolsMetadata = await boundTools();
     const mastra = setup();
     const trace = throwingTrace();
 
@@ -266,6 +285,7 @@ describe('tracing never changes a cold rebuild', () => {
       runId: RUN_ID,
       agentId: 'tracing-agent',
       state: { threadId: undefined, resourceId: undefined } as any,
+      toolsMetadata,
       options: {} as any,
       rehydrateProcessors: true,
       restoreTrace: { ...trace, caller: 'tool-step' },

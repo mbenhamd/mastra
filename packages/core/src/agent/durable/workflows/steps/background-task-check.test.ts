@@ -122,6 +122,23 @@ describe('createDurableBackgroundTaskCheckStep', () => {
     }
   });
 
+  it('leaves no placeholder or subscription behind for a run without a runtime binding', async () => {
+    const runId = 'run-unbound';
+    const pubsub = { subscribeWithReplay: vi.fn(), unsubscribe: vi.fn() };
+    const input = baseInput();
+
+    const result = await (createDurableBackgroundTaskCheckStep() as any).execute({
+      inputData: input,
+      retryCount: 0,
+      getInitData: () => ({ runId, agentId: 'a1' }),
+      [PUBSUB_SYMBOL]: pubsub,
+    });
+
+    expect(result).toBe(input);
+    expect(pubsub.subscribeWithReplay).not.toHaveBeenCalled();
+    expect(globalRunRegistry.has(runId)).toBe(false);
+  });
+
   it('passes through unchanged when no manager is configured', async () => {
     const runId = 'run-no-mgr';
     const runtimeBindingId = 'binding-no-mgr';

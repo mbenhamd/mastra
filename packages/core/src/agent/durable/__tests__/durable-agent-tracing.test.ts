@@ -306,6 +306,48 @@ describe('DurableAgent observability tracing', () => {
     }
   }, 30000);
 
+  it('keeps an unsampled run unsampled when it is resumed', async () => {
+    const { spy, agentSpans, agentSpanOpts } = await spyOnSpans();
+
+    try {
+      const baseAgent = new Agent({
+        id: 'trace-agent-resume-unsampled',
+        name: 'Trace Agent (unsampled resume)',
+        instructions: 'You are a test assistant',
+        model: createToolCallThenTextModel() as LanguageModelV2,
+        tools: {
+          get_weather: createTool({
+            id: 'get_weather',
+            description: 'Get the weather',
+            inputSchema: z.object({ city: z.string() }),
+            requireApproval: true,
+            execute: async ({ city }) => ({ forecast: `Sunny in ${city}` }),
+          }),
+        },
+      });
+      const durableAgent = createDurableAgent({ agent: baseAgent, pubsub });
+      registerWithMockObservability(durableAgent as unknown as Agent);
+
+      const result = await durableAgent.stream('What is the weather in Paris?');
+      for await (const chunk of result.fullStream) {
+        if (chunk.type === 'tool-call-approval') break;
+      }
+      // What the sampler leaves for a run it dropped.
+      Object.assign(agentSpans[0], { id: 'no-op', traceId: 'no-op-trace', isValid: false });
+
+      const resumed = await durableAgent.approveToolCall({ runId: result.runId });
+      for await (const _chunk of resumed.fullStream) {
+        // Drain the resumed segment.
+      }
+
+      expect(agentSpanOpts).toHaveLength(2);
+      expect(agentSpanOpts[1].name).toContain('(resumed)');
+      expect(agentSpanOpts[1].samplingDecision).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 30000);
+
   it('omits toolCalls from the MODEL_GENERATION endGeneration output for a text-only durable run', async () => {
     const { spy } = await spyOnSpans();
 

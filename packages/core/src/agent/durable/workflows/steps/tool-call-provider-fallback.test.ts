@@ -215,6 +215,7 @@ describe('durable tool-call provider-tool fallback', () => {
       suspend: vi.fn(),
       resumeData: undefined,
       requestContext: new Map(),
+      getState: async () => ({}),
       getInitData: () =>
         makeInitData({
           requireToolApproval: false,
@@ -269,6 +270,7 @@ describe('durable tool-call provider-tool fallback', () => {
         suspend: vi.fn(),
         resumeData: undefined,
         requestContext: new Map(),
+        getState: async () => ({}),
         getInitData: () => makeInitData(),
         [PUBSUB_SYMBOL]: mockPubsub(),
       });

@@ -49,10 +49,26 @@ function createTextModel() {
 // (with a fresh context) are not counted.
 const PROBE_KEY = 'preparation-probe';
 
-// Workspace factory calls of two overlapping preparations with the memo off: 6 per preparation.
+// Workspace factory calls of two overlapping preparations with the memo off: 4 per preparation.
 // Before preparation scopes it was 7; tool assembly has since resolved the workspace once
 // instead of once per source that uses it.
-const OVERLAPPING_FACTORY_CALLS_ON_MAIN = 12;
+const OVERLAPPING_FACTORY_CALLS_ON_MAIN = 8;
+
+/** MockMemory that behaves like a Memory instance with `sourceWriteFencing: 'required'`. */
+class FencedMockMemory extends MockMemory {
+  capturedGuards = 0;
+  beforeCapture?: () => Promise<void>;
+
+  override async prepareObservationalMemorySourceWriteGuard(threadId: string, resourceId?: string) {
+    await this.beforeCapture?.();
+    this.capturedGuards++;
+    const store = (await this.storage.getStore('memory'))!;
+    const record =
+      (await store.getObservationalMemory(threadId, resourceId!)) ??
+      (await store.initializeObservationalMemory({ threadId, resourceId: resourceId!, scope: 'thread', config: {} }));
+    return { recordId: record.id, threadId, resourceId: resourceId! };
+  }
+}
 
 function deferred() {
   let resolve!: () => void;
@@ -260,7 +276,7 @@ describe('durable preparation', () => {
       // memory resolve before preparation sets `MastraMemory`, after it, and after input
       // processors; the input-processor callback first runs after `MastraMemory` is set, and
       // once more after input processors.
-      expect(setup.calls).toEqual({ workspace: 3, memory: 3, inputProcessors: 2 });
+      expect(setup.calls).toEqual({ workspace: 3, memory: 2, inputProcessors: 1 });
     },
   );
 
@@ -270,13 +286,13 @@ describe('durable preparation', () => {
     {
       agentShape: 'without memory',
       options: { withMemory: false },
-      expected: { workspace: 2, memory: 0, inputProcessors: 2 },
+      expected: { workspace: 2, memory: 0, inputProcessors: 1 },
     },
     // Tool assembly resolves each function again after input processors, whether or not they wrote.
     {
       agentShape: 'with an input processor that writes the context',
       options: { processorWritesContext: true },
-      expected: { workspace: 3, memory: 3, inputProcessors: 2 },
+      expected: { workspace: 3, memory: 2, inputProcessors: 1 },
     },
   ])('counts the resolver calls of one preparation for an agent $agentShape', async ({ options, expected }) => {
     const setup = createDynamicAgent(options);
@@ -306,7 +322,7 @@ describe('durable preparation', () => {
     });
 
     expect(registryEntry.memory).toBe(setup.memory);
-    expect(setup.calls).toEqual({ workspace: 3, memory: 3, inputProcessors: 2 });
+    expect(setup.calls).toEqual({ workspace: 3, memory: 2, inputProcessors: 1 });
   });
 
   it('gives the input and the LLM-request lanes the same instances of the configured processors', async () => {
@@ -1279,7 +1295,8 @@ describe('durable preparation', () => {
     const requestContext = new RequestContext();
     requestContext.set('tenant', 'a');
 
-    const { registryEntry } = await durableAgent.prepare('Hello', { requestContext });
+    const { runId } = await durableAgent.prepare('Hello', { requestContext });
+    const registryEntry = durableAgent.runRegistry.get(runId)!;
 
     expect(Object.keys(registryEntry.tools)).toContain('browser_a_navigate');
     expect(Object.keys(registryEntry.tools)).not.toContain('browser_b_navigate');
@@ -1443,6 +1460,70 @@ describe('durable preparation', () => {
       ).rejects.toThrow('workspace unavailable');
 
       expect(await memory.getThreadById({ threadId: memoryOptions.thread })).toBeNull();
+    });
+
+    describe('with a memory that requires a source-write fence', () => {
+      it.each(['workspace', 'workspace instructions'] as const)(
+        'captures no fence and creates no observational memory record when the %s cannot be resolved',
+        async failing => {
+          const memory = new FencedMockMemory();
+          const threadRead = deferred();
+          const readThread = memory.getThreadById.bind(memory);
+          memory.getThreadById = async args => {
+            const thread = await readThread(args);
+            threadRead.resolve();
+            return thread;
+          };
+          const workspace = new Workspace({ id: 'fenced-workspace', filesystem: new LocalFilesystem({ basePath }) });
+          vi.spyOn(workspace, 'getInstructionsAsync').mockRejectedValue(
+            new Error('workspace instructions unavailable'),
+          );
+          const agent = new Agent({
+            id: 'fenced-agent',
+            name: 'Fenced Agent',
+            instructions: 'You are a helpful assistant.',
+            model: createTextModel() as LanguageModelV2,
+            // Settles only after the memory branch looked the thread up.
+            workspace: async () => {
+              await threadRead.promise;
+              await drainPendingPromises();
+              if (failing === 'workspace') throw new Error('workspace unavailable');
+              return workspace;
+            },
+            memory,
+          });
+
+          await expect(
+            prepareForDurableExecution({ agent, messages: 'Hello', options: { memory: memoryOptions } }),
+          ).rejects.toThrow(`${failing} unavailable`);
+
+          const store = (await memory.storage.getStore('memory'))!;
+          expect(memory.capturedGuards).toBe(0);
+          expect(await store.getObservationalMemory(memoryOptions.thread, memoryOptions.resource)).toBeNull();
+          expect(await store.getThreadById({ threadId: memoryOptions.thread })).toBeNull();
+        },
+      );
+
+      it('creates the thread again when it was deleted before the fence was captured', async () => {
+        const memory = new FencedMockMemory();
+        await memory.createThread({ threadId: memoryOptions.thread, resourceId: memoryOptions.resource });
+        memory.beforeCapture = () => memory.deleteThread(memoryOptions.thread);
+        const agent = new Agent({
+          id: 'fenced-agent',
+          name: 'Fenced Agent',
+          instructions: 'You are a helpful assistant.',
+          model: createTextModel() as LanguageModelV2,
+          memory,
+        });
+
+        await prepareForDurableExecution({ agent, messages: 'Hello', options: { memory: memoryOptions } });
+
+        expect(memory.capturedGuards).toBe(1);
+        expect(await memory.getThreadById({ threadId: memoryOptions.thread })).toMatchObject({
+          id: memoryOptions.thread,
+          resourceId: memoryOptions.resource,
+        });
+      });
     });
 
     describe('on an existing thread that keeps its signals in storage', () => {
@@ -1805,7 +1886,7 @@ describe('durable preparation', () => {
 
     // The plain path keeps its own resolution; preparation scopes do not reach it. Tool assembly
     // resolves each once (before: workspace 9, memory 15, from one call per tool source).
-    expect(calls).toEqual({ workspace: 8, memory: 12, inputProcessors: 4 });
+    expect(calls).toEqual({ workspace: 8, memory: 1, inputProcessors: 4 });
   });
 
   it('keeps the resolver calls of a plain stream() call', async () => {
@@ -1822,7 +1903,7 @@ describe('durable preparation', () => {
       const { messages } = await memory.recall({ threadId: 'thread-1' });
       expect(messages.map(message => message.role)).toEqual(['user', 'assistant']);
     });
-    expect(calls).toEqual({ workspace: 8, memory: 12, inputProcessors: 4 });
+    expect(calls).toEqual({ workspace: 8, memory: 1, inputProcessors: 4 });
   });
 
   // Callers outside a preparation may depend on when these getters settle relative to other

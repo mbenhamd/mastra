@@ -242,9 +242,11 @@ describe('DurableAgent tool payload transform', () => {
     const durableAgent = createDurableAgent({ agent: baseAgent, pubsub });
 
     const projectToolPayload = () => 'x';
-    const { workflowInput, registryEntry } = await durableAgent.prepare('hello', {
+    const prepared = await durableAgent.prepare('hello', {
       toolPayloadProjection: { targets: ['display'], projectToolPayload },
     } as any);
+    const { workflowInput } = prepared;
+    const registryEntry = durableAgent.runRegistry.get(prepared.runId)!;
 
     expect(workflowInput.options.transform).toEqual({ targets: ['display'] });
     expect(registryEntry.toolPayloadTransform?.transformToolPayload).toBe(projectToolPayload);
@@ -269,10 +271,12 @@ describe('DurableAgent tool payload transform', () => {
 
     const transformToolPayload = () => 'from transform';
     const projectToolPayload = () => 'from projection';
-    const { workflowInput, registryEntry } = await durableAgent.prepare('hello', {
+    const prepared = await durableAgent.prepare('hello', {
       transform: { targets: ['transcript'], transformToolPayload },
       toolPayloadProjection: { targets: ['display'], projectToolPayload },
     } as any);
+    const { workflowInput } = prepared;
+    const registryEntry = durableAgent.runRegistry.get(prepared.runId)!;
 
     expect(workflowInput.options.transform).toEqual({ targets: ['transcript'] });
     expect(registryEntry.toolPayloadTransform?.targets).toEqual(['transcript']);

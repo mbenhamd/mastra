@@ -16,7 +16,7 @@ import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { MockMemory } from '../../../memory/mock';
-import { RequestContext } from '../../../request-context';
+import { MASTRA_AUTH_TOKEN_KEY, RequestContext } from '../../../request-context';
 import { Agent } from '../../agent';
 import { createDurableAgent } from '../create-durable-agent';
 
@@ -282,6 +282,7 @@ describe('DurableAgent isTaskComplete', () => {
     const requestContext = new RequestContext();
     requestContext.set('userId', 'user-123');
     requestContext.set('tenantId', 'tenant-abc');
+    requestContext.set(MASTRA_AUTH_TOKEN_KEY, 'bearer-secret');
 
     const prepared = await durableAgent.prepare('go', {
       requestContext,
@@ -311,6 +312,8 @@ describe('DurableAgent isTaskComplete', () => {
     expect(runArg.requestContext).toBeDefined();
     expect(runArg.requestContext.userId).toBe('user-123');
     expect(runArg.requestContext.tenantId).toBe('tenant-abc');
+    // Scorers get the caller's entries, never the caller's bearer token.
+    expect(runArg.requestContext).not.toHaveProperty(MASTRA_AUTH_TOKEN_KEY);
   });
 
   it('suppresses feedback message when suppressFeedback is true', async () => {

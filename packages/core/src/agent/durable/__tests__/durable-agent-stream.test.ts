@@ -404,7 +404,7 @@ describe('DurableAgent streaming execution', () => {
       // of a running stream now defers until the execution settles (upstream), so it no longer
       // releases the active pin here; drop the pin directly to model the rebind.
       result.cleanup();
-      clearPinnedRunRegistryEntry(result.runId);
+      clearPinnedRunRegistryEntry(result.runId, originalEntry);
       globalRunRegistry.set(result.runId, {
         ...originalEntry,
         runtimeBindingId: 'newer-runtime-binding',

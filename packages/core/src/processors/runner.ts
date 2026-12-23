@@ -3950,6 +3950,10 @@ export class ProcessorRunner {
     check: ReturnType<MessageList['makeMessageSourceChecker']>,
     defaultSource: 'input' | 'response' = 'input',
   ) {
+    // Checked before the list is touched: a processor that returns something else must not empty it.
+    if (!Array.isArray(messages)) {
+      throw new TypeError('A processor must return an array of messages or the message list it was given');
+    }
     const call = getProcessorCall(check);
     const written = call?.written();
     if (written?.size) {

@@ -20,8 +20,8 @@ import { InMemoryStore } from '../../../../storage';
 import { createTool } from '../../../../tools';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { Agent } from '../../../agent';
-import { AGENT_CONTROL_TOPIC } from '../../../streams/constants';
 import { publishAbortRequest } from '../../abort-transport';
+import { AGENT_CONTROL_TOPIC } from '../../constants';
 import { createDurableAgent } from '../../create-durable-agent';
 import {
   __withExecutionOwnershipGuardForTests,
@@ -89,10 +89,13 @@ async function prepareRun() {
   const pubsub = new EventEmitterPubSub();
   const starter = createProcess(storage, pubsub);
   starter.state.gate.resolve();
-  const { runId, workflowInput } = await starter.durableAgent.prepare('Hello', {
+  const { runId, workflowInput: prepared } = await starter.durableAgent.prepare('Hello', {
     requestContext: new RequestContext(),
   });
   globalRunRegistry.delete(runId);
+  // A DurableAgent run may only be rebuilt through its recovery checks (`registry-required`). These
+  // cases cover the shared rebuild itself, which runs without that marker have.
+  const workflowInput = { ...prepared, runtimeResolution: undefined };
   return { runId, workflowInput, pubsub, worker: createProcess(storage, pubsub) };
 }
 
@@ -151,7 +154,7 @@ describe('tool steps waiting for a shared rebuild on a server new to the run', (
       const steps = ['call-1', 'call-2', 'call-3'].map(id => toolStep(run, id, guard));
       await Promise.race([run.worker.state.entered.promise, failAfter(5000, 'the rebuild never started')]);
       if (trigger === 'their claim is lost') lose();
-      else await publishAbortRequest(run.pubsub, run.runId);
+      else await publishAbortRequest(run.pubsub, run.runId, run.workflowInput.runtimeBindingId!);
 
       const results = await Promise.race([Promise.all(steps), failAfter(5000, 'the steps kept waiting')]);
       for (const result of results) expect(result).toMatchObject(aborted);
@@ -180,7 +183,8 @@ describe('a tool step whose abort subscription is not ready yet', () => {
     const subscribe = run.pubsub.subscribe.bind(run.pubsub);
     const subscribing = Promise.withResolvers<void>();
     vi.spyOn(run.pubsub, 'subscribe').mockImplementation((topic, cb, options) => {
-      if (topic !== AGENT_CONTROL_TOPIC(run.runId)) return subscribe(topic, cb, options);
+      if (topic !== AGENT_CONTROL_TOPIC(run.runId, run.workflowInput.runtimeBindingId!))
+        return subscribe(topic, cb, options);
       subscribing.resolve();
       return new Promise<void>(() => {});
     });
@@ -207,7 +211,7 @@ describe('the entry a cold tool build fills on a server new to the run', () => {
     const subscribe = run.pubsub.subscribe.bind(run.pubsub);
     let failedOnce = false;
     vi.spyOn(run.pubsub, 'subscribe').mockImplementation((topic, cb, options) => {
-      if (topic === AGENT_CONTROL_TOPIC(run.runId) && !failedOnce) {
+      if (topic === AGENT_CONTROL_TOPIC(run.runId, run.workflowInput.runtimeBindingId!) && !failedOnce) {
         failedOnce = true;
         return Promise.reject(new Error('pubsub down'));
       }

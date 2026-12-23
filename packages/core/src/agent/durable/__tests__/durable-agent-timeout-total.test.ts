@@ -385,7 +385,83 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
     }
   });
 
-  it('keeps a slow deadline save when the run ID is reused right away', async () => {
+  // A store without run fencing hands out claims with no generation; the deadline save must not depend on one.
+  it.each([true, false])(
+    'saves the turn of a recovered run at its total deadline (store supports run fencing: %s)',
+    async fenced => {
+      const storage = new InMemoryStore();
+      if (!fenced) {
+        for (const domain of ['workflows', 'memory'] as const) {
+          vi.spyOn((await storage.getStore(domain))!, 'supportsRunFencing').mockReturnValue(false);
+        }
+      }
+      // Recovery refuses memory that contributes processors (PF-1875).
+      const memory = new MockMemory({ storage, enableMessageHistory: false });
+      // Recovery compares the memory's runtime fingerprint. The in-memory store keeps its rows in its own fields,
+      // so hide it from that fingerprint: a real store's rows are elsewhere.
+      for (const [key, value] of Object.entries(memory)) {
+        if (value === storage || /storage/i.test(key)) Object.defineProperty(memory, key, { enumerable: false });
+      }
+      let secondStepStarted = false;
+      const startProcess = () => {
+        const firstStep = toolCallingModel('lookup');
+        const agent = createDurableAgent({
+          agent: new Agent({
+            id: 'timeout-recovered',
+            name: 'Timeout recovered',
+            instructions: 'Look up the city.',
+            memory,
+            model: new MockLanguageModelV2({
+              doStream: async options => {
+                if (!options.prompt.some(message => message.role === 'tool')) return firstStep.doStream(options);
+                secondStepStarted = true;
+                return new Promise<never>(() => {});
+              },
+            }),
+            tools: {
+              lookup: createTool({
+                id: 'lookup',
+                description: 'Looks up the city',
+                inputSchema: z.object({ city: z.string() }),
+                execute: async () => 'Found NYC',
+              }),
+            },
+          }),
+          pubsub,
+        });
+        new Mastra({ agents: { agent }, storage, pubsub, logger: false, recovery: { durableAgents: 'auto' } });
+        return agent;
+      };
+      const threadId = 'timeout-recovered-thread';
+      const { runId } = await startProcess().stream('hello', {
+        memory: { thread: threadId, resource: 'timeout-resource' },
+        savePerStep: false,
+        modelSettings: { timeout: { totalMs: 2000 } },
+      });
+      await vi.waitFor(() => expect(secondStepStarted).toBe(true), { timeout: 5_000 });
+
+      // The process dies before the deadline: only its storage survives.
+      globalRunRegistry.clear();
+      __resetExecutionFencesForTests();
+      await pubsub.close();
+      pubsub = new EventEmitterPubSub();
+      expect(JSON.stringify((await memory.recall({ threadId })).messages)).not.toContain('Found NYC');
+
+      const recovered = await startProcess().recover(runId, { force: true, onError: () => {} });
+      try {
+        expect(findTimeoutErrorChunk(await drain(recovered.fullStream))).toBeDefined();
+        await vi.waitFor(async () => {
+          const { messages } = await memory.recall({ threadId });
+          expect(messages.at(-1)?.role).toBe('assistant');
+          expect(JSON.stringify(messages.at(-1))).toContain('Found NYC');
+        });
+      } finally {
+        recovered.cleanup();
+      }
+    },
+  );
+
+  it('keeps a slow deadline save when the caller retries right away', async () => {
     const storage = new InMemoryStore();
     const memory = new MockMemory({ storage });
     const firstStep = toolCallingModel('lookup');
@@ -435,9 +511,12 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
     try {
       const chunks = await drain(result.fullStream);
       expect(findTimeoutErrorChunk(chunks)).toBeDefined();
-      // The caller retries under the same run ID as soon as it sees the deadline, claiming the run.
+      // Fork (PF-5928): the run ID stays taken until the deadline's save settled, so the retry needs its own.
+      await expect(
+        agent.stream('again', { runId: result.runId, memory: { thread: threadId, resource: 'timeout-resource' } }),
+      ).rejects.toMatchObject({ id: 'DURABLE_AGENT_RUN_ID_CONFLICT' });
       const retry = await agent.stream('again', {
-        runId: result.runId,
+        runId: `${result.runId}-retry`,
         memory: { thread: threadId, resource: 'timeout-resource' },
       });
       await drain(retry.fullStream);
@@ -784,27 +863,39 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
     // Hold the workflow's next storage read after the step processors accepted the text (and the cut-off
     // text was cleared) until the deadline fires, so it lands before the mapping step takes its snapshot.
     const workflowsStore: any = await storage.getStore('workflows');
-    const loadWorkflowRunStatus = workflowsStore.loadWorkflowRunStatus.bind(workflowsStore);
-    vi.spyOn(workflowsStore, 'loadWorkflowRunStatus').mockImplementation(async (...args: any[]) => {
-      const entry = globalRunRegistry.get(runId);
-      if (armed && entry && entry.streamedStepText === undefined) {
-        armed = false;
-        const signal = entry.abortSignal;
-        if (signal && !signal.aborted) {
-          await new Promise<void>(resolve =>
-            signal.addEventListener(
-              'abort',
-              () => {
-                pendingAtDeadline = true;
-                resolve();
-              },
-              { once: true },
-            ),
-          );
+    const methods = [
+      'loadWorkflowRunStatus',
+      'getWorkflowExecutionState',
+      'persistWorkflowSnapshot',
+      'persistWorkflowStepUpdate',
+      'updateWorkflowState',
+      'updateWorkflowResults',
+      'appendWorkflowRunEntries',
+      'appendWorkflowRunEntry',
+    ].filter(m => typeof workflowsStore[m] === 'function');
+    for (const method of methods) {
+      const original = workflowsStore[method].bind(workflowsStore);
+      vi.spyOn(workflowsStore, method).mockImplementation(async (...args: any[]) => {
+        const entry = globalRunRegistry.get(runId);
+        if (armed && entry && entry.streamedStepText === undefined) {
+          armed = false;
+          const signal = entry.abortSignal;
+          if (signal && !signal.aborted) {
+            await new Promise<void>(resolve =>
+              signal.addEventListener(
+                'abort',
+                () => {
+                  pendingAtDeadline = true;
+                  resolve();
+                },
+                { once: true },
+              ),
+            );
+          }
         }
-      }
-      return loadWorkflowRunStatus(...args);
-    });
+        return original(...args);
+      });
+    }
     const agent = createDurableAgent({
       agent: new Agent({
         id: 'timeout-accepted-step',
@@ -1024,7 +1115,7 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
 
   // The approved tool's result settles before the deadline, so this save serializes the live list and keeps
   // the recalled history. It does not reach the persisted, ref-bearing fallback that finalize-run hydrates.
-  it('saves a cold-resumed run with recalled history at its total deadline', async () => {
+  it('refuses a fresh-process resume of a run with processors, and leaves its thread alone', async () => {
     const storage = new InMemoryStore();
     const memory = new MockMemory({ storage });
     const threadId = 'timeout-cold-resume-thread';
@@ -1101,19 +1192,15 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
     outputPasses.mockClear();
 
     const second = build();
-    const resumed = await second.resume(initial.runId, { approved: true });
-    try {
-      const chunks = await drain(resumed.fullStream);
-      expect(findTimeoutErrorChunk(chunks)).toBeDefined();
-      await vi.waitFor(() => expect(outputPasses).toHaveBeenCalledTimes(1));
-      await vi.waitFor(async () => {
-        const { messages } = await memory.recall({ threadId, resourceId });
-        expect(messages.map(message => message.id).slice(0, 2)).toEqual(['history-user', 'history-assistant']);
-        expect(JSON.stringify(messages)).toContain(TOOL_ABORT_NOTICE);
-      });
-    } finally {
-      resumed.cleanup();
-    }
+    // Fork (PF-1875): the run has processors, whose request-local state is not persisted, so a fresh process
+    // refuses it: nothing runs, and the thread keeps what was saved before the suspension.
+    await expect(
+      second.resume(initial.runId, { approved: true }, { memory: { thread: threadId, resource: resourceId } }),
+    ).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE' });
+    expect(outputPasses).not.toHaveBeenCalled();
+    const { messages } = await memory.recall({ threadId, resourceId });
+    expect(messages.map(message => message.id).slice(0, 2)).toEqual(['history-user', 'history-assistant']);
+    expect(JSON.stringify(messages)).not.toContain(TOOL_ABORT_NOTICE);
   });
 
   it('keeps the approval of an approved tool whose result the total deadline saves', async () => {
@@ -1155,8 +1242,8 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
       },
     });
     await vi.waitFor(() => expect(suspended).toBe(true));
-    initial.cleanup();
 
+    // Resumed warm: a fork cold resume refuses runs with memory (PF-1875), so the first segment is cleaned up after.
     const resumed = await agent.resume(initial.runId, { approved: true });
     try {
       const chunks = await drain(resumed.fullStream);
@@ -1310,7 +1397,7 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
     30000,
   );
 
-  it('saves a recovered run whose total deadline fires before its stream is set up', async () => {
+  it('refuses to recover a run with memory, and leaves its thread alone', async () => {
     const storage = new InMemoryStore();
     const memory = new MockMemory({ storage });
     let secondStepEntered = false;
@@ -1365,23 +1452,12 @@ describe('DurableAgent modelSettings.timeout.totalMs (#21724)', () => {
     pubsub = new EventEmitterPubSub();
 
     const secondDurable = build();
-    // Holds recovery between arming the budget and registering the run, past the budget.
-    const publish = pubsub.publish.bind(pubsub);
-    vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event) => {
-      if ((event as { type?: string }).type === AgentStreamEventTypes.OWNERSHIP_CLAIMED) {
-        await new Promise(resolve => setTimeout(resolve, 600));
-      }
-      return publish(topic, event);
+    // Fork (PF-1875): memory brings request-local processors, so recovery is refused before the budget is armed.
+    await expect(secondDurable.recover(runId, { force: true, onError: () => {} })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
     });
-    // The deadline settles the execution before recover() returns it.
-    await expect(secondDurable.recover(runId, { force: true, onError: () => {} })).rejects.toThrow();
-
-    // The deadline saves the turn as of the crash, including the step completed before it.
-    await vi.waitFor(async () => {
-      const { messages } = await memory.recall({ threadId: 'early-thread', resourceId: 'early-resource' });
-      expect(messages.map(message => message.role)).toEqual(['user', 'assistant']);
-      expect(JSON.stringify(messages)).toContain('Found NYC');
-    });
+    const { messages } = await memory.recall({ threadId: 'early-thread', resourceId: 'early-resource' });
+    expect(messages.map(message => message.role)).toEqual(['user']);
   }, 30000);
 
   it('keeps abort() reaching an in-flight tool after the run registry entry is evicted (#26126)', async () => {

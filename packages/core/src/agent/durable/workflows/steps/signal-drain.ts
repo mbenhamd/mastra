@@ -39,23 +39,24 @@ export function createDurableSignalDrainStep() {
       const { inputData, getInitData } = params;
       const execOutput = inputData as Record<string, any>;
       const initData = getInitData<{ runId: string; runtimeBindingId?: string }>();
-      const runId = initData.runId;
-      getBoundRunRegistryEntry(runId, initData.runtimeBindingId);
+      const { runId, runtimeBindingId } = initData;
+      const mastra = params.mastra as Mastra | undefined;
+      getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
       const pubsub = (params as any)[PUBSUB_SYMBOL] as PubSub | undefined;
-      if (pubsub) {
+      // Fork: only a bound run hears bound aborts here; an unbound run listens from its model and tool steps.
+      if (pubsub && runtimeBindingId) {
         try {
-          await ensureRemoteAbortListener(pubsub, runId, initData.runtimeBindingId);
+          await ensureRemoteAbortListener(pubsub, runId, runtimeBindingId, mastra);
         } catch (error) {
-          params.mastra?.getLogger?.()?.warn?.('Failed to subscribe to cross-process abort requests', {
+          mastra?.getLogger?.()?.warn?.('Failed to subscribe to cross-process abort requests', {
             runId,
             error: error instanceof Error ? error.message : String(error),
           });
         }
       }
-      const registryEntry = getBoundRunRegistryEntry(runId, initData.runtimeBindingId);
+      const registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
       if (!registryEntry?.drainPendingSignals) return execOutput;
 
-      const mastra = params.mastra as Mastra | undefined;
       try {
         let drainList: ReturnType<typeof createRunMessageList> | undefined;
         const list = () => (drainList ??= createRunMessageList({ mastra }).deserialize(execOutput.messageListState));

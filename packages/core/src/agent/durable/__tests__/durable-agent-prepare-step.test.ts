@@ -187,7 +187,7 @@ describe('DurableAgent prepareStep', () => {
       },
     });
 
-    expect(executeStep).toHaveBeenCalledTimes(3);
+    expect(executeStep).toHaveBeenCalledTimes(Object.keys(results).length);
     for (const result of Object.values(results)) {
       const turn = result!.turns[0]!;
       expect(turn.toolResults).toEqual([{ toolCallId: 'call-1', toolName: 'step', result: 'step complete' }]);
@@ -224,7 +224,7 @@ describe('DurableAgent prepareStep', () => {
       },
     });
 
-    expect(executeStep).toHaveBeenCalledTimes(6);
+    expect(executeStep).toHaveBeenCalledTimes(Object.keys(results).length * 2);
     for (const result of Object.values(results)) {
       expect(result!.turns[0]!.toolResults).toEqual([
         { toolCallId: 'call-1', toolName: 'step', result: 'step complete' },

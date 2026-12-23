@@ -794,28 +794,23 @@ async function prepareInScope<OUTPUT>(
   // selection snapshot serves the whole run; disabled fallbacks are never
   // resolved. A per-call `model` override resolves through the upstream path.
   const modelOverride = (execOptions as { model?: DynamicArgument<MastraModelConfig> }).model;
-  let resolvedModels:
+  const resolveModels = async (): Promise<
     | Awaited<ReturnType<typeof typedAgent.__getModelAndModelList>>
-    | Awaited<ReturnType<typeof typedAgent.__resolveExecutionModels>>;
-  if (modelOverride) {
-    const overrideModels = await typedAgent.__getModelAndModelList({ requestContext, model: modelOverride });
-    if (!overrideModels.model) {
-      throw new Error('Agent model not available');
+    | Awaited<ReturnType<typeof typedAgent.__resolveExecutionModels>>
+  > => {
+    if (modelOverride) {
+      const overrideModels = await typedAgent.__getModelAndModelList({ requestContext, model: modelOverride });
+      if (!overrideModels.model) throw new Error('Agent model not available');
+      for (const timeout of overrideModels.fallbackTimeouts) validateModelTimeoutSettings(timeout);
+      return overrideModels;
     }
-    for (const timeout of overrideModels.fallbackTimeouts) {
-      validateModelTimeoutSettings(timeout);
-    }
-    resolvedModels = overrideModels;
-  } else {
     const executionModels = await typedAgent.__resolveExecutionModels({ requestContext });
-    if (!executionModels.model) {
-      throw new Error('Agent model not available');
-    }
+    if (!executionModels.model) throw new Error('Agent model not available');
     for (const modelConfig of executionModels.modelList ?? []) {
       validateModelTimeoutSettings(modelConfig.modelSettings?.timeout);
     }
-    resolvedModels = executionModels;
-  }
+    return executionModels;
+  };
   // 4. Resolve thread/memory context
   const requestedThread =
     typeof execOptions?.memory?.thread === 'string'
@@ -847,6 +842,54 @@ async function prepareInScope<OUTPUT>(
   let agentSpan: RunRegistryEntry['agentSpan'];
   let toolSurfaceFenceOwnerId: string | undefined;
 
+  const memoryConfig = execOptions?.memory?.options;
+  // Upstream #26092: internal memory reads/writes are FGA-authorized for the
+  // run's thread. Checks are memoized per permission and parked on the
+  // registry so durable steps reuse the same decisions.
+  const memoryAuthorizationChecks = new Map<MastraFGAPermissionInput, Promise<void>>();
+  const authorizeMemory = (permission: MastraFGAPermissionInput) =>
+    authorizeDurableMemory(memoryAuthorizationChecks, {
+      mastra,
+      user: requestContext.get('user'),
+      threadId: threadId!,
+      resourceId,
+      agentId: publicAgentId,
+      requestContext,
+      permission,
+      actor: execOptions?.actor,
+    });
+  const resolveMemoryAndThread = async (after: Promise<unknown>) => {
+    await after;
+    const memory = options.resolvedMemory
+      ? options.resolvedMemory.value
+      : await typedAgent.getMemory({ requestContext });
+    // Native OM source fencing is configured on the Memory instance. Validate any
+    // per-execution override before preparing the guard or reading the thread.
+    if (memory && memoryConfig?.observationalMemory !== undefined) {
+      memory.getMergedThreadConfig(memoryConfig);
+    }
+    if (!memory || !threadId || !resourceId) return { memory };
+    // Authorize the run's memory read before any thread or OM record lookup.
+    await authorizeMemory(MastraFGAPermissions.MEMORY_READ);
+    const existingThread = await memory.getThreadById({ threadId });
+    if (existingThread) {
+      assertThreadOwnedByResource({ thread: existingThread, resourceId, agentName: publicAgentName });
+    }
+    return { memory, existingThread };
+  };
+  // The workspace and the memory wait for the model and the instructions because a request-context
+  // key they write may select them. Nothing is written until the whole group succeeded (upstream #32447).
+  const modelResolution = resolveModels();
+  const instructionsResolution = (async () =>
+    execOptions?.instructions || (await typedAgent.getInstructions({ requestContext })))();
+  const configured = Promise.all([modelResolution, instructionsResolution]);
+  const [resolvedModels, instructions, { workspace, workspaceInstructions }, memoryResolution] = await settleInOrder([
+    modelResolution,
+    instructionsResolution,
+    resolveWorkspaceAndInstructions(configured, typedAgent, requestContext),
+    resolveMemoryAndThread(configured),
+  ]);
+
   // 5. Create MessageList
   const messageList = new MessageList({
     threadId,
@@ -858,7 +901,6 @@ async function prepareInScope<OUTPUT>(
   // Add agent instructions. Per-call `options.instructions` overrides the
   // agent's default instructions to mirror non-durable Agent.stream() behavior.
   messageList.reserveSystemSlot('mcp-guidance');
-  const instructions = execOptions?.instructions || (await typedAgent.getInstructions({ requestContext }));
   if (instructions) {
     if (typeof instructions === 'string') {
       messageList.addSystem(instructions);
@@ -870,24 +912,8 @@ async function prepareInScope<OUTPUT>(
       messageList.addSystem(instructions);
     }
   }
-  const workspace = await typedAgent.getWorkspace({ requestContext });
-
-  // Durable preparation runs processInput processors below, but workspace
-  // instructions are a processInputStep concern in the non-durable path.
-  // Add them here once so durable runs get the same workspace context.
-  if (workspace) {
-    const hasFs =
-      typeof workspace.hasFilesystemConfig === 'function' ? workspace.hasFilesystemConfig() : !!workspace.filesystem;
-    const hasSb = typeof workspace.hasSandboxConfig === 'function' ? workspace.hasSandboxConfig() : !!workspace.sandbox;
-    if (hasFs || hasSb) {
-      const wsInstructions =
-        typeof workspace.getInstructionsAsync === 'function'
-          ? await workspace.getInstructionsAsync({ requestContext })
-          : workspace.getInstructions({ requestContext });
-      if (wsInstructions) {
-        messageList.addSystem({ role: 'system', content: wsInstructions });
-      }
-    }
+  if (workspaceInstructions) {
+    messageList.addSystem({ role: 'system', content: workspaceInstructions });
   }
 
   // Add context messages if provided
@@ -914,56 +940,35 @@ async function prepareInScope<OUTPUT>(
   // saved by the update-working-memory tool but never read back into the prompt.
   // Setting the context first keeps read (inject) and write (tool) in sync.
   try {
-    const memory = options.resolvedMemory
-      ? options.resolvedMemory.value
-      : await typedAgent.getMemory({ requestContext });
+    const { memory } = memoryResolution;
     // Tracked so a failed replacement-mode preparation below can roll back a
     // thread this preparation created (never a pre-existing one).
     processorMemory = memory;
-    const memoryConfig = execOptions?.memory?.options;
-    // Upstream #26092: internal memory reads/writes are FGA-authorized for the
-    // run's thread. Checks are memoized per permission and parked on the
-    // registry so durable steps reuse the same decisions.
-    const memoryAuthorizationChecks = new Map<MastraFGAPermissionInput, Promise<void>>();
-    const authorizeMemory = (permission: MastraFGAPermissionInput) =>
-      authorizeDurableMemory(memoryAuthorizationChecks, {
-        mastra,
-        user: requestContext.get('user'),
-        threadId: threadId!,
-        resourceId,
-        agentId: publicAgentId,
-        requestContext,
-        permission,
-        actor: execOptions?.actor,
-      });
-    // Native OM source fencing is configured on the Memory instance. Validate any
-    // per-execution override before preparing the guard or reading the thread.
-    if (memory && memoryConfig?.observationalMemory !== undefined) {
-      memory.getMergedThreadConfig(memoryConfig);
-    }
-    // Capture the source-write fence before any guarded thread lookup/create.
-    // A resumed execution already carries its original token; fresh execution
-    // must bind the token before admission and reuse it for thread creation.
-    // Authorize the run's memory read before any thread or OM record lookup.
-    if (memory && threadId && resourceId) {
-      await authorizeMemory(MastraFGAPermissions.MEMORY_READ);
-    }
+    let existingThread = memoryResolution.existingThread;
+    // A resumed execution already carries its original source-write fence; a fresh one captures its
+    // fence here and reuses it for thread creation. Capturing can create the OM record, so it waits
+    // until the whole group succeeded.
     let observationalMemorySourceWriteGuard = execOptions.observationalMemorySourceWriteGuard;
     if (!observationalMemorySourceWriteGuard && memory && threadId) {
       observationalMemorySourceWriteGuard = await memory.prepareObservationalMemorySourceWriteGuard(
         threadId,
         resourceId,
       );
-      if (observationalMemorySourceWriteGuard) {
-        messageList.setObservationalMemorySourceWriteGuard(observationalMemorySourceWriteGuard);
-        execOptions.observationalMemorySourceWriteGuard = observationalMemorySourceWriteGuard;
-      }
+      // The fence only covers what is read after it: a thread deleted since the group read it must
+      // not be used under a fence captured after the deletion.
+      if (observationalMemorySourceWriteGuard) existingThread = undefined;
     }
     if (observationalMemorySourceWriteGuard && memory) {
       assertObservationalMemorySourceWriteGuardSupported(await memory.storage.getStore('memory'));
     }
+    if (observationalMemorySourceWriteGuard && !execOptions.observationalMemorySourceWriteGuard) {
+      messageList.setObservationalMemorySourceWriteGuard(observationalMemorySourceWriteGuard);
+      execOptions.observationalMemorySourceWriteGuard = observationalMemorySourceWriteGuard;
+    }
     if (memory && threadId && resourceId) {
-      const existingThread = await memory.getThreadById({ threadId });
+      // Another writer may have created the thread while the group resolved, so read it again
+      // right before deciding to create it.
+      existingThread ??= (await memory.getThreadById({ threadId })) ?? undefined;
       if (existingThread) {
         assertThreadOwnedByResource({ thread: existingThread, resourceId, agentName: publicAgentName });
         threadObject = existingThread;
@@ -1034,6 +1039,7 @@ async function prepareInScope<OUTPUT>(
 
     const processorStates = new Map<string, ProcessorState>();
     const resolvedMemory = { value: memory } satisfies ResolvedAgentMemory;
+    const memoryContextEntries = contextEntries(requestContext);
     // One resolution for the whole run. Call-time errorProcessors replace the
     // resolved list (framework defaults included); `hasConfiguredErrorProcessors`
     // excludes framework defaults and gates the implicit retry-cap warning.
@@ -1247,11 +1253,12 @@ async function prepareInScope<OUTPUT>(
       };
     }
     let tools: Record<string, CoreTool> = {};
+    // Hooks from the agent's own defaultOptions are not per-execution: a recovering worker resolves them again.
+    const isCallHook = (name: 'beforeToolCall' | 'afterToolCall') =>
+      typeof execOptions?.hooks?.[name] === 'function' &&
+      execOptions.hooks[name] !== (defaultOptions as AgentExecutionOptions<any> | undefined)?.hooks?.[name];
     const perExecutionToolHooks =
-      typeof execOptions?.hooks?.beforeToolCall === 'function' ||
-      typeof execOptions?.hooks?.afterToolCall === 'function'
-        ? execOptions.hooks
-        : undefined;
+      isCallHook('beforeToolCall') || isCallHook('afterToolCall') ? execOptions.hooks : undefined;
     const toolHookPolicy = perExecutionToolHooks
       ? {
           kind: 'run-registry' as const,
@@ -1263,6 +1270,14 @@ async function prepareInScope<OUTPUT>(
     toolSurfaceFenceOwnerId = crypto.randomUUID();
     try {
       const agentTools = await typedAgent.listTools({ requestContext, resolveWebSearch: false });
+      // An input processor or the tools function may route the run to another memory through the
+      // request context (upstream #32931), or by changing an object in it, which its entries don't show.
+      // Otherwise the run keeps its one resolution.
+      const toolMemory =
+        options.resolvedMemory ||
+        (configuredInputProcessors.length === 0 && sameEntries(memoryContextEntries, contextEntries(requestContext)))
+          ? resolvedMemory
+          : ({ value: await typedAgent.getMemory({ requestContext }) } satisfies ResolvedAgentMemory);
       tools = await typedAgent.getToolsForExecution({
         resolvedAgentTools: agentTools,
         tracingContext: agentSpan ? { currentSpan: agentSpan } : undefined,
@@ -1282,7 +1297,7 @@ async function prepareInScope<OUTPUT>(
         methodType,
         _toolSurfaceFenceOwnerId: toolSurfaceFenceOwnerId,
         resolvedDefaultOptions: defaultOptions as AgentExecutionOptions<any>,
-        resolvedMemory,
+        resolvedMemory: toolMemory,
         resolvedModel: resolvedModels.model,
         model: resolvedModels.model,
         resolvedInputProcessors: configuredInputProcessors,
@@ -1778,6 +1793,54 @@ async function prepareInScope<OUTPUT>(
     if (!spanEndedPreparationErrors.has(preparationError)) agentSpan?.error({ error: preparationError, endSpan: true });
     throw error;
   }
+}
+
+type SettledBranches<T extends readonly Promise<unknown>[]> = { -readonly [K in keyof T]: Awaited<T[K]> };
+
+/**
+ * Waits for every branch, then returns their values in order. On failure it throws the error of the
+ * first failed branch by position, so the error does not depend on which branch settled first.
+ */
+async function settleInOrder<const T extends readonly Promise<unknown>[]>(branches: T): Promise<SettledBranches<T>> {
+  const settled = await Promise.allSettled(branches);
+  const rejected = settled.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (rejected) throw rejected.reason;
+  return settled.map(result => (result as PromiseFulfilledResult<unknown>).value) as SettledBranches<T>;
+}
+
+/** Once `after` resolved, resolves the workspace, then the instructions it adds to the system prompt. */
+async function resolveWorkspaceAndInstructions(
+  after: Promise<unknown>,
+  agent: DurablePreparationAgent,
+  requestContext: RequestContext,
+): Promise<{ workspace: Workspace | undefined; workspaceInstructions: string | undefined }> {
+  await after;
+  const workspace = await agent.getWorkspace({ requestContext });
+  let workspaceInstructions: string | undefined;
+  // Durable preparation runs processInput processors below, but workspace
+  // instructions are a processInputStep concern in the non-durable path.
+  // Add them here once so durable runs get the same workspace context.
+  if (workspace) {
+    const hasFs =
+      typeof workspace.hasFilesystemConfig === 'function' ? workspace.hasFilesystemConfig() : !!workspace.filesystem;
+    const hasSb = typeof workspace.hasSandboxConfig === 'function' ? workspace.hasSandboxConfig() : !!workspace.sandbox;
+    if (hasFs || hasSb) {
+      workspaceInstructions =
+        typeof workspace.getInstructionsAsync === 'function'
+          ? await workspace.getInstructionsAsync({ requestContext })
+          : workspace.getInstructions({ requestContext });
+    }
+  }
+  return { workspace, workspaceInstructions };
+}
+
+/** The request context's own entries, read without the framework's memory key, which preparation itself writes. */
+function contextEntries(requestContext: RequestContext): Map<string, unknown> {
+  return new Map([...requestContext.entries()].filter(([key]) => key !== 'MastraMemory') as [string, unknown][]);
+}
+
+function sameEntries(before: Map<string, unknown>, after: Map<string, unknown>): boolean {
+  return before.size === after.size && [...before].every(([key, value]) => after.has(key) && after.get(key) === value);
 }
 
 /** Preparation failures whose handler already ended the run's span tree. */
