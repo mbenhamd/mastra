@@ -632,7 +632,7 @@ export class WorkflowEventProcessor extends EventProcessor {
    * dispatch. The transport owns the durable delivery count through
    * `Event.deliveryAttempt`; do not mirror it in process-local state.
    */
-  private static readonly MAX_DELIVERY_ATTEMPTS = 3;
+  private static readonly DEFAULT_MAX_DELIVERY_ATTEMPTS = 3;
   private static readonly TERMINALIZABLE_RUN_STATUSES = new Set<WorkflowRunState['status']>([
     'running',
     'waiting',
@@ -4412,6 +4412,7 @@ export class WorkflowEventProcessor extends EventProcessor {
           pubsub: this.#pubsub,
           runStorage: this.#runStorage(workflowId, runId, executionGeneration),
           step,
+          isResumeTarget: resumeSteps?.[0] === getEntryId(step.step),
         },
       );
     }
@@ -8626,7 +8627,7 @@ export class WorkflowEventProcessor extends EventProcessor {
     const cap = this.mastra.pubsub.__rawBus().maxDeliveryAttempts;
     return typeof cap === 'number' && Number.isFinite(cap) && cap >= 1
       ? Math.floor(cap)
-      : WorkflowEventProcessor.MAX_DELIVERY_ATTEMPTS;
+      : WorkflowEventProcessor.DEFAULT_MAX_DELIVERY_ATTEMPTS;
   }
 
   /**

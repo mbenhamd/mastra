@@ -323,14 +323,15 @@ export async function processWorkflowLoop(
   }
 }
 
-export async function processWorkflowForEach(
-  args: ProcessorArgs,
-  deps: {
-    pubsub: PubSub;
-    runStorage: RunStorage;
-    step: Extract<StepFlowEntry, { type: 'foreach' }>;
-  },
-) {
+interface ForEachDeps {
+  pubsub: PubSub;
+  runStorage: RunStorage;
+  step: Extract<StepFlowEntry, { type: 'foreach' }>;
+  /** The run was just resumed at this foreach, with or without resume data. */
+  isResumeTarget?: boolean;
+}
+
+export async function processWorkflowForEach(args: ProcessorArgs, deps: ForEachDeps) {
   try {
     return await advanceForEach(args, deps);
   } catch (error) {
@@ -390,15 +391,7 @@ async function advanceForEach(
     guardedOnlySnapshotId,
     forEachIndex,
   }: ProcessorArgs,
-  {
-    pubsub,
-    runStorage,
-    step,
-  }: {
-    pubsub: PubSub;
-    runStorage: RunStorage;
-    step: Extract<StepFlowEntry, { type: 'foreach' }>;
-  },
+  { pubsub, runStorage, step, isResumeTarget = false }: ForEachDeps,
 ) {
   const lifecycleExecution = { executionGeneration, lifecycleResumeAttempt, lifecycleStepStates };
   const reqContext = new RequestContext(Object.entries(requestContext ?? {}) as any);
@@ -658,9 +651,10 @@ async function advanceForEach(
     return;
   }
 
-  // Handle bulk resume: when resumeData is provided but no forEachIndex,
-  // resume suspended iterations up to the concurrency limit
-  if (resumeData !== undefined && forEachIndex === undefined && currentResult?.output?.length > 0) {
+  // Handle bulk resume: when the foreach is resumed without a forEachIndex, resume
+  // suspended iterations up to the concurrency limit. Resume data is optional, as on
+  // the default engine.
+  if ((resumeData !== undefined || isResumeTarget) && forEachIndex === undefined && currentResult?.output?.length > 0) {
     const suspendedIndices: number[] = [];
     for (let i = 0; i < currentResult.output.length; i++) {
       const iterResult = currentResult.output[i];
