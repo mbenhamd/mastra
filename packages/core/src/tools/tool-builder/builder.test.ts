@@ -1322,7 +1322,13 @@ describe('CoreToolBuilder execution failures', () => {
     }).build();
 
     await expect(builtTool.execute!({}, { toolCallId: 'call-1', messages: [] })).resolves.toBe(authorOutput);
-    expect(mockToolSpan.end).toHaveBeenCalledWith({ output: authorOutput, attributes: { success: true } });
+    expect(mockToolSpan.end).toHaveBeenCalledWith({
+      output: authorOutput,
+      outcome: 'success',
+      stopReason: null,
+      stopReasonContext: null,
+      attributes: { success: true },
+    });
     expect(mockToolSpan.error).not.toHaveBeenCalled();
   });
 
@@ -1381,7 +1387,13 @@ describe('CoreToolBuilder execution failures', () => {
     expect(result).toMatchObject({ error: true });
     expect(result.message).toContain(marker);
     expect(suspend).not.toHaveBeenCalled();
-    expect(mockToolSpan.end).toHaveBeenCalledWith({ output: { error: true }, attributes: { success: false } });
+    expect(mockToolSpan.end).toHaveBeenCalledWith({
+      output: { error: true },
+      outcome: 'error',
+      stopReason: 'runtime_error',
+      stopReasonContext: null,
+      attributes: { success: false },
+    });
     expect(
       JSON.stringify({ logs: Object.values(logger).map(mock => mock.mock.calls), spans: mockToolSpan }),
     ).not.toContain(marker);
@@ -1439,7 +1451,13 @@ describe('CoreToolBuilder execution failures', () => {
     expect(result.message).toContain(marker);
     expect(execute).not.toHaveBeenCalled();
     expect(mockToolSpan.update).not.toHaveBeenCalled();
-    expect(mockToolSpan.end).toHaveBeenCalledWith({ output: { error: true }, attributes: { success: false } });
+    expect(mockToolSpan.end).toHaveBeenCalledWith({
+      output: { error: true },
+      outcome: 'error',
+      stopReason: 'runtime_error',
+      stopReasonContext: null,
+      attributes: { success: false },
+    });
     expect(
       JSON.stringify({ logger: Object.values(logger).map(mock => mock.mock.calls), spans: mockToolSpan }),
     ).not.toContain(marker);
@@ -1485,7 +1503,13 @@ describe('CoreToolBuilder execution failures', () => {
     expect(result.message).toContain(marker);
     expect(execute).not.toHaveBeenCalled();
     expect(mockToolSpan.update).not.toHaveBeenCalled();
-    expect(mockToolSpan.end).toHaveBeenCalledWith({ output: { error: true }, attributes: { success: false } });
+    expect(mockToolSpan.end).toHaveBeenCalledWith({
+      output: { error: true },
+      outcome: 'error',
+      stopReason: 'runtime_error',
+      stopReasonContext: null,
+      attributes: { success: false },
+    });
 
     const telemetry = {
       logger: Object.values(logger).flatMap(mock => mock.mock.calls),
