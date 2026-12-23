@@ -148,6 +148,7 @@ import {
   segmentAutoResume,
   segmentOwnsStep,
   segmentSpanData,
+  unfencedRunFailed,
 } from '../../segment-spans';
 import { emitSuspendedEvent, emitChunkEvent } from '../../stream-adapter';
 import { PUBLISH_AFTER_SAVE_KEY, capturedPublishes, capturingPubSub } from '../../suspension-publishes';
@@ -901,6 +902,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           // recovery carried on the request context.
           const reg = getRunRegistryEntry(runId, mastra as Mastra | undefined);
           const segment = segmentSpanData(requestContext, runId, runSpans, reg);
+          // Spans of the run that a failure beside this call ends; the step's own span still ends here.
+          let leavesRunSpans = false;
           if (typedInput.sideBySide && !segment.carried) {
             const claimed = await claimSegmentEnd({
               mastra: mastra as Mastra,
@@ -917,6 +920,14 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 error => !isExecutionFenceError(error),
               ));
             if (!owned) return;
+            leavesRunSpans =
+              claimed === undefined &&
+              (await unfencedRunFailed({
+                mastra: mastra as Mastra | undefined,
+                requestContext,
+                runId,
+                iteration: { workflowName: params.workflowId, runId: params.runId },
+              }));
           }
           const { agentSpanData, modelSpanData } = segment;
           // Rebuilt spans come from the run-start snapshot, so end them with the clocks
@@ -961,6 +972,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                   : null,
             });
           }
+          if (leavesRunSpans) return;
           const agentSpan = agentSpanData && obs.rebuildSpan(agentSpanData);
           if (modelSpanData) {
             const end = {

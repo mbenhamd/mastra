@@ -659,7 +659,8 @@ function summarizePart(part: unknown): string {
           providerOptions?: Record<string, unknown>;
         };
         const mastraMeta = (toolResult.providerMetadata?.mastra ?? toolResult.providerOptions?.mastra) as
-          Record<string, unknown> | undefined;
+          | Record<string, unknown>
+          | undefined;
         const toolName = formatPreviewLabel((part as { toolName?: unknown }).toolName, 'unknown');
         // A nullish `modelOutput` means no mapping (the background-task path writes null).
         if (mastraMeta?.modelOutput != null) {
@@ -2407,9 +2408,15 @@ export class ModelSpanTracker {
           break;
         }
 
-        case 'abort':
-          this.endStep({ attributes: { finishReason: 'abort', isContinued: false } });
+        case 'abort': {
+          // The run was cancelled; a step still open then was cut short by it, as when the generation ends.
+          const termination = coreObservability.agentLoopTermination?.({ finishReason: 'abort' });
+          this.endStep({
+            ...(termination ? interruptedByRun(termination) : {}),
+            attributes: { finishReason: 'abort', isContinued: false },
+          });
           break;
+        }
 
         case 'finish':
           if (this.#tracksProviderStream) {

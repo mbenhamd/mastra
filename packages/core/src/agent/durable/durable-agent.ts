@@ -77,7 +77,9 @@ import { MessageList } from '../message-list';
 import type { MessageListInput } from '../message-list';
 import { stableStringify } from '../message-list/cache/stable-stringify';
 import { modelSpanAttributes } from '../model-span-attributes';
+import { buildResumeSpanInput } from '../resume-span-input';
 import { whenRunStepsSettle } from '../run-lease-fence';
+import { openAgentRunSpan } from '../run-span';
 import { SaveQueueManager } from '../save-queue';
 import type { AgentScopesSnapshot } from '../scopes';
 import {
@@ -6299,33 +6301,44 @@ export class DurableAgent<
       if (origTraceId && this.#mastra?.observability) {
         try {
           const ag = this.#wrappedAgent as Agent<string, any, any>;
-          // Match non-durable Agent.stream() resume-span shape: same name suffix
-          // `(resumed)`, forward agent-level tracingPolicy, parent under the original
-          // span via `resumedFromSpanId` (also kept in metadata), and carry the resolvedVersionId.
-          const rawConfig = typeof (ag as any).toRawConfig === 'function' ? (ag as any).toRawConfig() : undefined;
-          const resolvedVersionId = rawConfig?.resolvedVersionId as string | undefined;
           const agentTracingPolicy = typeof ag.getTracingPolicy === 'function' ? ag.getTracingPolicy() : undefined;
-          const resumeAgentSpan = getOrCreateSpan({
-            type: SpanType.AGENT_RUN,
-            name: `agent run: '${ag.id}' (resumed)`,
-            entityType: EntityType.AGENT,
-            entityId: ag.id,
-            entityName: ag.name,
+          // The first call's trace settings hold unless this resume call sets its own. The agent's
+          // defaults are already part of them, so they must not win here.
+          const { hideInput, hideOutput, requestContextKeys } = options?.tracingOptions ?? {};
+          const suspendedToolCallId = resolvedOptions.toolCallId ?? Object.keys(current?.resumeLabels ?? {})[0];
+          const resumeAgentSpan = openAgentRunSpan({
+            agent: ag,
+            entity: ag,
+            runId,
+            kind: 'resumed',
+            tracingPolicy: agentTracingPolicy,
+            input: buildResumeSpanInput(resumeData, {
+              toolCallId: suspendedToolCallId,
+              toolName: initialToolCalls.find(call => call.payload.toolCallId === suspendedToolCallId)?.payload
+                .toolName,
+            }),
+            attributes: { conversationId: memoryInfo?.threadId, ...modelSpanAttributes(resumeModel) },
             metadata: {
-              runId,
+              resourceId: memoryInfo?.resourceId,
+              threadId: memoryInfo?.threadId,
               resumed: true,
               ...(origSpanId ? { resumedFromSpanId: origSpanId } : {}),
-              ...(resolvedVersionId ? { entityVersionId: resolvedVersionId } : {}),
             },
             resumeFrom: getWorkflowResumeTracingContext(entry.agentSpan),
-            tracingPolicy: agentTracingPolicy,
-            tracingOptions: { traceId: origTraceId },
+            tracingOptions: {
+              ...resolvedOptions.tracingOptions,
+              hideInput,
+              hideOutput,
+              requestContextKeys,
+              traceId: origTraceId,
+            },
             samplingDecision: entry.agentSpan?.isValid,
             requestContext: resolvedOptions.requestContext,
             mastra: this.#mastra,
           });
           const resumeModelSpan = resumeAgentSpan?.createChildSpan({
             type: SpanType.MODEL_GENERATION,
+            outcome: null,
             name: `llm: '${resumeModel?.modelId ?? ''}'`,
             attributes: { model: resumeModel?.modelId, provider: resumeModel?.provider, streaming: true },
             metadata: { runId, resumed: true },

@@ -252,6 +252,33 @@ export async function claimSegmentEnd({
   }
 }
 
+/**
+ * Whether a tool call that suspends must leave the MODEL_GENERATION and AGENT_RUN to a failure stored before it. A
+ * failed foreach waits for the calls beside the failed one, so such a call still owns the run when it suspends. Only
+ * without storage fencing does the process that streams the run end those spans, and it can't tell that the
+ * suspension did. `iteration` names the workflow run of the calls.
+ */
+export async function unfencedRunFailed({
+  mastra,
+  requestContext,
+  runId,
+  iteration,
+}: {
+  mastra: Mastra | undefined;
+  requestContext: RequestContext<any>;
+  runId: string;
+  iteration: { workflowName: string; runId: string };
+}): Promise<boolean> {
+  if (getExecutionClaim(requestContext, runId)?.generation !== undefined) return false;
+  try {
+    const store = await mastra?.getStorage()?.getStore('workflows');
+    const stored = await store?.loadWorkflowSnapshot(iteration);
+    return stored?.context?.[DurableStepIds.TOOL_CALL]?.status === 'failed';
+  } catch {
+    return false;
+  }
+}
+
 /** A MODEL_STEP the run's deadline stopped is interrupted, as on the regular agent; the run itself hit a limit. */
 export function stepFailure<T extends { error: Error }>(failure: T): T {
   return isMastraTimeoutError(failure.error) ? { ...failure, outcome: 'interrupted' as const } : failure;

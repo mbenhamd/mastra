@@ -1338,6 +1338,9 @@ async function prepareInScope<OUTPUT>(
       );
       throw toolResolutionError;
     }
+    // A cold resume reuses the first segment's span, which already lists its tools.
+    const availableTools = Object.keys(tools);
+    if (!resumedSpans && availableTools.length > 0) agentSpan?.update({ attributes: { availableTools } });
     const replacementFence = readToolSurfaceFence(requestContext, runId);
     const ownsReplacementFence = replacementFence
       ? clearToolSurfaceFence(requestContext, runId, toolSurfaceFenceOwnerId)
@@ -1515,10 +1518,13 @@ async function prepareInScope<OUTPUT>(
         });
 
     const modelSnapshot = modelSpan?.snapshot?.() ?? modelSpan?.exportSpan();
+    // The key is left out, not set to undefined: steps copy these attributes back onto the live span,
+    // where an undefined value would erase its tools.
+    const { tools: _tools, ...modelSnapshotAttributes } = modelSnapshot?.attributes ?? {};
     const modelSnapshotWithoutPromptOrTools = modelSnapshot && {
       ...modelSnapshot,
       input: undefined,
-      attributes: { ...modelSnapshot.attributes, tools: undefined },
+      attributes: modelSnapshotAttributes,
     };
 
     // 13. Create serialized workflow input
