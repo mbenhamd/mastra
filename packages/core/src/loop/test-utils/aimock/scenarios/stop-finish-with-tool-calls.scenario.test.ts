@@ -4,7 +4,12 @@ import { expect, it } from 'vitest';
 import { z } from 'zod/v4';
 import { SpanType } from '../../../../observability';
 import { createTool } from '../../../../tools';
-import { runLoopScenario, useLoopScenarioAimock, describeForAllEngines } from '../aimock-scenario';
+import {
+  describeForAllEngines,
+  isDurableEngineVariant,
+  runLoopScenario,
+  useLoopScenarioAimock,
+} from '../aimock-scenario';
 import { captureOutcomeEvents } from '../outcome-test-utils';
 import { createRecordingModel } from '../parity';
 import type { ModelTape } from '../parity';
@@ -84,6 +89,14 @@ describeForAllEngines('AIMock scenario: tool calls in a step that finishes with 
     const { output, requests, executions } = await askForTime(finishReason);
 
     expect(executions).toEqual([{ city: 'Paris' }]);
+    if (finishReason === 'length' && !isDurableEngineVariant(engine)) {
+      // PapersFlow fork (PF-2935): the loop engines continue after a `length` finish whose tool
+      // calls all arrived complete, so the model can use their results.
+      expect(requests).toHaveLength(2);
+      expect(await output.finishReason).toBe('stop');
+      expect(await output.text).toBe('It is 10:42 in Paris.');
+      return;
+    }
     expect(requests).toHaveLength(1);
     expect(await output.finishReason).toBe(expected);
   });

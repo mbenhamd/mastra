@@ -661,11 +661,6 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                                   "value": "value",
                                 },
                                 "providerExecuted": undefined,
-                                "providerOptions": {
-                                  "mastra": {
-                                    "createdAt": 1704067200000,
-                                  },
-                                },
                                 "toolCallId": "call-1",
                                 "toolName": "tool1",
                                 "type": "tool-call",
@@ -674,7 +669,20 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                             "role": "assistant",
                           },
                           {
-                            "content": [],
+                            "content": [
+                              {
+                                "input": {
+                                  "value": "value",
+                                },
+                                "output": {
+                                  "type": "text",
+                                  "value": "result1",
+                                },
+                                "toolCallId": "call-1",
+                                "toolName": "tool1",
+                                "type": "tool-result",
+                              },
+                            ],
                             "role": "tool",
                           },
                         ],
@@ -1103,11 +1111,6 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                                   "value": "value",
                                 },
                                 "providerExecuted": undefined,
-                                "providerOptions": {
-                                  "mastra": {
-                                    "createdAt": 1704067200000,
-                                  },
-                                },
                                 "toolCallId": "call-1",
                                 "toolName": "tool1",
                                 "type": "tool-call",
@@ -1116,7 +1119,20 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                             "role": "assistant",
                           },
                           {
-                            "content": [],
+                            "content": [
+                              {
+                                "input": {
+                                  "value": "value",
+                                },
+                                "output": {
+                                  "type": "text",
+                                  "value": "result1",
+                                },
+                                "toolCallId": "call-1",
+                                "toolName": "tool1",
+                                "type": "tool-result",
+                              },
+                            ],
                             "role": "tool",
                           },
                         ],
@@ -1486,11 +1502,6 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                                   "value": "value",
                                 },
                                 "providerExecuted": undefined,
-                                "providerOptions": {
-                                  "mastra": {
-                                    "createdAt": 1704067200000,
-                                  },
-                                },
                                 "toolCallId": "call-1",
                                 "toolName": "tool1",
                                 "type": "tool-call",
@@ -1499,7 +1510,20 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                             "role": "assistant",
                           },
                           {
-                            "content": [],
+                            "content": [
+                              {
+                                "input": {
+                                  "value": "value",
+                                },
+                                "output": {
+                                  "type": "text",
+                                  "value": "result1",
+                                },
+                                "toolCallId": "call-1",
+                                "toolName": "tool1",
+                                "type": "tool-result",
+                              },
+                            ],
                             "role": "tool",
                           },
                         ],
@@ -1959,11 +1983,6 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                               "value": "value",
                             },
                             "providerExecuted": undefined,
-                            "providerOptions": {
-                              "mastra": {
-                                "createdAt": 1704067200000,
-                              },
-                            },
                             "toolCallId": "call-1",
                             "toolName": "tool1",
                             "type": "tool-call",
@@ -1972,7 +1991,20 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                         "role": "assistant",
                       },
                       {
-                        "content": [],
+                        "content": [
+                          {
+                            "input": {
+                              "value": "value",
+                            },
+                            "output": {
+                              "type": "text",
+                              "value": "result1",
+                            },
+                            "toolCallId": "call-1",
+                            "toolName": "tool1",
+                            "type": "tool-result",
+                          },
+                        ],
                         "role": "tool",
                       },
                     ],
@@ -1995,7 +2027,17 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                   "warnings": [],
                 },
                 DefaultStepResult {
-                  "content": [],
+                  "content": [
+                    {
+                      "providerOptions": {
+                        "mastra": {
+                          "createdAt": 1704067200000,
+                        },
+                      },
+                      "text": "Hello, world!",
+                      "type": "text",
+                    },
+                  ],
                   "finishReason": undefined,
                   "providerMetadata": undefined,
                   "request": {},
@@ -2138,11 +2180,6 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                               "value": "value",
                             },
                             "providerExecuted": undefined,
-                            "providerOptions": {
-                              "mastra": {
-                                "createdAt": 1704067200000,
-                              },
-                            },
                             "toolCallId": "call-1",
                             "toolName": "tool1",
                             "type": "tool-call",
@@ -2151,7 +2188,20 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                         "role": "assistant",
                       },
                       {
-                        "content": [],
+                        "content": [
+                          {
+                            "input": {
+                              "value": "value",
+                            },
+                            "output": {
+                              "type": "text",
+                              "value": "result1",
+                            },
+                            "toolCallId": "call-1",
+                            "toolName": "tool1",
+                            "type": "tool-result",
+                          },
+                        ],
                         "role": "tool",
                       },
                     ],
@@ -2174,7 +2224,17 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                   "warnings": [],
                 },
                 DefaultStepResult {
-                  "content": [],
+                  "content": [
+                    {
+                      "providerOptions": {
+                        "mastra": {
+                          "createdAt": 1704067200000,
+                        },
+                      },
+                      "text": "Hello, world!",
+                      "type": "text",
+                    },
+                  ],
                   "finishReason": undefined,
                   "providerMetadata": undefined,
                   "request": {},
@@ -3620,6 +3680,81 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                   "reason": "abort",
                   "warnings": undefined,
                 },
+                "terminalToolResult": undefined,
+              },
+              "runId": "test-run-id",
+              "type": "step-finish",
+            },
+            {
+              "from": "AGENT",
+              "payload": {
+                "messageId": "id-0",
+                "messages": {
+                  "all": [
+                    {
+                      "content": [
+                        {
+                          "providerOptions": {
+                            "mastra": {
+                              "createdAt": 1704067200000,
+                            },
+                          },
+                          "text": "test-input",
+                          "type": "text",
+                        },
+                      ],
+                      "role": "user",
+                    },
+                  ],
+                  "nonUser": [],
+                  "user": [
+                    {
+                      "content": [
+                        {
+                          "providerOptions": {
+                            "mastra": {
+                              "createdAt": 1704067200000,
+                            },
+                          },
+                          "text": "test-input",
+                          "type": "text",
+                        },
+                      ],
+                      "role": "user",
+                    },
+                  ],
+                },
+                "metadata": {
+                  "headers": undefined,
+                  "id": "id-1",
+                  "modelId": "mock-model-id",
+                  "modelMetadata": {
+                    "modelId": "mock-model-id",
+                    "modelProvider": "mock-provider",
+                    "modelVersion": "v2",
+                  },
+                  "modelProvider": "mock-provider",
+                  "modelVersion": "v2",
+                  "providerMetadata": undefined,
+                  "request": {},
+                  "timestamp": 2024-01-01T00:00:00.000Z,
+                },
+                "output": {
+                  "steps": [],
+                  "text": "Hello",
+                  "toolCalls": [],
+                  "usage": {
+                    "inputTokens": undefined,
+                    "outputTokens": undefined,
+                    "totalTokens": undefined,
+                  },
+                },
+                "stepResult": {
+                  "isContinued": false,
+                  "reason": "abort",
+                  "warnings": undefined,
+                },
+                "terminalToolResult": undefined,
               },
               "runId": "test-run-id",
               "type": "finish",
@@ -3943,11 +4078,6 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                                   "value": "value",
                                 },
                                 "providerExecuted": undefined,
-                                "providerOptions": {
-                                  "mastra": {
-                                    "createdAt": 1704067200000,
-                                  },
-                                },
                                 "toolCallId": "call-1",
                                 "toolName": "tool1",
                                 "type": "tool-call",
@@ -3956,7 +4086,20 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                             "role": "assistant",
                           },
                           {
-                            "content": [],
+                            "content": [
+                              {
+                                "input": {
+                                  "value": "value",
+                                },
+                                "output": {
+                                  "type": "text",
+                                  "value": "result1",
+                                },
+                                "toolCallId": "call-1",
+                                "toolName": "tool1",
+                                "type": "tool-result",
+                              },
+                            ],
                             "role": "tool",
                           },
                         ],
@@ -4177,8 +4320,8 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                   "text": "Hello",
                   "toolCalls": [],
                   "usage": {
-                    "inputTokens": 3,
-                    "outputTokens": 10,
+                    "inputTokens": undefined,
+                    "outputTokens": undefined,
                     "raw": {
                       "cachedInputTokens": undefined,
                       "inputTokens": 3,
@@ -4186,7 +4329,7 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                       "reasoningTokens": undefined,
                       "totalTokens": 13,
                     },
-                    "totalTokens": 13,
+                    "totalTokens": undefined,
                   },
                 },
                 "stepResult": {
@@ -4194,6 +4337,151 @@ export function optionsTests({ loopFn, runId }: { loopFn: typeof loop; runId: st
                   "reason": "abort",
                   "warnings": undefined,
                 },
+                "terminalToolResult": undefined,
+              },
+              "runId": "test-run-id",
+              "type": "step-finish",
+            },
+            {
+              "from": "AGENT",
+              "payload": {
+                "messageId": "msg-0",
+                "messages": {
+                  "all": [
+                    {
+                      "content": [
+                        {
+                          "providerOptions": {
+                            "mastra": {
+                              "createdAt": 1704067200000,
+                            },
+                          },
+                          "text": "test-input",
+                          "type": "text",
+                        },
+                      ],
+                      "role": "user",
+                    },
+                    {
+                      "content": [
+                        {
+                          "input": {
+                            "value": "value",
+                          },
+                          "providerExecuted": undefined,
+                          "toolCallId": "call-1",
+                          "toolName": "tool1",
+                          "type": "tool-call",
+                        },
+                      ],
+                      "role": "assistant",
+                    },
+                    {
+                      "content": [
+                        {
+                          "input": {
+                            "value": "value",
+                          },
+                          "output": {
+                            "type": "text",
+                            "value": "result1",
+                          },
+                          "toolCallId": "call-1",
+                          "toolName": "tool1",
+                          "type": "tool-result",
+                        },
+                      ],
+                      "role": "tool",
+                    },
+                  ],
+                  "nonUser": [
+                    {
+                      "content": [
+                        {
+                          "input": {
+                            "value": "value",
+                          },
+                          "providerExecuted": undefined,
+                          "toolCallId": "call-1",
+                          "toolName": "tool1",
+                          "type": "tool-call",
+                        },
+                      ],
+                      "role": "assistant",
+                    },
+                    {
+                      "content": [
+                        {
+                          "input": {
+                            "value": "value",
+                          },
+                          "output": {
+                            "type": "text",
+                            "value": "result1",
+                          },
+                          "toolCallId": "call-1",
+                          "toolName": "tool1",
+                          "type": "tool-result",
+                        },
+                      ],
+                      "role": "tool",
+                    },
+                  ],
+                  "user": [
+                    {
+                      "content": [
+                        {
+                          "providerOptions": {
+                            "mastra": {
+                              "createdAt": 1704067200000,
+                            },
+                          },
+                          "text": "test-input",
+                          "type": "text",
+                        },
+                      ],
+                      "role": "user",
+                    },
+                  ],
+                },
+                "metadata": {
+                  "headers": undefined,
+                  "id": "id-1",
+                  "modelId": "mock-model-id",
+                  "modelMetadata": {
+                    "modelId": "mock-model-id",
+                    "modelProvider": "mock-provider",
+                    "modelVersion": "v2",
+                  },
+                  "modelProvider": "mock-provider",
+                  "modelVersion": "v2",
+                  "providerMetadata": undefined,
+                  "request": {},
+                  "timestamp": 1970-01-01T00:00:00.000Z,
+                },
+                "output": {
+                  "steps": [],
+                  "text": "Hello",
+                  "toolCalls": [],
+                  "usage": {
+                    "inputTokens": undefined,
+                    "outputTokens": undefined,
+                    "raw": {
+                      "cachedInputTokens": undefined,
+                      "inputTokens": 3,
+                      "outputTokens": 10,
+                      "reasoningTokens": undefined,
+                      "totalTokens": 13,
+                    },
+                    "totalTokens": undefined,
+                  },
+                },
+                "stepResult": {
+                  "isContinued": false,
+                  "reason": "abort",
+                  "warnings": undefined,
+                },
+                "terminalToolResult": undefined,
               },
               "runId": "test-run-id",
               "type": "finish",

@@ -190,11 +190,15 @@ describe.each([true, false])('SkillSearchProcessor with native Workspace search 
   it('loads distinct skills once when one skill has enough matching documents to fill topK', async () => {
     const firstArgs = createMockArgs('distinct-skills');
     const skills = await workspace.skills!.getScoped!({ requestContext: firstArgs.requestContext });
-    const documents = await skills.search('sharedtoken', { topK: 3, minScore: 0.1 });
-    expect(documents.map(result => result.skillName)).toEqual(['amber-guide', 'amber-guide', 'amber-guide']);
-    expect(new Set(documents.map(result => result.source))).toEqual(
-      new Set(['SKILL.md', 'references/one.md', 'references/two.md']),
-    );
+    // Only the index lets one skill's references fill topK: the substring fallback
+    // lists every matching SKILL.md before the references that score the same.
+    if (bm25) {
+      const documents = await skills.search('sharedtoken', { topK: 3, minScore: 0.1 });
+      expect(documents.map(result => result.skillName)).toEqual(['amber-guide', 'amber-guide', 'amber-guide']);
+      expect(new Set(documents.map(result => result.source))).toEqual(
+        new Set(['SKILL.md', 'references/one.md', 'references/two.md']),
+      );
+    }
 
     const processor = new SkillSearchProcessor({
       workspace,
@@ -531,7 +535,10 @@ describe('SkillSearchProcessor', () => {
       await first.tools?.load_skill!.execute?.({ skillName: 'api-design' }, undefined);
 
       // Step 2: caller allows only an unrelated tool; both meta-tools are excluded.
-      const { text, result } = await collectStep(processor, createMockArgs('thread-skill-preserve', [], {}, ['other_tool']));
+      const { text, result } = await collectStep(
+        processor,
+        createMockArgs('thread-skill-preserve', [], {}, ['other_tool']),
+      );
 
       expect(result.tools?.search_skills).toBeUndefined();
       expect(result.tools?.load_skill).toBeUndefined();

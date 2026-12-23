@@ -30,6 +30,7 @@ import {
   STEP_WORKSPACE_KEY,
   THREAD_ID_KEY,
   TOOL_APPROVAL_VERDICTS_KEY,
+  UNEXPLAINED_APPROVAL_CALLS_KEY,
 } from './run-scope-keys';
 import { decideContinuation } from './shared/continuation-core';
 import { drainSignalsToTranscript } from './shared/steps/signal-drain-core';
@@ -410,13 +411,10 @@ export class AgenticLoopBuilder<Tools extends ToolSet = ToolSet, OUTPUT = undefi
           // Verdicts cached before the step suspended are stale: the policy may have changed
           // while it waited. Calls that have not run yet are judged again when they start.
           writeScoped(scopeCtx, TOOL_APPROVAL_VERDICTS_KEY, 'toolApprovalVerdicts', undefined);
-          // An approval answer resumes a batch that parked on the call it answers. The calls after
-          // it stay behind it, whatever the policy says now (a session permission may have turned to
-          // allow while it waited): a declined answer can end the batch, and a call running beside
-          // the decline would do work that nothing then holds.
-          if (parseToolApprovalDecision(rest.resumeContext?.resumeData) !== undefined) return 1;
-          const toolCalls = Array.isArray(inputData) ? (inputData as { toolName?: unknown }[]) : [];
-          return resolveToolCallConcurrency({
+          const toolCalls = Array.isArray(inputData)
+            ? (inputData as { toolCallId?: unknown; toolName?: unknown }[])
+            : [];
+          const concurrency = resolveToolCallConcurrency({
             // A function policy is gone on resume; its stored stand-in keeps the calls sequential.
             requireToolApproval: resolveRunToolApprovalPolicy(rest.requireToolApproval, rest.requestContext),
             tools: (readScoped(scopeCtx, STEP_TOOLS_KEY, 'stepTools') as Tools | undefined) ?? rest.tools,
@@ -429,6 +427,23 @@ export class AgenticLoopBuilder<Tools extends ToolSet = ToolSet, OUTPUT = undefi
             strategy: toolCallConcurrencyStrategy,
             calledToolNames: toolCalls.flatMap(call => (typeof call?.toolName === 'string' ? [call.toolName] : [])),
           });
+          const answersApproval = parseToolApprovalDecision(rest.resumeContext?.resumeData) !== undefined;
+          // Any policy or tool that asks for approval would keep these calls sequential. When nothing
+          // does, the answered approval is the only sign left that the run needed approvals (a run
+          // stored before function policies left a stand-in), so the other calls still ask.
+          writeScoped(
+            scopeCtx,
+            UNEXPLAINED_APPROVAL_CALLS_KEY,
+            'unexplainedApprovalCalls',
+            answersApproval && concurrency > 1
+              ? new Set(toolCalls.flatMap(call => (typeof call?.toolCallId === 'string' ? [call.toolCallId] : [])))
+              : undefined,
+          );
+          // An approval answer resumes a batch that parked on the call it answers. The calls after
+          // it stay behind it, whatever the policy says now (a session permission may have turned to
+          // allow while it waited): a declined answer can end the batch, and a call running beside
+          // the decline would do work that nothing then holds.
+          return answersApproval ? 1 : concurrency;
         },
       })
       .then(llmMappingStep)

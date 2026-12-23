@@ -26,6 +26,8 @@ import {
   runLoopScenario,
   useLoopScenarioAimock,
 } from '../aimock-scenario';
+import { expectDurableToolSurfaceRefusal } from '../durable-tool-surface';
+import { nativeExecutionEngine } from '../types';
 
 const threadId = 'tenant-thread';
 const resourceId = 'tenant-resource';
@@ -85,10 +87,8 @@ describeForAllEngines('AIMock loop scenario: request context on approval resume'
     return { runId: output.runId, toolCallId: 'call-1' };
   }
 
-  // PF-2040 (PF-6640 sync): durable tool surfaces must stay reconstructible from the
-  // registered agent, so the fork's durable engines refuse an input processor that adds or
-  // replaces an executable tool before the model runs; no approval is ever requested.
-  async function expectDurableToolSurfaceRefusal(
+  // Durable engines refuse the changed tool surface before the model runs; no approval is ever requested.
+  async function expectRefusedBeforeApproval(
     shared: Awaited<ReturnType<typeof createSharedAgent>>,
     toolName: string,
     change: 'add' | 'replace',
@@ -103,10 +103,7 @@ describeForAllEngines('AIMock loop scenario: request context on approval resume'
       collectChunks: true,
       fixtures: scriptToolThenDone(toolName),
     });
-    const errors = chunks!.filter(c => c.type === 'error') as any[];
-    expect(errors.map(c => String(c.payload?.error?.message ?? ''))).toEqual([
-      expect.stringContaining(`Durable input processors cannot ${change} executable tool "${toolName}"`),
-    ]);
+    expectDurableToolSurfaceRefusal(chunks, toolName, change);
     expect(chunks!.some(c => c.type === 'tool-call-approval')).toBe(false);
   }
 
@@ -146,7 +143,11 @@ describeForAllEngines('AIMock loop scenario: request context on approval resume'
 
       beforeAll(async () => {
         const seen: unknown[] = [];
-        const shared = await createSharedAgent(getMock(), { engine, tools: { whoami: whoamiTool(seen) } });
+        const shared = await createSharedAgent(getMock(), {
+          engine,
+          tools: { whoami: whoamiTool(seen) },
+          durableRequestContextKeys: ['who'],
+        });
         const run = await suspendOnApproval(shared, 'whoami', { requestContext: contextWith('who', 'first') });
         try {
           savedCaller = await shared.agent.__getSuspendedRunRequestContextValue({ runId: run.runId, key: 'who' });
@@ -163,7 +164,9 @@ describeForAllEngines('AIMock loop scenario: request context on approval resume'
       // the durable snapshot's context.input.requestContextEntries; this is an existing limitation.
       const itReadsSuspendedContext = engine === 'inngest' ? it.fails : it;
       itReadsSuspendedContext('exposes the saved caller before applying new context', () => {
-        expect(savedCaller).toBe('first');
+        // PF-6182: durable state keeps only the request-context keys the agent allowlists. An Agent on a
+        // native execution engine has no allowlist option, so its suspended run saves no caller.
+        expect(savedCaller).toBe(nativeExecutionEngine(engine) ? undefined : 'first');
       });
     });
 
@@ -193,7 +196,7 @@ describeForAllEngines('AIMock loop scenario: request context on approval resume'
         inputProcessors: [replaceWhoami],
       });
       if (isDurableEngineVariant(engine)) {
-        await expectDurableToolSurfaceRefusal(shared, 'whoami', 'replace');
+        await expectRefusedBeforeApproval(shared, 'whoami', 'replace');
         expect(seen).toEqual([]);
         return;
       }
@@ -215,7 +218,7 @@ describeForAllEngines('AIMock loop scenario: request context on approval resume'
       };
       const shared = await createSharedAgent(getMock(), { engine, inputProcessors: [addTool] });
       if (isDurableEngineVariant(engine)) {
-        await expectDurableToolSurfaceRefusal(shared, 'whoami', 'add');
+        await expectRefusedBeforeApproval(shared, 'whoami', 'add');
         return { seen, text: undefined };
       }
       const run = await suspendOnApproval(shared, 'whoami', { requestContext: contextWith('who', 'first') });

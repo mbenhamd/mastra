@@ -6,6 +6,7 @@ import { MockMemory } from '../../../../memory';
 import {
   createSharedAgent,
   describeForAllEngines,
+  isDurableEngineVariant,
   runApprovalScenario,
   runLoopScenario,
   useLoopScenarioAimock,
@@ -184,16 +185,19 @@ describeForAllEngines('AIMock loop scenario: tool approval suspend/resume', engi
     const first = shared.agent.approveToolCall({ runId: output.runId, toolCallId: 'call_archive' });
     const startedAt = Date.now();
     const second = shared.agent.approveToolCall({ runId: output.runId, toolCallId: 'call_archive' });
-    if (engine === 'durable' || engine === 'evented') {
-      await expect(second).rejects.toMatchObject({ id: 'AGENT_RESUME_ALREADY_CLAIMED' });
-    } else {
-      // PapersFlow fork: the loop engines refuse the duplicate at the thread runtime's run-id
-      // reservation (fail-closed, before any execution), which reports a plain error.
-      await expect(second).rejects.toThrow(/Agent thread run id .* is already (reserved|registered)/);
+    try {
+      if (isDurableEngineVariant(engine)) {
+        await expect(second).rejects.toMatchObject({ id: 'AGENT_RESUME_ALREADY_CLAIMED' });
+      } else {
+        // PapersFlow fork: the loop engines refuse the duplicate at the thread runtime's run-id
+        // reservation (fail-closed, before any execution), which reports a plain error.
+        await expect(second).rejects.toThrow(/Agent thread run id .* is already (reserved|registered)/);
+      }
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      // A failed expectation must not leave the approved tool waiting past the end of the test.
+      release();
     }
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
-
-    release();
     const resumed = await first;
     const resumedTypes: string[] = [];
     for await (const chunk of resumed.fullStream) resumedTypes.push(chunk.type);

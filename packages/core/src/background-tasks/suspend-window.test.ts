@@ -1214,13 +1214,15 @@ describe('a background task that has just suspended (#30226)', () => {
     const storage = new InMemoryStore();
     const tasks = (await storage.getStore('backgroundTasks'))!;
     const workflows = (await storage.getStore('workflows'))!;
-    // Hold the first delete of the task's stored run until the takeover suspends.
+    // Hold the first worker's delete of the task's stored run until the takeover suspends.
+    // Fork: the worker taking over first clears the run left behind, which must not be held.
     let releaseDelete!: () => void;
     const deleteGate = new Promise<void>(resolve => (releaseDelete = resolve));
     let heldDelete: Promise<void> | undefined;
+    let takenOver = false;
     const deleteRun = workflows.deleteWorkflowRunById.bind(workflows);
     workflows.deleteWorkflowRunById = args => {
-      if (heldDelete) return deleteRun(args);
+      if (heldDelete || takenOver) return deleteRun(args);
       heldDelete = deleteGate.then(() => deleteRun(args));
       return heldDelete;
     };
@@ -1245,6 +1247,7 @@ describe('a background task that has just suspended (#30226)', () => {
     // Recovery on another worker runs the task again, and it suspends.
     const tool = approvalTool();
     const second = start(storage, tool).backgroundTaskManager!;
+    takenOver = true;
     await second.restart(task.id);
     await vi.waitFor(async () => expect((await tasks.getTask(task.id))?.status).toBe('suspended'), {
       timeout: 5000,

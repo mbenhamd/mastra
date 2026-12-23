@@ -151,7 +151,8 @@ describe('createWorkspaceTools computer gating', () => {
       },
     });
     const tool = emitted[WORKSPACE_TOOLS.COMPUTER.TYPE];
-    expect(tool.requireApproval).toBe(true);
+    // The function decides each call, so the static flag stays off.
+    expect(tool.requireApproval).toBe(false);
     await expect(tool.needsApprovalFn({ text: 'hello' })).resolves.toBe(false);
     await expect(tool.needsApprovalFn({ text: 'rm -rf /' })).resolves.toBe(true);
   });

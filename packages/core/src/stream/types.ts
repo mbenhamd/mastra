@@ -1395,6 +1395,8 @@ export type MastraModelOutputOptions<OUTPUT = undefined> = {
   onStepFinish?: MastraOnStepFinishCallback<OUTPUT>;
   includeRawChunks?: boolean;
   structuredOutput?: StructuredOutputOptions<OUTPUT>;
+  /** The structured-output request went to Azure OpenAI without strict json_schema; the answer is read the same way. */
+  nonStrictAzure?: boolean;
   outputProcessors?: OutputProcessorOrWorkflow[];
   isLLMExecutionStep?: boolean;
   /**

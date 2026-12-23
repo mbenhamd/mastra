@@ -2999,6 +2999,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         // Add suspension metadata to message before persisting
         addToolMetadata({
           type: 'suspension',
+          approval: approvalGrant?.approval,
           suspendPayload,
           resumeSchema: suspendOptions?.resumeSchema,
           delegatedRunId,
@@ -3018,7 +3019,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 version: 1 as const,
                 originRunId: runId,
                 stepId: DurableStepIds.TOOL_CALL,
+                type: 'suspension' as const,
                 identityDigest,
+                ...(approvalGrant ?? {}),
                 toolCallId,
                 toolName,
                 ...(delegatedToolCallId ? { delegatedToolCallId } : {}),

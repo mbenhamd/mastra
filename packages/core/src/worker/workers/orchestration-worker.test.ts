@@ -25,6 +25,8 @@ function createDeps() {
       getWorkflow: vi.fn(),
       getLogger: vi.fn().mockReturnValue(logger),
       __shouldProcessWorkflowEvent: vi.fn().mockReturnValue(false),
+      __registerWorkflowEventConsumer: vi.fn(() => () => {}),
+      __delegateWorkflowEvent: vi.fn(),
     },
   } as unknown as WorkerDeps;
 

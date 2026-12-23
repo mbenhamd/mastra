@@ -33,7 +33,7 @@ describe('AIMock loop scenario: optional agent stages storage baseline', () => {
     const originalRemove = workflowsStore.deleteWorkflowRunById.bind(workflowsStore);
     const load = vi.spyOn(workflowsStore, 'loadWorkflowSnapshot').mockImplementation(async args => {
       counts.fullReads++;
-      if (new Error().stack?.includes('getAuthoritativeExecutionDisposition')) counts.authorityFullReads++;
+      if (new Error().stack?.includes('readExecutionAuthority')) counts.authorityFullReads++;
       const snapshot = await originalLoad(args);
       recordGraphLength(args.workflowName, snapshot);
       return snapshot;
@@ -41,7 +41,7 @@ describe('AIMock loop scenario: optional agent stages storage baseline', () => {
     const originalCompact = workflowsStore.getWorkflowExecutionState.bind(workflowsStore);
     const compact = vi.spyOn(workflowsStore, 'getWorkflowExecutionState').mockImplementation(async args => {
       counts.compactChecks++;
-      if (new Error().stack?.includes('getAuthoritativeExecutionDisposition')) counts.authorityCompactChecks++;
+      if (new Error().stack?.includes('readExecutionAuthority')) counts.authorityCompactChecks++;
       return originalCompact(args);
     });
     const persist = vi.spyOn(workflowsStore, 'persistWorkflowSnapshot').mockImplementation(async args => {

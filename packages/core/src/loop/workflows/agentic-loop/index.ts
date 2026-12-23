@@ -162,6 +162,8 @@ export function createAgenticLoopWorkflow<Tools extends ToolSet = ToolSet, OUTPU
             category: ErrorCategory.SYSTEM,
           });
         }
+        // The step that ends itself as aborted has already called `onAbort`.
+        const abortReported = typedInputData.stepResult?.reason === 'abort';
         const abortWon = rest.options?.abortSignal?.aborted === true;
         if (abortWon) {
           typedInputData.terminalToolResult = undefined;
@@ -600,6 +602,16 @@ export function createAgenticLoopWorkflow<Tools extends ToolSet = ToolSet, OUTPU
         // step-finish (PF-2246).
         const abortReason = rest.options?.abortSignal?.reason;
         const cutByTotalDeadline = aborted && isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
+        if (aborted && !abortReported && !cutByTotalDeadline) {
+          try {
+            await rest.options?.onAbort?.({
+              steps: typedInputData.output.steps ?? [],
+              text: typedInputData.output.text ?? '',
+            });
+          } catch (error) {
+            rest.logger?.error('Error in onAbort callback:', error);
+          }
+        }
         if (shouldEmitStepFinish && !typedInputData.terminalToolResult && !cutByTotalDeadline) {
           if (typedInputData.stepResult?.reason !== 'retry') messageList.markStepCompleted();
           // The recovery tool ceiling is loop-internal state (PF-5349), not step output.

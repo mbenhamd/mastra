@@ -1168,18 +1168,18 @@ describe('expectEngineParity', () => {
       'turns[0].chunkPayloads[6].stepResult.isContinued',
     ]);
 
-    // Failed runs must agree on their warnings.
+    // The failed-finish declaration covers an empty `warnings` list only.
     const warned = observe(results.durable!);
     finishStepResult(warned).warnings = ['unexpected'];
     expect(finishPaths(undeclaredDifferences('durable', observe(results.plain!), warned))).toEqual([
       'turns[0].chunkPayloads[6].stepResult.warnings',
     ]);
 
-    // A missing warnings field is also observable.
-    const missingWarnings = observe(results.durable!);
-    delete finishStepResult(missingWarnings).warnings;
-    expect(finishPaths(undeclaredDifferences('durable', observe(results.plain!), missingWarnings))).toEqual([
-      'turns[0].chunkPayloads[6].stepResult.warnings',
+    // Once the wrapped engines stop adding it, the declaration is stale.
+    const converged = observe(results.durable!);
+    delete finishStepResult(converged).warnings;
+    expect(staleKnownDifferences('durable', observe(results.plain!), converged)).toEqual([
+      'durable: the declared finish chunk difference no longer reproduces; remove it from KNOWN_CHUNK_DIFFERENCES',
     ]);
   });
 

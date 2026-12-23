@@ -1384,6 +1384,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
             provider: self.#model.provider ?? '',
             modelId: self.#model.modelId ?? '',
             supportsStructuredOutputs: true,
+            nonStrictAzure: self.#options.nonStrictAzure,
           },
         }),
       );
@@ -2350,7 +2351,11 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
                       if (data.type === 'data-terminal-tool-result') {
                         throw new TypeError('data-terminal-tool-result is reserved for framework terminal delivery');
                       }
-                      persistProcessorDataChunk(self.messageList, writerOptions?.messageId ?? self.messageId, data);
+                      persistProcessorDataChunk(
+                        self.messageList,
+                        resolveProcessorWriterMessageId(self.messageList, self.messageId, writerOptions?.messageId),
+                        data,
+                      );
                       const customChunk = data as ChunkType<OUTPUT>;
                       if (terminalCommit) {
                         // A pass-through processor may derive custom output from the staged

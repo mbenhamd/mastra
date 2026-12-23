@@ -69,7 +69,7 @@ import {
 } from '../../../processors/trailing-assistant-guard';
 import { RequestContext } from '../../../request-context';
 import { getToolDefinitionsForTracing } from '../../../stream/aisdk/v5/compat/prepare-tools';
-import { execute, sendsNativeResponseFormat } from '../../../stream/aisdk/v5/execute';
+import { execute, sendsNativeResponseFormat, sendsNonStrictAzureJsonSchema } from '../../../stream/aisdk/v5/execute';
 import { DefaultStepResult } from '../../../stream/aisdk/v5/output-helpers';
 import { safeEnqueue } from '../../../stream/base';
 import { MastraModelOutput } from '../../../stream/base/output';
@@ -124,12 +124,14 @@ import {
   TOOL_HOOKS_KEY,
   TOOL_PAYLOAD_TRANSFORM_KEY,
   TRANSPORT_REF_KEY,
+  UNEXPLAINED_APPROVAL_CALLS_KEY,
   UPSTREAM_ERROR_MODEL_KEY,
 } from '../../run-scope-keys';
 import { applyAutoResumeSystemMessage } from '../../shared/auto-resume-system-message';
 import { backgroundOutcomesInPrompt, snapshotBackgroundOutcomes } from '../../shared/background-outcomes';
 import { buildLlmPromptArgs } from '../../shared/build-llm-prompt-args';
 import { composeStepInput } from '../../shared/compose-step-input';
+import { executionFailureTermination } from '../../shared/execution-outcome';
 import { injectBackgroundTaskPrompt } from '../../shared/inject-background-task-prompt';
 import { trackOpenReasoning, watchInterruptibleStream } from '../../shared/interruptible-stream';
 import { buildMemoryHeaders, mergeLlmCallHeaders } from '../../shared/merge-llm-call-headers';
@@ -148,7 +150,7 @@ import { processAndEmitChunk } from '../../shared/steps/process-chunk-core';
 import { TERMINAL_FINISH_REASONS, TOOL_CALL_TERMINAL_FINISH_REASONS } from '../../shared/terminal-finish-reasons';
 import { TOOL_ABORT_NOTICE } from '../../shared/tool-abort-grace';
 import type { TranscriptStep } from '../../shared/transcript-step';
-import { isMastraTimeoutError } from '../../timeout';
+import { getAbortReason, isMastraTimeoutError } from '../../timeout';
 import type { LoopConfig, OuterLLMRun } from '../../types';
 import { AgenticRunState } from '../run-state';
 import { llmIterationOutputSchema } from '../schema';
@@ -170,6 +172,16 @@ import { resolveRunToolApprovalPolicy } from './tool-approval-verdict';
 import { resolveConfiguredToolCallConcurrency, updateToolCallForeachConcurrency } from './tool-call-concurrency';
 import type { ToolCallForeachOptions } from './tool-call-concurrency';
 import { notifyToolDenied } from './tool-permission-notify';
+
+/**
+ * The outcome of a model call that the run's own deadline cut short: the deadline interrupted the call,
+ * and the run reports the limit. Undefined when no run deadline ended the run.
+ */
+function runDeadlineInterruption(runAbortSignal: AbortSignal | undefined): SpanTermination | undefined {
+  const reason = getAbortReason(runAbortSignal);
+  if (!isMastraTimeoutError(reason) || reason.timeoutType !== 'total') return undefined;
+  return { ...executionFailureTermination(reason), outcome: 'interrupted' };
+}
 
 function asTracingError(value: unknown, fallbackMessage: string): Error {
   try {
@@ -1616,6 +1628,10 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
       // Resolve run-scoped state from either the Mastra-managed RunScope or
       // the legacy `_internal` bag (back-compat for tests).
       const scopeCtx: RunScopeContext = { mastra, runId, _internal };
+      // Clear any unexplained-approval call ids carried over from an earlier
+      // resumed batch so providers that reuse tool-call ids across steps (e.g.
+      // `call_0`) do not re-trigger approval on an unrelated next-step call.
+      writeScoped(scopeCtx, UNEXPLAINED_APPROVAL_CALLS_KEY, 'unexplainedApprovalCalls', undefined);
       // A step's usage is published only once its provider response finished.
       writeScoped(scopeCtx, STEP_USAGE_KEY, 'stepUsage', undefined);
 
@@ -2901,8 +2917,17 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
                 },
                 onProviderAttemptError: ({ error, aborted }) => {
                   const tracingError = asTracingError(error, 'Provider attempt failed');
-                  if (aborted) modelSpanTracker?.reportInferenceAbort?.({ error: tracingError });
-                  else modelSpanTracker?.reportInferenceError?.({ error: tracingError });
+                  if (!aborted) {
+                    modelSpanTracker?.reportInferenceError?.({
+                      error: tracingError,
+                      ...runDeadlineInterruption(options?.abortSignal),
+                    });
+                  } else if (interruption.signal.aborted && !options?.abortSignal?.aborted) {
+                    // A queued signal replaced this request; nobody cancelled the run.
+                    modelSpanTracker?.interruptInference?.(interruptionOutcome);
+                  } else {
+                    modelSpanTracker?.reportInferenceAbort?.({ error: tracingError });
+                  }
                 },
                 onProviderFirstContent: () => modelSpanTracker?.recordInferenceContentStart?.(),
                 onProviderChunk: (chunk, observedAt) =>
@@ -3002,6 +3027,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             toolCallStreaming,
             includeRawChunks,
             structuredOutput: currentStep.structuredOutput,
+            nonStrictAzure: sendsNonStrictAzureJsonSchema(currentStep.model, currentStep.providerOptions),
             // Cached chunks were already shaped by output processors in the
             // original call. Re-running them on replay would double up.
             outputProcessors: cachedResponse ? [] : outputProcessors,
@@ -3980,9 +4006,9 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
         // from it.
         //
         // This pass runs before reportGenerationError on purpose. That call ends
-        // the MODEL_STEP and MODEL_GENERATION spans and resets the current step,
-        // while processor spans parent onto getTracingContext(). Reporting first
-        // would hand the processor an already-ended parent and break the lineage.
+        // the MODEL_STEP span and resets the current step, while processor spans
+        // parent onto getTracingContext(). Reporting first would hand the
+        // processor an already-ended parent and break the lineage.
         if (outputProcessors?.length) {
           try {
             const errorChunkRunner = new ProcessorRunner({
@@ -4015,9 +4041,10 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
 
         // Report the original deferredError rather than the processor-rewritten
         // payload, so provider attribution on the generation span stays faithful
-        // to what actually failed.
+        // to what actually failed. The span stays open: the stream owner ends it once
+        // the usage of the steps that did finish is attached.
         try {
-          modelSpanTracker?.reportGenerationError({ error: deferredError });
+          modelSpanTracker?.reportGenerationError({ error: deferredError, endSpan: false });
         } catch {
           // Tracing must never affect terminal error delivery.
         }

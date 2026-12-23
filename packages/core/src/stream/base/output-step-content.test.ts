@@ -166,9 +166,8 @@ describe('PF-5399 public step content', () => {
   });
 
   it('keeps the tool step out of an attempt retried after an API error', async () => {
-    // The retried attempt adds no StepResult to the loop, so its step-finish carries the tool
-    // step's last. Upstream #26654 drops a failed attempt's partial text when an API error is
-    // retried, so the attempt reports no content (and never the tool step's).
+    // An attempt retried after an API error is no step of its own: it adds no StepResult and emits
+    // no step-finish, so neither its partial text nor the tool step's content is reported for it.
     const agent = new Agent({
       id: 'a',
       name: 'a',
@@ -186,7 +185,7 @@ describe('PF-5399 public step content', () => {
     const out = await agent.stream('go');
     await out.consumeStream();
 
-    expect(await stepContents(out)).toEqual([['tool-call:c1', 'tool-result:c1'], [], ['text:recovered']]);
+    expect(await stepContents(out)).toEqual([['tool-call:c1', 'tool-result:c1'], ['text:recovered']]);
   });
 
   it.each([

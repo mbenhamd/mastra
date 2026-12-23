@@ -109,7 +109,7 @@ describe('PF-5364 step content after a processor retry', () => {
     expect(toolResultsSeen).toEqual([1]);
   });
 
-  it('keeps the results of a tool step whose retry was requested but not granted', async () => {
+  it('ends on a rejected tool step without running its tool when the requested retry is not granted', async () => {
     const { model } = scriptedModel([[toolCall('c1'), finish('tool-calls')]]);
     let executions = 0;
     const agent = new Agent({
@@ -132,10 +132,12 @@ describe('PF-5364 step content after a processor retry', () => {
       if (chunk.type === 'step-finish') finishedSteps = chunk.payload.output.steps;
     }
 
-    expect(executions).toBe(1);
-    expect(finishedSteps[0]?.tripwire).toMatchObject({ retry: true });
-    expect(finishedSteps[0]?.tripwire?.rolledBack).toBeUndefined();
-    expect(finishedSteps[0]?.toolResults).toHaveLength(1);
+    // The rejected response is rolled back before its tool call is dispatched, so no result can be lost.
+    expect(executions).toBe(0);
+    expect(finishedSteps).toHaveLength(1);
+    expect(finishedSteps[0]?.tripwire).toMatchObject({ reason: 'no', retry: true });
+    expect(finishedSteps[0]?.toolCalls).toHaveLength(0);
+    expect(finishedSteps[0]?.toolResults).toHaveLength(0);
   });
 
   it('does not credit a failed partial attempt to the accepted tool step before it', async () => {

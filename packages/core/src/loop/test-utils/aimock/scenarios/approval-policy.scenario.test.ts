@@ -7,6 +7,7 @@ import { createTool } from '../../../../tools';
 import {
   createSharedAgent,
   describeForAllEngines,
+  isDurableEngineVariant,
   runApprovalScenario,
   runLoopScenario,
   useLoopScenarioAimock,
@@ -189,7 +190,7 @@ describeForAllEngines('Support agent refund approvals', engine => {
       // field to the tool, the loop engines treat `{ approved, reason }` as a bare decision.
       label: 'an allowlisted decision field follows the engine decision rules',
       resumeData: { approved: true, reason: 'goodwill' },
-      expected: engine === 'durable' || engine === 'evented' ? [{ approved: true, reason: 'goodwill' }] : [undefined],
+      expected: isDurableEngineVariant(engine) ? [{ approved: true, reason: 'goodwill' }] : [undefined],
     },
   ];
   for (const { label, resumeData, expected } of notes) {
@@ -277,7 +278,7 @@ describeForAllEngines('Support agent refund approvals', engine => {
 
     // PF-6047 (durable/loop parity gap, not fixed in the sync): see the allowlisted case above.
     expect(seenResumeData).toEqual(
-      engine === 'durable' || engine === 'evented' ? [{ approved: true, reason: 'goodwill' }] : [undefined],
+      isDurableEngineVariant(engine) ? [{ approved: true, reason: 'goodwill' }] : [undefined],
     );
   });
 
@@ -320,7 +321,7 @@ describeForAllEngines('Support agent refund approvals', engine => {
       // drain
     }
 
-    if (engine === 'durable' || engine === 'evented') {
+    if (isDurableEngineVariant(engine)) {
       // PapersFlow fork: an authenticated durable approval resume executes on its persisted
       // decision and does not re-run the approval policy (live permission checks still apply).
       // Pre-existing on fork e268d40 (durable-agent-require-tool-approval-fn "warm-resumed

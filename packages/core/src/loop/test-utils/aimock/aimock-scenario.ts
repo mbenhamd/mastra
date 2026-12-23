@@ -91,10 +91,18 @@ export function getScenarioEngineHost(): ScenarioEngineHost | undefined {
   return engineHost;
 }
 
-function wrapForEngine(agent: any, engine: EngineVariant, pubsub?: any, streamReplay?: false): any {
-  const replay = streamReplay === false ? { cache: false as const } : {};
-  if (engine === 'durable') return createDurableAgent({ agent, ...replay });
-  if (engine === 'evented') return createEventedAgent({ agent, pubsub, ...replay });
+function wrapForEngine(
+  agent: any,
+  engine: EngineVariant,
+  pubsub?: any,
+  {
+    streamReplay,
+    durableRequestContextKeys,
+  }: Pick<RunLoopScenarioOptions, 'streamReplay' | 'durableRequestContextKeys'> = {},
+): any {
+  const options = { ...(streamReplay === false ? { cache: false as const } : {}), durableRequestContextKeys };
+  if (engine === 'durable') return createDurableAgent({ agent, ...options });
+  if (engine === 'evented') return createEventedAgent({ agent, pubsub, ...options });
   if (engineHost && engine === engineHost.engine) return engineHost.wrapAgent(agent);
   return agent;
 }
@@ -131,6 +139,7 @@ export async function createSharedAgent(
     | 'pubsub'
     | 'cache'
     | 'streamReplay'
+    | 'durableRequestContextKeys'
     | 'observability'
     | 'tracingPolicy'
     | 'engine'
@@ -190,6 +199,7 @@ async function buildScenarioAgent({
   pubsub,
   cache,
   streamReplay,
+  durableRequestContextKeys,
   observability,
   server,
   engine,
@@ -227,6 +237,7 @@ async function buildScenarioAgent({
   | 'pubsub'
   | 'cache'
   | 'streamReplay'
+  | 'durableRequestContextKeys'
   | 'observability'
   | 'server'
   | 'engine'
@@ -335,7 +346,10 @@ async function buildScenarioAgent({
   // (evented-sequential-approval, optional-stages-approval) omit the
   // wrapper-selecting `engine` option and set MASTRA_EVENTED_EXECUTION
   // themselves; every shared `engine: 'evented'` leg exercises EventedAgent.
-  const registrableAgent = wrapForEngine(agent, engine ?? 'normal', eventedPubsub, streamReplay);
+  const registrableAgent = wrapForEngine(agent, engine ?? 'normal', eventedPubsub, {
+    streamReplay,
+    durableRequestContextKeys,
+  });
 
   // An external engine's worker resolves agents from the host's Mastra, so register there.
   if (engineHost && engine === engineHost.engine) {

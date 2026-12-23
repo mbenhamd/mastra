@@ -11,7 +11,7 @@ import {
   describeForAllEngines,
   isDurableEngineVariant,
 } from '../aimock-scenario';
-import { SCENARIO_MODEL_ID } from '../types';
+import { nativeExecutionEngine, SCENARIO_MODEL_ID } from '../types';
 
 /**
  * Supervisor delegation hooks that throw.
@@ -51,7 +51,9 @@ describeForAllEngines('AIMock loop scenario: supervisor delegation hook errors',
   // durable and evented engines a throwing delegation hook is still handled per
   // hookErrorStrategy, but the error record does not reach the caller's RequestContext
   // (the same on fork main 5d3b7e99cb before this sync). Assert that fork behaviour there.
-  const recordsHookErrorsOnCallerContext = !isDurableEngineVariant(engine);
+  // The native engines (host-configured, no wrapper) do put the record on the caller's context.
+  const recordsHookErrorsOnCallerContext =
+    !isDurableEngineVariant(engine) || nativeExecutionEngine(engine) !== undefined;
   const expectHookErrors = (requestContext: RequestContext, expected: unknown[]) =>
     expect(hookErrors(requestContext)).toEqual(recordsHookErrorsOnCallerContext ? expected : []);
 

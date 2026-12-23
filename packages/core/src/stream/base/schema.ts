@@ -83,12 +83,17 @@ export type SchemaModelInfo = {
   provider: string;
   modelId: string;
   supportsStructuredOutputs: boolean;
+  /**
+   * The request goes to an Azure OpenAI model without strict json_schema. OpenAI's layers match Azure
+   * deployments too, but what they change (optional fields become required and nullable) is only for
+   * strict mode, so they are skipped.
+   */
+  nonStrictAzure?: boolean;
 };
 
 function createSchemaCompatLayers(model: SchemaModelInfo) {
   return [
-    new OpenAIReasoningSchemaCompatLayer(model),
-    new OpenAISchemaCompatLayer(model),
+    ...(model.nonStrictAzure ? [] : [new OpenAIReasoningSchemaCompatLayer(model), new OpenAISchemaCompatLayer(model)]),
     new GoogleSchemaCompatLayer(model),
     new AnthropicSchemaCompatLayer(model),
     new DeepSeekSchemaCompatLayer(model),

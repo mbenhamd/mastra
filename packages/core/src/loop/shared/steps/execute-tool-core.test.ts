@@ -110,7 +110,10 @@ describe('executeToolCall', () => {
         toolName: 'notify',
         abortSignal: controller.signal,
       }),
-    ).resolves.toEqual({ status: 'aborted' });
+    ).resolves.toEqual({
+      status: 'aborted',
+      error: expect.objectContaining({ message: 'cancelled work failed' }),
+    });
     expect(onOutput).not.toHaveBeenCalled();
   });
 

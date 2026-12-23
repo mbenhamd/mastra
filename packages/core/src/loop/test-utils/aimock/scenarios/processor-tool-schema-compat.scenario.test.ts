@@ -4,7 +4,13 @@ import { expect, it } from 'vitest';
 import { z } from 'zod/v4';
 import { ToolSearchProcessor } from '../../../../processors';
 import { createTool } from '../../../../tools';
-import { describeForAllEngines, runLoopScenario, useLoopScenarioAimock } from '../aimock-scenario';
+import {
+  describeForAllEngines,
+  isDurableEngineVariant,
+  runLoopScenario,
+  useLoopScenarioAimock,
+} from '../aimock-scenario';
+import { expectDurableToolSurfaceRefusal } from '../durable-tool-surface';
 import { SCENARIO_MODEL_ID } from '../types';
 
 const inputSchema = z.object({ to: z.string().email(), subject: z.string().optional() });
@@ -57,6 +63,7 @@ describeForAllEngines('AIMock scenario: provider schema compatibility for proces
       prompt: 'Load the email tool and send an email without a subject.',
       inputProcessors: [new ToolSearchProcessor({ tools: { send_email: makeEmailTool() } })],
       maxSteps: 4,
+      collectChunks: true,
       fixtures: mock => {
         mock.on({ endpoint: 'chat', toolCallId: 'call-email', hasToolResult: true }, { content: 'Sent.' });
         mock.on({ endpoint: 'chat', toolCallId: 'call-load', hasToolResult: true }, emailCall);
@@ -66,6 +73,11 @@ describeForAllEngines('AIMock scenario: provider schema compatibility for proces
         );
       },
     });
+    if (isDurableEngineVariant(engine)) {
+      expectDurableToolSurfaceRefusal(loaded.chunks, 'search_tools', 'add');
+      expect(loaded.requests).toEqual([]);
+      return;
+    }
     expect(loaded.requests[0]?.body.tools?.map(tool => tool.function.name)).not.toContain('send_email');
     expect(emailParameters(loaded.requests[1]!.body)).toEqual(eagerParameters);
     const toolResult = (await loaded.output.toolResults).find(result => result.payload.toolName === 'send_email');
@@ -79,10 +91,11 @@ describeForAllEngines('AIMock scenario: provider schema compatibility for proces
     const initialModel = createOpenAI({ ...config, name: 'initial' }).chat('initial-model');
     const replacementModel = createOpenAI(config).chat(SCENARIO_MODEL_ID);
     const tool = makeEmailTool();
-    const { output, requests } = await runLoopScenario({
+    const { chunks, output, requests } = await runLoopScenario({
       engine,
       llm,
       prompt: 'Which tool can send an email?',
+      collectChunks: true,
       model: () => initialModel,
       inputProcessors: [
         {
@@ -95,6 +108,11 @@ describeForAllEngines('AIMock scenario: provider schema compatibility for proces
         mock.on({ endpoint: 'chat', model: SCENARIO_MODEL_ID }, { content: 'Use the email tool.' });
       },
     });
+    if (isDurableEngineVariant(engine)) {
+      expectDurableToolSurfaceRefusal(chunks, 'send_email', 'add');
+      expect(requests).toEqual([]);
+      return;
+    }
     expect(requests.map(request => request.body.model)).toEqual([SCENARIO_MODEL_ID]);
     emailParameters(requests[0]!.body);
     expect(await output.text).toBe('Use the email tool.');

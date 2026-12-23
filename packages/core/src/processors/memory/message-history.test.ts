@@ -881,7 +881,7 @@ describe('MessageHistory', () => {
       });
     });
 
-    it('should persist the input of a failed run that produced no output', async () => {
+    it('should not persist the input of a failed run that produced no output (PF-4402)', async () => {
       const mockStorage = {
         saveMessages: vi.fn().mockResolvedValue(undefined),
         getThreadById: vi.fn().mockResolvedValue({
@@ -924,9 +924,7 @@ describe('MessageHistory', () => {
       });
 
       expect(result).toBe(messageList);
-      expect(mockStorage.saveMessages).toHaveBeenCalledWith({
-        messages: [expect.objectContaining({ id: 'msg-2', role: 'user' })],
-      });
+      expect(mockStorage.saveMessages).not.toHaveBeenCalled();
     });
 
     // PF-4402 user decision: adopts upstream #23867 — failed and aborted turns that

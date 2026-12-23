@@ -353,16 +353,17 @@ const CALLBACK_CONTRACTS: Record<ParityEngine, EngineCallbackContract> = {
 /** The public stream produced for the `abort` shape. */
 // PF-5928 adaptation (fork PF-2246, abort wins): an abort that wins at a step boundary
 // ends with one step-finish and a FINISH whose reason is 'abort'; no engine publishes a
-// separate abort chunk (upstream #26348 adds one). The plain loop reports that finish
-// through onFinish, while durable/evented report it through onAbort: a fork parity gap
-// tracked as PF-6047, not changed in the sync.
+// separate abort chunk (upstream #26348 adds one). Every engine calls onAbort. The plain
+// loop calls it as soon as it decides the abort, and still reports that finish through
+// onFinish: the rest of a fork parity gap tracked as PF-6047, not changed in the sync.
 const PLAIN_ABORT_PUBLIC_CHUNK_TYPES = ['start', 'step-start', 'tool-call', 'tool-result', 'step-finish', 'finish'];
 
 const ABORT_CONTRACTS: Record<ParityEngine, EngineCallbackContract> = {
   plain: {
-    callbacks: ['onStepFinish', 'onFinish'],
+    callbacks: ['onAbort', 'onStepFinish', 'onFinish'],
     onChunk: ['tool-call', 'tool-result'],
     payloadKeys: [
+      { name: 'onAbort', keys: ON_ABORT_KEYS },
       { name: 'onStepFinish', keys: PLAIN_STEP_FINISH_KEYS },
       { name: 'onFinish', keys: PLAIN_FINISH_KEYS },
     ],
@@ -459,7 +460,7 @@ describe('T36 callback order parity', () => {
     expect(results.plain!.turns.at(-1)!.chunkTypes, 'plain: public chunk types').toEqual(PLAIN_PUBLIC_CHUNK_TYPES);
   });
 
-  it('fires onAbort once, and no onFinish, when a parked run is aborted', async () => {
+  it('fires onAbort once, and onFinish only on plain, when a parked run is aborted', async () => {
     const { results, states } = await runT36('abort');
 
     for (const engine of ENGINES) {
@@ -470,13 +471,15 @@ describe('T36 callback order parity', () => {
       expect(snapshot, `${engine}: turn settled after the abort`).toBeDefined();
       expect(state.threw, `${engine}: stream did not throw`).toBeUndefined();
 
-      // harness: `onAbort once and no onFinish` (plain: onFinish once and no onAbort, PF-6047).
-      const [abortCallback, otherCallback] = engine === 'plain' ? ['onFinish', 'onAbort'] : ['onAbort', 'onFinish'];
+      // harness: `onAbort once and no onFinish` (plain also calls onFinish once, PF-6047).
       expect(
-        state.names.filter(name => name === abortCallback),
-        `${engine}: ${abortCallback} once`,
-      ).toEqual([abortCallback]);
-      expect(state.names, `${engine}: no ${otherCallback}`).not.toContain(otherCallback);
+        state.names.filter(name => name === 'onAbort'),
+        `${engine}: onAbort once`,
+      ).toEqual(['onAbort']);
+      expect(
+        state.names.filter(name => name === 'onFinish'),
+        `${engine}: onFinish`,
+      ).toEqual(engine === 'plain' ? ['onFinish'] : []);
 
       // harness: `parked tool observed the abort`.
       expect(state.released, `${engine}: parked tool observed the abort`).toContain(true);

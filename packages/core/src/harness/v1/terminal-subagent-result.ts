@@ -35,8 +35,25 @@ const MAX_HARNESS_SUBAGENT_TOOL_RECEIPTS = 4_096;
 const MAX_HARNESS_SUBAGENT_TERMINAL_ARTIFACTS = 16;
 const HARNESS_SUBAGENT_TEXT_TRUNCATION_MARKER = '\n\u2026 [truncated by Harness]';
 
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+/**
+ * `z.json()` built from constructors that the supported Zod 3 peer has too. Zod 3's `z.number()`
+ * also accepts the infinities, which JSON stores as `null`.
+ */
+const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
+  z.union([
+    z.string(),
+    z.number().finite(),
+    z.boolean(),
+    z.null(),
+    z.array(jsonValueSchema),
+    z.record(z.string(), jsonValueSchema),
+  ]),
+);
+
 const harnessSubagentTerminalArtifactsSchema = z
-  .array(z.json())
+  .array(jsonValueSchema)
   .min(1)
   .max(MAX_HARNESS_SUBAGENT_TERMINAL_ARTIFACTS)
   .superRefine((artifacts, ctx) => {

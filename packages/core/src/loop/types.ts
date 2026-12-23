@@ -167,6 +167,8 @@ export type StreamInternal = {
   stepWorkspace?: Workspace;
   /** @deprecated Use `runScope.get(TOOL_APPROVAL_VERDICTS_KEY)` from `loop/run-scope-keys`. */
   toolApprovalVerdicts?: Map<string, import('../tools/approval').ResolvedToolApproval>;
+  /** Fallback for `runScope.get(UNEXPLAINED_APPROVAL_CALLS_KEY)` when a step factory runs without a run scope. */
+  unexplainedApprovalCalls?: Set<string>;
   /** @deprecated Use `runScope.get(STEP_USAGE_KEY)` from `loop/run-scope-keys`. */
   stepUsage?: LanguageModelUsage;
   /** @deprecated Use `runScope.get(STEP_PROVIDER_METADATA_KEY)` from `loop/run-scope-keys`. */

@@ -85,6 +85,10 @@ describe('resolveApiProviderId', () => {
           'azure-openai': { name: 'Azure OpenAI', models: ['dep'], apiKeyEnvVar: [], gateway: 'azure-openai' },
         });
       }
+      // PF-2303: only a gateway that owns its WebSocket transport is asked for one, read from the
+      // provider options key it names.
+      readonly transportProviderOptionsKey = 'azure' as const;
+      readonly ownsResponsesWebSocketTransport = true;
       buildUrl(): undefined {
         return undefined;
       }

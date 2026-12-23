@@ -87,9 +87,11 @@ async function drive(engine: ParityEngine) {
         suspendedToolName = chunk.payload.toolName;
         // PF-1703 (PF-6640 sync): only the plain loop's suspension record carries
         // `resumeIdentityDigest` (the fork's model-resume identity proof); durable engines
-        // authenticate resumes from their workflow suspend record instead.
+        // authenticate resumes from their workflow suspend record instead. PF-5349: the plain loop
+        // reports the suspended step's `usage` out of band, never on the chunk, while durable
+        // engines put it there for their tracing (`normalizeChunkPayload` in `parity.ts` drops it too).
         suspendedKeys = Object.keys(chunk.payload)
-          .filter(key => key !== 'resumeIdentityDigest')
+          .filter(key => key !== 'resumeIdentityDigest' && key !== 'usage')
           .sort();
         expect(JSON.stringify(chunk.payload.suspendPayload)).toContain('Pay 42');
         break;

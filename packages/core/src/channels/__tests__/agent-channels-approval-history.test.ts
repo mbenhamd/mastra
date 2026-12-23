@@ -1161,7 +1161,8 @@ describe('approval clicks that resume a real agent run', () => {
     await click(`tool_approve:${TOOL_CALL_ID}`, 'alice');
     await click(`tool_approve:${TOOL_CALL_ID}`, 'alice');
 
-    expect(await outcomes(approve)).toEqual(['AGENT_SEND_STREAM_RESUME_NO_SUSPENDED_THREAD_RUN']);
+    // PapersFlow fork (PF-1703): core checks the stored calls first and finds none waiting.
+    expect(await outcomes(approve)).toEqual(['AGENT_SEND_TOOL_APPROVAL_NO_ACTIVE_THREAD_RUN']);
     expect(refunds).toEqual([10]);
     expect(errorPosts()).toEqual([]);
   });
@@ -1214,7 +1215,7 @@ describe('approval clicks that resume a real agent run', () => {
     expect(edits).toHaveLength(editsBefore);
     // Core refuses the first stale click, which leaves the second refund waiting;
     // the card is then known answered, so the other clicks don't reach core.
-    expect(await outcomes(approve)).toEqual(['AGENT_SEND_STREAM_RESUME_NO_SUSPENDED_THREAD_RUN']);
+    expect(await outcomes(approve)).toEqual(['AGENT_SEND_TOOL_APPROVAL_NO_ACTIVE_THREAD_RUN']);
     expect(refunds).toEqual([10]);
     expect(await runStatus()).toBe('suspended');
     expect(errorPosts()).toEqual([]);
@@ -1222,7 +1223,7 @@ describe('approval clicks that resume a real agent run', () => {
     // The second refund's card still works.
     await click(`tool_approve:${SECOND_TOOL_CALL_ID}`, 'alice');
     await vi.waitFor(async () => expect(await runStatus()).toBeUndefined());
-    expect(await outcomes(approve)).toEqual(['AGENT_SEND_STREAM_RESUME_NO_SUSPENDED_THREAD_RUN', 'resumed']);
+    expect(await outcomes(approve)).toEqual(['AGENT_SEND_TOOL_APPROVAL_NO_ACTIVE_THREAD_RUN', 'resumed']);
     expect(refunds).toEqual([10, 20]);
     expect(errorPosts()).toEqual([]);
   });
@@ -1273,12 +1274,12 @@ describe('approval clicks that resume a real agent run', () => {
 
   it('lets the requester approve again when the resumed run fails before it starts', async () => {
     const { workflows, refunds, click, runStatus } = await setup();
-    // One storage failure while the resumed run starts. Core hands the
-    // suspension back, after the click has already returned.
+    // One storage failure while the resumed run starts. The fork's claim moves the run straight
+    // from suspended to running (PF-4389), so the failure hits that claim and the run stays suspended.
     const update = workflows.updateWorkflowState.bind(workflows);
     let failed = false;
     vi.spyOn(workflows, 'updateWorkflowState').mockImplementation(async args => {
-      if (!failed && args.opts.status === 'running' && args.opts.expectedStatus === 'pending') {
+      if (!failed && args.opts.status === 'running' && args.opts.expectedStatus === 'suspended') {
         failed = true;
         throw new Error('storage unavailable');
       }
@@ -1286,8 +1287,8 @@ describe('approval clicks that resume a real agent run', () => {
     });
 
     await click(`tool_approve:${TOOL_CALL_ID}`, 'alice');
+    await vi.waitFor(() => expect(failed).toBe(true));
     await vi.waitFor(async () => expect(await runStatus()).toBe('suspended'));
-    expect(failed).toBe(true);
     expect(refunds).toEqual([]);
 
     await click(`tool_approve:${TOOL_CALL_ID}`, 'alice');
