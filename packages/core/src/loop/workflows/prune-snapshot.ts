@@ -39,6 +39,10 @@ import { isEntryFinished } from '../../workflows/utils';
  *    `messageListState` / `accumulatedSteps` (issue #20747 — see
  *    `pruneRunningHistory`), except the copies a crash-restart reads back
  *    (see `getRestartReads`).
+ *  - `lifecycleOutbox` holds the lifecycle events of the write until they are
+ *    delivered. A `step.suspended` event repeats the step's `suspendPayload`,
+ *    and resume reads that state from `context` only, so the event gives up its
+ *    `__streamState` copy.
  *  - engine routing state (`suspendedPaths`, `waitingPaths`, `activePaths`,
  *    `resumeLabels`, `serializedStepGraph`, `status`, `runId`, timestamps,
  *    request context) is never touched.
@@ -570,5 +574,11 @@ export function pruneAgentLoopSnapshot({
       ? pruneResultMirror(snapshot.result)
       : snapshot.result;
 
-  return { ...snapshot, context, result };
+  const lifecycleOutbox = snapshot.lifecycleOutbox?.map(event =>
+    event.type === 'step.suspended' && isPlainObject(event.suspendPayload)
+      ? { ...event, suspendPayload: stripStreamState(event.suspendPayload) }
+      : event,
+  );
+
+  return { ...snapshot, context, result, ...(lifecycleOutbox ? { lifecycleOutbox } : {}) };
 }

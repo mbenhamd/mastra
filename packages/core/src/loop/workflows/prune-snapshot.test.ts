@@ -867,3 +867,45 @@ describe('pruneAgentLoopSnapshot agentSpanData instructions strip', () => {
     expect((pruned.context as Record<string, any>).step.payload.agentSpanData).toBe(withoutInstructions);
   });
 });
+
+describe('pruneAgentLoopSnapshot lifecycle outbox', () => {
+  const streamState = () => ({ messageList: { messages: [{ id: 'm1', text: 'x'.repeat(2000) }] } });
+  const suspended = () => ({
+    type: 'step.suspended',
+    stepId: 'tool-call',
+    suspendPayload: { requireToolApproval: { toolCallId: 'call-1' }, __streamState: streamState() },
+  });
+  const snapshotWithOutbox = (lifecycleOutbox: unknown[]) =>
+    ({
+      status: 'suspended',
+      context: { input: {}, 'tool-call': { status: 'suspended', suspendPayload: suspended().suspendPayload } },
+      lifecycleOutbox,
+    }) as unknown as WorkflowRunState;
+
+  it("drops the stream state a step.suspended event repeats, and keeps the step's own", () => {
+    const pruned = pruneAgentLoopSnapshot({ snapshot: snapshotWithOutbox([suspended()]) });
+    expect(pruned.lifecycleOutbox).toEqual([
+      {
+        type: 'step.suspended',
+        stepId: 'tool-call',
+        suspendPayload: { requireToolApproval: { toolCallId: 'call-1' } },
+      },
+    ]);
+    expect((pruned.context as Record<string, any>)['tool-call'].suspendPayload.__streamState).toEqual(streamState());
+  });
+
+  it('leaves the other events and their order alone, and does not mutate the caller snapshot', () => {
+    const started = { type: 'step.started', stepId: 'tool-call', payload: { __streamState: 'not a suspension' } };
+    const bare = { type: 'step.suspended', stepId: 'other' };
+    const snapshot = snapshotWithOutbox([started, bare, suspended()]);
+    const before = structuredClone(snapshot);
+    const pruned = pruneAgentLoopSnapshot({ snapshot });
+    expect(pruned.lifecycleOutbox).toHaveLength(3);
+    expect(pruned.lifecycleOutbox?.slice(0, 2)).toEqual([started, bare]);
+    expect(snapshot).toEqual(before);
+  });
+
+  it('adds no outbox to a snapshot without one', () => {
+    expect('lifecycleOutbox' in pruneAgentLoopSnapshot({ snapshot: snapshotWith({}) })).toBe(false);
+  });
+});
