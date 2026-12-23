@@ -9,7 +9,12 @@ import {
 import { ErrorCategory, ErrorDomain } from '@mastra/core/error';
 import type { MastraDBMessage } from '@mastra/core/memory';
 import { isRunFenceConflictError, setRunFenceContext, TABLE_MEMORY_RUN_FENCES } from '@mastra/core/storage';
-import type { MemoryStorage, RunFence, RunFenceScope } from '@mastra/core/storage';
+import type {
+  MemoryStorage,
+  ObservationalMemoryRetractionReceipt,
+  RunFence,
+  RunFenceScope,
+} from '@mastra/core/storage';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PostgresStore } from '../../index';
@@ -596,41 +601,89 @@ describe.each([
       for (const row of rows.messages) expect(row.content.metadata?.changed).toBeUndefined();
     });
 
-    it.runIf(!pipeline)(
-      'splits a large move at the PostgreSQL bind limit and preserves both ends',
-      async () => {
-        const thread = await storedThread();
-        const destination = await storedThread();
-        // Five fields and three original coordinates per row exceed 65,535 parameters.
-        const saved = Array.from({ length: 8192 }, () => message(thread));
-        await memory.saveMessages({ messages: saved });
-        sent.length = 0;
-        const updated = await memory.updateMessages({
-          messages: saved.map(({ id }) => ({
-            id,
-            role: 'assistant' as const,
-            type: 'text' as const,
-            resourceId: destination.resourceId,
-            threadId: destination.id,
-            content: { format: 2 as const, parts: [{ type: 'text' as const, text: id }] },
-          })),
-          replaceContent: true,
+    it('rolls back earlier edits and retractions when PostgreSQL skips one row in a later group', async () => {
+      const thread = await storedThread();
+      const ids = Array.from({ length: 4 }, () => randomUUID()).sort();
+      await memory.saveMessages({ messages: ids.map(id => ({ ...message(thread), id })) });
+      // Older messages can have a NULL resource even when their thread has an owner.
+      await store.db.none(`UPDATE ${messagesTable} SET "resourceId" = NULL WHERE id = ANY($1::text[])`, [
+        ids.slice(0, 2),
+      ]);
+      const observation = await memory.initializeObservationalMemory({
+        threadId: thread.id,
+        resourceId: thread.resourceId,
+        scope: 'thread',
+        config: {},
+      });
+      const receipts: ObservationalMemoryRetractionReceipt[] = [];
+      const edit = () =>
+        memory.updateMessages({
+          messages: [
+            { id: ids[0]!, resourceId: thread.resourceId },
+            { id: ids[1]!, resourceId: thread.resourceId },
+            { id: ids[2]!, role: 'assistant' },
+            { id: ids[3]!, role: 'user' },
+          ],
+          retractObservationalMemory: true,
+          observationalMemoryRetractions: receipts,
         });
-        expect(messageWrites()).toHaveLength(2);
-        expect(updated).toHaveLength(saved.length);
-        expect(await messageIdsOf(thread.id)).toEqual([]);
-        for (const row of [updated[0]!, updated.at(-1)!]) {
-          expect(row).toMatchObject({
-            threadId: destination.id,
-            resourceId: destination.resourceId,
-            role: 'assistant',
-            type: 'text',
-            content: { format: 2, parts: [{ type: 'text', text: row.id }] },
-          });
-        }
-      },
-      60000,
-    );
+
+      // Only the last row is unchanged. The trigger suppresses its write and RETURNING entry.
+      await store.db.none(`CREATE TRIGGER skip_unchanged BEFORE UPDATE ON ${messagesTable}
+        FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()`);
+      try {
+        await expect(edit()).rejects.toMatchObject({ name: 'MessageMutationConflictError', messageId: ids[3] });
+      } finally {
+        await store.db.none(`DROP TRIGGER skip_unchanged ON ${messagesTable}`);
+      }
+      expect(receipts).toEqual([]);
+      expect((await memory.getObservationalMemory(thread.id, thread.resourceId))?.id).toBe(observation.id);
+      const rows = await store.db.manyOrNone(
+        `SELECT "resourceId", role FROM ${messagesTable} WHERE id = ANY($1::text[]) ORDER BY id COLLATE "C"`,
+        [ids],
+      );
+      expect(rows.map(row => row.resourceId)).toEqual([null, null, thread.resourceId, thread.resourceId]);
+      expect(rows.every(row => row.role === 'user')).toBe(true);
+
+      const updated = await edit();
+      expect(updated).toHaveLength(4);
+      expect(updated.every(row => row.resourceId === thread.resourceId)).toBe(true);
+      expect(updated.find(row => row.id === ids[2])?.role).toBe('assistant');
+      expect(receipts).toHaveLength(1);
+      expect(await memory.getObservationalMemory(thread.id, thread.resourceId)).toBeNull();
+    });
+
+    it('splits a large move at the PostgreSQL bind limit and preserves both ends', async () => {
+      const thread = await storedThread();
+      const destination = await storedThread();
+      // Five fields and three original coordinates per row exceed 65,535 parameters.
+      const saved = Array.from({ length: 8192 }, () => message(thread));
+      await memory.saveMessages({ messages: saved });
+      sent.length = 0;
+      const updated = await memory.updateMessages({
+        messages: saved.map(({ id }) => ({
+          id,
+          role: 'assistant' as const,
+          type: 'text' as const,
+          resourceId: destination.resourceId,
+          threadId: destination.id,
+          content: { format: 2 as const, parts: [{ type: 'text' as const, text: id }] },
+        })),
+        replaceContent: true,
+      });
+      expect(messageWrites()).toHaveLength(2);
+      expect(updated).toHaveLength(saved.length);
+      expect(await messageIdsOf(thread.id)).toEqual([]);
+      for (const row of [updated[0]!, updated.at(-1)!]) {
+        expect(row).toMatchObject({
+          threadId: destination.id,
+          resourceId: destination.resourceId,
+          role: 'assistant',
+          type: 'text',
+          content: { format: 2, parts: [{ type: 'text', text: row.id }] },
+        });
+      }
+    }, 60000);
   });
 
   describe('pending signals', () => {

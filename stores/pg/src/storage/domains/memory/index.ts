@@ -3554,7 +3554,7 @@ export class MemoryPG extends MemoryStorage {
 
     let existingMessages: MastraDBMessage[] = [];
     let updatedMessages: MessageRowFromDB[] = [];
-    const committedRetractions: ObservationalMemoryRetractionReceipt[] = [];
+    let committedRetractions: ObservationalMemoryRetractionReceipt[] = [];
 
     await this.#db.client.tx(async t => {
       if (fence) await assertRunFence(t, this.#runFencesTable(), fence, 'updateMessages');
@@ -3625,23 +3625,18 @@ export class MemoryPG extends MemoryStorage {
             },
           ];
         });
-        committedRetractions.push(
-          ...(await this.retractObservationalMemoryForMessageRowsInTransaction(
-            t,
-            retractionRows,
-            messageIds[0],
-            managedWorkingMemoryScope,
-          )),
+        committedRetractions = await this.retractObservationalMemoryForMessageRowsInTransaction(
+          t,
+          retractionRows,
+          messageIds[0],
+          managedWorkingMemoryScope,
         );
       }
 
       const lockedThreadRows = await this.lockThreadRows(t, mutationThreadIds);
       if (
         discoveredThreadRows.length !== lockedThreadRows.length ||
-        discoveredThreadRows.some(
-          discovered =>
-            lockedThreadRows.find(locked => locked.id === discovered.id)?.resourceId !== discovered.resourceId,
-        )
+        lockedThreadRows.some(locked => threadResources.get(locked.id) !== locked.resourceId)
       ) {
         throw new MessageMutationConflictError(messageIds[0]!);
       }
@@ -3821,7 +3816,10 @@ export class MemoryPG extends MemoryStorage {
       }
       updatedMessages = updatedRowsInTx;
     }, READ_COMMITTED);
-    observationalMemoryRetractions?.push(...committedRetractions);
+    // A move can retract both endpoints. Avoid the argument limit on large receipt lists.
+    if (observationalMemoryRetractions) {
+      for (const receipt of committedRetractions) observationalMemoryRetractions.push(receipt);
+    }
 
     if (existingMessages.length === 0) return [];
 
@@ -7426,10 +7424,10 @@ export class MemoryPG extends MemoryStorage {
         await t.none(
           `SELECT id
            FROM ${omTableName}
-           WHERE "lookupKey" IN (${inPlaceholders(lookupKeys.length)})
+           WHERE "lookupKey" = ANY($1::text[])
            ORDER BY "lookupKey" ASC, ${OM_LOCK_ORDER}
            FOR UPDATE`,
-          lookupKeys,
+          [lookupKeys],
         );
       }
       const rows = await t.manyOrNone<{
@@ -7439,9 +7437,9 @@ export class MemoryPG extends MemoryStorage {
       }>(
         `SELECT DISTINCT ON ("lookupKey") id, "lookupKey", "resourceId"
          FROM ${omTableName}
-         WHERE "lookupKey" IN (${inPlaceholders(lookupKeys.length)})
+         WHERE "lookupKey" = ANY($1::text[])
          ORDER BY "lookupKey" ASC, ${OM_GENERATION_ORDER}`,
-        lookupKeys,
+        [lookupKeys],
       );
       const current = new Map<string, { id: string; resourceId: string }>();
       for (const row of rows) {
