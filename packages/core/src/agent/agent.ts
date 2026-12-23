@@ -8715,7 +8715,10 @@ export class Agent<
                     result,
                     duration: Date.now() - startTime,
                     // A cancelled child did not complete its work (#32324).
-                    success: result.finishReason !== 'error' && result.finishReason !== 'aborted',
+                    success:
+                      result.finishReason !== 'error' &&
+                      result.finishReason !== 'aborted' &&
+                      result.finishReason !== 'abort',
                     iteration: derivedIteration,
                     runId: runId || globalThis.crypto.randomUUID(),
                     toolCallId,
@@ -11485,7 +11488,7 @@ export class Agent<
    */
   #getRecoverableResumeIntent(snapshot: WorkflowRunState, runId: string) {
     const intent = snapshot.resumeClaimIntent;
-    if (intent && RESUME_SNAPSHOT_WAIT_STATUSES.has(snapshot.status) && intent.claimedAt === snapshot.resumeClaimedAt) {
+    if (intent && snapshot.status === 'suspended' && intent.claimedAt === snapshot.resumeClaimedAt) {
       return intent;
     }
     throw new MastraError({
