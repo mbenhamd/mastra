@@ -26,7 +26,6 @@ import {
   baseIterationStateSchema,
   createBaseIterationStateUpdate,
   getBoundRunRegistryEntry,
-  getRunRegistryEntry,
   mapDurableIterationToLLMInput,
   diffResponseMessages,
   AGENT_STREAM_TOPIC,
@@ -40,6 +39,7 @@ import {
   readRunDeadline,
 } from '@mastra/core/agent/durable';
 import type {
+  getRunRegistryEntry,
   DurableToolPermissionResolver,
   DurableAgenticExecutionOutput,
   DurableAgenticWorkflowInput,
@@ -701,6 +701,12 @@ function createAgenticLoopWorkflow(options: InngestDurableAgenticWorkflowOptions
           if (tracingRegistry) tracingRegistry.tracingStopCause = cause;
         };
 
+        if (state.lastStepResult?.reason === 'tripwire' && initData.inputTripwire) {
+          recordStopCause('model_finished');
+          await emitStepFinish(false);
+          return false;
+        }
+
         if (state.delegationBailed) {
           recordStopCause(state.lastStepResult?.isContinued ? 'delegation' : 'model_finished');
           await emitStepFinish(false);
@@ -850,7 +856,13 @@ function createAgenticLoopWorkflow(options: InngestDurableAgenticWorkflowOptions
           // authority so a queued abort still wins.
           if (pubsub) {
             try {
-              await ensureRemoteAbortListener(pubsub, state.runId, initData.runtimeBindingId, mastra, readRunDeadline(requestContext));
+              await ensureRemoteAbortListener(
+                pubsub,
+                state.runId,
+                initData.runtimeBindingId,
+                mastra,
+                readRunDeadline(requestContext),
+              );
             } catch (error) {
               mastra?.getLogger?.()?.warn?.('Failed to subscribe to cross-process abort requests', {
                 runId: state.runId,

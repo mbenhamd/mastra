@@ -1054,6 +1054,17 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         return false;
       }
 
+      // An input processor rejected the run before any model step ran: end the
+      // loop immediately so queued follow-up signals, stopWhen, and
+      // onIterationComplete cannot resurrect the rejected transcript.
+      if (state.lastStepResult?.reason === 'tripwire' && initData.inputTripwire) {
+        state.tracingStopCause = 'model_finished';
+        const tracingRegistry = getRunRegistryEntry(state.runId, rt.mastra);
+        if (tracingRegistry) tracingRegistry.tracingStopCause = 'model_finished';
+        await emitStepFinish(false);
+        return false;
+      }
+
       // The transcript lives in workflow state, or on the iteration state for
       // runs that thread it through step payloads. Writes below land on
       // whichever object holds it; both persist into the next iteration.
@@ -1074,10 +1085,9 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       // core resolve to `drained: false` and the next iteration runs with the
       // un-drained state.
       let drainForcedContinue = false;
-      const endedOnInputTripwire = state.lastStepResult?.reason === 'tripwire' && !!params.getInitData()?.inputTripwire;
       const stored = this.#storedSignalDrain(params, rt);
       const drainPendingSignals = stored?.drain ?? rt.drainPendingSignals;
-      if (!endedOnInputTripwire && rt.pubsub && drainPendingSignals) {
+      if (rt.pubsub && drainPendingSignals) {
         try {
           let drainList: ReturnType<typeof createRunMessageList> | undefined;
           const list = () => (drainList ??= createRunMessageList({ mastra: rt.mastra }).deserialize(transcript.read()));
