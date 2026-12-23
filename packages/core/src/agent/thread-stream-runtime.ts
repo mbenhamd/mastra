@@ -924,8 +924,8 @@ type ThreadControlSubscription = {
   observers: number;
   ownedRunIds: Set<string>;
   admittedSignalIds: Set<string>;
-  /** Admissions observed on another replica suppress replays to that run, including after a takeover. */
-  observedAdmissionsByRun: Map<string, Set<string>>;
+  /** For each run, the replica that admitted each signal can hand it to a recovering execution. */
+  observedAdmissionsByRun: Map<string, Map<string, string>>;
   liveAdmittedSignalIds: Set<string>;
   parkedAdmittedSignalIds: Set<string>;
   /**
@@ -3580,9 +3580,11 @@ export class AgentThreadStreamRuntime {
         // A sender on another lease-owner format forwards the lease owner verbatim. Use the literal
         // address when a run here answers to it (a caller run ID may look like an encoded owner).
         const runId = answersTo(data.runId) ? data.runId : forwardedSignalRunId(data.runId);
-        if (!answersTo(runId) || subscription.observedAdmissionsByRun.get(runId)?.has(data.signal.id)) {
-          return;
-        }
+        if (!answersTo(runId)) return;
+        // A retry from the sender is stale, but the admitting owner may be handing its queue
+        // to a new execution of the same run. Local admission fences any duplicate handoff.
+        const admittedBy = subscription.observedAdmissionsByRun.get(runId)?.get(data.signal.id);
+        if (admittedBy !== undefined && admittedBy !== data.sourceId) return;
         if (data.ownerQueued) {
           // The sender already owns a local reservation for this run and queued
           // the signal in its own pre-run queue; do not mirror a second copy here.
@@ -3761,10 +3763,9 @@ export class AgentThreadStreamRuntime {
             if (localRecord || subscription.ownedRunIds.has(data.admittedRunId) || localAdmittedParked) {
               subscription.admittedSignalIds.add(data.signalId);
             } else {
-              // The old owner may hand its queued input to a different run executing here.
-              // Observing its acknowledgement must leave that forward eligible for admission.
-              const observed = subscription.observedAdmissionsByRun.get(data.admittedRunId) ?? new Set<string>();
-              observed.add(data.signalId);
+              const observed =
+                subscription.observedAdmissionsByRun.get(data.admittedRunId) ?? new Map<string, string>();
+              observed.set(data.signalId, data.sourceId);
               subscription.observedAdmissionsByRun.set(data.admittedRunId, observed);
             }
             this.#dropAdmittedLocalSignal(state, key, data.signalId);
