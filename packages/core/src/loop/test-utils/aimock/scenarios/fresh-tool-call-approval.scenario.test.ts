@@ -546,4 +546,70 @@ describeForAllEngines('AIMock loop scenario: approval of a tool call started aft
     expect([...secrets].sort()).toEqual(['alpha', 'beta']);
     expect(text).toBe('done');
   });
+
+  it('runs a later step that reuses a tool-call id after a tool-body approval without hanging or re-asking', async () => {
+    const llm = getMock();
+    llm.on({ endpoint: 'chat', sequenceIndex: 0 }, { toolCalls: [{ id: 'call_0', name: 'confirm', arguments: {} }] });
+    llm.on({ endpoint: 'chat', sequenceIndex: 1 }, { toolCalls: [{ id: 'call_0', name: 'list', arguments: {} }] });
+    llm.on({ endpoint: 'chat', sequenceIndex: 2 }, { content: 'done' });
+
+    let asked = false;
+    let listed = 0;
+    const confirm = createTool({
+      id: 'confirm',
+      description: 'Asks for approval from execute()',
+      inputSchema: z.object({}),
+      execute: async (_input, { agent }) => {
+        if (!asked) {
+          asked = true;
+          return agent!.suspend({}, { requireToolApproval: true });
+        }
+        return 'ok';
+      },
+    });
+    const list = createTool({
+      id: 'list',
+      description: 'Read-only list tool',
+      inputSchema: z.object({}),
+      execute: async () => {
+        listed++;
+        return 'ok';
+      },
+    });
+
+    const { agent, mastra } = await createSharedAgent(llm, { engine, tools: { confirm, list } });
+    const scenarioAgent = agent as any;
+    const run: Run = await scenarioAgent.stream('go');
+    const store = await mastra.getStorage()?.getStore('workflows');
+    for await (const chunk of run.fullStream) {
+      if (chunk.type === 'tool-call-approval') break;
+    }
+    if (isDurableEngineVariant(engine) && store) {
+      await untilStoredSuspended(store, run.runId);
+    }
+
+    const resumed: Run = await scenarioAgent.approveToolCall({ runId: run.runId, toolCallId: 'call_0' });
+    const types: string[] = [];
+    const end = await Promise.race([
+      (async () => {
+        for await (const chunk of resumed.fullStream) types.push(chunk.type);
+        return 'closed';
+      })(),
+      new Promise<string>(resolve => setTimeout(() => resolve('hang'), 10_000)),
+    ]);
+
+    expect({
+      end,
+      last: types.at(-1),
+      listed,
+      asks: types.filter(t => t === 'tool-call-approval').length,
+      text: await (resumed.output ?? resumed).text,
+    }).toEqual({
+      end: 'closed',
+      last: 'finish',
+      listed: 1,
+      asks: 0,
+      text: 'done',
+    });
+  });
 });

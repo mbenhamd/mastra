@@ -603,10 +603,14 @@ export function createAgenticLoopWorkflow<Tools extends ToolSet = ToolSet, OUTPU
         const abortReason = rest.options?.abortSignal?.reason;
         const cutByTotalDeadline = aborted && isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
         if (aborted && !abortReported && !cutByTotalDeadline) {
-          await rest.options?.onAbort?.({
-            steps: typedInputData.output.steps ?? [],
-            text: typedInputData.output.text ?? '',
-          });
+          try {
+            await rest.options?.onAbort?.({
+              steps: typedInputData.output.steps ?? [],
+              text: typedInputData.output.text ?? '',
+            });
+          } catch (error) {
+            rest.logger?.error('Error in onAbort callback:', error);
+          }
         }
         if (shouldEmitStepFinish && !typedInputData.terminalToolResult && !cutByTotalDeadline) {
           if (typedInputData.stepResult?.reason !== 'retry') messageList.markStepCompleted();

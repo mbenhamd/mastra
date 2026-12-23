@@ -124,6 +124,7 @@ import {
   TOOL_HOOKS_KEY,
   TOOL_PAYLOAD_TRANSFORM_KEY,
   TRANSPORT_REF_KEY,
+  UNEXPLAINED_APPROVAL_CALLS_KEY,
   UPSTREAM_ERROR_MODEL_KEY,
 } from '../../run-scope-keys';
 import { applyAutoResumeSystemMessage } from '../../shared/auto-resume-system-message';
@@ -1627,6 +1628,10 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
       // Resolve run-scoped state from either the Mastra-managed RunScope or
       // the legacy `_internal` bag (back-compat for tests).
       const scopeCtx: RunScopeContext = { mastra, runId, _internal };
+      // Clear any unexplained-approval call ids carried over from an earlier
+      // resumed batch so providers that reuse tool-call ids across steps (e.g.
+      // `call_0`) do not re-trigger approval on an unrelated next-step call.
+      writeScoped(scopeCtx, UNEXPLAINED_APPROVAL_CALLS_KEY, 'unexplainedApprovalCalls', undefined);
       // A step's usage is published only once its provider response finished.
       writeScoped(scopeCtx, STEP_USAGE_KEY, 'stepUsage', undefined);
 
