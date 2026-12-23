@@ -924,6 +924,8 @@ type ThreadControlSubscription = {
   observers: number;
   ownedRunIds: Set<string>;
   admittedSignalIds: Set<string>;
+  /** Admissions observed on another replica suppress replays to that run, including after a takeover. */
+  observedAdmissionsByRun: Map<string, Set<string>>;
   liveAdmittedSignalIds: Set<string>;
   parkedAdmittedSignalIds: Set<string>;
   /**
@@ -2448,6 +2450,13 @@ export class AgentThreadStreamRuntime {
       record.shutdownDelivery = new Promise<void>(resolve => (deliverShutdown = resolve));
       void record.shutdownDelivery.catch(() => {});
       abortController?.abort();
+      // Abandoning a durable execution stops its next thread renewal. Leave time to announce
+      // the interruption before followers see the lease expire, even on a short lease.
+      const lastRenewal = state.leaseDeadlines.get(runId)?.confirmedSentAt;
+      const graceMs =
+        !isFallback && lastRenewal !== undefined && record.ownershipLost?.()
+          ? Math.min(abortGraceMs, Math.max(0, lastRenewal + AGENT_THREAD_LEASE_TTL_MS - Date.now()) * 0.8)
+          : abortGraceMs;
       // Ask the lease backend rather than the record: a durable run this Mastra just abandoned counts as having lost
       // its execution, yet still holds its thread here until released. The read runs while the run winds down and
       // shares its grace, so a slow backend can neither keep the run executing nor outlast shutdown; a backend that
@@ -2460,7 +2469,7 @@ export class AgentThreadStreamRuntime {
               current => current === leaseOwner,
               () => false,
             ),
-            abortGraceMs,
+            graceMs,
             false,
           ),
         executing
@@ -2470,7 +2479,7 @@ export class AgentThreadStreamRuntime {
                 preparedRun && record.broadcastFinished,
                 ...stepOwners.map(owner => new Promise<void>(resolve => whenRunStepsSettle(owner, resolve))),
               ]).then(() => true),
-              abortGraceMs,
+              graceMs,
               false,
             )
           : true,
@@ -3571,7 +3580,7 @@ export class AgentThreadStreamRuntime {
         // A sender on another lease-owner format forwards the lease owner verbatim. Use the literal
         // address when a run here answers to it (a caller run ID may look like an encoded owner).
         const runId = answersTo(data.runId) ? data.runId : forwardedSignalRunId(data.runId);
-        if (!answersTo(runId)) {
+        if (!answersTo(runId) || subscription.observedAdmissionsByRun.get(runId)?.has(data.signal.id)) {
           return;
         }
         if (data.ownerQueued) {
@@ -3749,7 +3758,15 @@ export class AgentThreadStreamRuntime {
           const shouldKeep =
             localAdmittedLive || (localAdmittedParked ? keepOverParked : isLocalLiveExecutor || keepOverParked);
           if (!shouldKeep) {
-            subscription.admittedSignalIds.add(data.signalId);
+            if (localRecord || subscription.ownedRunIds.has(data.admittedRunId) || localAdmittedParked) {
+              subscription.admittedSignalIds.add(data.signalId);
+            } else {
+              // The old owner may hand its queued input to a different run executing here.
+              // Observing its acknowledgement must leave that forward eligible for admission.
+              const observed = subscription.observedAdmissionsByRun.get(data.admittedRunId) ?? new Set<string>();
+              observed.add(data.signalId);
+              subscription.observedAdmissionsByRun.set(data.admittedRunId, observed);
+            }
             this.#dropAdmittedLocalSignal(state, key, data.signalId);
           }
         }
@@ -4007,6 +4024,7 @@ export class AgentThreadStreamRuntime {
       observers: 0,
       ownedRunIds,
       admittedSignalIds: new Set(),
+      observedAdmissionsByRun: new Map(),
       liveAdmittedSignalIds: new Set(),
       parkedAdmittedSignalIds: new Set(),
       cancelledSignalIds: new Set(),
@@ -4046,6 +4064,7 @@ export class AgentThreadStreamRuntime {
       return;
     subscription.ownedRunIds.clear();
     subscription.admittedSignalIds.clear();
+    subscription.observedAdmissionsByRun.clear();
     subscription.liveAdmittedSignalIds.clear();
     subscription.parkedAdmittedSignalIds.clear();
     subscription.cancelledSignalIds.clear();

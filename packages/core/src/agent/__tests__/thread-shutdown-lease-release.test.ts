@@ -535,7 +535,10 @@ describeForAllEngines('thread runs at shutdown', (engine: EngineVariant) => {
     expect(shared.owner(key)).toBe(owner);
     const renewalsAtShutdown = running.pubsub.renewals;
     await vi.waitFor(() => expect(shared.owner(key)).toBeUndefined(), { timeout: 2_000 });
+    expect(shared.leases.get(key)?.owner).toBe(owner);
+    expect(stubborn.finished).toBe(false);
     expect(running.pubsub.renewals).toBe(renewalsAtShutdown);
+    await vi.waitFor(() => expect(follower.ended()).toBe(true), { timeout: 5_000 });
     expect(follower.errors.filter(error => error.includes(LEASE_LOST))).toEqual([]);
 
     follower.unsubscribe();

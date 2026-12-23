@@ -7259,6 +7259,42 @@ describe('Agent signals', () => {
       },
     );
 
+    it.each([true, false])(
+      'distinguishes a replay from a handoff after observing another replica admit input (same run: %s)',
+      async sameRun => {
+        const pubsub = new ControlledLeasePubSub();
+        const runtime = new AgentThreadStreamRuntime();
+        const memory = { resource: 'observer', thread: 'takeover' };
+        const topic = `agent.thread-stream.${encodeURIComponent(`${memory.resource}\u0000${memory.thread}`)}`;
+        const runId = sameRun ? 'previous' : 'successor';
+        const prepared = runtime.prepareRunOptions({ runId, memory }, pubsub);
+        const signal = createSignal({ type: 'user-message', contents: 'already accepted' });
+        const fresh = createSignal({ type: 'user-message', contents: 'new input' });
+        try {
+          // Preparation installed the listener, but this runtime hasn't reserved the thread yet.
+          await vi.waitFor(() => expect(pubsub.subscriberCount(topic)).toBe(1));
+          await pubsub.publish(topic, {
+            type: 'user-message-admitted',
+            data: { type: 'user-message-admitted', admittedRunId: 'previous', signalId: signal.id, sourceId: 'remote' },
+          });
+          await pubsub.flush();
+          expect(runtime.reserveRun(prepared, pubsub, 'observer')).toBeDefined();
+          for (const input of [signal, signal, fresh]) {
+            await pubsub.publish(topic, {
+              type: 'signal-enqueued',
+              data: { type: 'signal-enqueued', runId, sourceId: 'remote', signal: input.toDataPart().data },
+            });
+          }
+          await pubsub.flush();
+          expect(runtime.drainPendingSignals(runId, pubsub).map(entry => entry.id)).toEqual(
+            sameRun ? [fresh.id] : [signal.id, fresh.id],
+          );
+        } finally {
+          runtime.releaseThreadRunReservation(runId, pubsub);
+        }
+      },
+    );
+
     it('does not readmit consumed or cancelled input on duplicate control delivery', async () => {
       const scope = { resourceId: 'duplicate-control', threadId: 'duplicate-control' };
       const topic = `agent.thread-stream.${encodeURIComponent(`${scope.resourceId}\u0000${scope.threadId}`)}`;
