@@ -13781,6 +13781,12 @@ export class Agent<
       options,
       this.getPubSub(),
       options.localOnly ? undefined : parkedRunId => (closing = this.#closeParkedRunSignals(parkedRunId)),
+      options.localOnly || !runId
+        ? undefined
+        : () =>
+            this.#producesThreadStream(false)
+              ? this.#stopParkedProducedRun(runId, closing)
+              : this.#deleteAbortedSuspendedRun(runId, closing),
     );
     // A parked produced run, held here or by another process, is canceled in storage, so a concurrent resume elsewhere
     // either wins or finds it canceled, and its thread gets the abort and its end from the cancel's announcement.
@@ -13932,7 +13938,13 @@ export class Agent<
 
   abortRunStream(runId: string): boolean {
     const aborted = this.__abortLocalRun(runId);
-    if (aborted) return true;
+    if (aborted) {
+      // A durable run parked here may have been resumed by another process (where
+      // __abortLocalRun forwarded a thread-topic stop and returned true). Always
+      // notify remote durable executors as well so an executing resume stops.
+      if (this.#engine().abortsRemoteExecutors) void this.requestRemoteAbort(runId);
+      return true;
+    }
     // A published run may be executing in another process; it listens on its
     // control topic.
     void this.requestRemoteAbort(runId);
@@ -13949,8 +13961,11 @@ export class Agent<
     );
   }
 
-  /** Abort `runId` if this process executes it or holds it parked. */
-  private __abortLocalRun(runId: string): boolean {
+  /**
+   * Abort `runId` if this process executes it or holds it parked.
+   * @internal Also called by the thread runtime when a remote abort targets a parked run here.
+   */
+  __abortLocalRun(runId: string): boolean {
     const wrapperClose = getRunStreamSlot(this.activeStreamUntilIdle, runId);
     wrapperClose?.();
     if (wrapperClose !== undefined) return true;
@@ -13959,6 +13974,10 @@ export class Agent<
     let closing: Promise<unknown> | undefined;
     const aborted = agentThreadStreamRuntime.abortRun(runId, pubsub, {
       closeStoredRun: parkedRunId => (closing = this.#closeParkedRunSignals(parkedRunId)),
+      onLocalFallback: () =>
+        this.#producesThreadStream(false)
+          ? this.#stopParkedProducedRun(runId, closing)
+          : this.#deleteAbortedSuspendedRun(runId, closing),
     });
     if (aborted && parked) {
       if (this.#producesThreadStream(false)) void this.#stopParkedProducedRun(runId, closing);

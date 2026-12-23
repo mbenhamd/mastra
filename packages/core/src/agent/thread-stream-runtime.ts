@@ -1596,7 +1596,9 @@ type AgentThreadStreamRuntimeEvent =
   | { type: 'user-message-delivered'; signalId: string }
   // The owner admitted a forwarded message on admittedRunId. Unlike the presentation, it carries no runId of its own, so
   // the run's trim keeps it for a forwarder that reads the thread after that run ended.
-  | { type: 'user-message-admitted'; signalId: string; admittedRunId: string }
+  | { type: 'user-message-admitted'; signalId: string; admittedRunId: string; sourceId?: string }
+  // Non-user signals admitted by another process executing the run, so stale copies elsewhere drop them.
+  | { type: 'signal-admitted'; signalId: string; admittedRunId: string; sourceId?: string }
   | { type: 'run-aborted'; leaseOwner?: string; runId: string; streamId?: string; superseded?: boolean }
   | { type: 'run-failed'; leaseOwner?: string; runId: string; streamId?: string; error: string }
   | {
@@ -1605,6 +1607,8 @@ type AgentThreadStreamRuntimeEvent =
       signal: SerializableAgentSignal;
       sourceId: string;
       preRun?: boolean;
+      /** The sender owns a local reservation for this run and already queued the signal in its own pre-run queue. */
+      ownerQueued?: boolean;
       /** The sender holds the message until the run admits it, and queues it again if the run ends first. (#30190) */
       senderKeepsCopy?: boolean;
       /** The sender stored the signal for the run itself, so the run's holder must not store it again. */
@@ -3560,6 +3564,13 @@ export class AgentThreadStreamRuntime {
         if (!answersTo(runId)) {
           return;
         }
+        if (data.ownerQueued) {
+          // The sender already owns a local reservation for this run and queued
+          // the signal in its own pre-run queue; do not mirror a second copy here.
+          subscription.admittedSignalIds.add(data.signal.id);
+          this.#dropAdmittedLocalSignal(state, key, data.signal.id);
+          return;
+        }
         // Another process resumed the run and executes it, so its follow-ups are that execution's input, wherever
         // they were sent. A copy kept here would run as a second reply turn once that execution's turn ends and this
         // stale record is released. (#30190)
@@ -3581,7 +3592,19 @@ export class AgentThreadStreamRuntime {
           // Under the addressed run: the sender holds its copy until the run it forwarded to admits it.
           const admit = () => {
             if (this.#pendingUserMessageChunk(runId, signal, 'pending')) {
-              this.#publish(pubsub, key, { type: 'user-message-admitted', signalId: signal.id, admittedRunId: runId });
+              this.#publish(pubsub, key, {
+                type: 'user-message-admitted',
+                signalId: signal.id,
+                admittedRunId: runId,
+                sourceId: this.#getSourceId(),
+              });
+            } else {
+              this.#publish(pubsub, key, {
+                type: 'signal-admitted',
+                signalId: signal.id,
+                admittedRunId: runId,
+                sourceId: this.#getSourceId(),
+              });
             }
           };
           // Shown queued to the thread's subscribers as `queueSignal` shows it for a plain run, since a sender that
@@ -3653,7 +3676,19 @@ export class AgentThreadStreamRuntime {
         // Not awaited: if the run ended while this runtime waited on the publish, the forwarder would settle its copy
         // on this event while this runtime never queued it, losing the message.
         if (this.#pendingUserMessageChunk(runId, signal, 'pending')) {
-          this.#publish(pubsub, key, { type: 'user-message-admitted', signalId: signal.id, admittedRunId: runId });
+          this.#publish(pubsub, key, {
+            type: 'user-message-admitted',
+            signalId: signal.id,
+            admittedRunId: runId,
+            sourceId: this.#getSourceId(),
+          });
+        } else {
+          this.#publish(pubsub, key, {
+            type: 'signal-admitted',
+            signalId: signal.id,
+            admittedRunId: runId,
+            sourceId: this.#getSourceId(),
+          });
         }
         this.#enqueueSignal(state, data.preRun ? 'pre-run' : 'pending', key, signal);
         subscription.admittedSignalIds.add(data.signal.id);
@@ -3668,6 +3703,15 @@ export class AgentThreadStreamRuntime {
         }
       } else if (data?.type === 'user-message-admitted') {
         this.#settleForwardedIdleSignal(state, key, data.signalId, data.admittedRunId);
+        if (data.sourceId !== undefined && data.sourceId !== this.#getSourceId()) {
+          subscription.admittedSignalIds.add(data.signalId);
+          this.#dropAdmittedLocalSignal(state, key, data.signalId);
+        }
+      } else if (data?.type === 'signal-admitted') {
+        if (data.sourceId !== undefined && data.sourceId !== this.#getSourceId()) {
+          subscription.admittedSignalIds.add(data.signalId);
+          this.#dropAdmittedLocalSignal(state, key, data.signalId);
+        }
       } else if (data?.type === 'user-message-presentation') {
         // Owners that predate user-message-admitted only announce the admission this way.
         const { chunk } = data;
@@ -3741,14 +3785,23 @@ export class AgentThreadStreamRuntime {
           (await this.#leaseHeldByAnotherOwner(resolvedPubSub, key, data.runId, runRecord!.leaseOwner));
         if (ownsRun() && authenticated && !supersededByAnotherOwner) {
           if (clearPendingSignals) this.#cancelPendingSignals(state, key, undefined, pubsub);
-          if (state.preparedRunsById.has(data.runId) || this.#isParkedRun(state, data.runId)) {
-            // A parked (suspended) run has no prepared run left, but abortRun's
-            // parked branch releases it so the thread stops blocking on it, closing a
-            // storage-backed one's stored signals as a direct abort does.
+          if (state.preparedRunsById.has(data.runId)) {
             const agent = state.threadRunsById.get(data.runId)?.agent;
             this.abortRun(data.runId, resolvedPubSub, {
               closeStoredRun: agent && (runId => agent.__closeParkedRunSignals?.(runId)),
             });
+          } else if (this.#isParkedRun(state, data.runId)) {
+            // A parked (suspended) run has no prepared run left; route through the
+            // agent's local abort so it also deletes the suspended snapshot from
+            // storage (plain and in-process durable agents) and cancels produced runs.
+            const agent = state.threadRunsById.get(data.runId)?.agent;
+            if (agent?.__abortLocalRun) {
+              agent.__abortLocalRun(data.runId);
+            } else {
+              this.abortRun(data.runId, resolvedPubSub, {
+                closeStoredRun: agent && (runId => agent.__closeParkedRunSignals?.(runId)),
+              });
+            }
           } else {
             // Durable runs own their controller outside the thread runtime.
             state.threadRunsById.get(data.runId)?.agent.abortRunStream?.(data.runId);
@@ -3876,7 +3929,10 @@ export class AgentThreadStreamRuntime {
         type !== 'signals-cancelled' &&
         type !== 'run-abort-requested' &&
         type !== 'run-registered' &&
-        !((type === 'user-message-presentation' || type === 'user-message-admitted') && awaitingForwards) &&
+        !(
+          (type === 'user-message-presentation' || type === 'user-message-admitted' || type === 'signal-admitted') &&
+          (awaitingForwards || this.#hasPendingThreadWork(state, key))
+        ) &&
         !(
           (type === 'run-completed' || type === 'run-failed') &&
           // While a local run is active, its superseding runs are looked up in
@@ -7109,6 +7165,11 @@ export class AgentThreadStreamRuntime {
       closeStoredRun?: (runId: string) => Promise<unknown> | undefined;
       /** Also clear queued pending signals on a remote owner when forwarding an abort request. */
       clearPendingSignals?: boolean;
+      /**
+       * Runs if a remote abort forward finds no live lease owner (e.g. the remote process
+       * died and its lease lapsed) and this process falls back to releasing the run locally.
+       */
+      onLocalFallback?: () => Promise<unknown> | undefined;
     } = {},
   ): boolean {
     const fenceResume = options.fenceResume ?? true;
@@ -7166,30 +7227,54 @@ export class AgentThreadStreamRuntime {
       return false;
     }
     if (!preparedRun) {
-      if (
-        registeredRecord?.registeredElsewhere !== undefined &&
-        !registeredRecord.produced &&
-        !registeredRecord.storedWatcher
-      ) {
+      if (registeredRecord?.registeredElsewhere !== undefined && !registeredRecord.produced) {
         const remoteKey = state.threadKeysByRunId.get(runId);
         if (!remoteKey) return false;
         const remoteStreamId = registeredRecord.registeredElsewhere;
-        // Another process resumed this run and owns its live segment. Forward
-        // an authenticated abort request to that process instead of locally
-        // tearing down the stale parked record or mutating storage.
-        void this.#leaseOwnerNamingRun(this.#getLeaseProvider(resolvedPubSub), remoteKey, runId)
-          .then(leaseOwner => {
-            if (leaseOwner) {
-              this.#publish(resolvedPubSub, remoteKey, {
-                type: 'run-abort-requested',
-                runId,
-                streamId: remoteStreamId,
-                leaseOwner,
-                ...(options.clearPendingSignals ? { clearPendingSignals: true } : {}),
-              });
-            }
-          })
-          .catch(() => {});
+        if (fenceResume) this.#fenceResume(state, runId);
+        const fallbackLocal = () => {
+          if (
+            state.threadRunsById.get(runId) !== registeredRecord ||
+            registeredRecord.registeredElsewhere !== remoteStreamId
+          ) {
+            return;
+          }
+          state.abortedRunIds.add(runId);
+          state.parkedAbortRunIds.add(runId);
+          registeredRecord.registeredElsewhere = undefined;
+          this.#releaseParkedRun(state, resolvedPubSub, runId, options.closeStoredRun);
+          void options.onLocalFallback?.();
+        };
+        const { provider, isFallback } = this.#resolveLeaseProvider(resolvedPubSub);
+        // Another process resumed this run (plain or in-process durable) and owns
+        // its live or re-parked segment. Check the live lease owner: if it still
+        // names this run (or is mid-retake), forward an authenticated abort request;
+        // if no owner names this run anymore (e.g. the remote process died and its
+        // lease lapsed), fall back to retiring the stale parked record locally.
+        if (isFallback) {
+          fallbackLocal();
+          return true;
+        }
+        void (async () => {
+          const initialOwner = await this.#readLeaseOwnerInTime(provider, remoteKey);
+          const leaseOwner =
+            initialOwner && isHandoverLeaseOwner(initialOwner)
+              ? await this.#leaseOwnerNamingRun(provider, remoteKey, runId)
+              : initialOwner && forwardedSignalRunId(initialOwner) === runId
+                ? initialOwner
+                : undefined;
+          if (leaseOwner) {
+            this.#publish(resolvedPubSub, remoteKey, {
+              type: 'run-abort-requested',
+              runId,
+              streamId: remoteStreamId,
+              leaseOwner,
+              ...(options.clearPendingSignals ? { clearPendingSignals: true } : {}),
+            });
+          } else {
+            fallbackLocal();
+          }
+        })().catch(fallbackLocal);
         return true;
       }
       state.abortedRunIds.add(runId);
@@ -7623,6 +7708,21 @@ export class AgentThreadStreamRuntime {
     }
   }
 
+  #dropAdmittedLocalSignal(state: AgentThreadRuntimeState, key: string, signalId: string): void {
+    let removed = false;
+    for (const queues of [state.pendingSignalsByThread, state.preRunSignalsByThread]) {
+      const queue = queues.get(key);
+      if (!queue?.length) continue;
+      const kept = queue.filter(signal => signal.id !== signalId);
+      if (kept.length !== queue.length) {
+        removed = true;
+        if (kept.length > 0) queues.set(key, kept);
+        else queues.delete(key);
+      }
+    }
+    if (removed) this.#notifyThreadEvents(state);
+  }
+
   /** Release the local run that `runId` superseded, if it superseded one. */
   #releaseRunSupersededBy(
     state: AgentThreadRuntimeState,
@@ -7646,10 +7746,21 @@ export class AgentThreadStreamRuntime {
    */
   #releaseSupersededParkedRun(state: AgentThreadRuntimeState, pubsub: PubSub, key: string, runId: string): boolean {
     const record = state.threadRunsById.get(runId);
-    if (!record || state.activeThreadRunIds.get(key) !== runId || !this.#isParkedRun(state, runId)) return false;
+    if (
+      !record ||
+      state.activeThreadRunIds.get(key) !== runId ||
+      !(record.registeredElsewhere !== undefined || this.#isParkedRun(state, runId))
+    )
+      return false;
     state.activeThreadRunIds.delete(key);
     if (state.activeThreadStreamIds.get(key) === record.streamId) state.activeThreadStreamIds.delete(key);
     this.#stopReadingDisplacedRun(state, runId);
+    if (record.registeredElsewhere !== undefined) {
+      // Another process took over this run; drop only this process's local active
+      // slot without touching the remote execution's lease.
+      this.#notifyThreadEvents(state);
+      return true;
+    }
     if (this.#hasPendingThreadWork(state, key)) {
       this.#startDrainingPendingSignals(state, pubsub, key, record);
     } else {
@@ -8109,6 +8220,7 @@ export class AgentThreadStreamRuntime {
     options: AgentAbortThreadOptions,
     pubsub?: PubSub,
     closeStoredRun?: (runId: string) => Promise<unknown> | undefined,
+    onLocalFallback?: () => Promise<unknown> | undefined,
   ): boolean {
     const resolvedPubSub = this.#getPubSub(pubsub);
     const state = this.#getState(resolvedPubSub);
@@ -8126,7 +8238,11 @@ export class AgentThreadStreamRuntime {
     }
     try {
       if (!runId) return false;
-      if (options.localOnly && this.#isParkedRun(state, runId) && !state.preparedRunsById.has(runId)) {
+      if (
+        options.localOnly &&
+        (this.#isParkedRun(state, runId) || state.threadRunsById.get(runId)?.registeredElsewhere !== undefined) &&
+        !state.preparedRunsById.has(runId)
+      ) {
         this.#releaseSupersededParkedRun(state, resolvedPubSub, key, runId);
         return true;
       }
@@ -8134,6 +8250,7 @@ export class AgentThreadStreamRuntime {
         fenceResume: !options.localOnly,
         closeStoredRun,
         clearPendingSignals: options.clearPendingSignals,
+        onLocalFallback: options.localOnly ? undefined : onLocalFallback,
       };
       if (state.preparedRunsById.has(runId)) return this.abortRun(runId, resolvedPubSub, abortOptions);
       const parkedProduced = this.#isParkedRun(state, runId) ? state.threadRunsById.get(runId) : undefined;
@@ -8147,15 +8264,14 @@ export class AgentThreadStreamRuntime {
         return parkedProduced.agent.abortRunStream(runId);
       }
       if (state.threadKeysByRunId.get(runId) === key) {
-        // A remote owner's run is only stopped when the abort is meant for it (local teardown
-        // such as `/new` must not kill another process's live execution).
-        const startedDurable = state.threadRunsById.get(runId);
-        if (options.localOnly && startedDurable?.registeredElsewhere !== undefined) return false;
         // A durable run that already started, from a wake the session did not send (an agent-level signal or
         // notification), reads no recorded abort: its agent's stop ends it here or on the worker executing it.
-        // A local teardown leaves it running.
+        // A local teardown leaves it running. Runs registered elsewhere route through abortRun below so
+        // clearPendingSignals and local dead-remote fallback are preserved (and the agent still sends remote abort).
+        const startedDurable = state.threadRunsById.get(runId);
         if (
           !options.localOnly &&
+          startedDurable?.registeredElsewhere === undefined &&
           startedDurable?.agent.__hasDurableExecution?.() &&
           startedDurable.agent.abortRunStream
         ) {
@@ -8976,7 +9092,12 @@ export class AgentThreadStreamRuntime {
       this.#publishSignalAvailable(run.agent, runId, signal.id);
     }
     if (this.#pendingUserMessageChunk(runId, signal, 'pending')) {
-      this.#publish(pubsub, key, { type: 'user-message-admitted', signalId: signal.id, admittedRunId: runId });
+      this.#publish(pubsub, key, {
+        type: 'user-message-admitted',
+        signalId: signal.id,
+        admittedRunId: runId,
+        sourceId: this.#getSourceId(),
+      });
     }
     this.#publishPendingUserMessage(pubsub, key, runId, signal, 'pending');
     this.#notifyPendingSignals(state, key, signal, runId);
@@ -14743,23 +14864,44 @@ export class AgentThreadStreamRuntime {
       }
     };
 
+    let unsubscribePending = false;
+    const triggerUnsubscribe = () => {
+      if (!subscribed || unsubscribePending) return;
+      unsubscribePending = true;
+      return resolvedPubSub.unsubscribe(topic, onEvent).catch(() => {});
+    };
+
     try {
-      await resolvedPubSub.subscribe(topic, onEvent);
-      subscribed = true;
-      // It may have parked before this subscription could see it.
-      if (untilSuspended && this.#isSuspendedRun(this.#getState(resolvedPubSub), runId)) {
-        outcome = 'suspended';
-        finish();
+      const subscribePromise = resolvedPubSub.subscribe(topic, onEvent).then(() => {
+        subscribed = true;
+        // If cancellation won while subscribe() was pending, tear down the late
+        // subscription immediately so it does not leak.
+        if (aborted) {
+          void triggerUnsubscribe();
+        }
+      });
+      await Promise.race([subscribePromise, wait]);
+      if (aborted) {
+        void subscribePromise.catch(() => {});
+      } else {
+        // It may have parked before this subscription could see it.
+        if (untilSuspended && this.#isSuspendedRun(this.#getState(resolvedPubSub), runId)) {
+          outcome = 'suspended';
+          finish();
+        }
+        if (!isFallback) timer = setTimeout(() => void checkLease(), AGENT_THREAD_LEASE_TTL_MS);
+        await wait;
       }
-      if (!isFallback) timer = setTimeout(() => void checkLease(), AGENT_THREAD_LEASE_TTL_MS);
-      await wait;
     } catch {
       finish();
       await wait;
     } finally {
       abortSignal?.removeEventListener('abort', onAbort);
       if (timer) clearTimeout(timer);
-      if (subscribed) await resolvedPubSub.unsubscribe(topic, onEvent).catch(() => {});
+      if (subscribed) {
+        if (aborted) void triggerUnsubscribe();
+        else await triggerUnsubscribe();
+      }
     }
     if (aborted) throw this.#abortError(abortSignal!);
     return outcome;
@@ -18097,6 +18239,7 @@ export class AgentThreadStreamRuntime {
           signal: this.#serializeSignal(signal),
           sourceId: this.#getSourceId(),
           preRun: isLocalReservedRun,
+          ...(isLocalReservedRun ? { ownerQueued: true } : {}),
         });
         void publication.catch(() => restoreHandover?.());
         const accepted: Promise<SendAgentSignalAccepted<OUTPUT>> = isLocalReservedRun
