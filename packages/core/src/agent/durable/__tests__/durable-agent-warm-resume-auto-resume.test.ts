@@ -1979,7 +1979,7 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
           model: makeModel(),
           tools: { ask_step: askTool },
           defaultOptions: { autoResumeSuspendedTools: overrideA },
-          durable: { executionEngine: 'default', storageVersion: 'v2' },
+          durable: { executionEngine: 'default', storageVersion: 2 },
         });
         return new Mastra({ agents: { a: agent }, storage, pubsub, logger: false });
       };
