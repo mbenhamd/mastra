@@ -450,7 +450,12 @@ describeForAllEngines('AIMock loop scenario: generate() suspension and resumeGen
       { endpoint: 'chat', hasToolResult: false },
       {
         toolCalls: [
-          { id: 'call-find-2', name: 'findUserTool', arguments: { query: 'a user', resumeData: { name: USER.name } } },
+          {
+            id: 'call-find-2',
+            name: 'findUserTool',
+            // PapersFlow fork (PF-1703): auto-resume needs the exact suspended call it answers.
+            arguments: { query: 'a user', suspendedToolCallId: 'call-find-1', resumeData: { name: USER.name } },
+          },
         ],
       },
     );

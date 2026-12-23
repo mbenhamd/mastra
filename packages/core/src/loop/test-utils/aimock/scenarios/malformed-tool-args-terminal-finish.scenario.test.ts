@@ -5,7 +5,12 @@ import { z } from 'zod/v4';
 import { RequestContext } from '../../../../request-context';
 import { createTool } from '../../../../tools';
 import { recordDelegationFailure, takeDelegationFailure } from '../../../shared/delegation-outcome';
-import { runLoopScenario, useLoopScenarioAimock, describeForAllEngines } from '../aimock-scenario';
+import {
+  describeForAllEngines,
+  isDurableEngineVariant,
+  runLoopScenario,
+  useLoopScenarioAimock,
+} from '../aimock-scenario';
 import { SCENARIO_MODEL_ID } from '../types';
 
 /**
@@ -119,6 +124,17 @@ describeForAllEngines('AIMock scenario: cut-off tool-call arguments in a termina
       const { output, requests, chunks, executions } = await sendCutOffToolCall({ finishReason, args: '{}' });
 
       expect(executions).toEqual([{}]);
+      if (finishReason === 'length' && !isDurableEngineVariant(engine)) {
+        // PapersFlow fork (PF-2935): the loop engines continue after a `length` finish whose tool
+        // calls all arrived complete, so the model can use their results.
+        expect(requests).toHaveLength(2);
+        const stepReasons = chunks
+          ?.filter(chunk => chunk.type === 'step-finish')
+          .map(chunk => chunk.payload.stepResult.reason);
+        expect(stepReasons).toEqual([expected, 'stop']);
+        expect(await output.finishReason).toBe('stop');
+        return;
+      }
       expect(requests).toHaveLength(1);
       expect(await output.finishReason).toBe(expected);
       // The stream reports the model's own reason for the step, and that the run does not continue.

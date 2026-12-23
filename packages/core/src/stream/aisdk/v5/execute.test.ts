@@ -17,6 +17,9 @@ import {
 } from './execute';
 import { testUsage } from './test-utils';
 
+// The provider retry timing test needs p-retry's real backoff rather than the instant one from the shared test setup.
+vi.mock('../../../../node_modules/p-retry', importOriginal => importOriginal());
+
 const inputMessages = [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'Summarize the plan.' }] }];
 const schema = z.object({ suggestions: z.array(z.string()).min(1).max(3) });
 

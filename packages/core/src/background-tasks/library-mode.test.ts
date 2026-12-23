@@ -4,6 +4,7 @@ import { Mastra } from '../mastra';
 import { MockStore } from '../storage';
 import { createTool } from '../tools';
 import { MastraWorker } from '../worker';
+import { ORCHESTRATION_GROUP } from '../worker/workers/orchestration-worker';
 import { createBackgroundTask } from './create';
 import type { BackgroundTask, TaskContext } from './types';
 import { BackgroundTaskWaitAbortedError } from './wait-aborted-error';
@@ -330,7 +331,7 @@ describe('background tasks in library mode (no startWorkers)', () => {
     await fullStartRejection;
 
     const workflowPushSubscriptions = subscribeSpy.mock.calls.filter(
-      ([topic, , options]) => topic === 'workflows' && options?.group === undefined,
+      ([topic, , options]) => topic === 'workflows' && options?.group === ORCHESTRATION_GROUP,
     );
     expect(workflowPushSubscriptions).toHaveLength(1);
     expect(unsubscribeSpy.mock.calls.map(([, cb]) => cb)).not.toContain(workflowPushSubscriptions[0]![1]);

@@ -434,6 +434,8 @@ export interface RunLoopScenarioOptions {
   cache?: MastraServerCache;
   /** Set to false to publish the agent's run events without a replay cache (`cache: false`). */
   streamReplay?: false;
+  /** Request-context keys a durable/evented agent may keep in its durable state (PF-6182). Other engines ignore it. */
+  durableRequestContextKeys?: readonly string[];
   /**
    * When set, {@link runLoopScenario} iterates `output.fullStream` itself
    * (instead of the default `consumeStream` drain) and returns every emitted

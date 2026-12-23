@@ -52,7 +52,15 @@ async function saveInputOnlyFailedTurn({ viaAgentWorkflow = false } = {}) {
       name: 'deadline-agent',
       instructions: 'test',
       model: 'openai/gpt-4o-mini',
-      outputProcessors: [{ id: 'passthrough', processOutputResult: ({ messages }) => messages }, processor],
+      outputProcessors: [
+        // The same phases as MessageHistory: processors with other phases are kept apart from its workflow.
+        {
+          id: 'passthrough',
+          processInput: ({ messages }) => messages,
+          processOutputResult: ({ messages }) => messages,
+        },
+        processor,
+      ],
     });
     const outputProcessors = await (
       agent as unknown as { listResolvedOutputProcessors: () => Promise<unknown[]> }
@@ -81,14 +89,14 @@ async function saveInputOnlyFailedTurn({ viaAgentWorkflow = false } = {}) {
   return messages;
 }
 
+// PF-4402 (fork): a failed or aborted turn is saved only when it produced output. Upstream keeps the input of a turn
+// that failed before any output.
 describe('MessageHistory input-only failed turn', () => {
-  it('keeps the input when the provider errored before any output', async () => {
-    const saved = await saveInputOnlyFailedTurn();
-    expect(saved.map(message => [message.role, message.id])).toEqual([['user', 'msg-user']]);
+  it('saves nothing when the provider errored before any output', async () => {
+    expect(await saveInputOnlyFailedTurn()).toEqual([]);
   });
 
-  it('keeps the input when run inside the agent processor workflow', async () => {
-    const saved = await saveInputOnlyFailedTurn({ viaAgentWorkflow: true });
-    expect(saved.map(message => [message.role, message.id])).toEqual([['user', 'msg-user']]);
+  it('saves nothing when run inside the agent processor workflow', async () => {
+    expect(await saveInputOnlyFailedTurn({ viaAgentWorkflow: true })).toEqual([]);
   });
 });

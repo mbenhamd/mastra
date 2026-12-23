@@ -1,9 +1,6 @@
 import { createOpenAI } from '@ai-sdk/openai-v5';
 import { expect, it, vi } from 'vitest';
 import { Agent } from '../../../../agent';
-import { createDurableAgent, createEventedAgent } from '../../../../agent/durable';
-import { clearGlobalRunRegistry } from '../../../../agent/durable/run-registry';
-import { AgentThreadStreamRuntime } from '../../../../agent/thread-stream-runtime';
 import { EventEmitterPubSub } from '../../../../events';
 import { Mastra } from '../../../../mastra';
 import { dispatchDueNotifications } from '../../../../notifications/dispatcher';
@@ -29,17 +26,30 @@ class DiscoveryPubSub extends EventEmitterPubSub {
   }
 }
 
-async function loadIsolatedOwnerGraph(): Promise<{
-  Agent: typeof Agent;
-  runtime: AgentThreadStreamRuntime;
-}> {
+async function loadIsolatedOwnerGraph() {
   await vi.dynamicImportSettled();
   vi.resetModules();
-  const [{ Agent: OwnerAgent }, { agentThreadStreamRuntime: ownerRuntime }] = await Promise.all([
+  const [
+    { Agent: OwnerAgent },
+    { Mastra: OwnerMastra },
+    { createDurableAgent, createEventedAgent },
+    runRegistry,
+    threadRuntime,
+  ] = await Promise.all([
     import('../../../../agent'),
+    import('../../../../mastra'),
+    import('../../../../agent/durable'),
+    import('../../../../agent/durable/run-registry'),
     import('../../../../agent/thread-stream-runtime'),
   ]);
-  return { Agent: OwnerAgent, runtime: ownerRuntime };
+  return {
+    Agent: OwnerAgent,
+    Mastra: OwnerMastra,
+    createDurableAgent,
+    createEventedAgent,
+    clearRunRegistry: runRegistry.clearGlobalRunRegistry,
+    runtime: threadRuntime.agentThreadStreamRuntime,
+  };
 }
 
 // Local peer/runtime control is intentional; these fixtures do not model an external Inngest worker or fs routing.
@@ -61,15 +71,14 @@ describeForAllEngines(
           domains: { notifications },
         });
         const completed = Promise.withResolvers<void>();
-        // Fork (PF-6640 sync): a plain Agent's runs register on the thread runtime singleton of
-        // its own module graph, which mints the run's process-attempt lease token and keeps the
-        // sender's pre-assigned run-id reservation. A plain claimed owner therefore needs its own
-        // graph (as a separate process has) instead of a second runtime instance beside the
-        // sender's singleton. The native variants also build a plain owner here. Only the
-        // wrapped durable and evented engines own their execution outside that singleton.
-        const ownerGraph = engine === 'durable' || engine === 'evented' ? undefined : await loadIsolatedOwnerGraph();
+        // Fork (PF-6640 sync): an agent's runs register on the thread runtime singleton of its own
+        // module graph, which mints the run's process-attempt lease token and keeps the sender's
+        // pre-assigned run-id reservation. The claimed owner therefore needs its own graph on every
+        // engine (as a separate process has), including the durable classes: they reserve the run on
+        // the runtime of the graph that loaded them.
+        const ownerGraph = await loadIsolatedOwnerGraph();
         const makeAgent = (identity: 'owner' | 'sender') => {
-          const AgentClass = identity === 'owner' && ownerGraph ? ownerGraph.Agent : Agent;
+          const AgentClass = identity === 'owner' ? ownerGraph.Agent : Agent;
           const agent = new AgentClass({
             id: `${identity}-${engine}-${delivery}`,
             name: identity,
@@ -90,18 +99,22 @@ describeForAllEngines(
           // Dispatch runs on a plain local client; the claimed owner's execution engine varies.
           if (identity === 'sender') return agent;
           return engine === 'durable'
-            ? createDurableAgent({ agent, pubsub })
+            ? ownerGraph.createDurableAgent({ agent, pubsub })
             : engine === 'evented'
-              ? createEventedAgent({ agent, pubsub })
+              ? ownerGraph.createEventedAgent({ agent, pubsub })
               : agent;
         };
         const owner = makeAgent('owner');
         const sender = makeAgent('sender');
-        const ownerHost = new Mastra({ agents: { owner }, storage: new InMemoryStore(), pubsub, logger: false });
+        const ownerHost = new ownerGraph.Mastra({
+          agents: { owner },
+          storage: new InMemoryStore(),
+          pubsub,
+          logger: false,
+        });
         const senderHost = new Mastra({ agents: { sender }, storage, pubsub, logger: false });
         const target = { resourceId: `resource-${engine}-${delivery}`, threadId: `thread-${engine}-${delivery}` };
-        const ownerRuntime = ownerGraph?.runtime ?? new AgentThreadStreamRuntime();
-        const claim = await ownerRuntime.claimThreadOwnership(
+        const claim = await ownerGraph.runtime.claimThreadOwnership(
           owner,
           {
             ...target,
@@ -175,9 +188,9 @@ describeForAllEngines(
           await senderHost.shutdown();
           await ownerHost.shutdown();
           await pubsub.close();
-          // Run ids restart for every test, and a durable owner's run stays in the process-wide
+          // Run ids restart for every test, and a durable owner's run stays in its graph's
           // run registry after shutdown. Clear it so the next engine's owner can claim the same id.
-          clearGlobalRunRegistry();
+          ownerGraph.clearRunRegistry();
         }
       }, 30_000);
     }

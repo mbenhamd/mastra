@@ -139,6 +139,7 @@ export const isolatedTestFiles = [
   'src/loop/network/run-command-tool.test.ts', // global
   'src/loop/shared/steps/background-dispatch-core.test.ts', // vi.mock
   'src/loop/test-utils/aimock/scenarios/agent-prepare-step-dynamic.scenario.test.ts', // env
+  'src/loop/test-utils/aimock/scenarios/notification-claimed-owner.scenario.test.ts', // reset-modules
   'src/loop/workflows/agentic-execution/llm-execution-step.test.ts', // vi.mock
   'src/loop/workflows/agentic-execution/tool-call-step.test.ts', // vi.mock
   'src/loop/workflows/stream.test.ts', // vi.mock
@@ -155,6 +156,7 @@ export const isolatedTestFiles = [
   'src/skills/validate.test.ts', // global
   'src/storage/base.test.ts', // env
   'src/storage/storageWithInit.test.ts', // env
+  'src/stream/aisdk/v5/execute.test.ts', // vi.mock
   'src/stream/smooth-stream.test.ts', // timers
   'src/telemetry/context.test.ts', // vi.mock,env
   'src/telemetry/feature-telemetry.test.ts', // vi.mock,env

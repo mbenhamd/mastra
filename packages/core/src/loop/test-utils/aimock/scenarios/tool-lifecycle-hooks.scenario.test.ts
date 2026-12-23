@@ -13,7 +13,14 @@ import { RequestContext } from '../../../../request-context';
 import { InMemoryStore } from '../../../../storage';
 import { createTool } from '../../../../tools';
 import type { ToolHooks } from '../../../../tools/types';
-import { createSharedAgent, runLoopScenario, useLoopScenarioAimock, describeForAllEngines } from '../aimock-scenario';
+import {
+  createSharedAgent,
+  runLoopScenario,
+  useLoopScenarioAimock,
+  describeForAllEngines,
+  isDurableEngineVariant,
+} from '../aimock-scenario';
+import { expectDurableToolSurfaceRefusal } from '../durable-tool-surface';
 import { nativeExecutionEngine, SCENARIO_MODEL_ID } from '../types';
 
 /**
@@ -363,8 +370,36 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
     expect(JSON.stringify(llm.getRequests()[1]?.body.messages)).toContain('blocked-by-generate');
   });
 
+  // PF-2049: a durable run's tool hooks are fixed when it starts, so a durable or evented agent refuses hooks passed
+  // to a resume and leaves the run suspended. Inngest agents still take them.
+  const refusesResumeHooks = engine === 'durable' || engine === 'evented';
+
+  /** Resumes with `beforeToolCall`, or where resume hooks are refused, checks the refusal and resumes without it. */
+  const resumeWithHook = async (
+    agent: Awaited<ReturnType<typeof createSharedAgent>>['agent'],
+    options: Record<string, unknown> & { runId: string },
+    beforeToolCall: NonNullable<ToolHooks['beforeToolCall']>,
+  ) => {
+    const resume = (resumeOptions: Record<string, unknown>) =>
+      agent.resumeStream({ approved: true }, resumeOptions as Parameters<typeof agent.resumeStream>[1]);
+    const withHook = { ...options, hooks: { beforeToolCall } };
+    if (refusesResumeHooks) {
+      await expect(resume(withHook)).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_TOOL_HOOKS_UNSUPPORTED' });
+    }
+    const resumed = await resume(refusesResumeHooks ? options : withHook);
+    for await (const _chunk of resumed.fullStream) {
+      /* drain */
+    }
+    if (refusesResumeHooks) expect(beforeToolCall).not.toHaveBeenCalled();
+  };
+
+  /** The resume hook ran for `toolName`, unless the engine refused it. */
+  const expectResumeHookFor = (beforeToolCall: NonNullable<ToolHooks['beforeToolCall']>, toolName: string) => {
+    if (!refusesResumeHooks) expect(beforeToolCall).toHaveBeenCalledWith(expect.objectContaining({ toolName }));
+  };
+
   if (engine === 'durable' || engine === 'evented' || engine === 'inngest') {
-    it('uses hooks supplied only on warm resume for a suspended tool', async () => {
+    it('uses hooks supplied only on warm resume for a suspended tool, or refuses them', async () => {
       const llm = getMock();
       const defaultBefore = vi.fn();
       const resumeBefore = vi.fn(() => ({ proceed: false as const, output: { value: 'blocked-on-resume' } }));
@@ -403,17 +438,15 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
       expect(execute).toHaveBeenCalledTimes(1);
       expect(defaultBefore).toHaveBeenCalledTimes(1);
 
-      const resumed = await shared.agent.resumeStream(
-        { approved: true },
-        {
-          runId: output.runId,
-          hooks: { beforeToolCall: resumeBefore },
-        },
-      );
-      for await (const _chunk of resumed.fullStream) {
-        /* drain */
-      }
+      await resumeWithHook(shared.agent, { runId: output.runId }, resumeBefore);
 
+      if (refusesResumeHooks) {
+        // The hook the run started with still guards the resumed call.
+        expect(defaultBefore).toHaveBeenCalledTimes(2);
+        expect(execute).toHaveBeenCalledTimes(2);
+        expect(JSON.stringify(llm.getRequests()[1]?.body.messages)).toContain('executed-on-resume');
+        return;
+      }
       expect(resumeBefore).toHaveBeenCalledWith(
         expect.objectContaining({ toolName: 'guarded_tool', input: { key: 'alpha' } }),
       );
@@ -490,16 +523,9 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
       expect(chunks?.some(chunk => chunk.type === 'tool-call-suspended')).toBe(true);
       expect(onDelegationStart).not.toHaveBeenCalled();
 
-      const resumed = await shared.agent.resumeStream(
-        { approved: true },
-        { runId: output.runId, hooks: { beforeToolCall: resumeBefore } },
-      );
-      for await (const _chunk of resumed.fullStream) {
-        /* drain */
-      }
-
+      await resumeWithHook(shared.agent, { runId: output.runId }, resumeBefore);
       expect(execute).toHaveBeenCalledTimes(2);
-      expect(resumeBefore).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'guarded_tool' }));
+      expectResumeHookFor(resumeBefore, 'guarded_tool');
       return { onDelegationStart, onDelegationComplete };
     };
 
@@ -536,12 +562,6 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
           return { value: `${id} resumed` };
         },
       });
-    const drain = async (stream: { fullStream: AsyncIterable<unknown> }) => {
-      for await (const _chunk of stream.fullStream) {
-        /* drain */
-      }
-    };
-
     it('applies resume hooks to a tool from the toolsets passed on resume', async () => {
       const llm = getMock();
       const resumeBefore = vi.fn();
@@ -564,14 +584,10 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
       });
       expect(chunks?.some(chunk => chunk.type === 'tool-call-suspended')).toBe(true);
 
-      await drain(
-        await shared.agent.resumeStream(
-          { approved: true },
-          { runId: output.runId, toolsets, hooks: { beforeToolCall: resumeBefore } },
-        ),
-      );
+      await resumeWithHook(shared.agent, { runId: output.runId, toolsets }, resumeBefore);
 
-      expect(resumeBefore).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'guarded_tool' }));
+      expectResumeHookFor(resumeBefore, 'guarded_tool');
+      expect(JSON.stringify(llm.getRequests().at(-1)?.body.messages)).toContain('guarded_tool resumed');
     });
 
     it('applies resume hooks to the memory tools of the suspended thread', async () => {
@@ -613,14 +629,10 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
       });
       expect(chunks?.some(chunk => chunk.type === 'tool-call-suspended')).toBe(true);
 
-      await drain(
-        await shared.agent.resumeStream(
-          { approved: true },
-          { runId: output.runId, hooks: { beforeToolCall: resumeBefore } },
-        ),
-      );
+      await resumeWithHook(shared.agent, { runId: output.runId }, resumeBefore);
 
-      expect(resumeBefore).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'updateWorkingMemory' }));
+      expectResumeHookFor(resumeBefore, 'updateWorkingMemory');
+      expect(llm.getRequests()).toHaveLength(3);
     });
 
     it('runs a processor-added tool with the request context passed alongside resume hooks', async () => {
@@ -659,17 +671,17 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
           llm.on({ endpoint: 'chat', hasToolResult: true }, { content: 'Done.' });
         },
       });
+      if (isDurableEngineVariant(engine)) {
+        expectDurableToolSurfaceRefusal(chunks, 'whoami', 'add');
+        expect(llm.getRequests()).toEqual([]);
+        return;
+      }
       expect(chunks?.some(chunk => chunk.type === 'tool-call-suspended')).toBe(true);
 
-      await drain(
-        await shared.agent.resumeStream(
-          { approved: true },
-          {
-            runId: output.runId,
-            requestContext: new RequestContext([['who', 'second']]),
-            hooks: { beforeToolCall: resumeBefore },
-          },
-        ),
+      await resumeWithHook(
+        shared.agent,
+        { runId: output.runId, requestContext: new RequestContext([['who', 'second']]) },
+        resumeBefore,
       );
 
       expect(seen).toEqual(['second']);
@@ -703,22 +715,13 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
       expect(chunks?.some(chunk => chunk.type === 'tool-call-suspended')).toBe(true);
 
       // A resume rebuilds the run's tools from what it passes, so each resume passes the toolsets again.
-      await drain(
-        await shared.agent.resumeStream(
-          { approved: true },
-          { runId: output.runId, toolsets: { extra: { tool_b: toolB } }, hooks: { beforeToolCall: firstResume } },
-        ),
-      );
-      expect(firstResume).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'tool_a' }));
+      const resumeOptions = { runId: output.runId, toolsets: { extra: { tool_b: toolB } } };
+      await resumeWithHook(shared.agent, resumeOptions, firstResume);
+      expectResumeHookFor(firstResume, 'tool_a');
 
-      await drain(
-        await shared.agent.resumeStream(
-          { approved: true },
-          { runId: output.runId, toolsets: { extra: { tool_b: toolB } }, hooks: { beforeToolCall: secondResume } },
-        ),
-      );
+      await resumeWithHook(shared.agent, resumeOptions, secondResume);
 
-      expect(secondResume).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'tool_b' }));
+      expectResumeHookFor(secondResume, 'tool_b');
       expect(JSON.stringify(llm.getRequests().at(-1)?.body.messages)).toContain('tool_b resumed');
     });
 
@@ -753,13 +756,8 @@ describeForAllEngines('AIMock loop scenario: tool lifecycle hooks', engine => {
       });
       expect(chunks?.some(chunk => chunk.type === 'tool-call-suspended')).toBe(true);
 
-      await drain(
-        await shared.agent.resumeStream(
-          { approved: true },
-          { runId: output.runId, ...resumeOptions, hooks: { beforeToolCall: resumeBefore } },
-        ),
-      );
-      expect(resumeBefore).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'guarded_tool' }));
+      await resumeWithHook(shared.agent, { runId: output.runId, ...resumeOptions }, resumeBefore);
+      expectResumeHookFor(resumeBefore, 'guarded_tool');
 
       const requests = llm.getRequests();
       const toolsOf = (request: (typeof requests)[number] | undefined) =>

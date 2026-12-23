@@ -529,7 +529,7 @@ describe('MastraLLM', () => {
         },
       };
 
-      await aisdkText.__stream({
+      const result = await aisdkText.__stream({
         messages,
         tools,
         temperature: 0.7,
@@ -537,6 +537,7 @@ describe('MastraLLM', () => {
         requestContext,
         tracingContext,
       });
+      await result.consumeStream();
 
       expect(streamSpy).toHaveBeenCalled();
       expect(Reflect.get(tools.testTool.parameters, Symbol.for('vercel.ai.validator'))).toBe(true);

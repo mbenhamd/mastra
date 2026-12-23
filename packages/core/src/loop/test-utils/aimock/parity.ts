@@ -1051,9 +1051,13 @@ export async function runOnEngine(engine: ParityEngine, scenario: EngineParitySc
               ? await wrapper.resumeStream(continuation.resumeData, resumeOptions)
               : await agent.resumeStream(continuation.resumeData, resumeOptions);
           } else if ('approve' in continuation) {
-            streamed = wrapper ? await wrapper.approveToolCall(resumeOptions) : await agent.approveToolCall(resumeOptions);
+            streamed = wrapper
+              ? await wrapper.approveToolCall(resumeOptions)
+              : await agent.approveToolCall(resumeOptions);
           } else {
-            streamed = wrapper ? await wrapper.declineToolCall(resumeOptions) : await agent.declineToolCall(resumeOptions);
+            streamed = wrapper
+              ? await wrapper.declineToolCall(resumeOptions)
+              : await agent.declineToolCall(resumeOptions);
           }
           suspendedToolCallId = await drainInto(acc, streamed);
           acc.resumed = true;
@@ -1379,6 +1383,32 @@ const KNOWN_CHUNK_DIFFERENCES: readonly KnownChunkDifference[] = [
     chunkType: 'finish',
     paths: ['stepResult'],
     appliesTo: plainPayload => getAtPath(plainPayload, 'stepResult.reason') !== 'error',
+  },
+  {
+    reason:
+      "Durable and evented add an empty `warnings` list to a failed run's finish step result, where plain emits none.",
+    chunkType: 'finish',
+    paths: ['stepResult.warnings'],
+    appliesTo: plainPayload =>
+      getAtPath(plainPayload, 'stepResult.reason') === 'error' &&
+      getAtPath(plainPayload, 'stepResult.warnings') === undefined,
+    matches: (_plainPayload, wrappedPayload) => isDeepStrictEqual(getAtPath(wrappedPayload, 'stepResult.warnings'), []),
+  },
+  {
+    reason:
+      "Durable and evented repeat the run's usage in the finish step result of a run that failed after its model " +
+      'response completed (strict structured output), where plain reports it only in `output.usage`.',
+    chunkType: 'finish',
+    paths: ['stepResult.totalUsage'],
+    appliesTo: plainPayload =>
+      getAtPath(plainPayload, 'stepResult.reason') === 'error' &&
+      getAtPath(plainPayload, 'stepResult.totalUsage') === undefined,
+    validate: payload => {
+      const totalUsage = getAtPath(payload, 'stepResult.totalUsage');
+      return totalUsage === undefined || isDeepStrictEqual(totalUsage, getAtPath(payload, 'output.usage'))
+        ? []
+        : ["'stepResult.totalUsage' differs from the usage the run reports"];
+    },
   },
   {
     reason: 'Durable and evented add the workflow step id to the step-start chunk payload.',

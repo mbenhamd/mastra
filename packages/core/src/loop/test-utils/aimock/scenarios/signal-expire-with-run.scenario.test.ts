@@ -11,7 +11,13 @@ import { expect, it } from 'vitest';
 import { z } from 'zod/v4';
 import { MockMemory } from '../../../../memory/mock';
 import { createTool } from '../../../../tools';
-import { runLoopScenario, useLoopScenarioAimock, describeForAllEngines, createSharedAgent } from '../aimock-scenario';
+import {
+  anyToolResult,
+  createSharedAgent,
+  describeForAllEngines,
+  runLoopScenario,
+  useLoopScenarioAimock,
+} from '../aimock-scenario';
 
 const REMINDER = 'Parent says: also add a glossary';
 
@@ -62,8 +68,10 @@ describeForAllEngines('AIMock scenario: run-scoped signal delivery', engine => {
       resourceId,
       stopWhen: stepCountIs(5),
       fixtures: llm => {
+        // AIMock's `hasToolResult` only looks after the last user message, and the drained reminder
+        // is one. Match on the whole request instead.
         llm.on(
-          { endpoint: 'chat', hasToolResult: false },
+          { endpoint: 'chat', predicate: req => !anyToolResult(req) },
           { toolCalls: [{ id: 'call_work', name: 'do_work', arguments: {} }] },
         );
         llm.on(
@@ -71,7 +79,7 @@ describeForAllEngines('AIMock scenario: run-scoped signal delivery', engine => {
           { content: 'glossary added' },
         );
         llm.on(
-          { endpoint: 'chat', hasToolResult: true, predicate: req => !JSON.stringify(req).includes(REMINDER) },
+          { endpoint: 'chat', predicate: req => anyToolResult(req) && !JSON.stringify(req).includes(REMINDER) },
           { content: 'done without reminder' },
         );
       },

@@ -139,7 +139,8 @@ describeForAllEngines('AIMock loop scenario: observe across approval and resume'
       .find(request => JSON.stringify(request.body?.messages).includes('OK:alpha'));
     expect(resumedRequest?.body?.temperature).toBe(0.2);
     if (engine === 'normal' || engine === 'fs') {
-      expect(defaultOptions).toHaveBeenCalledTimes(2);
+      // PapersFlow fork: the idle resume resolves the dynamic defaults once and passes them on.
+      expect(defaultOptions).toHaveBeenCalledTimes(1);
     }
   });
 

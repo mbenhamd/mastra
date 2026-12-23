@@ -392,7 +392,7 @@ class PausedTaskStorage extends InMemoryThreadStateStorage {
   pauseNextWrite = false;
   failNextWrite = false;
 
-  override async setState<T>(args: { threadId: string; type: string; value: T }): Promise<void> {
+  override async setState<T>(args: { resourceId: string; threadId: string; type: string; value: T }): Promise<void> {
     if (this.pauseNextWrite && args.threadId === THREAD_ID) {
       this.pauseNextWrite = false;
       this.entered.resolve();
@@ -425,14 +425,14 @@ async function concurrentContext(store: PausedTaskStorage) {
     requestContext,
     agent: {
       threadId,
-      resourceId: 'resource-1',
+      resourceId: RESOURCE_ID,
       agentId: 'test',
       toolCallId: 'test',
       messages: [],
       suspend: async () => {},
     },
   });
-  await store.setState({ threadId: THREAD_ID, type: TASK_STATE_TYPE, value: concurrentTasks });
+  await store.setState({ resourceId: RESOURCE_ID, threadId: THREAD_ID, type: TASK_STATE_TYPE, value: concurrentTasks });
   return { context, requestContext, events };
 }
 
@@ -469,7 +469,11 @@ describe('concurrent task mutations (#28268)', () => {
       }
       const results = await Promise.all([first, second]);
       expect(results.map(result => result.isError)).toEqual([false, false]);
-      const persisted = await store.getState<TaskItemSnapshot[]>({ threadId: THREAD_ID, type: TASK_STATE_TYPE });
+      const persisted = await store.getState<TaskItemSnapshot[]>({
+        resourceId: RESOURCE_ID,
+        threadId: THREAD_ID,
+        type: TASK_STATE_TYPE,
+      });
       expect(persisted?.map(t => [t.id, t.status])).toEqual([
         ['a', 'completed'],
         ['b', 'in_progress'],
@@ -492,7 +496,11 @@ describe('concurrent task mutations (#28268)', () => {
     store.release.resolve();
     await rejected;
     expect((await next).isError).toBe(false);
-    const tasks = await store.getState<TaskItemSnapshot[]>({ threadId: THREAD_ID, type: TASK_STATE_TYPE });
+    const tasks = await store.getState<TaskItemSnapshot[]>({
+      resourceId: RESOURCE_ID,
+      threadId: THREAD_ID,
+      type: TASK_STATE_TYPE,
+    });
     expect(tasks?.map(t => [t.id, t.content, t.status])).toEqual([
       ['a', 'Task A', 'in_progress'],
       ['b', 'Updated B', 'pending'],

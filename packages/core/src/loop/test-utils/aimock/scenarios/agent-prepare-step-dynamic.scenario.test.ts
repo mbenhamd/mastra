@@ -1,7 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 import { createTool } from '../../../../tools';
-import { describeForAllEngines, runLoopScenario, useLoopScenarioAimock } from '../aimock-scenario';
+import {
+  describeForAllEngines,
+  isDurableEngineVariant,
+  runLoopScenario,
+  useLoopScenarioAimock,
+} from '../aimock-scenario';
+import { expectDurableToolSurfaceRefusal } from '../durable-tool-surface';
 
 /**
  * `prepareStep` can introduce tools the agent never registered and swap the
@@ -47,10 +53,11 @@ describeForAllEngines('AIMock loop scenario: prepareStep dynamic tools and model
     const script = ['tool1', 'tool2', 'tool3', 'tool1'];
     const seen: Array<{ stepNumber: number; tools: string[] }> = [];
 
-    const { output, requests } = await runLoopScenario({
+    const { chunks, output, requests } = await runLoopScenario({
       engine,
       llm: getMock(),
       prompt: 'Hello',
+      collectChunks: true,
       tools: { tool1 },
       maxSteps: 5,
       prepareStep: ({ stepNumber, tools }: any) => {
@@ -74,6 +81,14 @@ describeForAllEngines('AIMock loop scenario: prepareStep dynamic tools and model
         );
       },
     });
+
+    if (isDurableEngineVariant(engine)) {
+      // The first step ran on the registered tools; the second would run on a tool only prepareStep added.
+      expectDurableToolSurfaceRefusal(chunks, 'tool2', 'add');
+      expect(calls).toEqual(['tool1']);
+      expect(requests).toHaveLength(1);
+      return;
+    }
 
     expect(await output.text).toBe('done');
     expect(calls).toEqual(script);

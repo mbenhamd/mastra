@@ -93,10 +93,12 @@ function turnsByEngine(target: ParityTarget, results: EngineParityResults) {
 
 describeForAllEngines('error-surfaces: tool-timeout', engine => {
   const getMock = useLoopScenarioAimock();
-  // Every Inngest step is a round trip through the dev server, so a run needs
-  // more than 500ms just to reach its tool.
-  const DEADLINE_MS = engine === 'inngest' ? 2_500 : 500;
-  const TEST_TIMEOUT_MS = engine === 'inngest' ? 15_000 : 5_000;
+  // Every Inngest step is a round trip through the dev server, and the evented
+  // engines send each step through pubsub and storage, so a run can need more
+  // than 500ms just to reach its tool.
+  const slowSteps = engine === 'inngest' || engine === 'evented' || engine === 'native-evented';
+  const DEADLINE_MS = slowSteps ? 2_500 : 500;
+  const TEST_TIMEOUT_MS = slowSteps ? 15_000 : 5_000;
   // The default and filesystem loops save the turn when the total deadline fires.
 
   it.each([false, true])(

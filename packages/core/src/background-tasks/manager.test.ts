@@ -4578,7 +4578,13 @@ describe('BackgroundTaskManager', () => {
       ).rejects.toThrow('shutting down');
     });
 
-    it('aborts active task controllers and cancels tasks with no retry budget during shutdown', async () => {
+    // Shutdown ends a running task that cannot run again the way a crash does, not as a user cancel (#31306).
+    const endedByShutdown = {
+      status: 'failed',
+      error: { message: 'Worker process terminated before task completed' },
+    };
+
+    it('aborts active task controllers and fails tasks with no retry budget during shutdown', async () => {
       let taskSignal: AbortSignal | undefined;
       let sawAbort!: () => void;
       const abortSeen = new Promise<void>(resolve => {
@@ -4612,7 +4618,7 @@ describe('BackgroundTaskManager', () => {
 
       expect(taskSignal?.aborted).toBe(true);
       expect(manager.activeAbortControllers.size).toBe(0);
-      expect((await manager.getTask(task.id))?.status).toBe('cancelled');
+      expect(await manager.getTask(task.id)).toMatchObject(endedByShutdown);
     });
 
     it('does not complete a task when the executor resolves after shutdown abort', async () => {
@@ -4648,10 +4654,10 @@ describe('BackgroundTaskManager', () => {
       await tick(100);
 
       expect(taskSignal?.aborted).toBe(true);
-      expect((await manager.getTask(task.id))?.status).toBe('cancelled');
+      expect(await manager.getTask(task.id)).toMatchObject(endedByShutdown);
     });
 
-    it('does not suspend a task when the executor reacts to shutdown abort by suspending', async () => {
+    it('keeps the suspension of a task whose executor reacts to shutdown abort by suspending (#30226)', async () => {
       let taskSignal: AbortSignal | undefined;
       let sawAbort!: () => void;
       const abortSeen = new Promise<void>(resolve => {
@@ -4686,8 +4692,8 @@ describe('BackgroundTaskManager', () => {
 
       const current = await manager.getTask(task.id);
       expect(taskSignal?.aborted).toBe(true);
-      expect(current?.status).toBe('cancelled');
-      expect(current?.suspendPayload).toBeUndefined();
+      expect(current?.status).toBe('suspended');
+      expect(current?.suspendPayload).toEqual({ after: 'shutdown' });
     });
   });
 });
