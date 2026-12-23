@@ -3691,9 +3691,9 @@ export class MemoryPG extends MemoryStorage {
 
       const lockedRowsById = new Map(lockedMessageRows.map(message => [message.id, message]));
       const threadIdsToUpdate = new Set<string>();
-      const columnMapping: Record<string, string> = {
-        threadId: 'thread_id',
-      };
+      // Prepared updates have a fixed field order. Group them by the columns actually supplied so
+      // omitted fields stay untouched, even for an explicit null and a move in the same request.
+      const groups = new Map<string, { columns: string[]; rows: { id: string; values: unknown[] }[] }>();
 
       for (const existingMessage of existingMessages) {
         const updatePayload = updatesById.get(existingMessage.id);
@@ -3708,10 +3708,8 @@ export class MemoryPG extends MemoryStorage {
           threadIdsToUpdate.add(updatePayload.threadId);
         }
 
-        const setClauses: string[] = [];
-        const values: any[] = [];
-        let paramIndex = 1;
-
+        const columns: string[] = [];
+        const values: unknown[] = [];
         if (updateContent) {
           const newContent = replaceContent
             ? updateContent
@@ -3727,32 +3725,69 @@ export class MemoryPG extends MemoryStorage {
                     }
                   : {}),
               };
-          setClauses.push(`content = $${paramIndex++}`);
+          columns.push('content');
           values.push(newContent);
         }
-
-        for (const key in updatableFields) {
-          if (Object.prototype.hasOwnProperty.call(updatableFields, key)) {
-            const dbColumn = columnMapping[key] || key;
-            setClauses.push(`"${dbColumn}" = $${paramIndex++}`);
-            values.push(updatableFields[key]);
-          }
+        for (const [key, value] of Object.entries(updatableFields)) {
+          columns.push(key === 'threadId' ? 'thread_id' : key);
+          values.push(value);
         }
+        if (!columns.length) continue;
+        const lockedRow = lockedRowsById.get(id);
+        if (!lockedRow) throw new MessageMutationConflictError(id);
+        values.push(id, lockedRow.threadId, lockedRow.resourceId);
 
-        if (setClauses.length > 0) {
-          const lockedRow = lockedRowsById.get(id);
-          if (!lockedRow) throw new MessageMutationConflictError(id);
-          values.push(id, lockedRow.threadId, lockedRow.resourceId);
+        const key = columns.join(',');
+        let group = groups.get(key);
+        if (!group) {
+          group = { columns, rows: [] };
+          groups.set(key, group);
+        }
+        group.rows.push({ id, values });
+      }
+
+      for (const { columns, rows } of groups.values()) {
+        // Keep the simple point update for a single edit. Only the allowlisted fields snapshotted
+        // above can supply column names. All data, including the original coordinates, stays bound.
+        if (rows.length === 1) {
+          const { id, values } = rows[0]!;
+          const idIndex = columns.length + 1;
           const updated = await t.oneOrNone<{ id: string }>(
             `UPDATE ${messageTableName}
-             SET ${setClauses.join(', ')}
-             WHERE id = $${paramIndex++}
-               AND thread_id = $${paramIndex++}
-               AND "resourceId" IS NOT DISTINCT FROM $${paramIndex}
+             SET ${columns.map((column, i) => `"${column}" = $${i + 1}`).join(', ')}
+             WHERE id = $${idIndex}
+               AND thread_id = $${idIndex + 1}
+               AND "resourceId" IS NOT DISTINCT FROM $${idIndex + 2}
              RETURNING id`,
             values,
           );
           if (!updated) throw new MessageMutationConflictError(id);
+          continue;
+        }
+
+        const width = columns.length + 3;
+        const batchSize = Math.floor(POSTGRES_MAX_BIND_PARAMETERS / width);
+        const assignments = columns.map(column => `"${column}" = u."${column}"`).join(', ');
+        const fields = columns.map(column => `"${column}"`).join(', ');
+        for (let offset = 0; offset < rows.length; offset += batchSize) {
+          const batch = rows.slice(offset, offset + batchSize);
+          const tuples = batch.map(
+            ({ values }, i) => `(${values.map((_, j) => `$${i * width + j + 1}::text`).join(', ')})`,
+          );
+          const updated = await t.manyOrNone<{ id: string }>(
+            `UPDATE ${messageTableName} AS m
+             SET ${assignments}
+             FROM (VALUES ${tuples.join(', ')}) AS u(${fields}, id, old_thread_id, old_resource_id)
+             WHERE m.id = u.id
+               AND m.thread_id = u.old_thread_id
+               AND m."resourceId" IS NOT DISTINCT FROM u.old_resource_id
+             RETURNING m.id`,
+            batch.flatMap(row => row.values),
+          );
+          const written = new Set(updated.map(row => row.id));
+          for (const { id } of batch) {
+            if (!written.has(id)) throw new MessageMutationConflictError(id);
+          }
         }
       }
 

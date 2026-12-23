@@ -521,6 +521,96 @@ describe.each([
     });
   });
 
+  describe('updateMessages', () => {
+    const messageWrites = () => sent.filter(({ sql }) => /^UPDATE\s+\S*mastra_messages"/.test(sql));
+
+    it('batches like edits while preserving omitted fields, merged metadata and the last edit per id', async () => {
+      const thread = await storedThread();
+      const destination = await storedThread();
+      const saved = Array.from({ length: 10 }, () => message(thread));
+      for (const row of saved) row.content.metadata = { original: row.id };
+      const moved = message(thread);
+      const untouched = message(thread);
+      await memory.saveMessages({ messages: [...saved, moved, untouched] });
+
+      sent.length = 0;
+      const updated = await memory.updateMessages({
+        messages: [
+          { id: saved[0]!.id, role: 'assistant' },
+          ...saved.map(({ id }, index) => ({ id, content: { metadata: { index } } })),
+          { id: moved.id, threadId: destination.id, resourceId: destination.resourceId },
+          { id: untouched.id },
+          { id: randomUUID(), role: 'user' },
+        ],
+      });
+
+      expect(messageWrites()).toHaveLength(2);
+      expect(updated).toHaveLength(12);
+      for (const [index, original] of saved.entries()) {
+        expect(updated.find(row => row.id === original.id)).toMatchObject({
+          role: original.role,
+          threadId: thread.id,
+          resourceId: thread.resourceId,
+          content: { parts: original.content.parts, metadata: { original: original.id, index } },
+        });
+      }
+      expect(await messageIdsOf(destination.id)).toEqual([moved.id]);
+      expect(updated.find(row => row.id === untouched.id)?.content).toEqual(untouched.content);
+    });
+
+    it('rolls back the batch when the thread timestamp cannot be updated', async () => {
+      const thread = await storedThread();
+      const saved = [message(thread), message(thread)];
+      await memory.saveMessages({ messages: saved });
+      failing.next = /^UPDATE\s+\S*mastra_threads"/;
+      const { error } = await tripsOf(() =>
+        memory.updateMessages({
+          messages: saved.map(({ id }) => ({ id, content: { metadata: { changed: true } } })),
+        }),
+      );
+      expect(codesOf(error)).toContain('22012');
+      const rows = await memory.listMessagesById({ messageIds: saved.map(row => row.id) });
+      expect(rows.messages).toHaveLength(2);
+      for (const row of rows.messages) expect(row.content.metadata?.changed).toBeUndefined();
+    });
+
+    it.runIf(!pipeline)(
+      'splits a large move at the PostgreSQL bind limit and preserves both ends',
+      async () => {
+        const thread = await storedThread();
+        const destination = await storedThread();
+        // Five fields and three original coordinates per row exceed 65,535 parameters.
+        const saved = Array.from({ length: 8192 }, () => message(thread));
+        await memory.saveMessages({ messages: saved });
+        sent.length = 0;
+        const updated = await memory.updateMessages({
+          messages: saved.map(({ id }) => ({
+            id,
+            role: 'assistant' as const,
+            type: 'text' as const,
+            resourceId: destination.resourceId,
+            threadId: destination.id,
+            content: { format: 2 as const, parts: [{ type: 'text' as const, text: id }] },
+          })),
+          replaceContent: true,
+        });
+        expect(messageWrites()).toHaveLength(2);
+        expect(updated).toHaveLength(saved.length);
+        expect(await messageIdsOf(thread.id)).toEqual([]);
+        for (const row of [updated[0]!, updated.at(-1)!]) {
+          expect(row).toMatchObject({
+            threadId: destination.id,
+            resourceId: destination.resourceId,
+            role: 'assistant',
+            type: 'text',
+            content: { format: 2, parts: [{ type: 'text', text: row.id }] },
+          });
+        }
+      },
+      60000,
+    );
+  });
+
   describe('pending signals', () => {
     it('setSignalRun on a new run: the lock, then the update and the release with COMMIT', async () => {
       const thread = await storedThread();
