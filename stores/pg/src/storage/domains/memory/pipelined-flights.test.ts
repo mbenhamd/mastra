@@ -20,6 +20,7 @@ import type { Sent } from '../../test-utils';
 function kindOf(sql: string): string {
   if (/^(BEGIN|COMMIT|ROLLBACK)\b/.test(sql)) return sql.split(/\s/)[0]!;
   if (sql.includes(TABLE_MEMORY_RUN_FENCES)) return 'fence';
+  if (/^SELECT pg_advisory_xact_lock\b/.test(sql)) return 'advisory';
   if (/^SELECT[\s\S]*\bFOR (UPDATE|SHARE|NO KEY UPDATE)\b/.test(sql)) return 'lock';
   if (/^SELECT\b/.test(sql)) return 'read';
   if (/^INSERT[\s\S]*\bON CONFLICT\b/.test(sql)) return 'upsert';
@@ -152,26 +153,34 @@ describe.each([
   });
 
   describe('saveThread', () => {
-    it('sends one upsert, outside any transaction, without a fence', async () => {
+    // Thread saves wait for BEGIN on both pools. They take the lifecycle and working-memory
+    // advisory locks before reading the current owner and metadata under a row lock.
+    const saveTrips = (fenced: boolean, end: 'COMMIT' | 'ROLLBACK') => [
+      ['BEGIN'],
+      ...(fenced ? [['fence']] : []),
+      ['advisory'],
+      ['advisory'],
+      ['lock'],
+      ['upsert'],
+      [end],
+    ];
+
+    it('locks the thread before one upsert without a fence', async () => {
       const thread = createSampleThread();
       sent.length = 0;
       await memory.saveThread({ thread });
-      expect(sent.map(statement => kindOf(statement.sql))).toEqual(['upsert']);
+      expect(kinds(roundTrips(sent))).toEqual(saveTrips(false, 'COMMIT'));
+      expect((await memory.getThreadById({ threadId: thread.id }))?.title).toBe(thread.title);
     });
 
-    it('with a fence: BEGIN and the check, then the upsert with COMMIT', async () => {
+    it('checks the fence before taking locks and committing the upsert', async () => {
       const { current } = await takenOver();
       const thread = createSampleThread();
 
       const { trips, error } = await tripsOf(() => memory.saveThread({ thread, fence: current }));
 
       expect(error).toBeUndefined();
-      expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'fence'],
-          ['upsert', 'COMMIT'],
-        ]),
-      );
+      expect(trips).toEqual(saveTrips(true, 'COMMIT'));
       expect((await memory.getThreadById({ threadId: thread.id }))?.title).toBe(thread.title);
     });
 
@@ -184,11 +193,11 @@ describe.each([
 
       expect(isRunFenceConflictError(error)).toBe(true);
       expect(conflicts).toEqual([stale]);
-      expect(kinds(roundTrips(sent))).toEqual(expectedKinds([['BEGIN', 'fence'], ['ROLLBACK']]));
+      expect(kinds(roundTrips(sent))).toEqual([['BEGIN'], ['fence'], ['ROLLBACK']]);
       expect(await memory.getThreadById({ threadId: thread.id })).toBeNull();
     });
 
-    it('refuses a thread of another resource after its commit, as without flights', async () => {
+    it('rolls back a thread save for another resource', async () => {
       const { current } = await takenOver();
       const thread = await storedThread();
 
@@ -197,12 +206,7 @@ describe.each([
       );
 
       expect(String((error as Error)?.message)).toMatch(/belongs to a different resource/);
-      expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'fence'],
-          ['upsert', 'COMMIT'],
-        ]),
-      );
+      expect(trips).toEqual(saveTrips(true, 'ROLLBACK'));
       expect((await memory.getThreadById({ threadId: thread.id }))?.title).toBe(thread.title);
     });
 
@@ -215,15 +219,7 @@ describe.each([
 
       expect(codesOf(error)).toContain('22012');
       expect(codesOf(error)).not.toContain('25P02');
-      // On a pipelined pool the server answers the flight's COMMIT with ROLLBACK, so no ROLLBACK follows.
-      expect(trips).toEqual(
-        pipeline
-          ? [
-              ['BEGIN', 'fence'],
-              ['upsert', 'COMMIT'],
-            ]
-          : [['BEGIN'], ['fence'], ['upsert'], ['ROLLBACK']],
-      );
+      expect(trips).toEqual(saveTrips(true, 'ROLLBACK'));
       expect(await memory.getThreadById({ threadId: thread.id })).toBeNull();
     });
   });
@@ -231,22 +227,17 @@ describe.each([
   describe('updateThreadMetadata', () => {
     const patch = { mastra: { stateSignals: { s: 1 } } };
 
-    it('without a fence: BEGIN and the lock, then the update with COMMIT', async () => {
+    it('takes the working-memory lock before the row lock and commits the metadata update', async () => {
       const thread = await storedThread();
 
       const { trips, error } = await tripsOf(() => memory.updateThreadMetadata({ id: thread.id, update: () => patch }));
 
       expect(error).toBeUndefined();
-      expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'lock'],
-          ['update', 'COMMIT'],
-        ]),
-      );
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'advisory'], ['lock'], ['update', 'COMMIT']]));
       expect(await metadataOf(thread.id)).toEqual({ ...thread.metadata, ...patch });
     });
 
-    it('with a fence: BEGIN, the check and the lock, then the update with COMMIT', async () => {
+    it('checks the fence before locking and committing the metadata update', async () => {
       const { current } = await takenOver();
       const thread = await storedThread();
 
@@ -255,12 +246,7 @@ describe.each([
       );
 
       expect(error).toBeUndefined();
-      expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'fence', 'lock'],
-          ['update', 'COMMIT'],
-        ]),
-      );
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'fence'], ['advisory'], ['lock'], ['update', 'COMMIT']]));
       expect(await metadataOf(thread.id)).toEqual({ ...thread.metadata, ...patch });
     });
 
@@ -269,7 +255,7 @@ describe.each([
 
       const { trips } = await tripsOf(() => memory.updateThreadMetadata({ id: thread.id, update: () => undefined }));
 
-      expect(trips).toEqual(expectedKinds([['BEGIN', 'lock'], ['COMMIT']]));
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'advisory'], ['lock'], ['COMMIT']]));
     });
 
     it('returns null for a thread that is not stored', async () => {
@@ -285,27 +271,23 @@ describe.each([
       });
 
       expect(result).toBeNull();
-      expect(trips).toEqual(expectedKinds([['BEGIN', 'fence', 'lock'], ['COMMIT']]));
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'fence'], ['advisory'], ['lock'], ['COMMIT']]));
     });
 
-    // The flight throws the rejection first in position order, so the fence check must come first:
-    // behind a lock the server fails, its conflict would be lost and onConflict would not fire.
-    it("reports a stale writer's conflict once, even when the lock behind it fails", async () => {
+    it("reports a stale writer's conflict once before acquiring either lock", async () => {
       const { stale } = await takenOver();
       const thread = await storedThread();
-      failing.next = /^SELECT \* FROM .* FOR UPDATE/;
       sent.length = 0;
+      const update = vi.fn(() => patch);
 
       const { error, conflicts } = await inFenceScope(stale, () =>
-        memory.updateThreadMetadata({ id: thread.id, update: () => patch }),
+        memory.updateThreadMetadata({ id: thread.id, update }),
       );
 
       expect(isRunFenceConflictError(error)).toBe(true);
       expect(conflicts).toEqual([stale]);
-      // On a plain pool the check runs alone and the lock is never sent, as without flights.
-      expect(kinds(roundTrips(sent))).toEqual(
-        expectedKinds([['BEGIN', 'fence', 'lock'], ['ROLLBACK']], ['BEGIN', 'fence', 'ROLLBACK']),
-      );
+      expect(update).not.toHaveBeenCalled();
+      expect(kinds(roundTrips(sent))).toEqual(expectedKinds([['BEGIN', 'fence'], ['ROLLBACK']]));
       expect(await metadataOf(thread.id)).toEqual(thread.metadata);
     });
 
@@ -318,11 +300,8 @@ describe.each([
       expect(codesOf(error)).toContain('22012');
       expect(trips).toEqual(
         pipeline
-          ? [
-              ['BEGIN', 'lock'],
-              ['update', 'COMMIT'],
-            ]
-          : [['BEGIN'], ['lock'], ['update'], ['ROLLBACK']],
+          ? [['BEGIN', 'advisory'], ['lock'], ['update', 'COMMIT']]
+          : [['BEGIN'], ['advisory'], ['lock'], ['update'], ['ROLLBACK']],
       );
       expect(await metadataOf(thread.id)).toEqual(thread.metadata);
     });
@@ -342,7 +321,7 @@ describe.each([
       });
     });
 
-    it('BEGIN, the check and the lock, then the writes with COMMIT, without reading the thread first', async () => {
+    it('checks the fence before locking and saves without a pre-transaction read', async () => {
       const { current } = await takenOver();
       const thread = await storedThread();
       const messages = [message(thread), message(thread)];
@@ -352,10 +331,7 @@ describe.each([
       expect(error).toBeUndefined();
       expect(beforeBegin(sent)).toEqual([]);
       expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'fence', 'lock'],
-          ['upsert', 'update', 'COMMIT'],
-        ]),
+        expectedKinds([['BEGIN', 'fence'], ['advisory'], ['lock'], ['upsert', 'update', 'COMMIT']]),
       );
       expect((await messageIdsOf(thread.id)).sort()).toEqual(messages.map(m => m.id).sort());
     });
@@ -377,10 +353,7 @@ describe.each([
       expect(error).toBeUndefined();
       expect(beforeBegin(sent)).toEqual([]);
       expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'lock'],
-          ['upsert', 'update', 'COMMIT'],
-        ]),
+        expectedKinds([['BEGIN', 'advisory'], ['advisory'], ['advisory'], ['lock'], ['upsert', 'update', 'COMMIT']]),
       );
       for (const thread of saved) {
         const stored = await memory.getThreadById({ threadId: thread.id });
@@ -398,26 +371,23 @@ describe.each([
 
       expect(isRunFenceConflictError(error)).toBe(true);
       expect(conflicts).toEqual([stale]);
-      expect(kinds(roundTrips(sent))).toEqual(
-        expectedKinds([['BEGIN', 'fence', 'lock'], ['ROLLBACK']], ['BEGIN', 'fence', 'ROLLBACK']),
-      );
+      expect(kinds(roundTrips(sent))).toEqual(expectedKinds([['BEGIN', 'fence'], ['ROLLBACK']]));
       expect(await messageIdsOf(thread.id)).toEqual([]);
     });
 
-    it("reports a stale writer's conflict once, even when the lock behind it fails", async () => {
-      const { stale } = await takenOver();
+    it('rolls back once when the row lock fails after the fence passes', async () => {
+      const { current } = await takenOver();
       const thread = await storedThread();
       const messages = [message(thread)];
       failing.next = /FOR NO KEY UPDATE/;
       sent.length = 0;
 
-      const { error, conflicts } = await inFenceScope(stale, () => memory.saveMessages({ messages }));
+      const { error, conflicts } = await inFenceScope(current, () => memory.saveMessages({ messages }));
 
-      expect(isRunFenceConflictError(error)).toBe(true);
-      expect(conflicts).toEqual([stale]);
-      // On a plain pool the check runs alone and the lock is never sent, as without flights.
+      expect(codesOf(error)).toContain('22012');
+      expect(conflicts).toEqual([]);
       expect(kinds(roundTrips(sent))).toEqual(
-        expectedKinds([['BEGIN', 'fence', 'lock'], ['ROLLBACK']], ['BEGIN', 'fence', 'ROLLBACK']),
+        expectedKinds([['BEGIN', 'fence'], ['advisory'], ['lock'], ['ROLLBACK']]),
       );
       expect(await messageIdsOf(thread.id)).toEqual([]);
     });
@@ -473,7 +443,7 @@ describe.each([
         details: { threadId: thread.id },
       });
       expect(beforeBegin(sent)).toEqual([]);
-      expect(trips).toEqual(expectedKinds([['BEGIN', 'lock'], ['ROLLBACK']]));
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'advisory'], ['lock'], ['ROLLBACK']]));
       expect(await messageIdsOf(thread.id)).toEqual([]);
     });
 
@@ -524,11 +494,8 @@ describe.each([
       expect(codesOf(error)).not.toContain('25P02');
       expect(trips).toEqual(
         pipeline
-          ? [
-              ['BEGIN', 'lock'],
-              ['upsert', 'update', 'COMMIT'],
-            ]
-          : [['BEGIN'], ['lock'], ['upsert'], ['ROLLBACK']],
+          ? [['BEGIN', 'advisory'], ['lock'], ['upsert', 'update', 'COMMIT']]
+          : [['BEGIN'], ['advisory'], ['lock'], ['upsert'], ['ROLLBACK']],
       );
       expect(await messageIdsOf(thread.id)).toEqual([]);
     });
@@ -934,10 +901,6 @@ describe('memory writes behind a BEGIN the server refuses, on a pipelined pool',
   type Write = (m: MemoryStorage, run: Awaited<ReturnType<typeof prepared>>) => Promise<unknown>;
   const promised: [string, Write][] = [
     [
-      'a fenced thread save',
-      (m, { thread, fence }) => m.saveThread({ thread: { ...thread, title: 'changed' }, fence }),
-    ],
-    [
       'a thread metadata update',
       (m, { thread, fence }) => m.updateThreadMetadata({ id: thread.id, update: () => ({ changed: true }), fence }),
     ],
@@ -960,7 +923,7 @@ describe('memory writes behind a BEGIN the server refuses, on a pipelined pool',
     ],
   ];
 
-  it.each(promised)('%s sends only SELECTs behind BEGIN and writes nothing', async (_, write) => {
+  const checkRefusedBegin = async (write: Write, mode: 'serial' | 'pipelined') => {
     const run = await prepared();
     const { pool, store, sent, backend } = failingStore();
     try {
@@ -980,11 +943,25 @@ describe('memory writes behind a BEGIN the server refuses, on a pipelined pool',
         { timeout: 5_000, interval: 20 },
       );
       expect(await storedRows()).toEqual(before);
-      // It did send its first statements behind BEGIN, a row lock among them, and they only read and lock.
-      expect(sent.some(sql => /^SELECT\b[\s\S]*\bFOR (UPDATE|SHARE|NO KEY UPDATE)\b/.test(sql))).toBe(true);
-      for (const sql of sent) expect(sql).toMatch(/^SELECT\b/);
+      if (mode === 'serial') {
+        expect(sent).toEqual([]);
+      } else {
+        expect(sent.some(sql => /^SELECT\b[\s\S]*\bFOR (UPDATE|SHARE|NO KEY UPDATE)\b/.test(sql))).toBe(true);
+        for (const sql of sent) expect(sql).toMatch(/^SELECT\b/);
+      }
     } finally {
       await pool.end();
     }
+  };
+
+  it('sends nothing behind a refused BEGIN for a fenced thread save', async () => {
+    await checkRefusedBegin(
+      (m, { thread, fence }) => m.saveThread({ thread: { ...thread, title: 'changed' }, fence }),
+      'serial',
+    );
+  });
+
+  it.each(promised)('%s sends only SELECTs behind BEGIN and writes nothing', async (_, write) => {
+    await checkRefusedBegin(write, 'pipelined');
   });
 });
