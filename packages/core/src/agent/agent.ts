@@ -2034,7 +2034,7 @@ export class Agent<
   #trackThreadStreamPubSub(
     output: MastraModelOutput<any>,
     options: AgentExecutionOptionsBase<any> & { runId?: string },
-    completion?: Promise<void>,
+    completion?: Promise<unknown>,
   ) {
     void (completion ?? output._waitUntilFinished())
       .finally(() => this.#forgetThreadStreamPubSub(options))
@@ -2050,9 +2050,28 @@ export class Agent<
     options: OPTIONS,
     pubsub: PubSub,
     reservation: ThreadTurnReservation,
-    turnOptions?: { isResume?: boolean },
+    turnOptions?: { isResume?: boolean; claimedResume?: boolean },
   ): Promise<OPTIONS & { _pubsub: PubSub }> {
     const isReadOnlyThreadRun = isReadOnlyMemoryExecution(options.memory);
+    if (
+      turnOptions?.isResume &&
+      !reservation.owned &&
+      !isReadOnlyThreadRun &&
+      this.#getThreadTarget(options).threadId
+    ) {
+      reservation.release = agentThreadStreamRuntime.reserveRun(
+        options,
+        pubsub,
+        this.id,
+        turnOptions.claimedResume ? { claimedResume: true } : undefined,
+      );
+      reservation.owned = Boolean(reservation.release);
+      if (reservation.owned) {
+        reservation.target = this.#getThreadTarget(options);
+        this.#rememberThreadStreamPubSub(options, pubsub);
+        reservation.trackedPubSub = { runId: options.runId, ...reservation.target };
+      }
+    }
     await agentThreadStreamRuntime.waitForCrossAgentThreadRun(
       this as Agent<any, any, any, any>,
       options,
@@ -2060,7 +2079,12 @@ export class Agent<
       reservation.owned,
     );
     while (!reservation.owned && !isReadOnlyThreadRun && this.#getThreadTarget(options).threadId) {
-      reservation.release = agentThreadStreamRuntime.reserveRun(options, pubsub, this.id);
+      reservation.release = agentThreadStreamRuntime.reserveRun(
+        options,
+        pubsub,
+        this.id,
+        turnOptions?.claimedResume ? { claimedResume: true } : undefined,
+      );
       reservation.owned = Boolean(reservation.release);
       if (reservation.owned) {
         reservation.target = this.#getThreadTarget(options);
@@ -2127,6 +2151,7 @@ export class Agent<
     output: MastraModelOutput<any>,
     options: AgentExecutionOptionsBase<any> & { runId?: string; _pubsub: PubSub },
     reservation: ThreadTurnReservation,
+    registrationOptions?: { resumes?: boolean },
   ) {
     if (reservation.release && agentThreadStreamRuntime.isRunAborted(output.runId, options._pubsub)) {
       // PF-4402: the thread aborted this run while it was still preparing.
@@ -2145,6 +2170,7 @@ export class Agent<
       output,
       options as unknown as AgentExecutionOptions<any>,
       options._pubsub,
+      registrationOptions?.resumes ? { resumes: true } : undefined,
     );
     reservation.preparedAbortSignal = undefined;
     this.#trackThreadStreamPubSub(output, options, completion);
@@ -16147,6 +16173,7 @@ export class Agent<
         result.result as unknown as MastraModelOutput<OUTPUT>,
         preparedOptionsWithPubSub as unknown as AgentExecutionOptions<OUTPUT>,
         pubsub,
+        { resumes: true },
       );
       this.#trackThreadStreamPubSub(
         result.result as unknown as MastraModelOutput<OUTPUT>,
@@ -16456,17 +16483,11 @@ export class Agent<
         if (priorSegmentSettlement) await priorSegmentSettlement;
       }
       // Generation resumes must also refuse a thread taken by a successor, before
-      // reserving the thread clears the parked record.
+      // claiming or reserving the thread clears the parked record.
       await agentThreadStreamRuntime.reacquireParkedRunLease(runId, pubsub);
-      const preparedOptions = await this.#takeThreadTurn(mergedOptions, pubsub, reservation, { isResume: true });
-      fenceRequestContext = preparedOptions.requestContext ?? mergedOptions.requestContext;
-      if (persistedToolSurfaceFence && fenceRequestContext) {
-        stageToolSurfaceFenceRestore(fenceRequestContext, runId, persistedToolSurfaceFence);
-        stagedToolSurfaceFenceRestore = true;
-      }
-      // Upstream (#26688): claim the suspended agentic-loop row for exactly one resume, after every
-      // fork admission check above and immediately before the resumed loop starts. Released on any
-      // failure below (a no-op once the resumed run started executing) and by the loop at its end.
+      // Upstream (#26688): claim the suspended agentic-loop row for exactly one resume BEFORE
+      // taking thread ownership from the parked run, so a lost/failed claim leaves the parked
+      // run intact and only the winning process transfers the thread lease.
       resumeClaim = await this.#claimSuspendedAgenticLoopRun({
         resumeData,
         snapshot: existingSnapshot,
@@ -16474,6 +16495,15 @@ export class Agent<
         toolCallId: requestedToolCallId,
         method: 'resumeGenerate',
       });
+      const preparedOptions = await this.#takeThreadTurn(mergedOptions, pubsub, reservation, {
+        isResume: true,
+        claimedResume: true,
+      });
+      fenceRequestContext = preparedOptions.requestContext ?? mergedOptions.requestContext;
+      if (persistedToolSurfaceFence && fenceRequestContext) {
+        stageToolSurfaceFenceRestore(fenceRequestContext, runId, persistedToolSurfaceFence);
+        stagedToolSurfaceFenceRestore = true;
+      }
       const result = await this.#execute(
         {
           ...preparedOptions,
@@ -16532,9 +16562,9 @@ export class Agent<
       }
 
       output = result.result as MastraModelOutput<OUTPUT>;
-      // Replace the parked thread record with the resumed turn so completion releases the thread
-      // lease and drains queued input (and a re-suspension stays tracked).
-      this.#registerThreadTurn(output, preparedOptions, reservation);
+      // Replace the parked thread record (or take over the same-run lease from another process)
+      // so completion releases the thread lease and drains queued input (and a re-suspension stays tracked).
+      this.#registerThreadTurn(output, preparedOptions, reservation, { resumes: true });
     } catch (error) {
       await resumeClaim?.release();
       if (stagedToolSurfaceFenceRestore && fenceRequestContext) {

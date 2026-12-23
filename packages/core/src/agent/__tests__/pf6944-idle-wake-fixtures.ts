@@ -365,7 +365,14 @@ export async function queueFollowUpBehindSiblingDrain(ctx: IdleWakeContext) {
   expect(followUp.runId).toBe(sibling.runId);
   // As above: answered once the sibling's own lease attempt settles.
   void followUp.accepted.catch(() => {});
-  return { sibling, scope, followUpSignal, releaseSiblingAcquire, failSiblingAcquire };
+  return {
+    sibling,
+    scope,
+    followUpSignal,
+    followUpAccepted: followUp.accepted,
+    releaseSiblingAcquire,
+    failSiblingAcquire,
+  };
 }
 
 // How often a follow-up reached the winner plus how often the next local run takes it.

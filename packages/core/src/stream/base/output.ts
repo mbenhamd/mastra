@@ -1427,6 +1427,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
           ...(meta.observability ? { observability: meta.observability } : {}),
         },
       };
+      self.#toolCallStarted = true;
       self.#toolCalls.push(synthetic);
       self.#bufferedByStep.toolCalls.push(synthetic);
       self.#toolCallRepeats.record(synthetic.payload.toolCallId);

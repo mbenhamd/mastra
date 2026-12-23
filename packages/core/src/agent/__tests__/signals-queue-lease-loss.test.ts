@@ -1151,15 +1151,19 @@ describe('Agent signals: queued input drained to another process after lease los
       pubsub.onTransferLease = () => void pubsub.owners.set(key, 'remote-winner');
       pubsub.denyLeaseAcquisition = true;
       finishLocal();
-      await waitForCondition(() => forwards().length === 1);
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await waitForCondition(
+        () => forwards().length === 1 && runtime.getActiveThreadRunId({ resourceId, threadId }, pubsub) === undefined,
+      );
+      await pubsub.flush();
+      await nextTick();
 
       // The winner is done with the thread when the sender retries.
       pubsub.onTransferLease = undefined;
       pubsub.owners.delete(key);
       pubsub.denyLeaseAcquisition = false;
-      await send().accepted;
-      await new Promise(resolve => setTimeout(resolve, 40));
+      await expect(send().accepted).resolves.toMatchObject({ action: 'deliver' });
+      await pubsub.flush();
+      await nextTick();
 
       expect(ran).toEqual([]);
       expect(forwards()).toHaveLength(1);

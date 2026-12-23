@@ -41,9 +41,9 @@ export function requeueNotificationIfWakeFails({
   void (async () => {
     await output._waitUntilFinished();
     if (output.status !== 'failed') return;
-    // A finished model step may already have acted on the notification;
-    // delivering it again could repeat those actions.
-    if (output._hasFinishedModelStep()) return;
+    // A finished model step or started tool call may already have acted on the
+    // notification; delivering it again could repeat those actions.
+    if (output._hasFinishedModelStep() || output._hasStartedToolCall?.()) return;
 
     // Back off if the record was since read through the inbox or redelivered.
     // The delivery write already happened, so a `pending` or missing record here

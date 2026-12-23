@@ -21,11 +21,14 @@ function makeAgent(
   kind: 'approval' | 'suspend',
   options: {
     pubsub?: EventEmitterPubSub;
+    storage?: InMemoryStore;
     agentOverrides?: Record<string, unknown>;
     twoTools?: boolean;
+    toolDelayMs?: number;
   } = {},
 ) {
   const prompts: string[] = [];
+  let toolRuns = 0;
   const nextStep = (prompt: unknown[]) => {
     const serialized = JSON.stringify(prompt);
     prompts.push(serialized);
@@ -86,10 +89,12 @@ function makeAgent(
     ...(kind === 'approval' ? { requireApproval: true } : { suspendSchema: z.any(), resumeSchema: z.any() }),
     execute: async (_input: any, ctx: any) => {
       if (kind === 'suspend' && !ctx?.agent?.resumeData) return ctx.agent.suspend({ question: 'continue?' });
+      toolRuns++;
+      if (options.toolDelayMs) await new Promise(resolve => setTimeout(resolve, options.toolDelayMs));
       return { done: true };
     },
   } as any);
-  const storage = new InMemoryStore();
+  const storage = options.storage ?? new InMemoryStore();
   const pubsub = options.pubsub ?? new EventEmitterPubSub();
   const mastra = new Mastra({
     agents: {
@@ -107,7 +112,7 @@ function makeAgent(
     pubsub,
     logger: false,
   });
-  return { agent: mastra.getAgent('a'), prompts, pubsub, work };
+  return { agent: mastra.getAgent('a'), prompts, pubsub, storage, work, getToolRuns: () => toolRuns };
 }
 
 function createCountingAbortController() {
@@ -427,4 +432,240 @@ describe('generate() thread lifecycle, resumeGenerate(), and early-failure clean
       expect(toolRuns).toBe(1);
     },
   );
+
+  it.each([
+    { first: 'generate' as const, resume: 'generate' as const, subscribed: false },
+    { first: 'generate' as const, resume: 'generate' as const, subscribed: true },
+    { first: 'stream' as const, resume: 'generate' as const, subscribed: false },
+    { first: 'stream' as const, resume: 'generate' as const, subscribed: true },
+    { first: 'generate' as const, resume: 'stream' as const, subscribed: false },
+    { first: 'generate' as const, resume: 'stream' as const, subscribed: true },
+    { first: 'stream' as const, resume: 'stream' as const, subscribed: false },
+    { first: 'stream' as const, resume: 'stream' as const, subscribed: true },
+  ])(
+    'approves a $first()-parked run from another runtime via $resume (subscribed=$subscribed) with a slow tool and retires the parking runtime',
+    async ({ first, resume, subscribed }) => {
+      const pubsub = new EventEmitterPubSub();
+      const firstSide = makeAgent('approval', { pubsub });
+      const secondSide = makeAgent('approval', { pubsub, storage: firstSide.storage, toolDelayMs: 150 });
+      const otherRuntime = new AgentThreadStreamRuntime();
+      const other = agentInOtherProcess(secondSide.agent, otherRuntime);
+      let subscription: Awaited<ReturnType<typeof secondSide.agent.subscribeToThread>> | undefined;
+      try {
+        if (subscribed) {
+          subscription = await other.agent.subscribeToThread(thread);
+          void (async () => {
+            try {
+              for await (const _chunk of subscription!.stream) {
+                void _chunk;
+              }
+            } catch {
+              // ignore teardown
+            }
+          })();
+        }
+
+        let runId: string;
+        if (first === 'generate') {
+          const res = await firstSide.agent.generate('NEEDTOOL', { memory });
+          expect(res.finishReason).toBe('suspended');
+          runId = res.runId;
+        } else {
+          const s = await firstSide.agent.stream('NEEDTOOL', { memory });
+          await s.consumeStream();
+          expect(await s.finishReason).toBe('suspended');
+          runId = s.runId;
+        }
+
+        await vi.waitFor(async () => {
+          expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, firstSide.agent.getPubSub())).toBe(runId);
+          expect(await pubsub.getLeaseOwner(threadKey)).toBeTruthy();
+        });
+
+        let finishReason: string | undefined;
+        let text: string;
+        if (resume === 'generate') {
+          const resumed = await other.agent.approveToolCallGenerate({ runId, toolCallId: 'c1' });
+          finishReason = resumed.finishReason;
+          text = resumed.text;
+        } else {
+          const resumed = await other.agent.approveToolCall({ runId, toolCallId: 'c1' });
+          await resumed.consumeStream();
+          finishReason = await resumed.finishReason;
+          text = await resumed.text;
+        }
+
+        expect(finishReason).toBe('stop');
+        expect(text).toMatch(/^reply \d+$/);
+        expect(secondSide.getToolRuns()).toBe(1);
+
+        await vi.waitFor(async () => {
+          expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+          expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, firstSide.agent.getPubSub())).toBeUndefined();
+          expect(otherRuntime.getActiveThreadRunId(thread, secondSide.agent.getPubSub())).toBeUndefined();
+        });
+
+        // A follow-up signal sent on the parking runtime immediately wakes and reaches the model.
+        const beforeFollowUp = firstSide.prompts.length;
+        const followUp = firstSide.agent.sendSignal(
+          { type: 'user-message', contents: 'AFTER_CROSS_PROCESS_APPROVE' },
+          { ...thread, ifActive: { behavior: 'deliver' }, ifIdle: { behavior: 'wake' } },
+        );
+        expect((await followUp.accepted).action).toBe('wake');
+        await vi.waitFor(() => {
+          expect(firstSide.prompts.slice(beforeFollowUp).some(p => p.includes('AFTER_CROSS_PROCESS_APPROVE'))).toBe(
+            true,
+          );
+        });
+      } finally {
+        subscription?.unsubscribe();
+        other.restore();
+      }
+    },
+  );
+
+  it.each(['generate', 'stream'] as const)(
+    'cancels a busy-thread wait in %s() when caller abortSignal fires and cleans up listeners',
+    async method => {
+      let releaseFirst!: () => void;
+      const gate = new Promise<void>(resolve => {
+        releaseFirst = resolve;
+      });
+      const blockingModel = new MockLanguageModelV2({
+        doGenerate: async () => {
+          await gate;
+          return {
+            content: [{ type: 'text' as const, text: 'first done' }],
+            finishReason: 'stop' as const,
+            usage,
+            warnings: [],
+          };
+        },
+        doStream: async () => {
+          await gate;
+          return {
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              { type: 'text-start', id: 't' },
+              { type: 'text-delta', id: 't', delta: 'first done' },
+              { type: 'text-end', id: 't' },
+              { type: 'finish', finishReason: 'stop', usage },
+            ]),
+          };
+        },
+      });
+      const pubsub = new EventEmitterPubSub();
+      const storage = new InMemoryStore();
+      const mastra = new Mastra({
+        agents: {
+          a: new Agent({
+            id: 'busy-abort-agent',
+            name: 'busy-abort-agent',
+            instructions: 'Wait.',
+            model: blockingModel,
+            memory: new MockMemory({ storage }),
+          }),
+        },
+        storage,
+        pubsub,
+        logger: false,
+      });
+      const agent = mastra.getAgent('a');
+
+      const first = await agent.stream('hold thread', { memory });
+      const firstDone = first.consumeStream();
+      await vi.waitFor(() => {
+        expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, agent.getPubSub())).toBe(first.runId);
+      });
+
+      const { controller, liveListeners } = createCountingAbortController();
+      const waitingCall =
+        method === 'generate'
+          ? agent.generate('waiting caller', { memory, abortSignal: controller.signal })
+          : agent.stream('waiting caller', { memory, abortSignal: controller.signal });
+
+      setTimeout(() => controller.abort(new Error('caller cancelled wait')), 40);
+      await expect(waitingCall).rejects.toThrow('caller cancelled wait');
+      expect(liveListeners.size).toBe(0);
+
+      releaseFirst();
+      await firstDone;
+      await vi.waitFor(async () => {
+        expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, agent.getPubSub())).toBeUndefined();
+        expect(await pubsub.getLeaseOwner(threadKey)).toBeUndefined();
+      });
+
+      const after = await agent.generate('after cancel', { memory });
+      expect(after.finishReason).toBe('stop');
+      expect(after.text).toBe('first done');
+    },
+  );
+
+  it('removes abort listeners after a busy-thread wait resolves normally', async () => {
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>(resolve => {
+      releaseFirst = resolve;
+    });
+    let calls = 0;
+    const model = new MockLanguageModelV2({
+      doGenerate: async () => {
+        calls++;
+        if (calls === 1) await gate;
+        return {
+          content: [{ type: 'text' as const, text: `reply-${calls}` }],
+          finishReason: 'stop' as const,
+          usage,
+          warnings: [],
+        };
+      },
+      doStream: async () => {
+        calls++;
+        if (calls === 1) await gate;
+        return {
+          stream: convertArrayToReadableStream([
+            { type: 'stream-start', warnings: [] },
+            { type: 'text-start', id: 't' },
+            { type: 'text-delta', id: 't', delta: `reply-${calls}` },
+            { type: 'text-end', id: 't' },
+            { type: 'finish', finishReason: 'stop', usage },
+          ]),
+        };
+      },
+    });
+    const pubsub = new EventEmitterPubSub();
+    const storage = new InMemoryStore();
+    const mastra = new Mastra({
+      agents: {
+        a: new Agent({
+          id: 'busy-normal-agent',
+          name: 'busy-normal-agent',
+          instructions: 'Wait.',
+          model,
+          memory: new MockMemory({ storage }),
+        }),
+      },
+      storage,
+      pubsub,
+      logger: false,
+    });
+    const agent = mastra.getAgent('a');
+
+    const first = await agent.stream('hold thread', { memory });
+    const firstDone = first.consumeStream();
+    await vi.waitFor(() => {
+      expect(agentThreadStreamRuntime.getActiveThreadRunId(thread, agent.getPubSub())).toBe(first.runId);
+    });
+
+    const { controller, liveListeners } = createCountingAbortController();
+    const waiting = agent.generate('second turn', { memory, abortSignal: controller.signal });
+    setTimeout(() => releaseFirst(), 30);
+
+    await firstDone;
+    const second = await waiting;
+    expect(second.finishReason).toBe('stop');
+    expect(second.text).toBe('reply-2');
+    await vi.waitFor(() => {
+      expect(liveListeners.size).toBe(0);
+    });
+  });
 });
