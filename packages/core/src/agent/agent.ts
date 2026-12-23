@@ -20360,8 +20360,7 @@ export class Agent<
         } catch {
           if (settledResult && 'steps' in settledResult) {
             try {
-              const context =
-                typeof settledResult.steps === 'function' ? await settledResult.steps() : settledResult.steps;
+              const context = residentStepResults(settledResult.steps) ?? (await loadStepResults(settledResult.steps));
               return matchesOwn({ context, resumeLabels: settledResult.resumeLabels }) ? ownSiblings : undefined;
             } catch {
               // Fall back below if step extraction also fails.

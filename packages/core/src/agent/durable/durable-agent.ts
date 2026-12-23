@@ -60,6 +60,7 @@ import type { CoreTool } from '../../tools/types';
 import type { DynamicArgument } from '../../types';
 import { deepMerge, refreshStepToolsForCaller } from '../../utils';
 import { warnProcessLocalServerCache } from '../../workflows/evented/setup-warning';
+import { loadStepResults, residentStepResults } from '../../workflows/run-journal';
 import type {
   ShouldPersistSnapshotFn,
   WorkflowFinishCallbackResult,
@@ -6541,8 +6542,7 @@ export class DurableAgent<
         } catch {
           if (settledResult && 'steps' in settledResult) {
             try {
-              const context =
-                typeof settledResult.steps === 'function' ? await settledResult.steps() : settledResult.steps;
+              const context = residentStepResults(settledResult.steps) ?? (await loadStepResults(settledResult.steps));
               return matchesOwn({ context, resumeLabels: settledResult.resumeLabels }) ? ownSiblings : undefined;
             } catch {
               // Fall back below if step extraction also fails.

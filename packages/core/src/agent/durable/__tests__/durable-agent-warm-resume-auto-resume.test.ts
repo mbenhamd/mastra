@@ -1884,4 +1884,188 @@ describe('durable warm resume preserves run autoResumeSuspendedTools setting', (
     },
     20_000,
   );
+
+  it.each([
+    [false, true, true],
+    [true, false, true],
+    [false, true, false],
+    [true, false, false],
+  ] as const)(
+    'native-default storage v2 does not revive stale override (%s -> %s, fenced=%s) when a storage outage fails both post-Q1 verification reads after Q1 re-suspends',
+    async (initialAndB, overrideA, fenced) => {
+      const storage = new InMemoryStore();
+      const wfStore = (await storage.getStore('workflows')) as any;
+      if (!fenced) {
+        wfStore.supportsRunFencing = () => false;
+      }
+      const pubsubA = new EventEmitterPubSub();
+      const pubsubB = new EventEmitterPubSub();
+      const agentId = `warm-v2-outage-${initialAndB}-${overrideA}-${fenced}`;
+
+      const seenToolsByCall: Array<Record<string, any>> = [];
+      let modelCall = 0;
+
+      const askTool = createTool({
+        id: 'ask_step',
+        description: 'Ask a question with optional clarification',
+        inputSchema: z.object({ step: z.string() }),
+        resumeSchema: z.object({ answer: z.string() }),
+        outputSchema: z.object({ step: z.string(), answer: z.string() }),
+        execute: async (input, context) => {
+          const resumeData = context?.agent?.resumeData as { answer?: string } | undefined;
+          if (!resumeData?.answer) return context?.agent?.suspend({ step: input.step, stage: 'initial' });
+          if (resumeData.answer === 'clarify') return context?.agent?.suspend({ step: input.step, stage: 'clarify' });
+          return { step: input.step, answer: resumeData.answer };
+        },
+      });
+
+      const makeModel = () =>
+        new MockLanguageModelV2({
+          doStream: async ({ tools }: any) => {
+            modelCall += 1;
+            const toolMap: Record<string, any> = {};
+            for (const t of tools ?? []) {
+              if (t?.name) toolMap[t.name] = t;
+            }
+            seenToolsByCall.push(toolMap);
+            if (modelCall === 1) {
+              return {
+                stream: convertArrayToReadableStream([
+                  { type: 'stream-start', warnings: [] },
+                  {
+                    type: 'tool-call',
+                    toolCallId: 'call-q1',
+                    toolName: 'ask_step',
+                    input: JSON.stringify({ step: 'q1' }),
+                  },
+                  {
+                    type: 'tool-call',
+                    toolCallId: 'call-q2',
+                    toolName: 'ask_step',
+                    input: JSON.stringify({ step: 'q2' }),
+                  },
+                  {
+                    type: 'finish',
+                    finishReason: 'tool-calls',
+                    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                  },
+                ]),
+              };
+            }
+            return {
+              stream: convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                {
+                  type: 'tool-call',
+                  toolCallId: 'call-q3',
+                  toolName: 'ask_step',
+                  input: JSON.stringify({ step: 'q3' }),
+                },
+                {
+                  type: 'finish',
+                  finishReason: 'tool-calls',
+                  usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                },
+              ]),
+            };
+          },
+        });
+
+      const makeHost = (pubsub: EventEmitterPubSub) => {
+        const agent = new Agent({
+          id: agentId,
+          name: 'Warm V2 Outage Agent',
+          instructions: 'Ask parallel questions.',
+          model: makeModel(),
+          tools: { ask_step: askTool },
+          defaultOptions: { autoResumeSuspendedTools: overrideA },
+          durable: { executionEngine: 'default', storageVersion: 'v2' },
+        });
+        return new Mastra({ agents: { a: agent }, storage, pubsub, logger: false });
+      };
+
+      const mastraA = makeHost(pubsubA);
+      const mastraB = makeHost(pubsubB);
+
+      try {
+        const agentA = mastraA.getAgent('a');
+        const agentB = mastraB.getAgent('a');
+        const origLoad = wfStore.loadWorkflowSnapshot.bind(wfStore);
+        const origLoadSteps = wfStore.loadWorkflowRunSteps.bind(wfStore);
+        const readLabels = async (runId: string) =>
+          Object.keys((await origLoad({ workflowName: 'durable-agentic-loop', runId }))?.resumeLabels ?? {}).sort();
+
+        const gen = await agentA.generate('Ask two questions', {
+          maxSteps: 5,
+          autoResumeSuspendedTools: initialAndB,
+        });
+        expect(gen.finishReason).toBe('suspended');
+        const runId = gen.runId as string;
+        expect(await readLabels(runId)).toEqual(['call-q1', 'call-q2']);
+
+        // Simulate a storage v2 outage hitting both post-Q1 snapshot verification AND step loading
+        // right after Q1 re-suspends with overrideA: residentStepResults must see both Q1 and Q2 parked
+        // in memory and refuse to commit { Q2 } as pending siblings.
+        let snapshotOutageHit = false;
+        let stepReadAttemptedDuringOutage = false;
+        wfStore.loadWorkflowSnapshot = async (arg: any) => {
+          const snap = await origLoad(arg);
+          const flags = new Set(
+            [...JSON.stringify(snap ?? {}).matchAll(/"__autoResumeSuspendedTools":(true|false)/g)].map(m => m[1]),
+          );
+          if (
+            arg?.runId === runId &&
+            snap?.status === 'suspended' &&
+            flags.size === 2 &&
+            Object.keys(snap.resumeLabels ?? {}).length === 2
+          ) {
+            snapshotOutageHit = true;
+            throw new Error('storage outage on snapshot verification');
+          }
+          return snap;
+        };
+        wfStore.loadWorkflowRunSteps = async (arg: any) => {
+          if (snapshotOutageHit && arg?.runId === runId) {
+            stepReadAttemptedDuringOutage = true;
+            throw new Error('storage outage on step load');
+          }
+          return origLoadSteps(arg);
+        };
+
+        try {
+          const resA = await agentA.resumeStream(
+            { answer: 'clarify' },
+            { runId, toolCallId: 'call-q1', autoResumeSuspendedTools: overrideA },
+          );
+          await drainStream(resA.fullStream);
+        } finally {
+          wfStore.loadWorkflowSnapshot = origLoad;
+          wfStore.loadWorkflowRunSteps = origLoadSteps;
+        }
+        expect(snapshotOutageHit).toBe(true);
+        expect(stepReadAttemptedDuringOutage).toBe(false);
+        expect(await readLabels(runId)).toEqual(['call-q1', 'call-q2']);
+
+        // Host B finishes Q1 with initialAndB, leaving only Q2 parked.
+        const resB = await agentB.resumeStream(
+          { answer: 'b-done' },
+          { runId, toolCallId: 'call-q1', autoResumeSuspendedTools: initialAndB },
+        );
+        await drainStream(resB.fullStream);
+        await vi.waitFor(async () => expect(await readLabels(runId)).toEqual(['call-q2']), { timeout: 10_000 });
+
+        // Returning Host A resumes Q2 omitted: must use initialAndB, NOT stale overrideA.
+        const resA2 = await agentA.resumeGenerate({ answer: 'a-q2' }, { runId, toolCallId: 'call-q2' });
+        expect(resA2.finishReason).toBe('suspended');
+        const step2SchemaProps = seenToolsByCall[1]?.ask_step?.inputSchema?.properties ?? {};
+        expect('suspendedToolCallId' in step2SchemaProps).toBe(initialAndB);
+      } finally {
+        await mastraA.shutdown().catch(() => {});
+        await mastraB.shutdown().catch(() => {});
+        await pubsubA.close().catch(() => {});
+        await pubsubB.close().catch(() => {});
+      }
+    },
+    20_000,
+  );
 });
