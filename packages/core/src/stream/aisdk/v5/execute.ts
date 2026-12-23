@@ -365,8 +365,10 @@ function strictToolInputSchemas({ tools, activeTools, toolChoice }: StrictToolSo
   // in this count.
   const sent =
     model instanceof AISDKV5LanguageModel
-      ? (applyStrictForV2({ prompt: [], tools: prepared.tools } as unknown as LanguageModelV2CallOptions, model.provider)
-          .tools ?? [])
+      ? (applyStrictForV2(
+          { prompt: [], tools: prepared.tools } as unknown as LanguageModelV2CallOptions,
+          model.provider,
+        ).tools ?? [])
       : (prepared.tools ?? []);
   return sent
     .filter(tool => (tool as { strict?: unknown }).strict === true)
@@ -488,6 +490,14 @@ export function usesOpenAIStrictJsonSchema(
 
   // @ai-sdk/openai-compatible sends strict json_schema by default.
   return true;
+}
+
+/** Whether this is an Azure OpenAI request that goes out without strict json_schema. */
+export function sendsNonStrictAzureJsonSchema(
+  model: Parameters<typeof usesOpenAIStrictJsonSchema>[0],
+  providerOptions: SharedProviderOptions | undefined,
+): boolean {
+  return isAzureOpenAIProvider(model.provider) && !usesOpenAIStrictJsonSchema(model, providerOptions);
 }
 
 /**
@@ -1150,6 +1160,7 @@ export function execute<OUTPUT = undefined>({
           provider: model.provider,
           modelId: model.modelId,
           supportsStructuredOutputs: true,
+          nonStrictAzure: sendsNonStrictAzureJsonSchema(model, providerOptions),
         },
       })
     : undefined;

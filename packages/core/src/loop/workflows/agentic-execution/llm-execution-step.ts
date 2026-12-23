@@ -69,7 +69,7 @@ import {
 } from '../../../processors/trailing-assistant-guard';
 import { RequestContext } from '../../../request-context';
 import { getToolDefinitionsForTracing } from '../../../stream/aisdk/v5/compat/prepare-tools';
-import { execute, sendsNativeResponseFormat } from '../../../stream/aisdk/v5/execute';
+import { execute, sendsNativeResponseFormat, sendsNonStrictAzureJsonSchema } from '../../../stream/aisdk/v5/execute';
 import { DefaultStepResult } from '../../../stream/aisdk/v5/output-helpers';
 import { safeEnqueue } from '../../../stream/base';
 import { MastraModelOutput } from '../../../stream/base/output';
@@ -3002,6 +3002,7 @@ export function createLLMExecutionStep<TOOLS extends ToolSet = ToolSet, OUTPUT =
             toolCallStreaming,
             includeRawChunks,
             structuredOutput: currentStep.structuredOutput,
+            nonStrictAzure: sendsNonStrictAzureJsonSchema(currentStep.model, currentStep.providerOptions),
             // Cached chunks were already shaped by output processors in the
             // original call. Re-running them on replay would double up.
             outputProcessors: cachedResponse ? [] : outputProcessors,

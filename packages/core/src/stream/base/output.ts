@@ -1384,6 +1384,7 @@ export class MastraModelOutput<OUTPUT = undefined> extends MastraBase {
             provider: self.#model.provider ?? '',
             modelId: self.#model.modelId ?? '',
             supportsStructuredOutputs: true,
+            nonStrictAzure: self.#options.nonStrictAzure,
           },
         }),
       );
