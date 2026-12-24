@@ -1688,7 +1688,7 @@ type AgentThreadStreamRuntimeEvent =
       signal: SerializableAgentSignal;
       sourceId: string;
       preRun?: boolean;
-      /** The displaced execution is transferring its queue to its successor. */
+      /** Transfer of already queued input to a successor. A retry can come from the same source. */
       handoff?: boolean;
       /** The sender owns a local reservation for this run and already queued the signal in its own pre-run queue. */
       ownerQueued?: boolean;
@@ -2511,6 +2511,20 @@ export class AgentThreadStreamRuntime {
       const abortController = executing ? controller : undefined;
       const renewing = state.leaseRenewalTimers.has(runId);
       const abandoned = !renewing && !isFallback ? record.abandonedLease : undefined;
+      const key = state.threadKeysByRunId.get(runId) ?? this.#threadKey(record.resourceId, record.threadId);
+      const preserveAbandonedQueue = () => {
+        const activeRunId = state.activeThreadRunIds.get(key);
+        if (activeRunId !== undefined && activeRunId !== runId) return;
+        if (!this.#hasPendingThreadWork(state, key)) return;
+        if (record.registeredElsewhere) {
+          // A successor is already listening, so forward the queued input before this process closes its bus.
+          this.#handOffQueuedSignals(state, pubsub, key, record.runId, record.streamId);
+        } else {
+          // Keep the local queue until the successor's registration arrives. The registration handler will hand it
+          // off while this runtime still owns the control subscription.
+          state.lostRunsByThread.set(key, record);
+        }
+      };
       if (
         (!renewing && (!abandoned || abandoned.owner !== record.leaseOwner)) ||
         record.registeredElsewhere ||
@@ -2521,7 +2535,6 @@ export class AgentThreadStreamRuntime {
         this.#stopLeaseRenewal(resolved, runId);
         return;
       }
-      const key = state.threadKeysByRunId.get(runId) ?? this.#threadKey(record.resourceId, record.threadId);
       const leaseOwner = state.leaseOwners.get(runId) ?? record.leaseOwner ?? this.#threadLeaseOwner(resolved, runId);
       // From here the run's own end neither publishes nor gives up its lease: shutdown does both below.
       state.shutdownStreams.set(streamId, 'ending');
@@ -2564,6 +2577,7 @@ export class AgentThreadStreamRuntime {
           : true,
       ]);
       state.shutdownStreams.set(streamId, 'ended');
+      if (record.ownershipLost?.()) preserveAbandonedQueue();
       // Without a renewer we must still own that exact, unexpired lease. A successor ends its own stream.
       if (
         abandoned &&
@@ -3693,14 +3707,14 @@ export class AgentThreadStreamRuntime {
         // admission is a handoff, not a competing parked copy, even on a replica still observing.
         const admission = subscription.observedAdmissions.get(data.signal.id);
         if (admission) {
-          if (admission.sourceId !== data.sourceId) return;
+          if (!data.handoff || admission.sourceId !== data.sourceId) return;
           admission.handedOff = true;
         }
         if (!answersTo(runId)) return;
         if (data.ownerQueued) {
-          // The sender already owns a local reservation for this run and queued
-          // the signal in its own pre-run queue; do not mirror a second copy here.
-          subscription.admittedSignalIds.add(data.signal.id);
+          // Only the sender queued this input. A former host may later recover the run
+          // and receive that queue, so remember who can transfer it without claiming a local copy.
+          subscription.observedAdmissions.set(data.signal.id, { runId, sourceId: data.sourceId, fromParked: false });
           this.#dropAdmittedLocalSignal(state, key, data.signal.id);
           return;
         }
@@ -3721,11 +3735,11 @@ export class AgentThreadStreamRuntime {
         const retained = state.signalAdmissionsByThread.get(key)?.get(data.signal.id);
         const incoming = createSignal(data.signal);
         if (
+          data.handoff &&
           retained?.forwardedOnly &&
           data.sourceId !== undefined &&
           data.sourceId !== this.#getSourceId() &&
-          (retained.admittedBy === data.sourceId ||
-            (retained.admittedBy === undefined && data.handoff && retained.runId === runId))
+          (retained.admittedBy === data.sourceId || (retained.admittedBy === undefined && retained.runId === runId))
         ) {
           this.#forgetSignalAdmission(state, key, retained.runId, incoming);
         }
@@ -5862,6 +5876,7 @@ export class AgentThreadStreamRuntime {
         this.#readdressLocallyQueuedSignal(state, key, signal.id, runId);
         const delivered = await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
+          handoff: true,
           runId,
           signal: this.#serializeSignal(signal),
           sourceId: this.#getSourceId(),
@@ -12775,6 +12790,18 @@ export class AgentThreadStreamRuntime {
     for (const preRun of [true, false]) {
       const queues = preRun ? state.preRunSignalsByThread : state.pendingSignalsByThread;
       for (const signal of queues.get(key) ?? []) {
+        // Only relinquish admissions for input still in this queue. A later recovery
+        // can bring it back, while consumed and cancelled IDs stay closed to replay.
+        const subscription = state.threadControlSubscriptions.get(key);
+        const retained = state.signalAdmissionsByThread.get(key)?.get(signal.id);
+        if (retained && !subscription?.cancelledSignalIds.has(signal.id)) {
+          retained.forwardedOnly = true;
+          delete retained.admittedBy;
+          subscription?.admittedSignalIds.delete(signal.id);
+          subscription?.liveAdmittedSignalIds.delete(signal.id);
+          subscription?.parkedAdmittedSignalIds.delete(signal.id);
+          subscription?.observedAdmissions.delete(signal.id);
+        }
         this.#readdressLocallyQueuedSignal(state, key, signal.id, runId);
         void this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
@@ -13676,6 +13703,7 @@ export class AgentThreadStreamRuntime {
         this.#readdressLocallyQueuedSignal(state, key, first.signal.id, winner.runId);
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
+          handoff: true,
           runId: winner.runId,
           signal: this.#serializeSignal(first.signal),
           sourceId: this.#getSourceId(),
@@ -13724,6 +13752,7 @@ export class AgentThreadStreamRuntime {
         this.#readdressLocallyQueuedSignal(state, key, preRunSignal.id, winner.runId);
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
+          handoff: true,
           runId: winner.runId,
           signal: this.#serializeSignal(preRunSignal),
           sourceId: this.#getSourceId(),
@@ -13762,6 +13791,7 @@ export class AgentThreadStreamRuntime {
         this.#readdressLocallyQueuedSignal(state, key, signal.id, winner.runId);
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
+          handoff: true,
           runId: winner.runId,
           signal: this.#serializeSignal(signal),
           sourceId: this.#getSourceId(),
@@ -13820,6 +13850,7 @@ export class AgentThreadStreamRuntime {
         this.#readdressLocallyQueuedSignal(state, key, pendingIdle.signal.id, winner.runId);
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
+          handoff: true,
           runId: winner.runId,
           signal: this.#serializeSignal(pendingIdle.signal),
           sourceId: this.#getSourceId(),
@@ -14793,6 +14824,7 @@ export class AgentThreadStreamRuntime {
         }
         const published = await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
+          handoff: true,
           runId: winnerRunId,
           signal: this.#serializeSignal(pendingIdle.signal),
           sourceId: this.#getSourceId(),

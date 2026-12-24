@@ -6,6 +6,7 @@ Fixed durable and evented agents losing messages sent to a running thread, runni
 
 **Messages sent to a running thread**
 
+- A worker taking over a thread can receive queued messages even if it hosted an earlier turn. Retrying an answered message through the worker that answered it no longer looks like a queue transfer. Workers must still be connected to pass in-memory messages to each other.
 - A message sent to a thread while an `EventedAgent` run is in progress is now stored with that run when the storage supports it, as it already was for an `Agent` with `durable.executionEngine: 'evented'`. The run reads it at its next step, also when another process executes that step. For an `EventedAgent`, that process must have prepared, resumed or recovered the run itself. A `DurableAgent` on the default engine still keeps these messages in the memory of its process.
 - With stored signals, a message that arrives just as a run ends can now start the next turn. Before, it could be reported as delivered to the ended run and never be read.
 - A message sent while a run is still starting is reported as delivered once the run has taken it. If the run fails to start, the message is either kept for the thread's next turn, or `accepted` rejects with an error that says it can be sent again. Before, it could be reported as delivered and dropped, or `accepted` never settled.
