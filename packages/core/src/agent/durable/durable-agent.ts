@@ -5193,7 +5193,7 @@ export class DurableAgent<
         registerGlobalRunRegistryEntry(runId, registryEntry, this.#mastra);
         this.executionRunRegistry.registerWithMessageList(runId, registryEntry, messageList, { threadId, resourceId });
       }
-      await this.clearAbortOfReleasedRun(runId);
+      await this.clearAbortOfReleasedRun(runId, registryEntry);
       await this.#attachStreamPublisher(runId, { threadId, resourceId });
       const runtimeBindingId = registryEntry.runtimeBindingId;
       // The stream segment that currently owns this run id's shared state; a
@@ -7702,7 +7702,7 @@ export class DurableAgent<
       this.#coordinateRegistryCleanup(runId, registryEntry);
       registerGlobalRunRegistryEntry(runId, registryEntry, this.#mastra);
       this.executionRunRegistry.registerWithMessageList(runId, registryEntry, messageList, { threadId, resourceId });
-      await this.clearAbortOfReleasedRun(runId);
+      await this.clearAbortOfReleasedRun(runId, registryEntry);
       await this.#attachStreamPublisher(runId, { threadId, resourceId });
       const runtimeBindingId = registryEntry.runtimeBindingId;
 

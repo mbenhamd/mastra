@@ -290,6 +290,7 @@ import {
   ExtendedRunRegistry,
   isRunIdReboundFrom,
   markResumeInFlight,
+  deleteBoundRunRegistryEntry,
   deleteRunRegistryEntry,
   setRunRegistryEntry,
 } from './durable/run-registry';
@@ -14014,9 +14015,21 @@ export class Agent<
     if (!this.#isRunIdReboundFrom(runId, runtimeBindingId)) this.forgetStoppedRun(runId);
   }
 
-  /** Call before a new run uses its topic, whose id an aborted run may have had. */
-  protected clearAbortOfReleasedRun(runId: string): Promise<void> {
-    return this.#durableRuntime.clearAbortOfReleasedRun(runId);
+  /** A previous execution may have published an abort after releasing this run's topic. */
+  protected async clearAbortOfReleasedRun(
+    runId: string,
+    localEntry: RunRegistryEntry,
+    globalEntry = localEntry,
+  ): Promise<void> {
+    try {
+      await this.#durableRuntime.clearAbortOfReleasedRun(runId);
+    } catch (error) {
+      // No reader exists to release these registrations yet. A retry needs the old abort
+      // marker, and a successor installed while deletion was pending owns its own entries.
+      if (this.executionRunRegistry.get(runId) === localEntry) this.executionRunRegistry.cleanup(runId);
+      deleteBoundRunRegistryEntry(runId, globalEntry.runtimeBindingId, globalEntry);
+      throw error;
+    }
   }
 
   /** The run's stored status, or `undefined` when there is none or it can't be read. */
@@ -19552,7 +19565,7 @@ export class Agent<
       });
       const globalRegistryEntry = { ...registryEntry, messageList };
       setRunRegistryEntry(runId, globalRegistryEntry, this.#mastra);
-      await this.clearAbortOfReleasedRun(runId);
+      await this.clearAbortOfReleasedRun(runId, registryEntry, globalRegistryEntry);
       await this.#durableRuntime.attachStreamPublisher(runId, { threadId, resourceId });
       const segment = methodType === 'stream' ? this.#durableRuntime.beginSegment(runId) : undefined;
 
@@ -19804,6 +19817,8 @@ export class Agent<
       if (!workflowExecutionOwnsDetach) {
         detachExternalAbort();
         await closeUnstartedSignalRun(registryEntry.pendingSignalsStore, runId, this.logger);
+        // No workflow took ownership of the claim. Release it so the caller can retry the same id.
+        await executionFence.settle(async () => {});
       }
     }
   }

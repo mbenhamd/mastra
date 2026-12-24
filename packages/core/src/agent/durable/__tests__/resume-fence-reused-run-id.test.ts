@@ -326,6 +326,34 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
       expect((await (await storage.getStore('workflows'))!.listWorkflowRuns({})).runs).toEqual([]);
     });
 
+    it.skipIf(cannotReuse).each(['stream', 'generate'] as const)(
+      'allows a retry after topic deletion fails during %s startup',
+      async method => {
+        const stopped = await streamToApproval();
+        await suspensionStored();
+        // Publish the abort after the reader releases its topic. Once storage forgets the
+        // canceled run, the next start has to clear that old abort before it can read.
+        stopped.cleanup?.();
+        await stopped.abort();
+        expect(await storedStatus()).toBe('canceled');
+        await dropStoredRun();
+
+        const bus = agent.__getStreamBus()!.forRun(agent.__usesSharedRunLog()).pubsub;
+        const clear = vi.spyOn(bus, 'clearTopicOrThrow').mockRejectedValueOnce(new Error('topic unavailable'));
+        try {
+          await expect(agent[method]('Transfer 7', { runId })).rejects.toThrow('topic unavailable');
+          expect(clear).toHaveBeenCalledTimes(1);
+          const later = await streamToApproval(agent, {}, 7);
+          expect(clear).toHaveBeenCalledTimes(2);
+          expect(await approve()).toContain('finish');
+          expect(transfers).toEqual([7]);
+          later.cleanup?.();
+        } finally {
+          clear.mockRestore();
+        }
+      },
+    );
+
     it.skipIf(cannotReuse)('resumes a later run that reuses the id of an aborted run', async () => {
       const stopped = await streamToApproval();
       agent.abortRunStream(runId);
