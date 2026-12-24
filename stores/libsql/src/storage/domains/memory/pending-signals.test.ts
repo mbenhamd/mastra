@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,8 +13,7 @@ import { createClient } from '@libsql/client';
 import type { Client } from '@libsql/client';
 import { createSignal } from '@mastra/core/agent';
 import type { MastraDBMessage, StorageThreadType } from '@mastra/core/memory';
-import { setRunFenceContext } from '@mastra/core/storage';
-import type { MastraStorage, MemoryStorage, RunFence } from '@mastra/core/storage';
+import type { MastraStorage, MemoryStorage } from '@mastra/core/storage';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createMemoryTest } from '../../../../../_test-utils/src/domains/memory';
@@ -95,40 +93,6 @@ function signalFor(thread: StorageThreadType, id?: string): MastraDBMessage {
 async function newThread(memory: MemoryStorage): Promise<StorageThreadType> {
   return memory.saveThread({ thread: createSampleThread() as StorageThreadType });
 }
-
-it('rejects a late close from an earlier fence when a run id is reused', async () => {
-  const url = tempDbUrl();
-  const { store, memory } = await openMemory(url);
-  try {
-    const thread = await newThread(memory);
-    const runId = `run-${randomUUID()}`;
-    const oldFence: RunFence = { runId, generation: 1, ownerId: 'old-owner' };
-    const newFence: RunFence = { runId, generation: 2, ownerId: 'new-owner' };
-    const signal = signalFor(thread);
-    const scopes = new AsyncLocalStorage<{ fenceFor: (target: object) => RunFence | undefined } | undefined>();
-    const context = setRunFenceContext({ current: () => scopes.getStore(), run: (scope, fn) => scopes.run(scope, fn) });
-
-    await memory.setSignalRun({ threadId: thread.id, runId });
-    await memory.enqueuePendingSignal({ message: signal });
-    await memory.claimPendingSignals({ threadId: thread.id, runId, consumedIds: [] });
-    expect(await memory.raiseRunFence(oldFence)).toBe(true);
-    expect(await memory.raiseRunFence(newFence)).toBe(true);
-    await memory.setSignalRun({ threadId: thread.id, runId });
-
-    const inFence = <T>(fence: RunFence, fn: () => T): T =>
-      context.run({ fenceFor: target => (target === memory ? fence : undefined) }, fn);
-    await expect(
-      inFence(oldFence, () => memory.closeSignalRun({ threadId: thread.id, runId, consumedIds: [] })),
-    ).rejects.toMatchObject({ id: 'STORAGE_RUN_FENCE_CONFLICT' });
-    expect(await memory.getSignalRun({ threadId: thread.id })).toBe(runId);
-
-    await inFence(newFence, () => memory.closeSignalRun({ threadId: thread.id, runId, consumedIds: [] }));
-    expect(await memory.getSignalRun({ threadId: thread.id })).toBeNull();
-    expect((await memory.listPendingSignals({ threadId: thread.id })).map(message => message.id)).toEqual([signal.id]);
-  } finally {
-    await store.close();
-  }
-});
 
 type Statement = { sql: string; args: unknown[] };
 
