@@ -920,7 +920,7 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
   refusedByRunId?: string;
 };
 
-type ObservedAdmission = { sourceId: string; fromParked: boolean; handedOff?: boolean };
+type ObservedAdmission = { runId: string; sourceId: string; fromParked: boolean; handedOff?: boolean };
 
 type ThreadControlSubscription = {
   ready: Promise<void>;
@@ -928,8 +928,8 @@ type ThreadControlSubscription = {
   observers: number;
   ownedRunIds: Set<string>;
   admittedSignalIds: Set<string>;
-  /** For each run, the replica that admitted each signal can hand it to a recovering execution. */
-  observedAdmissionsByRun: Map<string, Map<string, ObservedAdmission>>;
+  /** Signal IDs survive a run change. Only the admitting replica can transfer a queued copy. */
+  observedAdmissions: Map<string, ObservedAdmission>;
   liveAdmittedSignalIds: Set<string>;
   parkedAdmittedSignalIds: Set<string>;
   /**
@@ -3631,7 +3631,7 @@ export class AgentThreadStreamRuntime {
         const runId = answersTo(data.runId) ? data.runId : forwardedSignalRunId(data.runId);
         // A sender retry is stale. Once the admitting owner forwards its own queue, a subsequent
         // admission is a handoff, not a competing parked copy, even on a replica still observing.
-        const admission = subscription.observedAdmissionsByRun.get(runId)?.get(data.signal.id);
+        const admission = subscription.observedAdmissions.get(data.signal.id);
         if (admission) {
           if (admission.sourceId !== data.sourceId) return;
           admission.handedOff = true;
@@ -3835,18 +3835,20 @@ export class AgentThreadStreamRuntime {
               const discarded = state.signalAdmissionsByThread.get(key)?.get(data.signalId);
               if (discarded?.runId === data.admittedRunId) discarded.forwardedOnly = true;
             }
-            const observed =
-              subscription.observedAdmissionsByRun.get(data.admittedRunId) ?? new Map<string, ObservedAdmission>();
-            const previous = observed.get(data.signalId);
+            const previous = subscription.observedAdmissions.get(data.signalId);
             // Mirror the admitting replicas' decision above, even when a parked admission arrives last.
             if (
               !previous ||
+              previous.runId !== data.admittedRunId ||
               (previous.handedOff && (data.receivedFrom === undefined || data.receivedFrom === previous.sourceId)) ||
               !data.fromParked ||
               (previous.fromParked && previous.sourceId < data.sourceId)
             ) {
-              observed.set(data.signalId, { sourceId: data.sourceId, fromParked: data.fromParked === true });
-              subscription.observedAdmissionsByRun.set(data.admittedRunId, observed);
+              subscription.observedAdmissions.set(data.signalId, {
+                runId: data.admittedRunId,
+                sourceId: data.sourceId,
+                fromParked: data.fromParked === true,
+              });
               // A sender can close its control subscription between forwarding and recovering the run.
               const sent = state.signalAdmissionsByThread.get(key)?.get(data.signalId);
               if (sent?.forwardedOnly && sent.runId === data.admittedRunId) sent.admittedBy = data.sourceId;
@@ -4107,7 +4109,7 @@ export class AgentThreadStreamRuntime {
       observers: 0,
       ownedRunIds,
       admittedSignalIds: new Set(),
-      observedAdmissionsByRun: new Map(),
+      observedAdmissions: new Map(),
       liveAdmittedSignalIds: new Set(),
       parkedAdmittedSignalIds: new Set(),
       cancelledSignalIds: new Set(),
@@ -4147,7 +4149,7 @@ export class AgentThreadStreamRuntime {
       return;
     subscription.ownedRunIds.clear();
     subscription.admittedSignalIds.clear();
-    subscription.observedAdmissionsByRun.clear();
+    subscription.observedAdmissions.clear();
     subscription.liveAdmittedSignalIds.clear();
     subscription.parkedAdmittedSignalIds.clear();
     subscription.cancelledSignalIds.clear();

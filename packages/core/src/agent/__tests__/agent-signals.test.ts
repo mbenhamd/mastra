@@ -7303,6 +7303,7 @@ describe('Agent signals', () => {
         { runId: 'previous', sourceId: 'owner', preRun: true, expected: 'pre-run' },
         { runId: 'previous', sourceId: 'owner', preRun: false, expected: 'pending' },
         { runId: 'successor', sourceId: 'owner', preRun: false, expected: 'pending' },
+        { runId: 'successor', sourceId: 'sender', preRun: false, expected: 'dropped' },
       ]) {
         const pubsub = new ControlledLeasePubSub();
         const runtime = new AgentThreadStreamRuntime();
