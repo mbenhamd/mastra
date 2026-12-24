@@ -3,7 +3,7 @@ import type { Mastra } from '../../mastra';
 import type { RequestContext } from '../../request-context';
 import type { MessageList } from '../message-list';
 import type { CreatedAgentSignal } from '../signals';
-import { pendingSignalsStoreOf, runTheRowExpiresWith, storedRowsToSignals } from '../stored-signals';
+import { canReadStoredSignal, pendingSignalsStoreOf, storedRowsToSignals } from '../stored-signals';
 import type { ThreadSignalsStore } from '../stored-signals';
 import { getRunRegistryEntry } from './run-registry';
 import type { DurableAgenticWorkflowInput } from './types';
@@ -32,7 +32,10 @@ export function inputSignalIds(messageList: MessageList): string[] {
 }
 
 type DurableRunInput = Partial<
-  Pick<DurableAgenticWorkflowInput, 'agentId' | 'agentVersionId' | 'requestContextEntries' | 'signalsStored'>
+  Pick<
+    DurableAgenticWorkflowInput,
+    'agentId' | 'agentVersionId' | 'requestContextEntries' | 'signalsStored' | 'runtimeBindingId'
+  >
 > & {
   state?: Partial<Pick<DurableAgenticWorkflowInput['state'], 'threadId' | 'resourceId' | 'scopeGrant'>>;
 };
@@ -185,19 +188,20 @@ export type StoredSignalDrain = {
 export async function claimStoredSignals({
   queue: { store, threadId },
   runId,
+  runtimeBindingId,
   consumed,
   logger,
 }: {
   queue: ThreadSignalsStore;
   runId: string;
+  runtimeBindingId: string | undefined;
   consumed: readonly string[];
   logger?: IMastraLogger;
 }): Promise<StoredSignalDrain> {
   const rows = await store.claimPendingSignals({ threadId, runId, consumedIds: [...consumed] });
   const ids = new Set(consumed);
   const deliverable = rows.filter(row => {
-    const onlyRunId = runTheRowExpiresWith(row);
-    if (onlyRunId === undefined || onlyRunId === runId) return true;
+    if (canReadStoredSignal(row, runId, runtimeBindingId)) return true;
     ids.add(row.id);
     return false;
   });
@@ -242,6 +246,7 @@ export function storedSignalDrain({
       return await claimStoredSignals({
         queue,
         runId,
+        runtimeBindingId: input?.runtimeBindingId,
         consumed: readConsumedSignalIds(await getState([CONSUMED_SIGNAL_IDS_KEY])),
         logger,
       });

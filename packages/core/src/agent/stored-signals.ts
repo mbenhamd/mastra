@@ -36,9 +36,30 @@ export async function pendingSignalsStoreOf(memory: MastraMemory | undefined): P
 /** Metadata key of a stored row that names the only run the signal may go to: it was sent with `ifActive.expireWithRun`. */
 const EXPIRES_WITH_RUN_KEY = 'expiresWithRunId';
 
-/** Mark a row before it is stored: only the run `runId` may take it. */
-export function expireRowWithRun(row: MastraDBMessage, runId: string): void {
-  row.content.metadata = { ...row.content.metadata, [EXPIRES_WITH_RUN_KEY]: runId };
+const EXPIRES_WITH_BINDING_KEY = 'expiresWithRunBindingId';
+
+/** A public run id can be reused after cleanup. Only the execution that accepted this row may take it. */
+export function expireRowWithRun(row: MastraDBMessage, runId: string, runtimeBindingId: string): void {
+  row.content.metadata = {
+    ...row.content.metadata,
+    [EXPIRES_WITH_RUN_KEY]: runId,
+    [EXPIRES_WITH_BINDING_KEY]: runtimeBindingId,
+  };
+}
+
+/** A row left by an interrupted close must not be delivered or shown under a replacement run. */
+export function canReadStoredSignal(
+  row: MastraDBMessage,
+  runId: string | null,
+  runtimeBindingId: string | undefined,
+): boolean {
+  const owner = runTheRowExpiresWith(row);
+  return (
+    owner === undefined ||
+    (owner === runId &&
+      runtimeBindingId !== undefined &&
+      row.content.metadata?.[EXPIRES_WITH_BINDING_KEY] === runtimeBindingId)
+  );
 }
 
 /**

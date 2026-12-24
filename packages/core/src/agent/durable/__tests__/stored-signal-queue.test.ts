@@ -30,6 +30,7 @@ import {
   AGENT_LEASE_TTL_MS as AGENT_THREAD_LEASE_TTL_MS,
 } from '../../run-ownership';
 import { createSignal } from '../../signals';
+import { expireRowWithRun } from '../../stored-signals';
 import { AgentThreadStreamRuntime, agentThreadStreamRuntime } from '../../thread-stream-runtime';
 import { agentThreadStreamKey, agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
 import { createEventedAgent } from '../create-evented-agent';
@@ -1506,6 +1507,33 @@ describe('drains of a storage-backed run', () => {
     expect(occurrences(prompts[1], 'CLAIM_ANSWER_LOST')).toBe(1);
     expect(signalChunksOf(chunks, 'CLAIM_ANSWER_LOST')).toHaveLength(1);
     expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+  });
+
+  it('keeps an expired signal from a replacement execution that reuses the same run id', async () => {
+    const { memoryStore, agent, mastra, scope } = setup({});
+    const runId = crypto.randomUUID();
+    const { threadId, resourceId } = scope;
+    await memoryStore.saveThread({
+      thread: { id: threadId, resourceId, title: '', createdAt: new Date(), updatedAt: new Date() },
+    });
+    await memoryStore.setSignalRun({ threadId, runId });
+    const old = createSignal({ type: 'user', contents: 'old execution only' }).toDBMessage(scope);
+    expireRowWithRun(old, runId, 'old');
+    await memoryStore.enqueuePendingSignal({ message: old, toRunId: runId });
+    // The old execution claimed the row, then its close was interrupted.
+    await memoryStore.claimPendingSignals({ threadId, runId, consumedIds: [] });
+    await memoryStore.setSignalRun({ threadId, runId });
+    const current = createSignal({ type: 'user', contents: 'new execution only' }).toDBMessage(scope);
+    expireRowWithRun(current, runId, 'new');
+    const ordinary = createSignal({ type: 'user', contents: 'any execution' }).toDBMessage(scope);
+    await memoryStore.enqueuePendingSignal({ message: current, toRunId: runId });
+    await memoryStore.enqueuePendingSignal({ message: ordinary, toRunId: runId });
+
+    const input = { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'new' };
+    const drained = await storedSignalDrain({ mastra, runId, input, getState: async () => ({}) })!();
+    expect(drained?.signals.map(signal => signal.id)).toEqual([current.id, ordinary.id]);
+    await closeStoredSignalRun({ mastra, runId, input, state: drained!.state });
+    expect(await memoryStore.listPendingSignals({ threadId })).toEqual([]);
   });
 
   it('claims and closes on a worker whose first resolution of the memory storage failed', async () => {

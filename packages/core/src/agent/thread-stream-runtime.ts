@@ -68,6 +68,7 @@ import { applyStateSignal } from './state-signals';
 import { createStoredRunSignals } from './stored-run-signals';
 import type { PreRunSignalDisposition, StoredRunSignals } from './stored-run-signals';
 import {
+  canReadStoredSignal,
   expireRowWithRun,
   maySignalsBeStored,
   resolveThreadSignalsStore,
@@ -1172,7 +1173,7 @@ type EndedThreadRun = Pick<
   AgentThreadRunRecord<any>,
   'agent' | 'streamOptions' | 'runId' | 'resourceId' | 'threadId' | 'signalsStore' | 'resolveSignalsStore' | 'produced'
 > &
-  Partial<Pick<AgentThreadRunRecord<any>, 'leaseOwner'>>;
+  Partial<Pick<AgentThreadRunRecord<any>, 'leaseOwner' | 'runtimeBindingId'>>;
 
 /** A run's store, or a resolution of it that settles in a write of the thread's stored signals. */
 type SignalsStoreRef = ThreadSignalsStore | Promise<ThreadSignalsStore | undefined>;
@@ -1377,7 +1378,10 @@ type AgentThreadRuntimeState = {
   /** Process-attempt lease owner tokens keyed by the stable public run id. */
   leaseOwnerTokensByRunId: Map<string, string>;
   /** Exact authenticated identity for the one current remote segment per thread. */
-  remoteStreamIdentityByThread: Map<string, { runId: string; streamId: string; leaseOwner: string; streamSeq: number }>;
+  remoteStreamIdentityByThread: Map<
+    string,
+    { runId: string; streamId: string; leaseOwner: string; streamSeq: number; runtimeBindingId?: string }
+  >;
   pendingOutputWaiters: Map<
     string,
     Array<{ resolve: (out: MastraModelOutput<any>) => void; reject: (error: Error) => void }>
@@ -1595,6 +1599,8 @@ type AgentThreadStreamRuntimeEvent =
       supersedes?: boolean;
       /** The run keeps the signals sent to it in storage. Absent when it does not, or from a release that never says. */
       signalsStored?: boolean;
+      /** Lets observers distinguish pending signals of different executions of a reused id. */
+      runtimeBindingId?: string;
       /** The stream's producers write it to the thread (see {@link AgentThreadRunRecord.produced}). Absent: relayed. */
       mode?: 'produced';
       /** The registration can still be discarded: the stream answers the run's suspension only once it runs. */
@@ -9649,7 +9655,7 @@ export class AgentThreadStreamRuntime {
       const waiter = waiters.take(signal.id);
       const expiresWithRun = runScoped.has(signal.id);
       const onlyRunId = expiresWithRun ? runId : undefined;
-      return this.#enqueueStoredSignal(state, key, store, signal, { runId, agent }, false, true, onlyRunId).then(
+      return this.#enqueueStoredSignal(state, key, store, signal, run, false, true, onlyRunId).then(
         written => {
           if (written === 'run-closed' && expiresWithRun) {
             this.#publishCancelledUserMessages(pubsub, key, [signal.id]);
@@ -10180,7 +10186,7 @@ export class AgentThreadStreamRuntime {
     key: string,
     storeRef: SignalsStoreRef,
     signal: CreatedAgentSignal,
-    to?: { runId: string; agent: Agent<any, any, any, any> },
+    to?: { runId: string; agent: Agent<any, any, any, any>; runtimeBindingId?: string },
     queued = false,
     keepWhenClosed = false,
     onlyRunId?: string,
@@ -10206,12 +10212,15 @@ export class AgentThreadStreamRuntime {
     key: string,
     store: ThreadSignalsStore,
     signal: CreatedAgentSignal,
-    to?: { runId: string; agent: Agent<any, any, any, any> },
+    to?: { runId: string; agent: Agent<any, any, any, any>; runtimeBindingId?: string },
     queued = false,
     onlyRunId?: string,
   ): Promise<'accepted' | 'run-closed'> {
     const message = signal.toDBMessage({ threadId: store.threadId, resourceId: store.resourceId });
-    if (onlyRunId !== undefined) expireRowWithRun(message, onlyRunId);
+    if (onlyRunId !== undefined) {
+      if (!to?.runtimeBindingId) return 'run-closed';
+      expireRowWithRun(message, onlyRunId, to.runtimeBindingId);
+    }
     const recordAccepted = state.storedSignals.stampNewRow(key, message);
     const written = await store.store.enqueuePendingSignal({
       message,
@@ -11765,7 +11774,7 @@ export class AgentThreadStreamRuntime {
         leaseOwner: record.leaseOwner,
         agentId: agent.id,
         generation: registrationOptions?.generation,
-        ...(this.#isStorageBacked(record) ? { signalsStored: true } : {}),
+        ...(this.#isStorageBacked(record) ? { signalsStored: true, runtimeBindingId: record.runtimeBindingId } : {}),
         ...(record.produced ? { mode: 'produced' as const } : {}),
         ...(registrationOptions?.discardIfUnregistered ? { discardable: true } : {}),
       });
@@ -11931,7 +11940,7 @@ export class AgentThreadStreamRuntime {
         agentId: agent.id,
         generation: registrationOptions.generation,
         supersedes: record.supersedes,
-        ...(this.#isStorageBacked(record) ? { signalsStored: true } : {}),
+        ...(this.#isStorageBacked(record) ? { signalsStored: true, runtimeBindingId: record.runtimeBindingId } : {}),
         ...(record.produced ? { mode: 'produced' as const } : {}),
       });
       registrationPublished = true;
@@ -14082,7 +14091,7 @@ export class AgentThreadStreamRuntime {
             state,
             pubsub,
             key,
-            { ...previousRun, runId: nextRunId, leaseOwner: undefined },
+            { ...previousRun, runId: nextRunId, leaseOwner: undefined, runtimeBindingId: undefined },
             store,
             false,
           );
@@ -14114,7 +14123,7 @@ export class AgentThreadStreamRuntime {
             state,
             pubsub,
             key,
-            { ...previousRun, runId: nextRunId, leaseOwner: undefined },
+            { ...previousRun, runId: nextRunId, leaseOwner: undefined, runtimeBindingId: undefined },
             store,
           );
         }
@@ -16944,6 +16953,7 @@ export class AgentThreadStreamRuntime {
                 streamId: data.streamId,
                 leaseOwner: data.leaseOwner,
                 streamSeq: data.streamSeq,
+                runtimeBindingId: data.runtimeBindingId,
               });
             }
           }
@@ -17785,7 +17795,15 @@ export class AgentThreadStreamRuntime {
     if (signalsStore) {
       try {
         const rows = await signalsStore.store.listPendingSignals({ threadId: signalsStore.threadId });
-        const live = rows.filter(row => [undefined, activeRunId()].includes(runTheRowExpiresWith(row)));
+        const current = activeRunId();
+        const local = current ? state.threadRunsById.get(current) : undefined;
+        const remote = state.remoteStreamIdentityByThread.get(key);
+        const binding = local
+          ? local.runtimeBindingId
+          : remote && remote.runId === current && remote.streamId === state.activeThreadStreamIds.get(key)
+            ? remote.runtimeBindingId
+            : undefined;
+        const live = rows.filter(row => canReadStoredSignal(row, current, binding));
         storedPending = storedRowsToSignals(live, (id, error) =>
           agent.__getLogger?.()?.warn('Skipped a stored agent signal this version cannot read', {
             threadId: options.threadId,
