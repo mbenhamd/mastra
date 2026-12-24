@@ -9181,6 +9181,7 @@ NODE
   fi
   assert_contains '--filter ./stores/libsql --fail-if-no-match exec tsc --noEmit' "$command_log"
   assert_contains '--filter ./stores/pg --fail-if-no-match exec tsc --noEmit' "$command_log"
+  assert_line_count 1 '--filter ./stores/pg --fail-if-no-match build:lib' "$command_log"
   assert_contains 'src/storage/domains/workflows/atomic-resume.test.ts' "$command_log"
   assert_contains 'postgres 127.0.0.1:5434' "$service_log"
 
@@ -11731,11 +11732,13 @@ NODE
   assert_contains 'Forcing PF-2044 owned suites to run for source-only changes:' "$output"
   assert_contains 'stores/libsql/src/storage/index.test.ts' "$output"
   assert_line_count 1 '--filter ./observability/mastra --fail-if-no-match build' "$command_log"
+  assert_line_count 1 '--filter ./stores/pg --fail-if-no-match build:lib' "$command_log"
   if ! awk '
-    $0 == "--filter ./observability/mastra --fail-if-no-match build" { built = 1 }
-    $0 == "--filter ./stores/libsql --fail-if-no-match exec tsc --noEmit" { exit !built }
+    $0 == "--filter ./observability/mastra --fail-if-no-match build" { observability = 1 }
+    $0 == "--filter ./stores/pg --fail-if-no-match build:lib" { pg = 1 }
+    $0 == "--filter ./stores/libsql --fail-if-no-match exec tsc --noEmit" { exit !(observability && pg) }
   ' "$command_log"; then
-    echo 'libSQL must build observability before checking the cross-process fixtures.' >&2
+    echo 'libSQL must build observability and PostgreSQL before checking the cross-process fixtures.' >&2
     cat "$command_log" >&2
     exit 1
   fi
@@ -18304,6 +18307,9 @@ if workspace_changed stores/pg; then
   run_with_validation_budget 600 pnpm --filter ./stores/pg --fail-if-no-match exec tsc --noEmit
   run_with_validation_budget 900 pnpm --filter ./stores/pg --fail-if-no-match build:lib
   run_with_validation_budget 600 pnpm --filter ./stores/pg --fail-if-no-match lint
+elif workspace_changed stores/libsql; then
+  # The libSQL dead-claim fixture imports PostgresStore even on libSQL-only changes.
+  run_with_validation_budget 900 pnpm --filter ./stores/pg --fail-if-no-match build:lib
 fi
 
 if workspace_changed stores/redis; then
