@@ -2712,6 +2712,10 @@ export class WorkflowsLibSQL extends WorkflowsStorage {
     return true;
   }
 
+  supportsExecutionGenerationDeletes(): boolean {
+    return true;
+  }
+
   async deleteWorkflowRunById({
     runId,
     workflowName,
@@ -2719,6 +2723,7 @@ export class WorkflowsLibSQL extends WorkflowsStorage {
     fence,
     expectedStatus,
     expectedGuardedOnlySnapshotId,
+    expectedExecutionGeneration,
   }: {
     runId: string;
     workflowName: string;
@@ -2726,13 +2731,18 @@ export class WorkflowsLibSQL extends WorkflowsStorage {
     fence?: RunFence;
     expectedStatus?: WorkflowRunStatus | WorkflowRunStatus[];
     expectedGuardedOnlySnapshotId?: string;
+    expectedExecutionGeneration?: string;
   }): Promise<void> {
     const check = this.#runFenceCheck(fence, runId, 'deleteWorkflowRunById');
-    const guarded = expectedStatus !== undefined || expectedGuardedOnlySnapshotId !== undefined;
+    const guarded =
+      expectedStatus !== undefined ||
+      expectedGuardedOnlySnapshotId !== undefined ||
+      expectedExecutionGeneration !== undefined;
     const matches = (record: Record<string, unknown>) =>
       (expectedStatus === undefined ||
         matchesExpectedWorkflowStatus(record.status as WorkflowRunStatus, expectedStatus)) &&
-      (expectedGuardedOnlySnapshotId === undefined || record.guardedOnlySnapshotId === expectedGuardedOnlySnapshotId);
+      (expectedGuardedOnlySnapshotId === undefined || record.guardedOnlySnapshotId === expectedGuardedOnlySnapshotId) &&
+      (expectedExecutionGeneration === undefined || record.executionGeneration === expectedExecutionGeneration);
     return this.executeWithRetry(async () => {
       try {
         if (storageVersion === 1 && !guarded) {
@@ -2750,7 +2760,10 @@ export class WorkflowsLibSQL extends WorkflowsStorage {
           if (check) await assertRunFence(tx, check);
           if (guarded && storageVersion !== 2) {
             const { rows } = await tx.execute({
-              sql: `SELECT json_extract(snapshot, '$.status') AS status, json_extract(snapshot, '$.guardedOnlySnapshotId') AS guardedOnlySnapshotId FROM ${TABLE_WORKFLOW_SNAPSHOT} WHERE workflow_name = ? AND run_id = ?`,
+              sql: `SELECT json_extract(snapshot, '$.status') AS status,
+                json_extract(snapshot, '$.guardedOnlySnapshotId') AS guardedOnlySnapshotId,
+                json_extract(snapshot, '$.executionGeneration') AS executionGeneration
+                FROM ${TABLE_WORKFLOW_SNAPSHOT} WHERE workflow_name = ? AND run_id = ?`,
               args: [workflowName, runId],
             });
             if (rows[0] && !matches(rows[0])) return;
@@ -2763,7 +2776,10 @@ export class WorkflowsLibSQL extends WorkflowsStorage {
             }
           }
           const run = await tx.execute({
-            sql: `SELECT stateShared, status, json_extract(header, '$.guardedOnlySnapshotId') AS guardedOnlySnapshotId FROM ${TABLE_WORKFLOW_RUNS} WHERE workflow_name = ? AND run_id = ?`,
+            sql: `SELECT stateShared, status,
+                json_extract(header, '$.guardedOnlySnapshotId') AS guardedOnlySnapshotId,
+                json_extract(header, '$.executionGeneration') AS executionGeneration
+                FROM ${TABLE_WORKFLOW_RUNS} WHERE workflow_name = ? AND run_id = ?`,
             args: [workflowName, runId],
           });
           if (guarded && run.rows[0] && !matches(run.rows[0])) return;

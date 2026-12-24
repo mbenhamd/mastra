@@ -4313,6 +4313,10 @@ export class WorkflowsInMemory extends WorkflowsStorage {
     return true;
   }
 
+  supportsExecutionGenerationDeletes(): boolean {
+    return true;
+  }
+
   async deleteWorkflowRunById({
     runId,
     workflowName,
@@ -4320,6 +4324,7 @@ export class WorkflowsInMemory extends WorkflowsStorage {
     fence,
     expectedStatus,
     expectedGuardedOnlySnapshotId,
+    expectedExecutionGeneration,
   }: {
     runId: string;
     workflowName: string;
@@ -4327,16 +4332,24 @@ export class WorkflowsInMemory extends WorkflowsStorage {
     fence?: RunFence;
     expectedStatus?: WorkflowRunStatus | WorkflowRunStatus[];
     expectedGuardedOnlySnapshotId?: string;
+    expectedExecutionGeneration?: string;
   }): Promise<void> {
     this.assertFence(fence, runId, 'deleteWorkflowRunById');
     const key = this.getWorkflowKey(workflowName, runId);
-    if (expectedStatus !== undefined || expectedGuardedOnlySnapshotId !== undefined) {
+    if (
+      expectedStatus !== undefined ||
+      expectedGuardedOnlySnapshotId !== undefined ||
+      expectedExecutionGeneration !== undefined
+    ) {
       const header = storageVersion === 1 ? undefined : this.db.workflowRunHeaders.get(key)?.header;
       const stored = storageVersion === 2 ? undefined : this.db.workflows.get(key)?.snapshot;
       const snapshot = typeof stored === 'string' ? (JSON.parse(stored) as WorkflowRunState) : stored;
       for (const record of [header, snapshot]) {
         if (!record) continue;
         if (expectedStatus !== undefined && !matchesExpectedWorkflowStatus(record.status, expectedStatus)) return;
+        if (expectedExecutionGeneration !== undefined && record.executionGeneration !== expectedExecutionGeneration) {
+          return;
+        }
         if (
           expectedGuardedOnlySnapshotId !== undefined &&
           record.guardedOnlySnapshotId !== expectedGuardedOnlySnapshotId

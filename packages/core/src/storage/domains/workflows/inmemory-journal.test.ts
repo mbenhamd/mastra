@@ -195,6 +195,32 @@ describe('WorkflowsInMemory v1 methods on storage v2 runs', () => {
       expect(await store.loadWorkflowSnapshot({ ...run, storageVersion })).toBeNull();
     },
   );
+
+  it('leaves both canceled records when either storage version belongs to a newer execution', async () => {
+    const { store } = setup();
+    await store.persistWorkflowSnapshot({
+      ...run,
+      snapshot: makeSnapshot(run.runId, { status: 'canceled', executionGeneration: 'old' }),
+    });
+    await store.writeWorkflowRunCheckpoint({
+      ...run,
+      header: makeHeader(run.runId, { status: 'canceled', executionGeneration: 'new' }),
+      steps: {},
+      state: {},
+    });
+    const guard = { ...run, expectedStatus: 'canceled' as const, expectedExecutionGeneration: 'old' };
+    await store.deleteWorkflowRunById(guard);
+    expect(await store.loadWorkflowSnapshot({ ...run, storageVersion: 1 })).toMatchObject({
+      executionGeneration: 'old',
+    });
+    expect(await store.loadWorkflowSnapshot({ ...run, storageVersion: 2 })).toMatchObject({
+      executionGeneration: 'new',
+    });
+
+    await store.deleteWorkflowRunById({ ...guard, storageVersion: 1 });
+    expect(await store.loadWorkflowSnapshot({ ...run, storageVersion: 1 })).toBeNull();
+    expect(await store.loadWorkflowSnapshot(run)).toMatchObject({ executionGeneration: 'new' });
+  });
 });
 
 describe('WorkflowsInMemory storage v2 methods', () => {

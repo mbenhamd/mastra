@@ -3,7 +3,7 @@
  * reuses the caller-supplied run id stays resumable and keeps its snapshot.
  */
 import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-sdk-v5/test';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
@@ -200,6 +200,88 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
       expect(await storedRun()).toBeFalsy();
       run.cleanup?.();
     });
+
+    it.skipIf(engine !== 'durable' || storageVersion !== 1)(
+      'does not delete a replacement canceled execution row created during stopped-run cleanup',
+      async () => {
+        const run = await streamToApproval();
+        expect(agent.abortRunStream(runId)).toBe(true);
+        await vi.waitFor(async () => {
+          await expect(storedRun()).resolves.toMatchObject({ snapshot: { status: 'canceled' } });
+        });
+
+        const workflows = await storage.getStore('workflows');
+        assert.isDefined(workflows);
+        const oldExecution = await workflows.getWorkflowRunById({
+          workflowName: DurableStepIds.AGENTIC_EXECUTION,
+          runId,
+        });
+        assert.isDefined(oldExecution);
+        const oldSnapshot =
+          typeof oldExecution.snapshot === 'string' ? JSON.parse(oldExecution.snapshot) : oldExecution.snapshot;
+        const oldInput = oldSnapshot.context?.input ?? {};
+        const oldBindingId = oldInput.runtimeBindingId;
+        expect(oldBindingId).toBeTypeOf('string');
+        const oldExecutionGeneration = oldSnapshot.executionGeneration;
+        expect(oldExecutionGeneration).toBeTypeOf('string');
+
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_EXECUTION,
+          runId,
+          resourceId: oldExecution.resourceId,
+          snapshot: {
+            ...oldSnapshot,
+            status: 'canceled',
+          },
+        });
+
+        const originalDelete = workflows.deleteWorkflowRunById.bind(workflows);
+        let replacementPersisted = false;
+        const deleteSpy = vi.spyOn(workflows, 'deleteWorkflowRunById').mockImplementation(async args => {
+          if (!replacementPersisted && args.workflowName === DurableStepIds.AGENTIC_EXECUTION && args.runId === runId) {
+            replacementPersisted = true;
+            await workflows.persistWorkflowSnapshot({
+              workflowName: DurableStepIds.AGENTIC_EXECUTION,
+              runId,
+              resourceId: oldExecution.resourceId,
+              snapshot: {
+                ...oldSnapshot,
+                status: 'canceled',
+                executionGeneration: `${oldExecutionGeneration}-replacement`,
+                context: {
+                  ...oldSnapshot.context,
+                  input: {
+                    ...oldInput,
+                    runtimeBindingId: `${oldBindingId}-replacement`,
+                  },
+                },
+              },
+            });
+          }
+          return originalDelete(args);
+        });
+
+        try {
+          await expect(approve()).rejects.toMatchObject({ id: 'AGENT_RESUME_ABORTED_RUN' });
+        } finally {
+          deleteSpy.mockRestore();
+        }
+
+        expect(replacementPersisted).toBe(true);
+        await expect(
+          workflows.getWorkflowRunById({
+            workflowName: DurableStepIds.AGENTIC_EXECUTION,
+            runId,
+          }),
+        ).resolves.toMatchObject({
+          snapshot: {
+            status: 'canceled',
+            executionGeneration: `${oldExecutionGeneration}-replacement`,
+          },
+        });
+        run.cleanup?.();
+      },
+    );
 
     // With storage v1 an evented run needs its iterations admitted by the store, which never admits one under the id of
     // a run it saw canceled.

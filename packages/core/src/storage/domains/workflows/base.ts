@@ -1072,11 +1072,18 @@ export abstract class WorkflowsStorage extends StorageDomain {
     return false;
   }
 
+  /** Whether a delete can atomically check the execution generation, in addition to the other guards. */
+  supportsExecutionGenerationDeletes(): boolean {
+    return false;
+  }
+
   /**
    * `expectedStatus` and `expectedGuardedOnlySnapshotId` are optional compare-and-delete guards,
    * honored only by adapters where `supportsGuardedRunDeletes()` is true: when the run is stored (in
    * `storageVersion`'s store, or in either without it) with a status that is not one of these
-   * values, or without that `guardedOnlySnapshotId`, nothing is deleted.
+   * values, or without that `guardedOnlySnapshotId`, nothing is deleted. On stores that also support
+   * `supportsExecutionGenerationDeletes()`, a supplied `expectedExecutionGeneration` must match
+   * every stored version. A missing generation does not match.
    */
   abstract deleteWorkflowRunById(args: {
     runId: string;
@@ -1085,5 +1092,6 @@ export abstract class WorkflowsStorage extends StorageDomain {
     fence?: RunFence;
     expectedStatus?: WorkflowRunStatus | WorkflowRunStatus[];
     expectedGuardedOnlySnapshotId?: string;
+    expectedExecutionGeneration?: string;
   }): Promise<void>;
 }

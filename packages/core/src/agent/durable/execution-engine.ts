@@ -674,15 +674,17 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
       }
       const snapshot = (await this.#loadRow(workflowsStore, workflowName, rowRunId))?.snapshot;
       if (!snapshot || getDurableWorkflowInput(snapshot)?.runtimeBindingId !== runtimeBindingId) continue;
-      // No later run is stored as canceled before it was itself stopped, so that status tells the stopped rows from
-      // those of a run that took the id since the read. A run still saving its suspension changes status on its own,
-      // so it can't be guarded that way.
-      const guard = guarded && snapshot.status === 'canceled';
-      if (guardedOnly && !guard) continue;
+      // A replacement may itself be canceled between this read and the delete. Match the generation
+      // under the store's write lock. A cleanup on behalf of another caller must leave legacy rows
+      // without that identity (or a store that can't compare it) in place.
+      const generation = workflowsStore.supportsExecutionGenerationDeletes() ? snapshot.executionGeneration : undefined;
+      const canceled = guarded && snapshot.status === 'canceled';
+      if (guardedOnly && (!canceled || !generation)) continue;
       await workflowsStore.deleteWorkflowRunById({
         runId: rowRunId,
         workflowName,
-        ...(guard ? { expectedStatus: 'canceled' as const } : {}),
+        ...(canceled ? { expectedStatus: 'canceled' as const } : {}),
+        ...(generation ? { expectedExecutionGeneration: generation } : {}),
       });
     }
   }
