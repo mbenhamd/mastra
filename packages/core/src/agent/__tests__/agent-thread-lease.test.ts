@@ -34,6 +34,36 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000) {
   }
 }
 
+function stalledWorkflowAgent(stall: 'status' | 'ownership') {
+  let markStarted!: () => void;
+  const started = new Promise<void>(resolve => {
+    markStarted = resolve;
+  });
+  const agent = {
+    id: 'stalled-workflow-status-agent',
+    getMastraInstance: () => ({
+      getStorage: () => ({
+        getStore: async (name: string) =>
+          name === 'workflows'
+            ? {
+                loadWorkflowRunStatus: async () => {
+                  if (stall === 'ownership') return 'suspended';
+                  markStarted();
+                  return new Promise<never>(() => {});
+                },
+                supportsRunFencing: async () => true,
+                getRunOwnership: async () => {
+                  markStarted();
+                  return new Promise<never>(() => {});
+                },
+              }
+            : undefined,
+      }),
+    }),
+  } as unknown as Agent<any, any, any, any>;
+  return { agent, started };
+}
+
 /**
  * Minimal in-memory pubsub that also implements LeaseProvider, mirroring
  * ControlledLeasePubSub in agent-signals.test.ts (copied, not imported, to
@@ -167,6 +197,36 @@ describe('registerRun thread lease', () => {
     // Release is fire-and-forget inside the completion watcher's finally —
     // poll rather than asserting immediately.
     await waitForCondition(() => pubsub.owners.get(key) === undefined);
+  });
+
+  it.each([
+    ['wait', 'status'],
+    ['claim', 'status'],
+    ['wait', 'ownership'],
+    ['claim', 'ownership'],
+  ] as const)('aborts a lease %s while workflow %s storage is stalled', async (mode, stall) => {
+    const runtime = new AgentThreadStreamRuntime();
+    const pubsub = new ControlledLeasePubSub();
+    const { agent, started } = stalledWorkflowAgent(stall);
+    const threadId = `stalled-status-${mode}-thread`;
+    const resourceId = `stalled-status-${mode}-user`;
+    const key = [resourceId, threadId].join(AGENT_THREAD_KEY_SEPARATOR);
+    pubsub.owners.set(key, 'remote-run');
+    const abort = new AbortController();
+    const options = {
+      runId: `${mode}-run`,
+      memory: { thread: threadId, resource: resourceId },
+      abortSignal: abort.signal,
+    };
+
+    const waiting =
+      mode === 'wait'
+        ? runtime.waitForThreadLease(agent, options, pubsub)
+        : runtime.claimThreadLease(agent, options, pubsub);
+    await started;
+    abort.abort(new Error('lease wait cancelled by caller'));
+
+    await expect(waiting).rejects.toThrow('lease wait cancelled by caller');
   });
 
   it('does not release a lease taken over by a cross-instance resume when the origin suspended record expires', async () => {

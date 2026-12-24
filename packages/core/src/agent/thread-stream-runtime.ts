@@ -4500,21 +4500,26 @@ export class AgentThreadStreamRuntime {
   async #readStoredRunStatus(
     agent: Agent<any, any, any, any>,
     runId: string,
+    abortSignal?: AbortSignal,
   ): Promise<WorkflowRunStatus | 'missing' | undefined> {
     try {
-      const workflowsStore = await agent.getMastraInstance?.()?.getStorage?.()?.getStore('workflows');
-      if (!workflowsStore) return undefined;
-      const workflowNames = new Set([AGENTIC_LOOP_WORKFLOW_ID, DurableStepIds.AGENTIC_LOOP]);
-      const advertisedLoopWorkflowName = (agent as Partial<Pick<DurableAgentLike, 'durableLoopWorkflowName'>>)
-        .durableLoopWorkflowName;
-      if (typeof advertisedLoopWorkflowName === 'string') workflowNames.add(advertisedLoopWorkflowName);
-      // Status only: the full run would pull a multi-megabyte snapshot into memory.
-      for (const workflowName of workflowNames) {
-        const status = await workflowsStore.loadWorkflowRunStatus({ runId, workflowName });
-        if (typeof status === 'string') return status;
-      }
-      return 'missing';
+      const read = async (): Promise<WorkflowRunStatus | 'missing' | undefined> => {
+        const workflowsStore = await agent.getMastraInstance?.()?.getStorage?.()?.getStore('workflows');
+        if (!workflowsStore) return undefined;
+        const workflowNames = new Set([AGENTIC_LOOP_WORKFLOW_ID, DurableStepIds.AGENTIC_LOOP]);
+        const advertisedLoopWorkflowName = (agent as Partial<Pick<DurableAgentLike, 'durableLoopWorkflowName'>>)
+          .durableLoopWorkflowName;
+        if (typeof advertisedLoopWorkflowName === 'string') workflowNames.add(advertisedLoopWorkflowName);
+        // Status only: the full run would pull a multi-megabyte snapshot into memory.
+        for (const workflowName of workflowNames) {
+          const status = await workflowsStore.loadWorkflowRunStatus({ runId, workflowName });
+          if (typeof status === 'string') return status;
+        }
+        return 'missing';
+      };
+      return await this.#awaitLeaseRead(read, abortSignal, undefined);
     } catch {
+      if (abortSignal?.aborted) throw this.#abortError(abortSignal);
       return undefined;
     }
   }
@@ -9921,24 +9926,21 @@ export class AgentThreadStreamRuntime {
    */
   async #readRunClaimInTime(
     run: Pick<EndedThreadRun, 'agent' | 'runId'>,
+    abortSignal?: AbortSignal,
   ): Promise<'live' | 'released' | 'unknown' | 'unfenced'> {
-    let giveUp: ReturnType<typeof setTimeout> | undefined;
-    const read = (async function readRunClaim() {
+    const read = async () => {
       const store = await run.agent.getMastraInstance?.()?.getStorage?.()?.getStore('workflows');
       if (!store || !(await store.supportsRunFencing())) return 'unfenced' as const;
       return (await store.getRunOwnership({ runId: run.runId }))?.live === true
         ? ('live' as const)
         : ('released' as const);
-    })();
-    return Promise.race([
-      read,
-      new Promise<'unknown'>(resolve => {
-        giveUp = setTimeout(() => resolve('unknown'), AGENT_THREAD_LEASE_RENEW_INTERVAL_MS);
-        giveUp.unref?.();
-      }),
-    ])
-      .catch(() => 'unknown' as const)
-      .finally(() => clearTimeout(giveUp));
+    };
+    try {
+      return await this.#awaitLeaseRead(read, abortSignal, 'unknown');
+    } catch (error) {
+      if (abortSignal?.aborted) throw error;
+      return 'unknown';
+    }
   }
 
   /**
@@ -15134,6 +15136,25 @@ export class AgentThreadStreamRuntime {
     });
   }
 
+  /** Bound a storage read without letting a timeout or cancellation become proof the lease is idle. */
+  async #awaitLeaseRead<T>(read: () => Promise<T>, signal: AbortSignal | undefined, timeoutValue: T): Promise<T> {
+    if (signal?.aborted) throw this.#abortError(signal);
+    let timer: ReturnType<typeof setTimeout>;
+    let onAbort: () => void;
+    const timeout = new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => resolve(timeoutValue), AGENT_THREAD_LEASE_RENEW_INTERVAL_MS);
+      timer.unref?.();
+      onAbort = () => reject(this.#abortError(signal!));
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([read(), timeout]);
+    } finally {
+      clearTimeout(timer!);
+      signal?.removeEventListener('abort', onAbort!);
+    }
+  }
+
   #waitForDelay(ms: number, signal?: AbortSignal): Promise<void> {
     if (!signal) return new Promise(resolve => setTimeout(resolve, ms));
     if (signal.aborted) return Promise.reject(this.#abortError(signal));
@@ -15333,7 +15354,7 @@ export class AgentThreadStreamRuntime {
         state.threadKeysByRunId.get(holder) === key ||
         state.leaseOwners.get(holder) === owner ||
         state.storedSignals.endedRun(key)?.leaseOwner === owner ||
-        (await this.#isIdleLeaseHolder(state, agent, holder, owner))
+        (await this.#isIdleLeaseHolder(state, agent, holder, owner, options.abortSignal))
       ) {
         return;
       }
@@ -15378,7 +15399,7 @@ export class AgentThreadStreamRuntime {
           (await this.#takeLeaseOfEndedRun(state, resolvedPubSub, key, owner, lease, acquire, endedOwners)) ?? lease;
         const holder = lease.owner === undefined ? undefined : forwardedSignalRunId(lease.owner);
         if (!lease.acquired && holder !== undefined && holder !== runId) {
-          if (await this.#isIdleLeaseHolder(state, agent, holder, lease.owner!)) {
+          if (await this.#isIdleLeaseHolder(state, agent, holder, lease.owner!, options.abortSignal)) {
             lease.acquired = await provider.transferLease(key, lease.owner!, owner, AGENT_THREAD_LEASE_TTL_MS);
             if (lease.acquired && state.leaseOwners.get(holder) === lease.owner) {
               this.#stopLeaseRenewal(resolvedPubSub, holder);
@@ -15388,7 +15409,8 @@ export class AgentThreadStreamRuntime {
           // Another execution of this run id holds it. The execution claim decides between the two.
           return;
         }
-      } catch {
+      } catch (error) {
+        if (options.abortSignal?.aborted) throw error;
         return;
       }
       if (state.activeThreadRunIds.get(key) !== runId || state.threadKeysByRunId.get(runId) !== key) {
@@ -15413,15 +15435,16 @@ export class AgentThreadStreamRuntime {
     agent: Agent<any, any, any, any>,
     holder: string,
     owner: string,
+    abortSignal?: AbortSignal,
   ): Promise<boolean> {
     // On its way back to a run that is live.
     if (isHandoverLeaseOwner(owner)) return false;
     if (state.threadRunsById.has(holder)) return this.#isParkedRun(state, holder);
     if (this.#isSweptLeaseOwner(state, holder)) return true;
     if (state.leaseOwners.get(holder) === owner && !state.threadKeysByRunId.has(holder)) return true;
-    if ((await this.#readStoredRunStatus(agent, holder)) !== 'suspended') return false;
+    if ((await this.#readStoredRunStatus(agent, holder, abortSignal)) !== 'suspended') return false;
     // A resume in progress still reads suspended, with a live claim.
-    const claim = await this.#readRunClaimInTime({ agent, runId: holder });
+    const claim = await this.#readRunClaimInTime({ agent, runId: holder }, abortSignal);
     return claim === 'released' || claim === 'unfenced';
   }
 
