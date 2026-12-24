@@ -4,6 +4,7 @@ import { MASTRA_SCOPES_KEY } from '../../../../request-context';
 import { MastraServerBase } from '../../../../server/base';
 import { MessageList } from '../../../message-list';
 import { resolveAgentScopes } from '../../../scopes';
+import { createSignal } from '../../../signals';
 import { globalRunRegistry } from '../../run-registry';
 import type { DurableAgenticWorkflowInput, RunRegistryEntry } from '../../types';
 
@@ -138,6 +139,56 @@ describe('runDurableFinishSideEffects', () => {
 
       for (const writer of writers) expect(writer).not.toHaveBeenCalled();
     });
+
+    it('reports that no transcript was saved when deadline authorization is denied', async () => {
+      const denial = new Error('memory write denied');
+      authorizeDurableMemory.mockRejectedValueOnce(denial);
+      const flushMessages = vi.fn().mockResolvedValue(undefined);
+      const { messageListState } = rejectedRun();
+      const normalInitData = makeInitData({ threadId: 'thread-1', resourceId: 'resource-1' });
+      const saved = await runDurableDeadlineOutputPass({
+        runId: 'run-1',
+        initData: normalInitData,
+        messageListState,
+        entry: {
+          runtimeBindingId: 'binding-1',
+          isPlaceholder: false,
+          memory: {},
+          saveQueueManager: { flushMessages },
+        } as unknown as RunRegistryEntry,
+        executionId: 'execution-1',
+        logger: { warn: vi.fn(), error: vi.fn() } as any,
+      });
+
+      expect(saved).toEqual([]);
+      expect(flushMessages).not.toHaveBeenCalled();
+    });
+  });
+
+  it('only retires signals confirmed in the destination thread when an output processor owns persistence', async () => {
+    const scope = { threadId: 'thread-1', resourceId: 'resource-1' };
+    const list = new MessageList(scope);
+    const saved = createSignal({ type: 'user', contents: 'persisted signal' }).toDBMessage(scope);
+    const missing = createSignal({ type: 'user', contents: 'unsaved signal' }).toDBMessage(scope);
+    list.add([saved, missing], 'input');
+    const listMessagesById = vi.fn().mockResolvedValue({
+      messages: [saved, { ...missing, threadId: 'different-thread' }],
+    });
+    const consumed = await runDurableDeadlineOutputPass({
+      runId: 'run-1',
+      initData: { ...makeInitData({ ...scope, observationalMemory: true }), signalsStored: true },
+      messageListState: list.serialize(),
+      entry: {
+        runtimeBindingId: 'binding-1',
+        isPlaceholder: false,
+        pendingSignalsStore: { ...scope, store: { listMessagesById } },
+        outputProcessors: [{ id: 'observational-memory', processOutputResult: async ({ messages }: any) => messages }],
+      } as unknown as RunRegistryEntry,
+      executionId: 'execution-1',
+      logger: { warn: vi.fn(), error: vi.fn() } as any,
+    });
+    expect(listMessagesById).toHaveBeenCalledWith({ messageIds: [saved.id, missing.id] });
+    expect(consumed).toEqual([saved.id]);
   });
 
   it('forwards the serialized source guard when recreating a missing durable thread', async () => {

@@ -41,7 +41,7 @@ import { CONSUMED_SIGNAL_IDS_KEY, closeStoredSignalRun } from './stored-signal-d
 import { createRunGenerationFilter, emitAbortEvent, emitErrorEvent } from './stream-adapter';
 import type { DurableStreamAdapterOptions } from './stream-adapter';
 import type { AgentStreamEvent, DurableAgenticWorkflowInput, RunRegistryEntry } from './types';
-import { deadlineMessageListState, runDurableDeadlineOutputPass, transcriptSignalIds } from './workflows/finalize-run';
+import { deadlineMessageListState, runDurableDeadlineOutputPass } from './workflows/finalize-run';
 import { hydrateMessageListState, loadMessageListStateForResume } from './workflows/shared/message-list-state';
 
 /**
@@ -778,11 +778,10 @@ export class DurableRunRuntime {
         // deadline replaced are rejected; this one writes under the replacement. Saves upsert by ID.
         // Like the finish step, memory is saved before the caller sees the run end.
         this.#runInputs.delete(fence!);
-        // The signals the deadline saves, chosen with the transcript. Nothing is chosen when the save fails before.
-        // When the save itself fails, the turn's unsaved input and response are dropped and the close deletes these
-        // signals with them, as for any failed run: back in pending they would reach a turn after the dropped one.
-        let savedSignalIds: string[] = [];
-        deadlineSave = (async () => {
+        // A step the deadline interrupted can hold signals absent from its last saved state.
+        // Leave the close to the deadline so that a failed or skipped save returns those rows to pending.
+        if (runInput.signalsStored) runInputEntry.deadlineClosesStoredSignals = true;
+        const saving = (async () => {
           // A tool the deadline aborted still gets its grace window to return; wait (bounded) so its step can be saved.
           await settledOrElapsed(
             new Promise<void>(resolve => whenRunStepsSettle(runInputEntry, resolve)),
@@ -790,8 +789,7 @@ export class DurableRunRuntime {
           );
           const deadlineSpan = runInputEntry.resumeAgentSpan ?? runInputEntry.agentSpan;
           const saved = deadlineMessageListState(runInputEntry, runInput.messageListState);
-          if (runInput.signalsStored) savedSignalIds = transcriptSignalIds(saved.messageListState);
-          await runDurableDeadlineOutputPass({
+          return runDurableDeadlineOutputPass({
             runId,
             initData: runInput,
             ...saved,
@@ -803,23 +801,19 @@ export class DurableRunRuntime {
           });
         })().catch(saveError => {
           this.#logger.warn(`Failed to save run ${runId} at its total deadline`, { runId, error: saveError });
+          return [];
         });
-        if (runInput.signalsStored) {
-          // The step the deadline cut off took signals its saved state doesn't list, and steps may still take some
-          // after the transcript is chosen. Only this close knows what reached memory, so the run's other endings
-          // here leave the close to it.
-          runInputEntry.deadlineClosesStoredSignals = true;
-          deadlineSave = deadlineSave.then(() =>
-            closeStoredSignalRun({
-              mastra: this.#mastra,
-              runId,
-              input: runInput,
-              deadline: true,
-              // The signals the save holds are settled, and every other row the run claimed is pending again.
-              state: () => ({ [CONSUMED_SIGNAL_IDS_KEY]: savedSignalIds }),
-            }),
-          );
-        }
+        deadlineSave = runInput.signalsStored
+          ? saving.then(consumedIds =>
+              closeStoredSignalRun({
+                mastra: this.#mastra,
+                runId,
+                input: runInput,
+                deadline: true,
+                state: { [CONSUMED_SIGNAL_IDS_KEY]: consumedIds },
+              }),
+            )
+          : saving;
         // Saved before the caller sees the run end, unless the store hangs: the deadline must still surface.
         await settledOrElapsed(deadlineSave, DEADLINE_SAVE_WAIT_MS);
       }

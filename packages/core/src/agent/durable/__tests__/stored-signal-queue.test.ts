@@ -68,6 +68,8 @@ class ObservedMemory extends InMemoryMemory {
   beforeClaim?: (args: { runId: string }) => Promise<void>;
   /** The next claim that returns this id fails after claiming, as a claim whose answer was lost does. */
   failClaimOf?: string;
+  /** Transcript saves fail before writing, as a deadline save whose storage call was rejected does. */
+  failSaveMessages = false;
   /** Runs before each marker write, as preparation makes before the run starts. */
   beforeSetSignalRun?: () => Promise<void>;
   /** Runs before each list of the thread's pending rows reaches the store. */
@@ -106,6 +108,13 @@ class ObservedMemory extends InMemoryMemory {
   override async closeSignalRun(args: { threadId: string; runId: string; consumedIds: string[] }) {
     this.calls.push({ op: 'close', runId: args.runId, consumedIds: args.consumedIds });
     return super.closeSignalRun(args);
+  }
+
+  override async saveMessages(args: Parameters<InMemoryMemory['saveMessages']>[0]) {
+    if (this.failSaveMessages) {
+      throw new Error('memory storage unavailable');
+    }
+    return super.saveMessages(args);
   }
 
   override async setSignalRun(args: { threadId: string; runId: string }) {
@@ -2251,6 +2260,33 @@ describe('a run whose total deadline fires in the process that executes its step
     expect(
       await memoryStore.claimPendingSignals({ threadId: scope.threadId, runId: 'next-run', consumedIds: [] }),
     ).toEqual([]);
+  });
+
+  it('returns taken signals to pending when the deadline transcript save fails', async () => {
+    const deadline = holdDeadline();
+    const memoryStore = new ObservedMemory();
+    const { agent, scope, promptsReached, toolGate, start } = setup({
+      memoryStore,
+      hangingCall: 2,
+      totalMs: HELD_DEADLINE_MS,
+    });
+    const { stream, done } = await start();
+    const accepted = agent.sendSignal({ type: 'user', contents: 'RETRY_AFTER_DEADLINE_SAVE_FAILURE' }, scope);
+    await accepted.accepted;
+    toolGate.release();
+    await promptsReached(2);
+    await vi.waitFor(() => expect(memoryStore.claimsOf(accepted.signal.id)).toHaveLength(1));
+
+    memoryStore.failSaveMessages = true;
+    deadline.elapse();
+    await expect(done).rejects.toMatchObject({ name: 'MastraTimeoutError' });
+
+    expect(memoryStore.calls.filter(call => call.op === 'close' && call.runId === stream.runId)).toEqual([
+      { op: 'close', runId: stream.runId, consumedIds: [] },
+    ]);
+    expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([
+      expect.objectContaining({ id: accepted.signal.id }),
+    ]);
   });
 });
 

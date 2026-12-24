@@ -215,7 +215,7 @@ import {
 import { assertDurableToolHookPolicyAvailable } from './utils/tool-hook-policy';
 import { createDurableAgenticWorkflow } from './workflows';
 import { MAP_FINAL_OUTPUT_STEP_ID } from './workflows/durable-loop-builder';
-import { deadlineMessageListState, runDurableDeadlineOutputPass, transcriptSignalIds } from './workflows/finalize-run';
+import { deadlineMessageListState, runDurableDeadlineOutputPass } from './workflows/finalize-run';
 import { readAccumulatedSteps } from './workflows/shared/accumulated-steps';
 import { hydrateMessageListState, loadMessageListStateForResume } from './workflows/shared/message-list-state';
 
@@ -3221,8 +3221,10 @@ export class DurableAgent<
         // finish step, memory is saved before the caller sees the run end.
         this.#deadlineSaveInputs.delete(fence!);
         const { input: runInput, entry: runInputEntry } = deadlineRun;
-        let savedSignalIds: string[] = [];
-        deadlineSave = (async () => {
+        // A step the deadline interrupted can hold signals absent from its last saved state.
+        // Leave the close to the deadline so that a failed or skipped save returns those rows to pending.
+        if (runInput.signalsStored) runInputEntry.deadlineClosesStoredSignals = true;
+        const saving = (async () => {
           // A tool the deadline aborted still gets its grace window to return; wait (bounded) so its step can be saved.
           await settledOrElapsed(
             new Promise<void>(resolve => whenRunStepsSettle(runInputEntry, resolve)),
@@ -3230,8 +3232,7 @@ export class DurableAgent<
           );
           const deadlineSpan = runInputEntry.resumeAgentSpan ?? runInputEntry.agentSpan;
           const saved = deadlineMessageListState(runInputEntry, runInput.messageListState);
-          if (runInput.signalsStored) savedSignalIds = transcriptSignalIds(saved.messageListState);
-          await runDurableDeadlineOutputPass({
+          return runDurableDeadlineOutputPass({
             runId,
             initData: runInput,
             ...saved,
@@ -3243,19 +3244,19 @@ export class DurableAgent<
           });
         })().catch(saveError => {
           this.logger.warn(`Failed to save run ${runId} at its total deadline`, { runId, error: saveError });
+          return [];
         });
-        if (runInput.signalsStored) {
-          runInputEntry.deadlineClosesStoredSignals = true;
-          deadlineSave = deadlineSave.then(() =>
-            closeStoredSignalRun({
-              mastra: this.#mastra,
-              runId,
-              input: runInput,
-              deadline: true,
-              state: () => ({ [CONSUMED_SIGNAL_IDS_KEY]: savedSignalIds }),
-            }),
-          );
-        }
+        deadlineSave = runInput.signalsStored
+          ? saving.then(consumedIds =>
+              closeStoredSignalRun({
+                mastra: this.#mastra,
+                runId,
+                input: runInput,
+                deadline: true,
+                state: { [CONSUMED_SIGNAL_IDS_KEY]: consumedIds },
+              }),
+            )
+          : saving;
         // Saved before the caller sees the run end, unless the store hangs: the deadline must still surface.
         await settledOrElapsed(deadlineSave, DEADLINE_SAVE_WAIT_MS);
       }
