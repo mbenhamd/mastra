@@ -4341,8 +4341,10 @@ export class WorkflowsInMemory extends WorkflowsStorage {
       expectedGuardedOnlySnapshotId !== undefined ||
       expectedExecutionGeneration !== undefined
     ) {
-      const header = storageVersion === 1 ? undefined : this.db.workflowRunHeaders.get(key)?.header;
-      const stored = storageVersion === 2 ? undefined : this.db.workflows.get(key)?.snapshot;
+      const storedV1 = this.db.workflows.get(key);
+      const storedV2 = this.db.workflowRunHeaders.get(key);
+      const header = storageVersion === 1 ? undefined : storedV2?.header;
+      const stored = storageVersion === 2 ? undefined : storedV1?.snapshot;
       const snapshot = typeof stored === 'string' ? (JSON.parse(stored) as WorkflowRunState) : stored;
       for (const record of [header, snapshot]) {
         if (!record) continue;
@@ -4356,6 +4358,14 @@ export class WorkflowsInMemory extends WorkflowsStorage {
         ) {
           return;
         }
+      }
+      // A guard may read an inherited accessor that synchronously replaces a row or changes ownership.
+      this.assertFence(fence, runId, 'deleteWorkflowRunById');
+      if (
+        (storageVersion !== 2 && this.db.workflows.get(key) !== storedV1) ||
+        (storageVersion !== 1 && this.db.workflowRunHeaders.get(key) !== storedV2)
+      ) {
+        return;
       }
     }
     if (storageVersion !== 2 && this.deleteWorkflowRunRecord(workflowName, runId)) this.bumpParentRevision(key);

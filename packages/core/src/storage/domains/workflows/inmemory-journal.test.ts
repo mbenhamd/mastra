@@ -221,6 +221,59 @@ describe('WorkflowsInMemory v1 methods on storage v2 runs', () => {
     expect(await store.loadWorkflowSnapshot({ ...run, storageVersion: 1 })).toBeNull();
     expect(await store.loadWorkflowSnapshot(run)).toMatchObject({ executionGeneration: 'new' });
   });
+
+  it.each([1, 2] as const)(
+    'does not delete a replacement installed while checking executionGeneration (storage v%i)',
+    async storageVersion => {
+      const { db, store } = setup();
+      const run = { workflowName: 'wf', runId: `guarded-reentrant-v${storageVersion}` };
+      let replacementWrite: Promise<unknown> | undefined;
+      const replacement = makeSnapshot(run.runId, { status: 'canceled', executionGeneration: 'new' });
+
+      if (storageVersion === 1) {
+        const snapshot = makeSnapshot(run.runId, { status: 'canceled' });
+        Object.setPrototypeOf(snapshot, {
+          get executionGeneration() {
+            replacementWrite = store.persistWorkflowSnapshot({ ...run, snapshot: replacement });
+            return 'old';
+          },
+        });
+        await store.persistWorkflowSnapshot({ ...run, snapshot });
+      } else {
+        await store.writeWorkflowRunCheckpoint({
+          ...run,
+          header: makeHeader(run.runId, { status: 'canceled' }),
+          steps: {},
+          state: {},
+        });
+        // Checkpoint writes copy the header into a plain object. Exercise the guard on a stored accessor directly.
+        const header = db.workflowRunHeaders.get(runKey(run.workflowName, run.runId))!.header;
+        Object.setPrototypeOf(header, {
+          get executionGeneration() {
+            replacementWrite = store.writeWorkflowRunCheckpoint({
+              ...run,
+              header: makeHeader(run.runId, { status: 'canceled', executionGeneration: 'new' }),
+              steps: {},
+              state: {},
+            });
+            return 'old';
+          },
+        });
+      }
+
+      await store.deleteWorkflowRunById({
+        ...run,
+        storageVersion,
+        expectedStatus: 'canceled',
+        expectedExecutionGeneration: 'old',
+      });
+      await replacementWrite;
+
+      await expect(store.loadWorkflowSnapshot({ ...run, storageVersion })).resolves.toMatchObject({
+        executionGeneration: 'new',
+      });
+    },
+  );
 });
 
 describe('WorkflowsInMemory storage v2 methods', () => {
