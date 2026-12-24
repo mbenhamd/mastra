@@ -167,14 +167,18 @@ describeForAllEngines('thread runs at shutdown', (engine: EngineVariant) => {
   }
 
   /** Follow the thread from a replica that isn't running it, recording what it sees. */
-  async function follow(agent: Agent, threadId: string) {
-    const subscription = await agent.subscribeToThread({ resourceId: RESOURCE, threadId });
+  async function follow(agent: Agent, threadId: string, onStatus?: (status: string) => void) {
+    const target = { resourceId: RESOURCE, threadId };
+    const subscription = onStatus
+      ? await agent.subscribeToThread({ ...target, withRunStatus: true })
+      : await agent.subscribeToThread(target);
     const types: string[] = [];
     const errors: string[] = [];
     let runEnded = false;
     void (async () => {
       for await (const part of subscription.stream) {
         types.push(part.type);
+        if (part.type === 'thread-run-status') onStatus?.(part.payload.status);
         if (part.type === 'error') errors.push(String(part.payload.error));
         if (part.type === 'finish' || part.type === 'error' || part.type === 'abort') runEnded = true;
       }
@@ -522,7 +526,10 @@ describeForAllEngines('thread runs at shutdown', (engine: EngineVariant) => {
     });
     const running = replica(shared, events, memory, { stubborn: stubbornTool });
     const observer = replica(shared, events, memory, {});
-    const follower = await follow(observer.agent, threadId);
+    const handbacks: Array<{ status: string; owner: string | undefined }> = [];
+    const follower = await follow(observer.agent, threadId, status => {
+      handbacks.push({ status, owner: shared.owner(key) });
+    });
 
     await startStream(running.agent, 'ignore abort', threadId, {});
     await vi.waitFor(() => expect(stubborn.started).toBe(true), { timeout: 5_000 });
@@ -534,8 +541,12 @@ describeForAllEngines('thread runs at shutdown', (engine: EngineVariant) => {
     expect(stubborn.finished).toBe(false);
     expect(shared.owner(key)).toBe(owner);
     const renewalsAtShutdown = running.pubsub.renewals;
+    await vi.waitFor(() => expect(handbacks).toEqual([{ status: handBackStatus, owner }]));
     await vi.waitFor(() => expect(shared.owner(key)).toBeUndefined(), { timeout: 2_000 });
+    expect(shared.leases.get(key)?.owner).toBe(owner);
+    expect(stubborn.finished).toBe(false);
     expect(running.pubsub.renewals).toBe(renewalsAtShutdown);
+    expect(handbacks).toEqual([{ status: handBackStatus, owner }]);
     expect(follower.errors.filter(error => error.includes(LEASE_LOST))).toEqual([]);
 
     follower.unsubscribe();
