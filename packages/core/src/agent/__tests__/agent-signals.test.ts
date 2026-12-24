@@ -7264,7 +7264,7 @@ describe('Agent signals', () => {
       const successor = { sourceId: 'second', admittedRunId: 'successor', fromParked: false };
       const parked = { sourceId: 'stale', fromParked: true };
       const otherParked = { sourceId: 'other', fromParked: true };
-      for (const { runId, sourceId, preRun, expected, admissions = [live], handoff = false } of [
+      for (const { runId, sourceId, preRun, expected, admissions = [live], handoffs = 0 } of [
         // A later owner can be parked, even when its predecessor was live or had a higher source ID.
         {
           runId: 'previous',
@@ -7272,7 +7272,7 @@ describe('Agent signals', () => {
           preRun: false,
           expected: 'pending',
           admissions: [live, parked],
-          handoff: true,
+          handoffs: 1,
         },
         {
           runId: 'previous',
@@ -7280,7 +7280,7 @@ describe('Agent signals', () => {
           preRun: false,
           expected: 'pending',
           admissions: [parked, otherParked],
-          handoff: true,
+          handoffs: 1,
         },
         { runId: 'previous', sourceId: 'sender', preRun: true, expected: 'dropped' },
         // The parked copy admitted the original sender's event before seeing the live owner's handoff.
@@ -7291,7 +7291,7 @@ describe('Agent signals', () => {
           preRun: false,
           expected: 'pending',
           admissions: [live, { ...parked, receivedFrom: 'sender' }],
-          handoff: true,
+          handoffs: 1,
         },
         // A live admission wins against a parked copy in either delivery order.
         { runId: 'previous', sourceId: 'owner', preRun: false, expected: 'pending', admissions: [live, parked] },
@@ -7312,7 +7312,16 @@ describe('Agent signals', () => {
           preRun: false,
           expected: 'pending',
           admissions: [live, successor, live],
-          handoff: true,
+          handoffs: 1,
+        },
+        // The same old acknowledgment can arrive while the second owner is forwarding to the third.
+        {
+          runId: 'fourth',
+          sourceId: 'third',
+          preRun: false,
+          expected: 'pending',
+          admissions: [live, successor, live, { ...live, sourceId: 'third', admittedRunId: 'third' }],
+          handoffs: 2,
         },
       ]) {
         const pubsub = new ControlledLeasePubSub();
@@ -7325,14 +7334,14 @@ describe('Agent signals', () => {
         try {
           // Preparation installed the listener, but this runtime hasn't reserved the thread yet.
           await vi.waitFor(() => expect(pubsub.subscriberCount(topic)).toBe(1));
-          for (const admission of admissions) {
-            if (handoff && admission === admissions[1]) {
+          for (const [index, admission] of admissions.entries()) {
+            if (index > 0 && index <= handoffs) {
               await pubsub.publish(topic, {
                 type: 'signal-enqueued',
                 data: {
                   type: 'signal-enqueued',
                   runId,
-                  sourceId: admissions[0]!.sourceId,
+                  sourceId: admissions[index - 1]!.sourceId,
                   signal: signal.toDataPart().data,
                 },
               });

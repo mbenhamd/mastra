@@ -920,7 +920,13 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
   refusedByRunId?: string;
 };
 
-type ObservedAdmission = { runId: string; sourceId: string; fromParked: boolean; handedOff?: boolean };
+type ObservedAdmission = {
+  runId: string;
+  sourceId: string;
+  fromParked: boolean;
+  handedOff?: boolean;
+  retiredRunIds?: Set<string>;
+};
 
 type ThreadControlSubscription = {
   ready: Promise<void>;
@@ -3836,16 +3842,23 @@ export class AgentThreadStreamRuntime {
               if (discarded?.runId === data.admittedRunId) discarded.forwardedOnly = true;
             }
             const previous = subscription.observedAdmissions.get(data.signalId);
+            // A delayed admission from a previous run can arrive during a later handoff.
+            if (previous?.retiredRunIds?.has(data.admittedRunId)) return;
             // Compare competing live and parked copies within one run. A different run can take
-            // over only after a forward from the owner, so a delayed acknowledgment cannot undo it.
+            // over only after a forward from the owner.
             if (
               !previous ||
               (previous.handedOff && (data.receivedFrom === undefined || data.receivedFrom === previous.sourceId)) ||
               (previous.runId === data.admittedRunId &&
                 (!data.fromParked || (previous.fromParked && previous.sourceId < data.sourceId)))
             ) {
+              let retiredRunIds = previous?.retiredRunIds;
+              if (previous && previous.runId !== data.admittedRunId) {
+                (retiredRunIds ??= new Set()).add(previous.runId);
+              }
               subscription.observedAdmissions.set(data.signalId, {
                 runId: data.admittedRunId,
+                retiredRunIds,
                 sourceId: data.sourceId,
                 fromParked: data.fromParked === true,
               });
