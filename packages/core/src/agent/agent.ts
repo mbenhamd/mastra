@@ -19501,10 +19501,10 @@ export class Agent<
         // A run that holds no thread runs beside the thread's run and leaves its signals to it.
         signalsStored: thread !== undefined && this.__usesSharedRunLog(),
         // A parked predecessor keeps the reservation until this turn registers. Only a reservation
-        // already under our own run id can be released by an abort during the marker write.
-        beginSignalStoreOpening:
+        // already under our own run id can be held through a write during preparation.
+        beginPreparationWrite:
           thread === 'reserved' || thread === 'held'
-            ? () => agentThreadStreamRuntime.beginSignalStoreOpening(runId, this.getPubSub())
+            ? () => agentThreadStreamRuntime.beginPreparationWrite(runId, this.getPubSub())
             : undefined,
         isAborted: () => agentThreadStreamRuntime.isRunAborted(runId, this.getPubSub()),
         durableAgentName: this.name,

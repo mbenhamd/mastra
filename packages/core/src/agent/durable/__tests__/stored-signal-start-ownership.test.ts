@@ -827,6 +827,98 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
     }, 15_000);
 
     it.runIf(storesSignals)(
+      'keeps the successor thread when a cancelled signal-store lookup outlasts the abort cache',
+      async () => {
+        const lookup = gate();
+        const held = gate();
+        const nextReached = gate();
+        const nextHeld = gate();
+        const { agent, prompts } = createServer({
+          onModel: prompt => {
+            if (!prompt.includes('Successor question')) return;
+            nextReached.release();
+            return nextHeld.promise;
+          },
+        });
+        const signals = await import('../../stored-signals');
+        const getStore = signals.pendingSignalsStoreOf;
+        vi.spyOn(signals, 'pendingSignalsStoreOf').mockImplementationOnce(async memory => {
+          lookup.release();
+          await held.promise;
+          return getStore(memory);
+        });
+        const first = agent.stream('Aborted question', { runId: RUN_ID, memory: MEMORY }).then(
+          stream => readToEnd(stream),
+          () => undefined,
+        );
+        await lookup.promise;
+        try {
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          expect(agent.abortRunStream(RUN_ID)).toBe(true);
+          vi.advanceTimersByTime(6 * 60_000);
+        } finally {
+          vi.useRealTimers();
+        }
+        const successor = agent.generate('Successor question', { runId: 'successor', memory: MEMORY });
+        try {
+          await nextReached.promise;
+          expect(await signalRun()).toBe('successor');
+          held.release();
+          await first;
+          expect(await signalRun()).toBe('successor');
+          expect(prompts).toHaveLength(1);
+          expect(prompts[0]).not.toContain('Aborted question');
+        } finally {
+          held.release();
+          nextHeld.release();
+          await Promise.allSettled([first, successor]);
+        }
+        expect((await successor).text).toBe('answered');
+      },
+      15_000,
+    );
+
+    it.runIf(storesSignals)(
+      'keeps the reservation if an abort arrives during thread rollback',
+      async () => {
+        const deleting = gate();
+        const held = gate();
+        const store = await memoryStore();
+        const deleteThread = store.deleteThread.bind(store);
+        vi.spyOn(store, 'deleteThread').mockImplementationOnce(async args => {
+          deleting.release();
+          await held.promise;
+          return deleteThread(args);
+        });
+        let fail = true;
+        const { agent } = createServer({
+          inputProcessors: [
+            {
+              id: 'reject-first-start',
+              processInput: async ({ messages }) => {
+                if (fail) throw new Error('processor unavailable');
+                return messages;
+              },
+            },
+          ],
+        });
+        const first = agent.stream('First question', { runId: RUN_ID, memory: MEMORY });
+        const failed = expect(first).rejects.toThrow('Input processor error');
+        await deleting.promise;
+        try {
+          expect(agent.abortRunStream(RUN_ID)).toBe(true);
+          expect(agent.getActiveThreadRunId(SCOPE)).toBe(RUN_ID);
+        } finally {
+          held.release();
+          await failed;
+        }
+        fail = false;
+        expect((await agent.generate('Next question', { memory: MEMORY })).text).toBe('answered');
+      },
+      15_000,
+    );
+
+    it.runIf(storesSignals)(
       'keeps an abort while a signal-store write outlasts the abort cache',
       async () => {
         const writing = gate();

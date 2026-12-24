@@ -5129,8 +5129,7 @@ export class DurableAgent<
             startReservation = await this.#reserveStartThread(target, options);
             return { signalsStored: startReservation.holdsThread && this.__usesSharedRunLog() };
           },
-          beginSignalStoreOpening: () =>
-            agentThreadStreamRuntime.beginSignalStoreOpening(allocatedRunId, this.getPubSub()),
+          beginPreparationWrite: () => agentThreadStreamRuntime.beginPreparationWrite(allocatedRunId, this.getPubSub()),
           isAborted: () => agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
           durableRequestContextKeys: this.#durableRequestContextKeys,
           runId: allocatedRunId,
@@ -5563,7 +5562,7 @@ export class DurableAgent<
       mastra,
       logger: this.logger,
       isAborted: () => agentThreadStreamRuntime.isRunAborted(runId, pubsub),
-      beginSignalStoreOpening: () => agentThreadStreamRuntime.beginSignalStoreOpening(runId, pubsub),
+      beginPreparationWrite: () => agentThreadStreamRuntime.beginPreparationWrite(runId, pubsub),
     });
     if (!signalsStore) return;
     registryEntry.pendingSignalsStore = signalsStore;
@@ -7647,8 +7646,7 @@ export class DurableAgent<
           startReservation = await this.#reserveStartThread(target, options);
           return { signalsStored: startReservation.holdsThread && this.__usesSharedRunLog() };
         },
-        beginSignalStoreOpening: () =>
-          agentThreadStreamRuntime.beginSignalStoreOpening(allocatedRunId, this.getPubSub()),
+        beginPreparationWrite: () => agentThreadStreamRuntime.beginPreparationWrite(allocatedRunId, this.getPubSub()),
         isAborted: () => agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
         durableRequestContextKeys: this.#durableRequestContextKeys,
         runId: allocatedRunId,

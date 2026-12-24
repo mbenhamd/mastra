@@ -574,8 +574,8 @@ export interface PreparationOptions<OUTPUT = undefined> {
    * thread and memory options the run executes with are final, and before the run reads or writes anything.
    */
   reserveThread?: (target: PreparationThreadTarget) => Promise<{ signalsStored: boolean }>;
-  /** Keep a reserved thread until its signal-store marker has been opened and cleaned up if aborted. */
-  beginSignalStoreOpening?: () => () => void;
+  /** Hold the reservation during a marker write or rollback. An undefined return means ownership was lost. */
+  beginPreparationWrite?: () => (() => void) | undefined;
   /** Whether the run was aborted while it was prepared. It then never becomes the run its thread's signals go to. */
   isAborted?: () => boolean;
   resumedSignalsStored?: boolean;
@@ -678,7 +678,7 @@ export async function openRunSignalsStore(run: {
   resourceId?: string;
   memory?: MastraMemory;
   memoryOptions: AgentExecutionOptions<any>['memory'];
-  beginSignalStoreOpening?: () => () => void;
+  beginPreparationWrite?: () => (() => void) | undefined;
   isAborted?: () => boolean;
   logger?: IMastraLogger;
   mastra?: Mastra;
@@ -690,7 +690,10 @@ export async function openRunSignalsStore(run: {
   if (store) {
     // Resolution can outlast an abort. Hold the reservation only around the actual marker write and its cleanup.
     if (run.isAborted?.()) return undefined;
-    const finishOpening = run.beginSignalStoreOpening?.();
+    const finishOpening = run.beginPreparationWrite?.();
+    if (run.beginPreparationWrite && !finishOpening) {
+      throw new Error(`Agent thread run id "${runId}" lost its reservation before opening the signal store`);
+    }
     try {
       await store.setSignalRun({ threadId: threadId!, runId });
       if (run.isAborted?.()) {
@@ -1117,7 +1120,7 @@ async function prepareInScope<OUTPUT>(
         mastra,
         logger,
         isAborted: options.isAborted,
-        beginSignalStoreOpening: options.beginSignalStoreOpening,
+        beginPreparationWrite: options.beginPreparationWrite,
       });
       openedSignalsStore = signalsStore;
     }
@@ -1876,10 +1879,17 @@ async function prepareInScope<OUTPUT>(
     }
     await closeUnstartedSignalRun(openedSignalsStore, runId, logger);
     if (createdThreadDuringPreparation && processorMemory && threadId) {
-      try {
-        await processorMemory.deleteThread(threadId);
-      } catch (rollbackError) {
-        logger?.warn?.(`[DurableAgent] Error rolling back preparation thread: ${rollbackError}`);
+      // A new run can already be using this thread if the failed start was aborted.
+      // Keep the reservation through the delete, or skip rollback if we lost it.
+      const finishRollback = options.beginPreparationWrite?.();
+      if (!options.beginPreparationWrite || finishRollback) {
+        try {
+          await processorMemory.deleteThread(threadId);
+        } catch (rollbackError) {
+          logger?.warn?.(`[DurableAgent] Error rolling back preparation thread: ${rollbackError}`);
+        } finally {
+          finishRollback?.();
+        }
       }
     }
     if (inheritedMastraMemory === undefined) {

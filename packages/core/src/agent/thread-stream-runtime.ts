@@ -1338,8 +1338,8 @@ type AgentThreadRuntimeState = {
    */
   latestSegmentRestoredDeclines: Map<string, ReadonlySet<string>>;
   preparedRunsById: Map<string, PreparedThreadRun>;
-  /** A reservation outlives its abort while a signal-store write can still replace the next run's marker. */
-  signalStoreOpeningsByRunId: Map<string, { key: string; pending: number; aborted: boolean }>;
+  /** A reservation outlives its abort while a write could overwrite a successor's marker or delete its thread. */
+  preparationWritesByRunId: Map<string, { key: string; pending: number; aborted: boolean }>;
   reservedAgentIdsByRunId: Map<string, string>;
   reservationWaitersByRunId: Map<string, Array<() => void>>;
   resumeTailsByRunId: Map<string, Promise<void>>;
@@ -1905,7 +1905,7 @@ function createRuntimeState(): AgentThreadRuntimeState {
     watchedThreadStreamIds: new Set(),
     latestSegmentRestoredDeclines: new Map(),
     preparedRunsById: new Map(),
-    signalStoreOpeningsByRunId: new Map(),
+    preparationWritesByRunId: new Map(),
     reservedAgentIdsByRunId: new Map(),
     reservationWaitersByRunId: new Map(),
     resumeTailsByRunId: new Map(),
@@ -7328,32 +7328,23 @@ export class AgentThreadStreamRuntime {
   }
 
   /**
-   * Hold a thread reservation while its durable signal store is being opened.
-   * An abort marks the reservation immediately but must not hand the thread to
-   * a successor until this operation has finished and the aborted run can
-   * close the marker it may have written.
+   * Hold a start's reservation across a signal marker write or thread rollback.
+   * If preparation already lost its reservation, neither write is safe.
    */
-  beginSignalStoreOpening(runId: string, pubsub?: PubSub): () => void {
+  beginPreparationWrite(runId: string, pubsub?: PubSub): (() => void) | undefined {
     const state = this.#getState(pubsub);
     const key = state.threadKeysByRunId.get(runId);
-    // A slow store lookup can outlast both the reservation and the abort cache.
-    if (!key || state.activeThreadRunIds.get(key) !== runId) {
-      throw new Error(`Agent thread run id "${runId}" lost its reservation before opening the signal store`);
-    }
+    if (!key || state.activeThreadRunIds.get(key) !== runId) return undefined;
 
-    const openings = state.signalStoreOpeningsByRunId;
-    const opening = openings.get(runId) ?? { key, pending: 0, aborted: false };
-    opening.pending++;
-    openings.set(runId, opening);
+    const writes = state.preparationWritesByRunId;
+    const write = writes.get(runId) ?? { key, pending: 0, aborted: false };
+    write.pending++;
+    writes.set(runId, write);
     return () => {
       // A stale completion must never release a newer reservation of the same public id.
-      if (openings.get(runId) !== opening || --opening.pending > 0) return;
-      openings.delete(runId);
-      if (
-        !opening.aborted ||
-        state.threadKeysByRunId.get(runId) !== key ||
-        state.activeThreadRunIds.get(key) !== runId
-      ) {
+      if (writes.get(runId) !== write || --write.pending > 0) return;
+      writes.delete(runId);
+      if (!write.aborted || state.threadKeysByRunId.get(runId) !== key || state.activeThreadRunIds.get(key) !== runId) {
         return;
       }
       // The write or close may have outlasted the bounded abort cache. Keep the decision visible
@@ -7464,7 +7455,7 @@ export class AgentThreadStreamRuntime {
    */
   isRunAborted(runId: string, pubsub?: PubSub, runtimeBindingId?: string): boolean {
     const state = this.#getState(pubsub);
-    if (state.signalStoreOpeningsByRunId.get(runId)?.aborted) return true;
+    if (state.preparationWritesByRunId.get(runId)?.aborted) return true;
     if (!state.abortedRunIds.has(runId)) return false;
     const stopped = state.abortedRunBindingsByRunId.get(runId);
     return stopped === undefined || runtimeBindingId === undefined || stopped === runtimeBindingId;
@@ -7561,7 +7552,7 @@ export class AgentThreadStreamRuntime {
       const key = state.threadKeysByRunId.get(runId);
       if (key) {
         this.#rememberAbortedRun(state, runId);
-        if (this.#deferSignalStoreOpeningAbort(state, key, runId)) {
+        if (this.#deferPreparationWriteAbort(state, key, runId)) {
           this.#rejectPendingOutputWaiters(state, runId, new Error(`Agent thread run id "${runId}" has been aborted`));
           return true;
         }
@@ -7824,7 +7815,7 @@ export class AgentThreadStreamRuntime {
       }
       preparedRun.abortController.abort();
       this.#rememberAbortedRun(state, runId);
-      if (this.#deferSignalStoreOpeningAbort(state, key, runId)) {
+      if (this.#deferPreparationWriteAbort(state, key, runId)) {
         this.#cleanupPreparedRun(state, runId, true);
         this.#rejectPendingOutputWaiters(state, runId, new Error(`Agent thread run id "${runId}" has been aborted`));
         return true;
@@ -8931,7 +8922,7 @@ export class AgentThreadStreamRuntime {
       if (preparedRun.finalizerToken) this.#threadlessRunFinalizer?.unregister(preparedRun.finalizerToken);
     }
     state.preparedRunsById.clear();
-    state.signalStoreOpeningsByRunId.clear();
+    state.preparationWritesByRunId.clear();
     state.reservedAgentIdsByRunId.clear();
     state.reservationWaitersByRunId.clear();
     state.resumeTailsByRunId.clear();
@@ -9318,10 +9309,10 @@ export class AgentThreadStreamRuntime {
     return true;
   }
 
-  #deferSignalStoreOpeningAbort(state: AgentThreadRuntimeState, key: string, runId: string): boolean {
-    const opening = state.signalStoreOpeningsByRunId.get(runId);
-    if (opening?.key !== key) return false;
-    opening.aborted = true;
+  #deferPreparationWriteAbort(state: AgentThreadRuntimeState, key: string, runId: string): boolean {
+    const write = state.preparationWritesByRunId.get(runId);
+    if (write?.key !== key) return false;
+    write.aborted = true;
     return true;
   }
 
@@ -9350,7 +9341,7 @@ export class AgentThreadStreamRuntime {
     const ownsThread = state.activeThreadRunIds.get(key) === runId || state.threadKeysByRunId.get(runId) === key;
     const wasAborted = state.abortedRunIds.has(runId);
     const currentKey = state.threadKeysByRunId.get(runId);
-    if (currentKey === undefined || currentKey === key) state.signalStoreOpeningsByRunId.delete(runId);
+    if (currentKey === undefined || currentKey === key) state.preparationWritesByRunId.delete(runId);
     // An aborted first-party preparation settling (see `abortRun`): hand its
     // queued input to a fresh follow-up run instead of dropping it.
     const abortHandoff =
