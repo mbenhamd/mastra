@@ -135,9 +135,15 @@ describe('PostgresStore Domain Performance Indexes', () => {
         columns: ['spanType', 'startedAt DESC'],
       });
       expect(indexes).toContainEqual({
-        name: 'test_schema_mastra_ai_spans_root_spans_idx',
+        name: 'test_schema_mastra_ai_spans_root_startedatz_idx',
         table: TABLE_SPANS,
-        columns: ['startedAt DESC'],
+        columns: ['startedAtZ DESC'],
+        where: '"parentSpanId" IS NULL',
+      });
+      expect(indexes).toContainEqual({
+        name: 'test_schema_mastra_ai_spans_root_thread_startedatz_idx',
+        table: TABLE_SPANS,
+        columns: ['threadId', 'startedAtZ DESC'],
         where: '"parentSpanId" IS NULL',
       });
       expect(indexes).toContainEqual({

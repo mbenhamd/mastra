@@ -2,7 +2,7 @@ import { TransformStream } from 'node:stream/web';
 import type { ChunkType } from './types';
 
 const CHUNKING_PATTERNS = {
-  word: /\S+\s+/m,
+  word: /^\s*\S+\s+/,
   line: /\n+/m,
 } as const;
 
@@ -161,6 +161,15 @@ export function smoothStream<OUTPUT = undefined>({
       bufferedChunk = chunk as SmoothableChunk<OUTPUT>;
       bufferedMetadata = chunk.metadata ?? bufferedMetadata;
       bufferedProviderMetadata = chunk.payload.providerMetadata ?? bufferedProviderMetadata;
+
+      // The built-in detectors can only emit after their delimiter arrives.
+      // Avoid rescanning a growing delimiter-free buffer one delta at a time.
+      if (
+        (chunking === 'word' && !/\s/.test(chunk.payload.text)) ||
+        (chunking === 'line' && !chunk.payload.text.includes('\n'))
+      ) {
+        return;
+      }
 
       let match: string | null | undefined;
       while ((match = detectChunk(buffer)) != null) {

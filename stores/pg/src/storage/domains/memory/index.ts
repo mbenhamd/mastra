@@ -2570,15 +2570,18 @@ export class MemoryPG extends MemoryStorage {
       const tableName = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
       const query = `
         ${selectStatement} FROM ${tableName}
-        WHERE id IN (${inPlaceholders(messageIds.length)})
+        WHERE id = ANY($1::text[])
         ORDER BY "createdAt" DESC
       `;
-      const resultRows = await this.#db.readClient.manyOrNone(query, messageIds);
+      const resultRows = await this.#db.readClient.manyOrNone(query, [messageIds]);
 
-      const list = new MessageList().add(
-        resultRows.map(row => this.parseRow(row)) as (MastraMessageV1 | MastraDBMessage)[],
-        'memory',
-      );
+      const messages = resultRows.map(row => this.parseRow(row));
+      // MessageList re-sorts after each out-of-order insertion. Sort format-2 rows once, stably.
+      // Legacy tool results consult previously added calls, so preserve their input order.
+      if (messages.every(message => message.content?.format === 2)) {
+        messages.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      }
+      const list = new MessageList().add(messages, 'memory');
       return { messages: list.get.all.db() };
     } catch (rawError) {
       throw this.createAndTrackSafeStorageError({
@@ -3185,10 +3188,17 @@ export class MemoryPG extends MemoryStorage {
       const threadIds = new Set<string>();
       const preparedMessages: PreparedSaveMessage[] = [];
       for (const message of rawMessages) {
-        const msgId = message.id;
-        const msgThreadId = message.threadId;
+        const {
+          id: msgId,
+          threadId: msgThreadId,
+          resourceId: msgResourceId,
+          role: msgRole,
+          type: msgType,
+          createdAt: messageCreatedAt,
+          content: rawContent,
+          ...otherFields
+        } = message;
         assertNotQueueThreadId(msgThreadId, 'saveMessages');
-        const msgResourceId = message.resourceId;
         if (!msgThreadId) {
           throw new Error(
             `Expected to find a threadId for message, but couldn't find one. An unexpected error has occurred.`,
@@ -3199,12 +3209,9 @@ export class MemoryPG extends MemoryStorage {
             `Expected to find a resourceId for message, but couldn't find one. An unexpected error has occurred.`,
           );
         }
-        const msgRole = message.role;
-        const msgType = message.type || 'v2';
-        const rawCreatedAt = message.createdAt || new Date();
+        const rawCreatedAt = messageCreatedAt || new Date();
         const createdAt = rawCreatedAt instanceof Date ? new Date(rawCreatedAt.getTime()) : new Date(rawCreatedAt);
         const createdAtIso = toUtcISOString(createdAt);
-        const rawContent = message.content;
         const contentJson = typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent);
         let parsedContent: unknown = rawContent;
         if (typeof rawContent === 'string') {
@@ -3222,17 +3229,18 @@ export class MemoryPG extends MemoryStorage {
           threadId: msgThreadId,
           resourceId: msgResourceId,
           role: msgRole,
-          type: msgType,
+          // The column needs a format marker even when the caller supplied no type.
+          type: msgType || 'v2',
           createdAt,
           createdAtIso,
           contentJson,
           returnMessage: {
-            ...message,
+            ...otherFields,
             id: msgId,
             threadId: msgThreadId,
             resourceId: msgResourceId,
             role: msgRole,
-            type: msgType,
+            ...(msgType !== undefined ? { type: msgType } : {}),
             createdAt: new Date(createdAt.getTime()),
             content: parsedContent as MastraDBMessage['content'],
           },
@@ -3537,14 +3545,16 @@ export class MemoryPG extends MemoryStorage {
       indexName: TABLE_THREADS,
       schemaName: getSchemaName(this.#schema),
     });
+    // Bind ID sets as arrays throughout the transaction. This keeps discovery, ordered locks and
+    // readback in single statements even when the edits span more than 65,535 distinct IDs.
     const selectQuery = `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
       FROM ${messageTableName}
-      WHERE id IN (${inPlaceholders(messageIds.length)})
+      WHERE id = ANY($1::text[])
       ORDER BY id`;
 
     let existingMessages: MastraDBMessage[] = [];
     let updatedMessages: MessageRowFromDB[] = [];
-    const committedRetractions: ObservationalMemoryRetractionReceipt[] = [];
+    let committedRetractions: ObservationalMemoryRetractionReceipt[] = [];
 
     await this.#db.client.tx(async t => {
       if (fence) await assertRunFence(t, this.#runFencesTable(), fence, 'updateMessages');
@@ -3552,7 +3562,7 @@ export class MemoryPG extends MemoryStorage {
       // precede thread/message row locks. Shared thread lifecycle locks and the
       // authoritative checks below turn coordinate drift into a rolled-back
       // conflict instead of retracting A and then mutating a message now at B.
-      const discoveredRows = (await t.manyOrNone<MessageRowFromDB>(selectQuery, messageIds)).filter(
+      const discoveredRows = (await t.manyOrNone<MessageRowFromDB>(selectQuery, [messageIds])).filter(
         row => !isQueueThreadId(row.threadId),
       );
       if (discoveredRows.length === 0) {
@@ -3572,7 +3582,7 @@ export class MemoryPG extends MemoryStorage {
       ]);
       await this.lockThreadLifecycles(t, mutationThreadIds);
 
-      const coordinateRows = (await t.manyOrNone<MessageRowFromDB>(selectQuery, messageIds)).filter(
+      const coordinateRows = (await t.manyOrNone<MessageRowFromDB>(selectQuery, [messageIds])).filter(
         row => !isQueueThreadId(row.threadId),
       );
       if (!hasSameMessageCoordinates(discoveredRows, coordinateRows)) {
@@ -3589,9 +3599,9 @@ export class MemoryPG extends MemoryStorage {
           ? []
           : await t.manyOrNone<{ id: string; resourceId: string }>(
               `SELECT id, "resourceId" FROM ${threadTableName}
-               WHERE id IN (${inPlaceholders(mutationThreadIds.length)})
+               WHERE id = ANY($1::text[])
                ORDER BY id`,
-              mutationThreadIds,
+              [mutationThreadIds],
             );
       const threadResources = new Map(discoveredThreadRows.map(thread => [thread.id, thread.resourceId]));
 
@@ -3615,23 +3625,18 @@ export class MemoryPG extends MemoryStorage {
             },
           ];
         });
-        committedRetractions.push(
-          ...(await this.retractObservationalMemoryForMessageRowsInTransaction(
-            t,
-            retractionRows,
-            messageIds[0],
-            managedWorkingMemoryScope,
-          )),
+        committedRetractions = await this.retractObservationalMemoryForMessageRowsInTransaction(
+          t,
+          retractionRows,
+          messageIds[0],
+          managedWorkingMemoryScope,
         );
       }
 
       const lockedThreadRows = await this.lockThreadRows(t, mutationThreadIds);
       if (
         discoveredThreadRows.length !== lockedThreadRows.length ||
-        discoveredThreadRows.some(
-          discovered =>
-            lockedThreadRows.find(locked => locked.id === discovered.id)?.resourceId !== discovered.resourceId,
-        )
+        lockedThreadRows.some(locked => threadResources.get(locked.id) !== locked.resourceId)
       ) {
         throw new MessageMutationConflictError(messageIds[0]!);
       }
@@ -3691,9 +3696,9 @@ export class MemoryPG extends MemoryStorage {
 
       const lockedRowsById = new Map(lockedMessageRows.map(message => [message.id, message]));
       const threadIdsToUpdate = new Set<string>();
-      const columnMapping: Record<string, string> = {
-        threadId: 'thread_id',
-      };
+      // Prepared updates have a fixed field order. Group them by the columns actually supplied so
+      // omitted fields stay untouched, even for an explicit null and a move in the same request.
+      const groups = new Map<string, { columns: string[]; rows: { id: string; values: unknown[] }[] }>();
 
       for (const existingMessage of existingMessages) {
         const updatePayload = updatesById.get(existingMessage.id);
@@ -3708,10 +3713,8 @@ export class MemoryPG extends MemoryStorage {
           threadIdsToUpdate.add(updatePayload.threadId);
         }
 
-        const setClauses: string[] = [];
-        const values: any[] = [];
-        let paramIndex = 1;
-
+        const columns: string[] = [];
+        const values: unknown[] = [];
         if (updateContent) {
           const newContent = replaceContent
             ? updateContent
@@ -3727,32 +3730,69 @@ export class MemoryPG extends MemoryStorage {
                     }
                   : {}),
               };
-          setClauses.push(`content = $${paramIndex++}`);
+          columns.push('content');
           values.push(newContent);
         }
-
-        for (const key in updatableFields) {
-          if (Object.prototype.hasOwnProperty.call(updatableFields, key)) {
-            const dbColumn = columnMapping[key] || key;
-            setClauses.push(`"${dbColumn}" = $${paramIndex++}`);
-            values.push(updatableFields[key]);
-          }
+        for (const [key, value] of Object.entries(updatableFields)) {
+          columns.push(key === 'threadId' ? 'thread_id' : key);
+          values.push(value);
         }
+        if (!columns.length) continue;
+        const lockedRow = lockedRowsById.get(id);
+        if (!lockedRow) throw new MessageMutationConflictError(id);
+        values.push(id, lockedRow.threadId, lockedRow.resourceId);
 
-        if (setClauses.length > 0) {
-          const lockedRow = lockedRowsById.get(id);
-          if (!lockedRow) throw new MessageMutationConflictError(id);
-          values.push(id, lockedRow.threadId, lockedRow.resourceId);
+        const key = columns.join(',');
+        let group = groups.get(key);
+        if (!group) {
+          group = { columns, rows: [] };
+          groups.set(key, group);
+        }
+        group.rows.push({ id, values });
+      }
+
+      for (const { columns, rows } of groups.values()) {
+        // Keep the simple point update for a single edit. Only the allowlisted fields snapshotted
+        // above can supply column names. All data, including the original coordinates, stays bound.
+        if (rows.length === 1) {
+          const { id, values } = rows[0]!;
+          const idIndex = columns.length + 1;
           const updated = await t.oneOrNone<{ id: string }>(
             `UPDATE ${messageTableName}
-             SET ${setClauses.join(', ')}
-             WHERE id = $${paramIndex++}
-               AND thread_id = $${paramIndex++}
-               AND "resourceId" IS NOT DISTINCT FROM $${paramIndex}
+             SET ${columns.map((column, i) => `"${column}" = $${i + 1}`).join(', ')}
+             WHERE id = $${idIndex}
+               AND thread_id = $${idIndex + 1}
+               AND "resourceId" IS NOT DISTINCT FROM $${idIndex + 2}
              RETURNING id`,
             values,
           );
           if (!updated) throw new MessageMutationConflictError(id);
+          continue;
+        }
+
+        const width = columns.length + 3;
+        const batchSize = Math.floor(POSTGRES_MAX_BIND_PARAMETERS / width);
+        const assignments = columns.map(column => `"${column}" = u."${column}"`).join(', ');
+        const fields = columns.map(column => `"${column}"`).join(', ');
+        for (let offset = 0; offset < rows.length; offset += batchSize) {
+          const batch = rows.slice(offset, offset + batchSize);
+          const tuples = batch.map(
+            ({ values }, i) => `(${values.map((_, j) => `$${i * width + j + 1}::text`).join(', ')})`,
+          );
+          const updated = await t.manyOrNone<{ id: string }>(
+            `UPDATE ${messageTableName} AS m
+             SET ${assignments}
+             FROM (VALUES ${tuples.join(', ')}) AS u(${fields}, id, old_thread_id, old_resource_id)
+             WHERE m.id = u.id
+               AND m.thread_id = u.old_thread_id
+               AND m."resourceId" IS NOT DISTINCT FROM u.old_resource_id
+             RETURNING m.id`,
+            batch.flatMap(row => row.values),
+          );
+          const written = new Set(updated.map(row => row.id));
+          for (const { id } of batch) {
+            if (!written.has(id)) throw new MessageMutationConflictError(id);
+          }
         }
       }
 
@@ -3762,8 +3802,8 @@ export class MemoryPG extends MemoryStorage {
         await t.none(
           `UPDATE ${threadTableName}
            SET "updatedAt" = NOW(), "updatedAtZ" = NOW()
-           WHERE id IN (${inPlaceholders(threadIds.length)})`,
-          threadIds,
+           WHERE id = ANY($1::text[])`,
+          [threadIds],
         );
       }
 
@@ -3772,15 +3812,14 @@ export class MemoryPG extends MemoryStorage {
       // leak into the returned rows or `onUpdatedIds`.
       if (existingMessages.length > 0) {
         const lockedIds = existingMessages.map(message => message.id);
-        const updatedSelectQuery = `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
-          FROM ${messageTableName}
-          WHERE id IN (${inPlaceholders(lockedIds.length)})
-          ORDER BY id`;
-        updatedRowsInTx = await t.manyOrNone<MessageRowFromDB>(updatedSelectQuery, lockedIds);
+        updatedRowsInTx = await t.manyOrNone<MessageRowFromDB>(selectQuery, [lockedIds]);
       }
       updatedMessages = updatedRowsInTx;
     }, READ_COMMITTED);
-    observationalMemoryRetractions?.push(...committedRetractions);
+    // A move can retract both endpoints. Avoid the argument limit on large receipt lists.
+    if (observationalMemoryRetractions) {
+      for (const receipt of committedRetractions) observationalMemoryRetractions.push(receipt);
+    }
 
     if (existingMessages.length === 0) return [];
 
@@ -5753,10 +5792,10 @@ export class MemoryPG extends MemoryStorage {
         indexName: TABLE_THREADS,
         schemaName: getSchemaName(this.#schema),
       })}
-       WHERE id IN (${inPlaceholders(sortedThreadIds.length)})
+       WHERE id = ANY($1::text[])
        ORDER BY id COLLATE "C"
        FOR UPDATE`,
-      sortedThreadIds,
+      [sortedThreadIds],
     );
   }
 
@@ -5770,10 +5809,10 @@ export class MemoryPG extends MemoryStorage {
     return t.manyOrNone<MessageRowFromDB>(
       `SELECT id, content, role, type, "createdAt", "createdAtZ", thread_id AS "threadId", "resourceId"
        FROM ${messageTableName}
-       WHERE id IN (${inPlaceholders(sortedMessageIds.length)})
+       WHERE id = ANY($1::text[])
        ORDER BY id COLLATE "C"
        FOR UPDATE`,
-      sortedMessageIds,
+      [sortedMessageIds],
     );
   }
 
@@ -7385,10 +7424,10 @@ export class MemoryPG extends MemoryStorage {
         await t.none(
           `SELECT id
            FROM ${omTableName}
-           WHERE "lookupKey" IN (${inPlaceholders(lookupKeys.length)})
+           WHERE "lookupKey" = ANY($1::text[])
            ORDER BY "lookupKey" ASC, ${OM_LOCK_ORDER}
            FOR UPDATE`,
-          lookupKeys,
+          [lookupKeys],
         );
       }
       const rows = await t.manyOrNone<{
@@ -7398,9 +7437,9 @@ export class MemoryPG extends MemoryStorage {
       }>(
         `SELECT DISTINCT ON ("lookupKey") id, "lookupKey", "resourceId"
          FROM ${omTableName}
-         WHERE "lookupKey" IN (${inPlaceholders(lookupKeys.length)})
+         WHERE "lookupKey" = ANY($1::text[])
          ORDER BY "lookupKey" ASC, ${OM_GENERATION_ORDER}`,
-        lookupKeys,
+        [lookupKeys],
       );
       const current = new Map<string, { id: string; resourceId: string }>();
       for (const row of rows) {

@@ -9,7 +9,12 @@ import {
 import { ErrorCategory, ErrorDomain } from '@mastra/core/error';
 import type { MastraDBMessage } from '@mastra/core/memory';
 import { isRunFenceConflictError, setRunFenceContext, TABLE_MEMORY_RUN_FENCES } from '@mastra/core/storage';
-import type { MemoryStorage, RunFence, RunFenceScope } from '@mastra/core/storage';
+import type {
+  MemoryStorage,
+  ObservationalMemoryRetractionReceipt,
+  RunFence,
+  RunFenceScope,
+} from '@mastra/core/storage';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PostgresStore } from '../../index';
@@ -20,6 +25,7 @@ import type { Sent } from '../../test-utils';
 function kindOf(sql: string): string {
   if (/^(BEGIN|COMMIT|ROLLBACK)\b/.test(sql)) return sql.split(/\s/)[0]!;
   if (sql.includes(TABLE_MEMORY_RUN_FENCES)) return 'fence';
+  if (/^SELECT pg_advisory_xact_lock\b/.test(sql)) return 'advisory';
   if (/^SELECT[\s\S]*\bFOR (UPDATE|SHARE|NO KEY UPDATE)\b/.test(sql)) return 'lock';
   if (/^SELECT\b/.test(sql)) return 'read';
   if (/^INSERT[\s\S]*\bON CONFLICT\b/.test(sql)) return 'upsert';
@@ -152,26 +158,34 @@ describe.each([
   });
 
   describe('saveThread', () => {
-    it('sends one upsert, outside any transaction, without a fence', async () => {
+    // Thread saves wait for BEGIN on both pools. They take the lifecycle and working-memory
+    // advisory locks before reading the current owner and metadata under a row lock.
+    const saveTrips = (fenced: boolean, end: 'COMMIT' | 'ROLLBACK') => [
+      ['BEGIN'],
+      ...(fenced ? [['fence']] : []),
+      ['advisory'],
+      ['advisory'],
+      ['lock'],
+      ['upsert'],
+      [end],
+    ];
+
+    it('locks the thread before one upsert without a fence', async () => {
       const thread = createSampleThread();
       sent.length = 0;
       await memory.saveThread({ thread });
-      expect(sent.map(statement => kindOf(statement.sql))).toEqual(['upsert']);
+      expect(kinds(roundTrips(sent))).toEqual(saveTrips(false, 'COMMIT'));
+      expect((await memory.getThreadById({ threadId: thread.id }))?.title).toBe(thread.title);
     });
 
-    it('with a fence: BEGIN and the check, then the upsert with COMMIT', async () => {
+    it('checks the fence before taking locks and committing the upsert', async () => {
       const { current } = await takenOver();
       const thread = createSampleThread();
 
       const { trips, error } = await tripsOf(() => memory.saveThread({ thread, fence: current }));
 
       expect(error).toBeUndefined();
-      expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'fence'],
-          ['upsert', 'COMMIT'],
-        ]),
-      );
+      expect(trips).toEqual(saveTrips(true, 'COMMIT'));
       expect((await memory.getThreadById({ threadId: thread.id }))?.title).toBe(thread.title);
     });
 
@@ -184,11 +198,11 @@ describe.each([
 
       expect(isRunFenceConflictError(error)).toBe(true);
       expect(conflicts).toEqual([stale]);
-      expect(kinds(roundTrips(sent))).toEqual(expectedKinds([['BEGIN', 'fence'], ['ROLLBACK']]));
+      expect(kinds(roundTrips(sent))).toEqual([['BEGIN'], ['fence'], ['ROLLBACK']]);
       expect(await memory.getThreadById({ threadId: thread.id })).toBeNull();
     });
 
-    it('refuses a thread of another resource after its commit, as without flights', async () => {
+    it('rolls back a thread save for another resource', async () => {
       const { current } = await takenOver();
       const thread = await storedThread();
 
@@ -197,12 +211,7 @@ describe.each([
       );
 
       expect(String((error as Error)?.message)).toMatch(/belongs to a different resource/);
-      expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'fence'],
-          ['upsert', 'COMMIT'],
-        ]),
-      );
+      expect(trips).toEqual(saveTrips(true, 'ROLLBACK'));
       expect((await memory.getThreadById({ threadId: thread.id }))?.title).toBe(thread.title);
     });
 
@@ -215,15 +224,7 @@ describe.each([
 
       expect(codesOf(error)).toContain('22012');
       expect(codesOf(error)).not.toContain('25P02');
-      // On a pipelined pool the server answers the flight's COMMIT with ROLLBACK, so no ROLLBACK follows.
-      expect(trips).toEqual(
-        pipeline
-          ? [
-              ['BEGIN', 'fence'],
-              ['upsert', 'COMMIT'],
-            ]
-          : [['BEGIN'], ['fence'], ['upsert'], ['ROLLBACK']],
-      );
+      expect(trips).toEqual(saveTrips(true, 'ROLLBACK'));
       expect(await memory.getThreadById({ threadId: thread.id })).toBeNull();
     });
   });
@@ -231,22 +232,17 @@ describe.each([
   describe('updateThreadMetadata', () => {
     const patch = { mastra: { stateSignals: { s: 1 } } };
 
-    it('without a fence: BEGIN and the lock, then the update with COMMIT', async () => {
+    it('takes the working-memory lock before the row lock and commits the metadata update', async () => {
       const thread = await storedThread();
 
       const { trips, error } = await tripsOf(() => memory.updateThreadMetadata({ id: thread.id, update: () => patch }));
 
       expect(error).toBeUndefined();
-      expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'lock'],
-          ['update', 'COMMIT'],
-        ]),
-      );
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'advisory'], ['lock'], ['update', 'COMMIT']]));
       expect(await metadataOf(thread.id)).toEqual({ ...thread.metadata, ...patch });
     });
 
-    it('with a fence: BEGIN, the check and the lock, then the update with COMMIT', async () => {
+    it('checks the fence before locking and committing the metadata update', async () => {
       const { current } = await takenOver();
       const thread = await storedThread();
 
@@ -255,12 +251,7 @@ describe.each([
       );
 
       expect(error).toBeUndefined();
-      expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'fence', 'lock'],
-          ['update', 'COMMIT'],
-        ]),
-      );
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'fence'], ['advisory'], ['lock'], ['update', 'COMMIT']]));
       expect(await metadataOf(thread.id)).toEqual({ ...thread.metadata, ...patch });
     });
 
@@ -269,7 +260,7 @@ describe.each([
 
       const { trips } = await tripsOf(() => memory.updateThreadMetadata({ id: thread.id, update: () => undefined }));
 
-      expect(trips).toEqual(expectedKinds([['BEGIN', 'lock'], ['COMMIT']]));
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'advisory'], ['lock'], ['COMMIT']]));
     });
 
     it('returns null for a thread that is not stored', async () => {
@@ -285,27 +276,23 @@ describe.each([
       });
 
       expect(result).toBeNull();
-      expect(trips).toEqual(expectedKinds([['BEGIN', 'fence', 'lock'], ['COMMIT']]));
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'fence'], ['advisory'], ['lock'], ['COMMIT']]));
     });
 
-    // The flight throws the rejection first in position order, so the fence check must come first:
-    // behind a lock the server fails, its conflict would be lost and onConflict would not fire.
-    it("reports a stale writer's conflict once, even when the lock behind it fails", async () => {
+    it("reports a stale writer's conflict once before acquiring either lock", async () => {
       const { stale } = await takenOver();
       const thread = await storedThread();
-      failing.next = /^SELECT \* FROM .* FOR UPDATE/;
       sent.length = 0;
+      const update = vi.fn(() => patch);
 
       const { error, conflicts } = await inFenceScope(stale, () =>
-        memory.updateThreadMetadata({ id: thread.id, update: () => patch }),
+        memory.updateThreadMetadata({ id: thread.id, update }),
       );
 
       expect(isRunFenceConflictError(error)).toBe(true);
       expect(conflicts).toEqual([stale]);
-      // On a plain pool the check runs alone and the lock is never sent, as without flights.
-      expect(kinds(roundTrips(sent))).toEqual(
-        expectedKinds([['BEGIN', 'fence', 'lock'], ['ROLLBACK']], ['BEGIN', 'fence', 'ROLLBACK']),
-      );
+      expect(update).not.toHaveBeenCalled();
+      expect(kinds(roundTrips(sent))).toEqual(expectedKinds([['BEGIN', 'fence'], ['ROLLBACK']]));
       expect(await metadataOf(thread.id)).toEqual(thread.metadata);
     });
 
@@ -318,18 +305,28 @@ describe.each([
       expect(codesOf(error)).toContain('22012');
       expect(trips).toEqual(
         pipeline
-          ? [
-              ['BEGIN', 'lock'],
-              ['update', 'COMMIT'],
-            ]
-          : [['BEGIN'], ['lock'], ['update'], ['ROLLBACK']],
+          ? [['BEGIN', 'advisory'], ['lock'], ['update', 'COMMIT']]
+          : [['BEGIN'], ['advisory'], ['lock'], ['update'], ['ROLLBACK']],
       );
       expect(await metadataOf(thread.id)).toEqual(thread.metadata);
     });
   });
 
   describe('saveMessages', () => {
-    it('BEGIN, the check and the lock, then the writes with COMMIT, without reading the thread first', async () => {
+    it('returns an omitted or explicit message type as supplied', async () => {
+      const thread = await storedThread();
+      const untyped = message(thread);
+      const typed = { ...message(thread), type: 'text' as const };
+      const { messages } = await memory.saveMessages({ messages: [untyped, typed] });
+
+      expect(messages.find(row => row.id === untyped.id)).toStrictEqual(untyped);
+      expect(messages.find(row => row.id === typed.id)).toStrictEqual(typed);
+      expect(await store.db.one(`SELECT type FROM ${messagesTable} WHERE id = $1`, [untyped.id])).toEqual({
+        type: 'v2',
+      });
+    });
+
+    it('checks the fence before locking and saves without a pre-transaction read', async () => {
       const { current } = await takenOver();
       const thread = await storedThread();
       const messages = [message(thread), message(thread)];
@@ -339,10 +336,7 @@ describe.each([
       expect(error).toBeUndefined();
       expect(beforeBegin(sent)).toEqual([]);
       expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'fence', 'lock'],
-          ['upsert', 'update', 'COMMIT'],
-        ]),
+        expectedKinds([['BEGIN', 'fence'], ['advisory'], ['lock'], ['upsert', 'update', 'COMMIT']]),
       );
       expect((await messageIdsOf(thread.id)).sort()).toEqual(messages.map(m => m.id).sort());
     });
@@ -364,10 +358,7 @@ describe.each([
       expect(error).toBeUndefined();
       expect(beforeBegin(sent)).toEqual([]);
       expect(trips).toEqual(
-        expectedKinds([
-          ['BEGIN', 'lock'],
-          ['upsert', 'update', 'COMMIT'],
-        ]),
+        expectedKinds([['BEGIN', 'advisory'], ['advisory'], ['advisory'], ['lock'], ['upsert', 'update', 'COMMIT']]),
       );
       for (const thread of saved) {
         const stored = await memory.getThreadById({ threadId: thread.id });
@@ -385,26 +376,23 @@ describe.each([
 
       expect(isRunFenceConflictError(error)).toBe(true);
       expect(conflicts).toEqual([stale]);
-      expect(kinds(roundTrips(sent))).toEqual(
-        expectedKinds([['BEGIN', 'fence', 'lock'], ['ROLLBACK']], ['BEGIN', 'fence', 'ROLLBACK']),
-      );
+      expect(kinds(roundTrips(sent))).toEqual(expectedKinds([['BEGIN', 'fence'], ['ROLLBACK']]));
       expect(await messageIdsOf(thread.id)).toEqual([]);
     });
 
-    it("reports a stale writer's conflict once, even when the lock behind it fails", async () => {
-      const { stale } = await takenOver();
+    it('rolls back once when the row lock fails after the fence passes', async () => {
+      const { current } = await takenOver();
       const thread = await storedThread();
       const messages = [message(thread)];
       failing.next = /FOR NO KEY UPDATE/;
       sent.length = 0;
 
-      const { error, conflicts } = await inFenceScope(stale, () => memory.saveMessages({ messages }));
+      const { error, conflicts } = await inFenceScope(current, () => memory.saveMessages({ messages }));
 
-      expect(isRunFenceConflictError(error)).toBe(true);
-      expect(conflicts).toEqual([stale]);
-      // On a plain pool the check runs alone and the lock is never sent, as without flights.
+      expect(codesOf(error)).toContain('22012');
+      expect(conflicts).toEqual([]);
       expect(kinds(roundTrips(sent))).toEqual(
-        expectedKinds([['BEGIN', 'fence', 'lock'], ['ROLLBACK']], ['BEGIN', 'fence', 'ROLLBACK']),
+        expectedKinds([['BEGIN', 'fence'], ['advisory'], ['lock'], ['ROLLBACK']]),
       );
       expect(await messageIdsOf(thread.id)).toEqual([]);
     });
@@ -460,7 +448,7 @@ describe.each([
         details: { threadId: thread.id },
       });
       expect(beforeBegin(sent)).toEqual([]);
-      expect(trips).toEqual(expectedKinds([['BEGIN', 'lock'], ['ROLLBACK']]));
+      expect(trips).toEqual(expectedKinds([['BEGIN', 'advisory'], ['lock'], ['ROLLBACK']]));
       expect(await messageIdsOf(thread.id)).toEqual([]);
     });
 
@@ -511,14 +499,191 @@ describe.each([
       expect(codesOf(error)).not.toContain('25P02');
       expect(trips).toEqual(
         pipeline
-          ? [
-              ['BEGIN', 'lock'],
-              ['upsert', 'update', 'COMMIT'],
-            ]
-          : [['BEGIN'], ['lock'], ['upsert'], ['ROLLBACK']],
+          ? [['BEGIN', 'advisory'], ['lock'], ['upsert', 'update', 'COMMIT']]
+          : [['BEGIN'], ['advisory'], ['lock'], ['upsert'], ['ROLLBACK']],
       );
       expect(await messageIdsOf(thread.id)).toEqual([]);
     });
+  });
+
+  it('does not fill a legacy tool result with arguments from an older call in another thread', async () => {
+    const call = message(await storedThread(), new Date('2026-02-01T00:00:00Z'));
+    const result = message(await storedThread(), new Date('2026-02-02T00:00:00Z'));
+    const tool = { toolName: 'weather', toolCallId: 'call-1' };
+    call.role = 'assistant';
+    call.content.parts = [
+      { type: 'tool-invocation', toolInvocation: { ...tool, state: 'call', args: { city: 'Berlin' } } },
+    ];
+    await memory.saveMessages({ messages: [call, result] });
+    // Older rows stored the tool result as an array without its original arguments.
+    await store.db.none(`UPDATE ${messagesTable} SET role = 'tool', type = 'tool-result', content = $1 WHERE id = $2`, [
+      JSON.stringify([{ ...tool, type: 'tool-result', result: 'clear' }]),
+      result.id,
+    ]);
+
+    const { messages } = await memory.listMessagesById({ messageIds: [call.id, result.id] });
+    expect(messages.map(row => row.id)).toEqual([call.id, result.id]);
+    const part = messages[1]!.content.parts.find(part => part.type === 'tool-invocation');
+    expect(part?.toolInvocation.args).toEqual({});
+  });
+
+  describe('updateMessages', () => {
+    const messageWrites = () => sent.filter(({ sql }) => /^UPDATE\s+\S*mastra_messages"/.test(sql));
+
+    it('reads and updates existing messages among more than 65,535 distinct IDs', async () => {
+      const thread = await storedThread();
+      const first = message(thread, new Date('2026-02-02T00:00:00Z'));
+      const last = message(thread, new Date('2026-02-01T00:00:00Z'));
+      await memory.saveMessages({ messages: [first, last] });
+      const missing = Array.from({ length: 65_534 }, (_, i) => ({ id: `missing-${i}`, role: 'user' as const }));
+
+      const edits = [
+        { id: first.id, role: 'assistant' as const },
+        ...missing,
+        { id: last.id, role: 'assistant' as const },
+      ];
+      const updated = await memory.updateMessages({ messages: edits });
+      // Memory.updateMessages also looks up the full set of requested IDs outside the write transaction.
+      const persisted = await memory.listMessagesById({ messageIds: edits.map(edit => edit.id) });
+      expect(updated.map(row => row.id).sort()).toEqual([first.id, last.id].sort());
+      expect(updated.every(row => row.role === 'assistant')).toBe(true);
+      expect(persisted.messages.map(row => row.id)).toEqual([last.id, first.id]);
+      expect(persisted.messages.every(row => row.role === 'assistant')).toBe(true);
+    }, 30_000);
+
+    it('batches like edits while preserving omitted fields, merged metadata and the last edit per id', async () => {
+      const thread = await storedThread();
+      const destination = await storedThread();
+      const saved = Array.from({ length: 10 }, () => message(thread));
+      for (const row of saved) row.content.metadata = { original: row.id };
+      const moved = message(thread);
+      const untouched = message(thread);
+      await memory.saveMessages({ messages: [...saved, moved, untouched] });
+
+      sent.length = 0;
+      const updated = await memory.updateMessages({
+        messages: [
+          { id: saved[0]!.id, role: 'assistant' },
+          ...saved.map(({ id }, index) => ({ id, content: { metadata: { index } } })),
+          { id: moved.id, threadId: destination.id, resourceId: destination.resourceId },
+          { id: untouched.id },
+          { id: randomUUID(), role: 'user' },
+        ],
+      });
+
+      expect(messageWrites()).toHaveLength(2);
+      expect(updated).toHaveLength(12);
+      for (const [index, original] of saved.entries()) {
+        expect(updated.find(row => row.id === original.id)).toMatchObject({
+          role: original.role,
+          threadId: thread.id,
+          resourceId: thread.resourceId,
+          content: { parts: original.content.parts, metadata: { original: original.id, index } },
+        });
+      }
+      expect(await messageIdsOf(destination.id)).toEqual([moved.id]);
+      expect(updated.find(row => row.id === untouched.id)?.content).toEqual(untouched.content);
+    });
+
+    it('rolls back the batch when the thread timestamp cannot be updated', async () => {
+      const thread = await storedThread();
+      const saved = [message(thread), message(thread)];
+      await memory.saveMessages({ messages: saved });
+      failing.next = /^UPDATE\s+\S*mastra_threads"/;
+      const { error } = await tripsOf(() =>
+        memory.updateMessages({
+          messages: saved.map(({ id }) => ({ id, content: { metadata: { changed: true } } })),
+        }),
+      );
+      expect(codesOf(error)).toContain('22012');
+      const rows = await memory.listMessagesById({ messageIds: saved.map(row => row.id) });
+      expect(rows.messages).toHaveLength(2);
+      for (const row of rows.messages) expect(row.content.metadata?.changed).toBeUndefined();
+    });
+
+    it('rolls back earlier edits and retractions when PostgreSQL skips one row in a later group', async () => {
+      const thread = await storedThread();
+      const ids = Array.from({ length: 4 }, () => randomUUID()).sort();
+      await memory.saveMessages({ messages: ids.map(id => ({ ...message(thread), id })) });
+      // Older messages can have a NULL resource even when their thread has an owner.
+      await store.db.none(`UPDATE ${messagesTable} SET "resourceId" = NULL WHERE id = ANY($1::text[])`, [
+        ids.slice(0, 2),
+      ]);
+      const observation = await memory.initializeObservationalMemory({
+        threadId: thread.id,
+        resourceId: thread.resourceId,
+        scope: 'thread',
+        config: {},
+      });
+      const receipts: ObservationalMemoryRetractionReceipt[] = [];
+      const edit = () =>
+        memory.updateMessages({
+          messages: [
+            { id: ids[0]!, resourceId: thread.resourceId },
+            { id: ids[1]!, resourceId: thread.resourceId },
+            { id: ids[2]!, role: 'assistant' },
+            { id: ids[3]!, role: 'user' },
+          ],
+          retractObservationalMemory: true,
+          observationalMemoryRetractions: receipts,
+        });
+
+      // Only the last row is unchanged. The trigger suppresses its write and RETURNING entry.
+      await store.db.none(`CREATE TRIGGER skip_unchanged BEFORE UPDATE ON ${messagesTable}
+        FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()`);
+      try {
+        await expect(edit()).rejects.toMatchObject({ name: 'MessageMutationConflictError', messageId: ids[3] });
+      } finally {
+        await store.db.none(`DROP TRIGGER skip_unchanged ON ${messagesTable}`);
+      }
+      expect(receipts).toEqual([]);
+      expect((await memory.getObservationalMemory(thread.id, thread.resourceId))?.id).toBe(observation.id);
+      const rows = await store.db.manyOrNone(
+        `SELECT "resourceId", role FROM ${messagesTable} WHERE id = ANY($1::text[]) ORDER BY id COLLATE "C"`,
+        [ids],
+      );
+      expect(rows.map(row => row.resourceId)).toEqual([null, null, thread.resourceId, thread.resourceId]);
+      expect(rows.every(row => row.role === 'user')).toBe(true);
+
+      const updated = await edit();
+      expect(updated).toHaveLength(4);
+      expect(updated.every(row => row.resourceId === thread.resourceId)).toBe(true);
+      expect(updated.find(row => row.id === ids[2])?.role).toBe('assistant');
+      expect(receipts).toHaveLength(1);
+      expect(await memory.getObservationalMemory(thread.id, thread.resourceId)).toBeNull();
+    });
+
+    it('splits a large move at the PostgreSQL bind limit and preserves both ends', async () => {
+      const thread = await storedThread();
+      const destination = await storedThread();
+      // Five fields and three original coordinates per row exceed 65,535 parameters.
+      const saved = Array.from({ length: 8192 }, () => message(thread));
+      await memory.saveMessages({ messages: saved });
+      sent.length = 0;
+      const updated = await memory.updateMessages({
+        messages: saved.map(({ id }) => ({
+          id,
+          role: 'assistant' as const,
+          type: 'text' as const,
+          resourceId: destination.resourceId,
+          threadId: destination.id,
+          content: { format: 2 as const, parts: [{ type: 'text' as const, text: id }] },
+        })),
+        replaceContent: true,
+      });
+      expect(messageWrites()).toHaveLength(2);
+      expect(updated).toHaveLength(saved.length);
+      expect(await messageIdsOf(thread.id)).toEqual([]);
+      for (const row of [updated[0]!, updated.at(-1)!]) {
+        expect(row).toMatchObject({
+          threadId: destination.id,
+          resourceId: destination.resourceId,
+          role: 'assistant',
+          type: 'text',
+          content: { format: 2, parts: [{ type: 'text', text: row.id }] },
+        });
+      }
+    }, 60000);
   });
 
   describe('pending signals', () => {
@@ -816,10 +981,6 @@ describe('memory writes behind a BEGIN the server refuses, on a pipelined pool',
   type Write = (m: MemoryStorage, run: Awaited<ReturnType<typeof prepared>>) => Promise<unknown>;
   const promised: [string, Write][] = [
     [
-      'a fenced thread save',
-      (m, { thread, fence }) => m.saveThread({ thread: { ...thread, title: 'changed' }, fence }),
-    ],
-    [
       'a thread metadata update',
       (m, { thread, fence }) => m.updateThreadMetadata({ id: thread.id, update: () => ({ changed: true }), fence }),
     ],
@@ -842,7 +1003,7 @@ describe('memory writes behind a BEGIN the server refuses, on a pipelined pool',
     ],
   ];
 
-  it.each(promised)('%s sends only SELECTs behind BEGIN and writes nothing', async (_, write) => {
+  const checkRefusedBegin = async (write: Write, mode: 'serial' | 'pipelined') => {
     const run = await prepared();
     const { pool, store, sent, backend } = failingStore();
     try {
@@ -862,11 +1023,25 @@ describe('memory writes behind a BEGIN the server refuses, on a pipelined pool',
         { timeout: 5_000, interval: 20 },
       );
       expect(await storedRows()).toEqual(before);
-      // It did send its first statements behind BEGIN, a row lock among them, and they only read and lock.
-      expect(sent.some(sql => /^SELECT\b[\s\S]*\bFOR (UPDATE|SHARE|NO KEY UPDATE)\b/.test(sql))).toBe(true);
-      for (const sql of sent) expect(sql).toMatch(/^SELECT\b/);
+      if (mode === 'serial') {
+        expect(sent).toEqual([]);
+      } else {
+        expect(sent.some(sql => /^SELECT\b[\s\S]*\bFOR (UPDATE|SHARE|NO KEY UPDATE)\b/.test(sql))).toBe(true);
+        for (const sql of sent) expect(sql).toMatch(/^SELECT\b/);
+      }
     } finally {
       await pool.end();
     }
+  };
+
+  it('sends nothing behind a refused BEGIN for a fenced thread save', async () => {
+    await checkRefusedBegin(
+      (m, { thread, fence }) => m.saveThread({ thread: { ...thread, title: 'changed' }, fence }),
+      'serial',
+    );
+  });
+
+  it.each(promised)('%s sends only SELECTs behind BEGIN and writes nothing', async (_, write) => {
+    await checkRefusedBegin(write, 'pipelined');
   });
 });
