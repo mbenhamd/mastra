@@ -5129,6 +5129,8 @@ export class DurableAgent<
             startReservation = await this.#reserveStartThread(target, options);
             return { signalsStored: startReservation.holdsThread && this.__usesSharedRunLog() };
           },
+          beginSignalStoreOpening: () =>
+            agentThreadStreamRuntime.beginSignalStoreOpening(allocatedRunId, this.getPubSub()),
           isAborted: () => agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
           durableRequestContextKeys: this.#durableRequestContextKeys,
           runId: allocatedRunId,
@@ -5551,7 +5553,18 @@ export class DurableAgent<
     const { runId, threadId, resourceId, memoryOptions, registryEntry, workflowInput } = preparation;
     const { memory } = registryEntry;
     const mastra = this.#mastra;
-    const signalsStore = await openRunSignalsStore({ runId, threadId, resourceId, memory, memoryOptions, mastra });
+    const pubsub = this.getPubSub();
+    const signalsStore = await openRunSignalsStore({
+      runId,
+      threadId,
+      resourceId,
+      memory,
+      memoryOptions,
+      mastra,
+      logger: this.logger,
+      isAborted: () => agentThreadStreamRuntime.isRunAborted(runId, pubsub),
+      beginSignalStoreOpening: () => agentThreadStreamRuntime.beginSignalStoreOpening(runId, pubsub),
+    });
     if (!signalsStore) return;
     registryEntry.pendingSignalsStore = signalsStore;
     delete registryEntry.drainPendingSignals;
@@ -7634,6 +7647,8 @@ export class DurableAgent<
           startReservation = await this.#reserveStartThread(target, options);
           return { signalsStored: startReservation.holdsThread && this.__usesSharedRunLog() };
         },
+        beginSignalStoreOpening: () =>
+          agentThreadStreamRuntime.beginSignalStoreOpening(allocatedRunId, this.getPubSub()),
         isAborted: () => agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
         durableRequestContextKeys: this.#durableRequestContextKeys,
         runId: allocatedRunId,

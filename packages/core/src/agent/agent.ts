@@ -19498,6 +19498,7 @@ export class Agent<
         durableAgentId: this.id,
         // A run that holds no thread runs beside the thread's run and leaves its signals to it.
         signalsStored: holdsThread && this.__usesSharedRunLog(),
+        beginSignalStoreOpening: () => agentThreadStreamRuntime.beginSignalStoreOpening(runId, this.getPubSub()),
         isAborted: () => agentThreadStreamRuntime.isRunAborted(runId, this.getPubSub()),
         durableAgentName: this.name,
       });

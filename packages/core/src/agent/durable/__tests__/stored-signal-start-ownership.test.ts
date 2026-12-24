@@ -825,6 +825,70 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
       expect(prompts).toHaveLength(1);
       expect(prompts[0]).not.toContain('Aborted question');
     }, 15_000);
+
+    it.runIf(storesSignals)(
+      'does not let a delayed marker write erase the successor after an abort',
+      async () => {
+        // Hold the real storage write for A after the public start has reserved the thread. Aborting A must
+        // not release the thread to B until A can no longer write a stale signal-run marker.
+        const aSetReached = gate();
+        const aSetHeld = gate();
+        const successorModelReached = gate();
+        const successorModelHeld = gate();
+        const store = await memoryStore();
+        const setSignalRun = store.setSignalRun.bind(store);
+        let heldASet = false;
+        vi.spyOn(store, 'setSignalRun').mockImplementation(async args => {
+          if (args.runId === RUN_ID && !heldASet) {
+            heldASet = true;
+            aSetReached.release();
+            await aSetHeld.promise;
+          }
+          return setSignalRun(args);
+        });
+        const { agent } = createServer({
+          onModel: prompt => {
+            if (!prompt.includes('Successor question')) return;
+            successorModelReached.release();
+            return successorModelHeld.promise;
+          },
+        });
+
+        const aborted = agent.stream('Aborted question', { runId: RUN_ID, memory: MEMORY }).then(
+          async run => {
+            for await (const chunk of run.fullStream) if (chunk.type === 'text-delta') return 'answered';
+            return 'ended';
+          },
+          () => 'refused',
+        );
+        await aSetReached.promise;
+        const successor = agent.generate('Successor question', { runId: 'successor', memory: MEMORY });
+
+        try {
+          expect(agent.abortRunStream(RUN_ID)).toBe(true);
+
+          // A's abort is prompt, but its reservation stays until the real signal-store write and cleanup settle. B must
+          // not acquire the thread or name itself in storage while A's write is still held.
+          expect(agent.getActiveThreadRunId(SCOPE)).toBe(RUN_ID);
+          expect(await isQuiet(successorModelReached.promise)).toBe(true);
+          expect(await signalRun()).not.toBe('successor');
+
+          aSetHeld.release();
+          expect(await aborted).not.toBe('answered');
+
+          await expect.poll(() => signalRun(), { timeout: 5_000 }).toBe('successor');
+          await successorModelReached.promise;
+          // B starts only after A's marker has been closed, and its live marker remains intact.
+          expect(await signalRun()).toBe('successor');
+        } finally {
+          aSetHeld.release();
+          successorModelHeld.release();
+          await Promise.allSettled([aborted, successor]);
+        }
+        expect((await successor).text).toBe('answered');
+      },
+      20_000,
+    );
   });
 
   describe('the thread its options name', () => {

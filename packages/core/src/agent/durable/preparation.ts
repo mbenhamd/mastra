@@ -574,6 +574,8 @@ export interface PreparationOptions<OUTPUT = undefined> {
    * thread and memory options the run executes with are final, and before the run reads or writes anything.
    */
   reserveThread?: (target: PreparationThreadTarget) => Promise<{ signalsStored: boolean }>;
+  /** Keep a reserved thread until its signal-store marker has been opened and cleaned up if aborted. */
+  beginSignalStoreOpening?: () => (() => void) | undefined;
   /** Whether the run was aborted while it was prepared. It then never becomes the run its thread's signals go to. */
   isAborted?: () => boolean;
   resumedSignalsStored?: boolean;
@@ -676,13 +678,29 @@ export async function openRunSignalsStore(run: {
   resourceId?: string;
   memory?: MastraMemory;
   memoryOptions: AgentExecutionOptions<any>['memory'];
+  beginSignalStoreOpening?: () => (() => void) | undefined;
+  isAborted?: () => boolean;
+  logger?: IMastraLogger;
   mastra?: Mastra;
 }): Promise<ThreadSignalsStore | undefined> {
   const { runId, threadId, resourceId, memory, mastra } = run;
   if (run.memoryOptions?.options?.readOnly) return undefined;
   const hasThread = memory && threadId && resourceId;
   const store = hasThread ? await pendingSignalsStoreOf(memory) : undefined;
-  if (store) await store.setSignalRun({ threadId: threadId!, runId });
+  if (store) {
+    // Resolution can outlast an abort. Hold the reservation only around the actual marker write and its cleanup.
+    if (run.isAborted?.()) return undefined;
+    const finishOpening = run.beginSignalStoreOpening?.();
+    try {
+      await store.setSignalRun({ threadId: threadId!, runId });
+      if (run.isAborted?.()) {
+        await closeUnstartedSignalRun({ store, threadId: threadId!, resourceId: resourceId! }, runId, run.logger);
+        return undefined;
+      }
+    } finally {
+      finishOpening?.();
+    }
+  }
   if (mastra && !store?.pendingSignalsSharedAcrossProcesses) {
     warnUnsharedAgentSignals(
       mastra,
@@ -1090,7 +1108,17 @@ async function prepareInScope<OUTPUT>(
       const store = await pendingSignalsStoreOf(memory);
       if (store) signalsStore = { store, threadId, resourceId };
     } else if (signalsStoredOption && resumedSignalsStored === undefined && !options.isAborted?.()) {
-      signalsStore = await openRunSignalsStore({ runId, threadId, resourceId, memory, memoryOptions, mastra });
+      signalsStore = await openRunSignalsStore({
+        runId,
+        threadId,
+        resourceId,
+        memory,
+        memoryOptions,
+        mastra,
+        logger,
+        isAborted: options.isAborted,
+        beginSignalStoreOpening: options.beginSignalStoreOpening,
+      });
       openedSignalsStore = signalsStore;
     }
     const signalsStored = resumedSignalsStored ?? signalsStore !== undefined;

@@ -1338,6 +1338,8 @@ type AgentThreadRuntimeState = {
    */
   latestSegmentRestoredDeclines: Map<string, ReadonlySet<string>>;
   preparedRunsById: Map<string, PreparedThreadRun>;
+  /** A reservation outlives its abort while a signal-store write can still replace the next run's marker. */
+  signalStoreOpeningsByRunId: Map<string, { key: string; pending: number; aborted: boolean }>;
   reservedAgentIdsByRunId: Map<string, string>;
   reservationWaitersByRunId: Map<string, Array<() => void>>;
   resumeTailsByRunId: Map<string, Promise<void>>;
@@ -1903,6 +1905,7 @@ function createRuntimeState(): AgentThreadRuntimeState {
     watchedThreadStreamIds: new Set(),
     latestSegmentRestoredDeclines: new Map(),
     preparedRunsById: new Map(),
+    signalStoreOpeningsByRunId: new Map(),
     reservedAgentIdsByRunId: new Map(),
     reservationWaitersByRunId: new Map(),
     resumeTailsByRunId: new Map(),
@@ -7324,6 +7327,39 @@ export class AgentThreadStreamRuntime {
     };
   }
 
+  /**
+   * Hold a thread reservation while its durable signal store is being opened.
+   * An abort marks the reservation immediately but must not hand the thread to
+   * a successor until this operation has finished and the aborted run can
+   * close the marker it may have written.
+   */
+  beginSignalStoreOpening(runId: string, pubsub?: PubSub): (() => void) | undefined {
+    const state = this.#getState(pubsub);
+    const key = state.threadKeysByRunId.get(runId);
+    if (!key || state.activeThreadRunIds.get(key) !== runId) return;
+
+    const openings = state.signalStoreOpeningsByRunId;
+    const opening = openings.get(runId) ?? { key, pending: 0, aborted: false };
+    opening.pending++;
+    openings.set(runId, opening);
+    return () => {
+      // A stale completion must never release a newer reservation of the same public id.
+      if (openings.get(runId) !== opening || --opening.pending > 0) return;
+      openings.delete(runId);
+      if (
+        !opening.aborted ||
+        state.threadKeysByRunId.get(runId) !== key ||
+        state.activeThreadRunIds.get(key) !== runId
+      ) {
+        return;
+      }
+      this.#releaseReservedRun(state, pubsub, key, runId, {
+        rejectOutputWaiters: true,
+        preserveQueuedInput: state.startingQueuedRunIds.has(runId),
+      });
+    };
+  }
+
   retargetReservedRun(
     runId: string | undefined,
     fromTarget: { resourceId?: string; threadId?: string },
@@ -7518,6 +7554,10 @@ export class AgentThreadStreamRuntime {
       const key = state.threadKeysByRunId.get(runId);
       if (key) {
         this.#rememberAbortedRun(state, runId);
+        if (this.#deferSignalStoreOpeningAbort(state, key, runId)) {
+          this.#rejectPendingOutputWaiters(state, runId, new Error(`Agent thread run id "${runId}" has been aborted`));
+          return true;
+        }
         // The run may be captured by an idle drain that is still awaiting its
         // lease operation. Record cancellation and reject existing output
         // waiters synchronously, but defer every ownership effect — index
@@ -7777,6 +7817,11 @@ export class AgentThreadStreamRuntime {
       }
       preparedRun.abortController.abort();
       this.#rememberAbortedRun(state, runId);
+      if (this.#deferSignalStoreOpeningAbort(state, key, runId)) {
+        this.#cleanupPreparedRun(state, runId, true);
+        this.#rejectPendingOutputWaiters(state, runId, new Error(`Agent thread run id "${runId}" has been aborted`));
+        return true;
+      }
       preparedRun.cleanup();
       state.preparedRunsById.delete(runId);
       this.#releaseReservedRun(state, pubsub, key, runId, {
@@ -8879,6 +8924,7 @@ export class AgentThreadStreamRuntime {
       if (preparedRun.finalizerToken) this.#threadlessRunFinalizer?.unregister(preparedRun.finalizerToken);
     }
     state.preparedRunsById.clear();
+    state.signalStoreOpeningsByRunId.clear();
     state.reservedAgentIdsByRunId.clear();
     state.reservationWaitersByRunId.clear();
     state.resumeTailsByRunId.clear();
@@ -9265,6 +9311,13 @@ export class AgentThreadStreamRuntime {
     return true;
   }
 
+  #deferSignalStoreOpeningAbort(state: AgentThreadRuntimeState, key: string, runId: string): boolean {
+    const opening = state.signalStoreOpeningsByRunId.get(runId);
+    if (opening?.key !== key) return false;
+    opening.aborted = true;
+    return true;
+  }
+
   #releaseReservedRun(
     state: AgentThreadRuntimeState,
     pubsub: PubSub | undefined,
@@ -9289,6 +9342,8 @@ export class AgentThreadStreamRuntime {
   ) {
     const ownsThread = state.activeThreadRunIds.get(key) === runId || state.threadKeysByRunId.get(runId) === key;
     const wasAborted = state.abortedRunIds.has(runId);
+    const currentKey = state.threadKeysByRunId.get(runId);
+    if (currentKey === undefined || currentKey === key) state.signalStoreOpeningsByRunId.delete(runId);
     // An aborted first-party preparation settling (see `abortRun`): hand its
     // queued input to a fresh follow-up run instead of dropping it.
     const abortHandoff =
