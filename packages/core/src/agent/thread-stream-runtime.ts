@@ -10238,10 +10238,10 @@ export class AgentThreadStreamRuntime {
   ): Promise<void> {
     const activeRunId = state.activeThreadRunIds.get(key);
     this.#dropRunScopedSignals(state, pubsub, key, owner => owner === endedRunId || owner !== activeRunId);
-    const ids = state.storedSignals.takeExpired(key, endedRunId, activeRunId);
-    if (ids.length === 0) return;
-    // Only what no run took is deleted, so what is announced as dropped never reached a model.
-    const dropped = await store.store.cancelPendingSignals({ threadId: store.threadId, ids });
+    // Storage skips rows a run already took. Only announce the rows it actually deleted.
+    const dropped = await state.storedSignals.cancelExpired(key, endedRunId, activeRunId, ids =>
+      store.store.cancelPendingSignals({ threadId: store.threadId, ids }),
+    );
     this.#publishCancelledUserMessages(pubsub, key, dropped);
   }
 

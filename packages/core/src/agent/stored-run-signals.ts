@@ -250,17 +250,24 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       runScoped.set(key, ids);
     },
 
-    /**
-     * Forgets and returns the thread's stored signals whose run ended or no longer holds the thread: every one that
-     * doesn't belong to `activeRunId`, and those of `endedRunId`. A run may have consumed some of them.
-     */
-    takeExpired(key: string, endedRunId: string, activeRunId: string | undefined): string[] {
+    /** Forget expired rows only once storage has canceled them or confirmed they are no longer pending. */
+    async cancelExpired(
+      key: string,
+      endedRunId: string,
+      activeRunId: string | undefined,
+      cancel: (ids: string[]) => Promise<string[]>,
+    ): Promise<string[]> {
       const ids = runScoped.get(key);
       if (!ids) return [];
-      const expired = [...ids].filter(([, runId]) => runId === endedRunId || runId !== activeRunId).map(([id]) => id);
-      for (const id of expired) ids.delete(id);
-      if (ids.size === 0) runScoped.delete(key);
-      return expired;
+      const expired = [...ids].filter(([, runId]) => runId === endedRunId || runId !== activeRunId);
+      if (!expired.length) return [];
+
+      const dropped = await cancel(expired.map(([id]) => id));
+      for (const [id, owner] of expired) {
+        if (ids.get(id) === owner) ids.delete(id);
+      }
+      if (!ids.size && runScoped.get(key) === ids) runScoped.delete(key);
+      return dropped;
     },
 
     /** Fails every waiter, then forgets everything. */

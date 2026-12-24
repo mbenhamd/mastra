@@ -271,6 +271,30 @@ describe('stored run signals', () => {
     expect(signals.takeFollowUpInput(key, [a, b], [a, b])?.id).toBe('a');
   });
 
+  it('retries failed expiry and announces only rows that storage actually canceled', async () => {
+    const signals = createStoredRunSignals<never>();
+    signals.noteRunScoped(key, 'pending', 'ended');
+    signals.noteRunScoped(key, 'taken', 'ended');
+    signals.noteRunScoped(key, 'fresh', 'active');
+
+    const attempts: string[][] = [];
+    const expire = () =>
+      signals.cancelExpired(key, 'ended', 'active', async ids => {
+        attempts.push(ids);
+        if (attempts.length === 1) throw new Error('storage unavailable');
+        return ['pending'];
+      });
+
+    await expect(expire()).rejects.toThrow('storage unavailable');
+    await expect(expire()).resolves.toEqual(['pending']);
+    await expect(expire()).resolves.toEqual([]);
+    expect(attempts).toEqual([
+      ['pending', 'taken'],
+      ['pending', 'taken'],
+    ]);
+    await expect(signals.cancelExpired(key, 'active', undefined, async ids => ids)).resolves.toEqual(['fresh']);
+  });
+
   it("a thread's end-of-run checks run one after another, and a failed one goes to its handler", async () => {
     const signals = createStoredRunSignals<never>();
     const order: string[] = [];
