@@ -14297,13 +14297,6 @@ export class Agent<
   ): Promise<boolean> {
     const mastra = this.#mastra ?? this.#plainExecutionEngine?.ephemeralMastra;
     if (!mastra) return true;
-    const runtimeLoopWorkflowName = (
-      this.#threadRuntimeAgent as Partial<Pick<DurableAgentLike, 'durableLoopWorkflowName'>> | undefined
-    )?.durableLoopWorkflowName;
-    const workflowNames = new Set([AGENTIC_LOOP_WORKFLOW_ID, AGENTIC_EXECUTION_WORKFLOW_ID]);
-    const durableEngine = runtimeBindingId === undefined ? undefined : this.#resolveExecutionEngine();
-    if (!durableEngine) workflowNames.add(DurableStepIds.AGENTIC_LOOP).add(DurableStepIds.AGENTIC_EXECUTION);
-    if (typeof runtimeLoopWorkflowName === 'string') workflowNames.add(runtimeLoopWorkflowName);
     // A failed close leaves the run's rows to the thread's next run; the snapshot is deleted either way.
     if (closing) {
       await closing.catch(error => {
@@ -14311,12 +14304,26 @@ export class Agent<
       });
     }
     try {
+      // A bound execution owns only its durable rows. A plain run may already be using the same public id.
+      if (runtimeBindingId !== undefined && this.#resolveExecutionEngine()) {
+        await this.#deleteStoppedRun(runId, runtimeBindingId);
+        return true;
+      }
+      const runtimeLoopWorkflowName = (
+        this.#threadRuntimeAgent as Partial<Pick<DurableAgentLike, 'durableLoopWorkflowName'>> | undefined
+      )?.durableLoopWorkflowName;
+      const workflowNames = new Set([
+        AGENTIC_LOOP_WORKFLOW_ID,
+        AGENTIC_EXECUTION_WORKFLOW_ID,
+        DurableStepIds.AGENTIC_LOOP,
+        DurableStepIds.AGENTIC_EXECUTION,
+      ]);
+      if (typeof runtimeLoopWorkflowName === 'string') workflowNames.add(runtimeLoopWorkflowName);
       mastra.__unregisterInternalWorkflow(AGENTIC_LOOP_WORKFLOW_ID, runId);
       const workflowsStore = await mastra.getStorage()?.getStore('workflows');
-      await Promise.all([
-        durableEngine && this.#deleteStoppedRun(runId, runtimeBindingId!),
-        ...[...workflowNames].map(workflowName => workflowsStore?.deleteWorkflowRunById({ runId, workflowName })),
-      ]);
+      await Promise.all(
+        [...workflowNames].map(workflowName => workflowsStore?.deleteWorkflowRunById({ runId, workflowName })),
+      );
       return true;
     } catch (error) {
       this.logger.warn(`Failed to delete snapshot of aborted suspended run ${runId}`, { runId, error });

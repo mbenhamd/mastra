@@ -675,11 +675,12 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
       const snapshot = (await this.#loadRow(workflowsStore, workflowName, rowRunId))?.snapshot;
       if (!snapshot || getDurableWorkflowInput(snapshot)?.runtimeBindingId !== runtimeBindingId) continue;
       // A replacement may itself be canceled between this read and the delete. Match the generation
-      // under the store's write lock. A cleanup on behalf of another caller must leave legacy rows
-      // without that identity (or a store that can't compare it) in place.
-      const generation = workflowsStore.supportsExecutionGenerationDeletes() ? snapshot.executionGeneration : undefined;
+      // under the store's write lock. A legacy row without a generation cannot be identified safely.
+      const checksGeneration = workflowsStore.supportsExecutionGenerationDeletes();
+      const generation = checksGeneration ? snapshot.executionGeneration : undefined;
       const canceled = guarded && snapshot.status === 'canceled';
-      if (guardedOnly && (!canceled || !generation)) continue;
+      if (checksGeneration && !generation) continue;
+      if (guardedOnly && (!canceled || !checksGeneration)) continue;
       await workflowsStore.deleteWorkflowRunById({
         runId: rowRunId,
         workflowName,
