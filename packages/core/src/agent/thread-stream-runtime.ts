@@ -10628,14 +10628,15 @@ export class AgentThreadStreamRuntime {
    * registration runs on even when another owner holds the lease, so the resume must take the lease
    * here, before it calls the model or tools. The lease is taken under the owner the run held it with,
    * since its renewals use that owner. It is a no-op when this process has no record of the run that is
-   * the thread's active run, or the parked run still holds (and renews) its lease. The record is parked,
+   * the thread's active run, or it already renews the owner for the claimed generation. The record is parked,
    * except for a produced run resumed with a generation: its record may still be running or parking,
    * because the resume claimed the stored suspension before this process's reader reached it.
    *
    * A durable resume passes its claim's `generation`. The lease then moves to that generation's owner, whether the
    * parked run still renews it or it lapsed, the way a resume registered in another process takes it. The lease is
-   * then under the owner a worker carrying the resume's claim renews it as, before the resume is dispatched. When the
-   * owner does not change (no generation, or a pubsub whose owners carry none), this keeps the behavior above.
+   * then under the owner a worker carrying the resume's claim renews it as, before the resume is dispatched.
+   * Without a generation, verify even an unchanged owner with the broker. Another server may have taken
+   * the thread since the last renewal.
    *
    * @throws AgentThreadLeaseConflictError when another run now holds the thread, so the resume is
    * refused and the run stays parked.
@@ -10705,7 +10706,7 @@ export class AgentThreadStreamRuntime {
       generation === undefined
         ? (record.leaseOwner ?? this.#threadLeaseOwner(resolvedPubSub, runId, record.generation))
         : this.#threadLeaseOwner(resolvedPubSub, runId, generation);
-    if (renewing && (generation === undefined || owner === heldOwner)) return;
+    if (renewing && generation !== undefined && owner === heldOwner) return;
     // Stop the parked renewal before the transfer. Renewals under the old owner are refused once the lease is under
     // the new one. While the old timer is still the run's, a refusal counts: for the parked record it drops the
     // continuation, so the resume registers a second stream instead of continuing the parked one, and once the resume
@@ -11589,6 +11590,11 @@ export class AgentThreadStreamRuntime {
       activeRunId !== output.runId
     ) {
       const active = state.threadRunsById.get(activeRunId);
+      // A local turn reserves the thread before resolving instructions. It has no stream yet,
+      // but already owns its queued input and must remain the target of an abort.
+      if (!active && state.threadKeysByRunId.get(activeRunId) === key) {
+        throw new AgentThreadLeaseConflictError(output.runId, state.leaseOwners.get(activeRunId) ?? activeRunId);
+      }
       if (active && this.#isActivelyRunning(active) && !active.registeredElsewhere && !active.ownershipLost?.()) {
         throw new AgentThreadLeaseConflictError(output.runId, active.leaseOwner);
       }

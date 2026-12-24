@@ -16,7 +16,7 @@ Fixed durable and evented agents losing messages sent to a running thread, runni
 
 - `generate()` on a `DurableAgent` or `EventedAgent` now waits for the run in progress on its thread, as `stream()` and `Agent.generate()` do. Calls without a thread, and calls that only read memory, do not wait. Memory and request context set in the agent's default options count too.
 - With a pubsub that shares thread leases between servers, durable and evented runs also wait for a run on another server. A start that still finds another run holding the thread fails instead of running beside it.
-- A run that waits for an approval no longer blocks the thread. The next call takes the thread over, and the waiting run can still be approved afterwards. If another turn still holds the thread, a shared worker can refuse the approval with `AGENT_THREAD_LEASE_CONFLICT`. Retry after that turn finishes.
+- A run that waits for an approval no longer blocks a new turn from the same agent ID. That turn takes the thread over, and the waiting run can still be approved afterwards. A new turn from a different agent ID still waits for the parked run, preserving cross-agent thread serialization. If another turn still holds the thread, a shared worker can refuse the approval with `AGENT_THREAD_LEASE_CONFLICT`. Retry after that turn finishes.
 - A tool that calls `generate()` or `stream()` on the thread of the run it belongs to now waits for its own run. Give the inner call a different thread or no thread.
 
 **Approvals after an abort**

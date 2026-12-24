@@ -20557,13 +20557,13 @@ export class Agent<
         release: () => {
           agentThreadStreamRuntime.closeRunContinuation(output, this.getPubSub());
           streamCleanup?.();
-          if (this.#durableRuntime.releaseSegment(runId, segment, entry)) {
+          // A refused resume owns only its reader. The parked run still needs its registry entry on retry.
+          if (!registrationFailure && this.#durableRuntime.releaseSegment(runId, segment, entry)) {
             if (getRunRegistryEntry(runId, this.#mastra) === globalEntryForAbort) {
               deleteRunRegistryEntry(runId, this.#mastra);
               if (
                 !this.#durableRuntime.isReaderUnverified(executionFence) &&
                 !lostResumeRace &&
-                !registrationFailure &&
                 (globalEntryForAbort?.executionFence ?? executionFence).ownsRunTopics()
               ) {
                 this.#durableRuntime.clearPubsubTopic(runId, globalEntryForAbort);

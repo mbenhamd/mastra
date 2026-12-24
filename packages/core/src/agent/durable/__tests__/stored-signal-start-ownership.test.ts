@@ -22,6 +22,7 @@ import { InMemoryStore } from '../../../storage';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
 import { AgentThreadSignalAdmissionError, agentThreadStreamRuntime } from '../../thread-stream-runtime';
+import { agentThreadStreamKey } from '../../thread-stream-topic';
 import type { AgentConfig } from '../../types';
 import { DurableAgent } from '../durable-agent';
 import { EventedAgent } from '../evented-agent';
@@ -72,9 +73,11 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
   function createServer({
     pubsub = new EventEmitterPubSub(),
     onModel,
+    cleanupTimeoutMs,
     ...overrides
   }: Partial<AgentConfig<any, any, any>> & {
     pubsub?: PubSub;
+    cleanupTimeoutMs?: number;
     /** Runs before a model request is answered. */
     onModel?: (prompt: string) => Promise<void> | void;
   } = {}) {
@@ -123,10 +126,10 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
       engine === 'durable'
         ? new DurableAgent({ agent: new Agent(config), pubsub })
         : engine === 'evented'
-          ? new EventedAgent({ agent: new Agent(config), pubsub })
+          ? new EventedAgent({ agent: new Agent(config), pubsub, cleanupTimeoutMs })
           : new Agent({
               ...config,
-              durable: { executionEngine: engine === 'native-evented' ? 'evented' : 'default' },
+              durable: { executionEngine: engine === 'native-evented' ? 'evented' : 'default', cleanupTimeoutMs },
             });
     const mastra = new Mastra({ agents: { clerk: agent }, storage, pubsub, logger: false });
     closing.push(async () => {
@@ -252,10 +255,13 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
       async bus => {
         const reached = gate();
         const held = gate();
+        const sharedWorker = storesSignals && bus === 'socket';
+        const cleanupTimeoutMs = 100;
         const dir = await mkdtemp(join(tmpdir(), 'approval-'));
         closing.push(() => rm(dir, { recursive: true, force: true }));
         const { agent } = createServer({
           pubsub: bus === 'socket' ? new UnixSocketPubSub(join(dir, 'signals.sock')) : new EventEmitterPubSub(),
+          cleanupTimeoutMs: sharedWorker ? cleanupTimeoutMs : undefined,
           onModel: prompt => {
             if (!prompt.includes('another turn') || prompt.includes('tool-result')) return;
             reached.release();
@@ -265,10 +271,11 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
         await parkOnApproval(agent, { runId: RUN_ID, memory: MEMORY });
         const second = agent.generate('another turn', { memory: MEMORY, runId: 'live-turn' });
         await reached.promise;
-        const sharedWorker = storesSignals && bus === 'socket';
         try {
           if (sharedWorker) {
             await expect(approve(agent)).rejects.toMatchObject({ code: 'AGENT_THREAD_LEASE_CONFLICT' });
+            // The refused reader expires while the other turn still holds the thread.
+            await new Promise(resolve => setTimeout(resolve, cleanupTimeoutMs * 2));
             expect(agent.getActiveThreadRunId(SCOPE)).toBe('live-turn');
             expect(await signalRun()).toBe('live-turn');
           } else {
@@ -282,6 +289,57 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
       },
       15_000,
     );
+
+    if (storesSignals) {
+      // Only EventedAgent accepts run-scoped signals before the model starts.
+      const outcomes = engine === 'evented' ? ['abort', 'finish'] : ['abort', 'fail'];
+      it.each(outcomes)(
+        'keeps the preparing turn and its input after refusing an approval [%s]',
+        async outcome => {
+          const preparation = heldPreparation();
+          let holding = false;
+          const { agent, prompts } = createServer({
+            pubsub: sharedBroker({ leases: true }).connect(),
+            instructions: () => (holding ? preparation.instructions() : 'Help the customer.'),
+          });
+          await parkOnApproval(agent, { runId: RUN_ID, memory: MEMORY });
+          if (engine === 'native-evented') await agent.generate('Another question', { memory: MEMORY });
+
+          holding = true;
+          const live = agent.generate('Live question', { memory: MEMORY, runId: 'live-turn' });
+          await preparation.reached;
+          try {
+            expect(agent.getActiveThreadRunId(SCOPE)).toBe('live-turn');
+            await expect(approve(agent)).rejects.toMatchObject({ code: 'AGENT_THREAD_LEASE_CONFLICT' });
+            if (outcome === 'fail') {
+              preparation.fail();
+              await expect(live).rejects.toThrow('instructions unavailable');
+            } else if (outcome === 'abort') {
+              expect(agent.abortThreadStream({ ...SCOPE, expectedRunId: 'live-turn' })).toBe(true);
+              preparation.goOn();
+              await live.catch(() => undefined);
+              expect(prompts.join()).not.toContain('Live question');
+            } else {
+              expect(agent.getActiveThreadRunId(SCOPE)).toBe('live-turn');
+              const reminder = agent.sendSignal(
+                { type: 'system-reminder', contents: 'FOR_LIVE_ONLY' },
+                { ...SCOPE, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+              );
+              preparation.goOn();
+              expect((await live).text).toBe('answered');
+              expect(await reminder.accepted).toMatchObject({ action: 'deliver', runId: 'live-turn' });
+              expect(prompts.join()).toContain('FOR_LIVE_ONLY');
+            }
+          } finally {
+            preparation.goOn();
+            await live.catch(() => {});
+          }
+          expect((await agent.generate('Fresh question', { memory: MEMORY })).text).toBe('answered');
+          expect(await approve(agent)).toEqual({ paid: true, text: 'answered' });
+        },
+        15_000,
+      );
+    }
 
     it('goes back to a parked run approved before the turn that used it since gave up its lease', async () => {
       const dir = await mkdtemp(join(tmpdir(), 'start-ownership-'));
@@ -351,6 +409,47 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
       expect(contender.prompts[0]).toContain('First question');
       expect(contender.prompts[0]).toContain('answered');
     }, 20_000);
+
+    it.each([true, false])(
+      'refuses a parked approval while another server owns the thread (run fencing: %s)',
+      async fenced => {
+        const workflows = (await storage.getStore('workflows'))!;
+        if (!fenced) vi.spyOn(workflows, 'supportsRunFencing').mockReturnValue(false);
+
+        const broker = sharedBroker({ leases: true });
+        const modelReached = gate();
+        const modelHeld = gate();
+        const connection = broker.connect();
+        const holder = createServer({ pubsub: connection });
+        const contender = createServer({
+          pubsub: broker.connect(),
+          onModel: prompt => {
+            if (!prompt.includes('another turn')) return;
+            modelReached.release();
+            return modelHeld.promise;
+          },
+        });
+
+        await parkOnApproval(holder.agent, { runId: RUN_ID, memory: MEMORY });
+        const live = contender.agent.generate('another turn', { runId: 'live-turn', memory: MEMORY });
+        await modelReached.promise;
+        try {
+          await expect(approve(holder.agent)).rejects.toMatchObject({ code: 'AGENT_THREAD_LEASE_CONFLICT' });
+        } finally {
+          modelHeld.release();
+        }
+
+        expect((await live).text).toBe('answered');
+        // An evented worker may still be checking its fence after the caller received the answer.
+        // Wait for that claim to end before checking the thread. A live worker can reclaim a released lease.
+        if (fenced)
+          await expect.poll(() => workflows.getRunOwnership({ runId: 'live-turn' })).toMatchObject({ live: false });
+        const key = agentThreadStreamKey(SCOPE.resourceId, SCOPE.threadId);
+        await expect.poll(() => connection.getLeaseOwner(key)).toBeUndefined();
+        expect(await approve(holder.agent)).toEqual({ paid: true, text: 'answered' });
+      },
+      15_000,
+    );
   });
 
   describe('messages that join it', () => {

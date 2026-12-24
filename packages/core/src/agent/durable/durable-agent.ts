@@ -6443,6 +6443,7 @@ export class DurableAgent<
       let streamCleanup: (() => void) | undefined;
       // Set when a concurrent resume ran the run first: the topic is that resume's.
       let lostResumeRace = false;
+      let registrationFailure: { error: unknown } | undefined;
 
       // Single cleanup path for both the auto-cleanup timer and the explicit
       // cleanup(). Revokes continuation before unsubscribing the pubsub reader,
@@ -6462,7 +6463,8 @@ export class DurableAgent<
 
         agentThreadStreamRuntime.closeRunContinuation(output, this.getPubSub());
         streamCleanup?.();
-        if (this.#segmentOwner.get(runId) === segment) {
+        // A refused resume owns only its reader. The parked run still needs its registry entry on retry.
+        if (!registrationFailure && this.#segmentOwner.get(runId) === segment) {
           this.#segmentOwner.delete(runId);
           if (runtimeBindingId) {
             this.#cleanupBoundRun(runId, runtimeBindingId, {
@@ -6644,7 +6646,6 @@ export class DurableAgent<
       // Continue or register the thread stream before dispatching the workflow
       // so workers see the claim's threadStream identity/mode and registration
       // failures leave the parked run untouched.
-      let registrationFailure: { error: unknown } | undefined;
       const threadRegistration = (async (): Promise<
         { streamId: string; threadId: string; resourceId?: string; produced: boolean; continued: boolean } | undefined
       > => {
