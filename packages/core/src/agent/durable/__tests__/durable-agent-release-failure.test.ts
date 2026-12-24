@@ -5,6 +5,8 @@
  */
 import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-sdk-v5/test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { InMemoryServerCache } from '../../../cache/inmemory';
+import { CachingPubSub } from '../../../events/caching-pubsub';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
 import { InMemoryStore } from '../../../storage';
@@ -13,6 +15,8 @@ import { AGENT_CONTROL_TOPIC, AGENT_STREAM_TOPIC, AgentStreamEventTypes } from '
 import { createDurableAgent } from '../create-durable-agent';
 import { createEventedAgent } from '../create-evented-agent';
 import { globalRunRegistry } from '../run-registry';
+import { DurableRunRuntime } from '../run-runtime';
+import type { DurableRunRuntimeOptions } from '../run-runtime';
 
 const TERMINAL_EVENTS: string[] = [
   AgentStreamEventTypes.FINISH,
@@ -89,4 +93,47 @@ describe.each([
     expect(onError).not.toHaveBeenCalled();
     result.cleanup();
   });
+});
+
+it('retains a released abort marker across failed and concurrent topic cleanup', async () => {
+  let releaseFirstClear!: () => void;
+  const firstClear = new Promise<void>(resolve => {
+    releaseFirstClear = resolve;
+  });
+  class RetryableInnerPubSub extends EventEmitterPubSub {
+    clearAttempts = 0;
+
+    override async clearTopicOrThrow(topic: string): Promise<void> {
+      this.clearAttempts++;
+      if (this.clearAttempts === 1) {
+        await firstClear;
+        throw new Error('connection reset');
+      }
+      await super.clearTopicOrThrow(topic);
+    }
+  }
+
+  const inner = new RetryableInnerPubSub();
+  const pubsub = new CachingPubSub(inner, new InMemoryServerCache());
+  const runId = 'released-abort-cleanup-retry';
+  const runtime = new DurableRunRuntime({
+    agent: { id: 'retry-agent', __usesSharedRunLog: () => false },
+    registry: () => globalRunRegistry,
+    getMastra: () => undefined,
+    streamBus: () => ({ forRun: () => ({ pubsub }) }),
+  } as unknown as DurableRunRuntimeOptions);
+
+  await runtime.publishCanceledRunTerminal(runId, undefined, pubsub);
+  const first = runtime.clearAbortOfReleasedRun(runId);
+  const second = runtime.clearAbortOfReleasedRun(runId);
+  await vi.waitFor(() => expect(inner.clearAttempts).toBe(1));
+  releaseFirstClear();
+  await Promise.all([
+    expect(first).rejects.toThrow('connection reset'),
+    expect(second).rejects.toThrow('connection reset'),
+  ]);
+  await expect(runtime.clearAbortOfReleasedRun(runId)).resolves.toBeUndefined();
+  await runtime.clearAbortOfReleasedRun(runId);
+  expect(inner.clearAttempts).toBe(2);
+  await inner.close();
 });

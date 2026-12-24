@@ -101,6 +101,8 @@ export class DurableRunRuntime {
   readonly #canceledRunTerminalPublications = new Map<string, Promise<void>>();
   /** Runs whose abort terminal this process published after it had released them, and with them their topics. */
   readonly #abortsOnReleasedTopics = new Set<string>();
+  /** Topic cleanup operations currently removing a released run's abort marker. */
+  readonly #releasedAbortTopicCleanups = new Map<string, Promise<void>>();
   readonly #recoveryAttempts = new Map<string, Promise<unknown>>();
 
   constructor(options: DurableRunRuntimeOptions) {
@@ -215,9 +217,23 @@ export class DurableRunRuntime {
    * when the run is released, so an abort published after that stays, and the new run would read it as its own end.
    */
   async clearAbortOfReleasedRun(runId: string): Promise<void> {
-    if (!this.#abortsOnReleasedTopics.delete(runId)) return;
+    if (!this.#abortsOnReleasedTopics.has(runId)) return;
+    const inFlight = this.#releasedAbortTopicCleanups.get(runId);
+    if (inFlight) return inFlight;
     const { pubsub } = this.#executionStreamBus.forRun(this.#agent.__usesSharedRunLog());
-    await pubsub.clearTopic(AGENT_STREAM_TOPIC(runId));
+    // Record the in-flight deletion before calling the transport, even if it re-enters.
+    const cleanup = Promise.resolve().then(async () => {
+      await pubsub.clearTopicOrThrow(AGENT_STREAM_TOPIC(runId));
+      this.#abortsOnReleasedTopics.delete(runId);
+    });
+    this.#releasedAbortTopicCleanups.set(runId, cleanup);
+    try {
+      await cleanup;
+    } finally {
+      if (this.#releasedAbortTopicCleanups.get(runId) === cleanup) {
+        this.#releasedAbortTopicCleanups.delete(runId);
+      }
+    }
   }
 
   isReaderUnverified(executionFence: ExecutionFence): boolean {
