@@ -1366,7 +1366,8 @@ type AgentThreadRuntimeState = {
         runId: string;
         expiresAt: number;
         admissionAttemptId?: string;
-        forwardedOnly?: boolean;
+        /** The queue may come back from this run. Keep runId for the original caller's receipt. */
+        forwardedToRunId?: string;
         admittedBy?: string;
       }
     >
@@ -3731,15 +3732,16 @@ export class AgentThreadStreamRuntime {
         // flight, it takes the path below for the thread's next turn.
         // A sender remembers the payload to reject conflicting retries, but it hasn't consumed the input.
         // Accept that exact payload back from the observed owner, or from an explicit queue handoff
-        // for the original run if our subscription closed before the owner's admission arrived.
+        // for the destination run if our subscription closed before the owner's admission arrived.
         const retained = state.signalAdmissionsByThread.get(key)?.get(data.signal.id);
         const incoming = createSignal(data.signal);
         if (
           data.handoff &&
-          retained?.forwardedOnly &&
+          retained?.forwardedToRunId !== undefined &&
           data.sourceId !== undefined &&
           data.sourceId !== this.#getSourceId() &&
-          (retained.admittedBy === data.sourceId || (retained.admittedBy === undefined && retained.runId === runId))
+          (retained.admittedBy === data.sourceId ||
+            (retained.admittedBy === undefined && retained.forwardedToRunId === runId))
         ) {
           this.#forgetSignalAdmission(state, key, retained.runId, incoming);
         }
@@ -3907,7 +3909,7 @@ export class AgentThreadStreamRuntime {
               subscription.parkedAdmittedSignalIds.delete(data.signalId);
               subscription.admittedSignalIds.delete(data.signalId);
               const discarded = state.signalAdmissionsByThread.get(key)?.get(data.signalId);
-              if (discarded?.runId === data.admittedRunId) discarded.forwardedOnly = true;
+              if (discarded?.runId === data.admittedRunId) discarded.forwardedToRunId = data.admittedRunId;
             }
             const previous = subscription.observedAdmissions.get(data.signalId);
             // A delayed admission from a previous run can arrive during a later handoff.
@@ -3941,7 +3943,7 @@ export class AgentThreadStreamRuntime {
               });
               // A sender can close its control subscription between forwarding and recovering the run.
               const sent = state.signalAdmissionsByThread.get(key)?.get(data.signalId);
-              if (sent?.forwardedOnly && sent.runId === data.admittedRunId) sent.admittedBy = data.sourceId;
+              if (sent?.forwardedToRunId === data.admittedRunId) sent.admittedBy = data.sourceId;
             }
           }
         }
@@ -5799,6 +5801,28 @@ export class AgentThreadStreamRuntime {
     if (ids?.has(signalId)) ids.set(signalId, runId);
   }
 
+  /** Only unconsumed input actually leaving the queue can be handed back by another worker. */
+  #prepareSignalHandoff(state: AgentThreadRuntimeState, key: string, signal: CreatedAgentSignal, runId: string) {
+    this.#readdressLocallyQueuedSignal(state, key, signal.id, runId);
+    const subscription = state.threadControlSubscriptions.get(key);
+    const retained = state.signalAdmissionsByThread.get(key)?.get(signal.id);
+    if (
+      !retained ||
+      subscription?.cancelledSignalIds.has(signal.id) ||
+      state.startedSignalIdsByThread.get(key)?.has(signal.id) ||
+      retained.payloadKey !== callerSignalPayloadKey(signal)
+    )
+      return;
+
+    // Keep rejecting conflicting payloads and ordinary retries, even if the transfer crosses run IDs.
+    retained.forwardedToRunId = runId;
+    delete retained.admittedBy;
+    subscription?.admittedSignalIds.delete(signal.id);
+    subscription?.liveAdmittedSignalIds.delete(signal.id);
+    subscription?.parkedAdmittedSignalIds.delete(signal.id);
+    subscription?.observedAdmissions.delete(signal.id);
+  }
+
   #discardQueuedPreRunSignal(state: AgentThreadRuntimeState, key: string, signalId: string) {
     const queue = state.preRunSignalsByThread.get(key);
     if (!queue) return;
@@ -5873,7 +5897,7 @@ export class AgentThreadStreamRuntime {
           const record = state.signalAdmissionsByThread.get(key)?.get(signal.id);
           if (record) readmitted.set(signal, record);
         }
-        this.#readdressLocallyQueuedSignal(state, key, signal.id, runId);
+        this.#prepareSignalHandoff(state, key, signal, runId);
         const delivered = await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
           handoff: true,
@@ -9086,7 +9110,7 @@ export class AgentThreadStreamRuntime {
       runId,
       expiresAt: now + SIGNAL_ADMISSION_TOMBSTONE_TTL_MS,
       ...(options.admissionAttemptId !== undefined ? { admissionAttemptId: options.admissionAttemptId } : {}),
-      ...(options.forwardedOnly ? { forwardedOnly: true } : {}),
+      ...(options.forwardedOnly ? { forwardedToRunId: runId } : {}),
     });
     while (admissions.size > MAX_SIGNAL_ADMISSION_TOMBSTONES_PER_THREAD) {
       const oldest = admissions.keys().next().value;
@@ -12790,19 +12814,7 @@ export class AgentThreadStreamRuntime {
     for (const preRun of [true, false]) {
       const queues = preRun ? state.preRunSignalsByThread : state.pendingSignalsByThread;
       for (const signal of queues.get(key) ?? []) {
-        // Only relinquish admissions for input still in this queue. A later recovery
-        // can bring it back, while consumed and cancelled IDs stay closed to replay.
-        const subscription = state.threadControlSubscriptions.get(key);
-        const retained = state.signalAdmissionsByThread.get(key)?.get(signal.id);
-        if (retained && !subscription?.cancelledSignalIds.has(signal.id)) {
-          retained.forwardedOnly = true;
-          delete retained.admittedBy;
-          subscription?.admittedSignalIds.delete(signal.id);
-          subscription?.liveAdmittedSignalIds.delete(signal.id);
-          subscription?.parkedAdmittedSignalIds.delete(signal.id);
-          subscription?.observedAdmissions.delete(signal.id);
-        }
-        this.#readdressLocallyQueuedSignal(state, key, signal.id, runId);
+        this.#prepareSignalHandoff(state, key, signal, runId);
         void this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
           runId,
@@ -13700,7 +13712,7 @@ export class AgentThreadStreamRuntime {
       let forwardingError: unknown;
       if (!first.isCancelled()) {
         first.commit();
-        this.#readdressLocallyQueuedSignal(state, key, first.signal.id, winner.runId);
+        this.#prepareSignalHandoff(state, key, first.signal, winner.runId);
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
           handoff: true,
@@ -13749,7 +13761,7 @@ export class AgentThreadStreamRuntime {
         if (!preRunSignal) break;
         livePreRunQueue!.shift();
         if (livePreRunQueue!.length === 0) state.preRunSignalsByThread.delete(key);
-        this.#readdressLocallyQueuedSignal(state, key, preRunSignal.id, winner.runId);
+        this.#prepareSignalHandoff(state, key, preRunSignal, winner.runId);
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
           handoff: true,
@@ -13788,7 +13800,7 @@ export class AgentThreadStreamRuntime {
         const signal = queue?.shift();
         if (!signal || !queue) break;
         if (queue.length === 0) state.pendingSignalsByThread.delete(key);
-        this.#readdressLocallyQueuedSignal(state, key, signal.id, winner.runId);
+        this.#prepareSignalHandoff(state, key, signal, winner.runId);
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
           handoff: true,
@@ -13847,7 +13859,7 @@ export class AgentThreadStreamRuntime {
         if (state.drainingIdleSignalsByThread.get(key) === pendingIdle) {
           state.drainingIdleSignalsByThread.delete(key);
         }
-        this.#readdressLocallyQueuedSignal(state, key, pendingIdle.signal.id, winner.runId);
+        this.#prepareSignalHandoff(state, key, pendingIdle.signal, winner.runId);
         await this.#publishAndWait(pubsub, key, {
           type: 'signal-enqueued',
           handoff: true,
@@ -14795,7 +14807,7 @@ export class AgentThreadStreamRuntime {
       }
       if (owns.owner) {
         const winnerRunId = owns.owner;
-        this.#readdressLocallyQueuedSignal(state, key, pendingIdle.signal.id, winnerRunId);
+        this.#prepareSignalHandoff(state, key, pendingIdle.signal, winnerRunId);
         // The rollback above rejected this reservation's run id, so a copy queued again runs as a new turn under
         // a new run id, as upstream's held copies do; a retry of the message is pointed at that run.
         const copyForNewTurn = () => {

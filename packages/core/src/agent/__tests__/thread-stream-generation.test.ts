@@ -325,68 +325,91 @@ describe('thread stream: runs taken over by a later claim generation', () => {
     },
   );
 
-  it('hands a queued signal back when the next recovery is the earlier runtime', async () => {
-    const pubsub = new LeasePubSub();
-    const original = new AgentThreadStreamRuntime();
-    const recovering = new AgentThreadStreamRuntime();
-    const target = { resourceId: 'generation-user', threadId: 'generation-thread' };
-    const first = controlledOutput('run-1');
-    const second = controlledOutput('run-1');
-    const third = controlledOutput('run-1');
-    let firstLost = false;
-    let secondLost = false;
-    // Keep the successor's control subscription alive across both recoveries. It
-    // starts as the sender, then becomes the execution that receives the queue.
-    const recoveringSubscription = await recovering.subscribeToThread(agent, target, pubsub);
-    const originalSubscription = await original.subscribeToThread(agent, target, pubsub);
-    try {
-      await original.registerRun(agent, first.output, options, pubsub, {
-        strict: true,
-        generation: 1,
-        ownershipLost: () => firstLost,
-      });
-      first.push(start);
-      await nextTicks(20);
+  it.each([
+    { firstRunId: 'run-1', sender: 'remote' },
+    { firstRunId: 'prior-run', sender: 'remote' },
+    { firstRunId: 'prior-run', sender: 'local' },
+  ])(
+    'hands a queued signal back to the earlier runtime ($firstRunId, $sender sender)',
+    async ({ firstRunId, sender }) => {
+      const pubsub = new LeasePubSub();
+      const original = new AgentThreadStreamRuntime();
+      const recovering = new AgentThreadStreamRuntime();
+      const target = { resourceId: 'generation-user', threadId: 'generation-thread' };
+      const first = controlledOutput(firstRunId);
+      const second = controlledOutput('run-1');
+      const third = controlledOutput('run-1');
+      let firstLost = false;
+      let secondLost = false;
+      // Both workers stay subscribed while the thread changes hands twice.
+      const recoveringSubscription = await recovering.subscribeToThread(agent, target, pubsub);
+      const originalSubscription = await original.subscribeToThread(agent, target, pubsub);
+      try {
+        await original.registerRun(agent, first.output, options, pubsub, {
+          strict: true,
+          generation: 1,
+          ownershipLost: () => firstLost,
+        });
+        first.push(start);
+        await nextTicks(20);
 
-      const signal = { id: 'returning-queue-id', type: 'user-message' as const, contents: 'follow-up' };
-      await recovering.sendSignal(agent, signal, target, pubsub).accepted;
-      await nextTicks(20);
-      expect(
-        pubsub.deliveries.some(
-          ({ event }) => event.data?.type === 'user-message-admitted' && event.data.signalId === signal.id,
-        ),
-      ).toBe(true);
+        const signal = { id: 'returning-queue-id', type: 'user-message' as const, contents: 'follow-up' };
+        const source = sender === 'local' ? original : recovering;
+        await expect(source.sendSignal(agent, signal, target, pubsub).accepted).resolves.toMatchObject({
+          action: 'deliver',
+          runId: firstRunId,
+        });
+        await nextTicks(20);
+        // Exercise both the first message and the tail of the queue.
+        await source.sendSignal(agent, { ...signal, id: 'later', contents: 'later' }, target, pubsub).accepted;
+        await nextTicks(20);
+        const beforeHandoff = pubsub.deliveries.length;
 
-      firstLost = true;
-      lapseSupersededLease(pubsub);
-      await recovering.registerRun(agent, second.output, options, pubsub, {
-        strict: true,
-        generation: 2,
-        ownershipLost: () => secondLost,
-      });
-      second.push(start);
-      first.end('failed');
-      await nextTicks(60);
+        // The first worker either loses its claim mid-run or finishes as a different run takes the lease.
+        firstLost = firstRunId === second.output.runId;
+        lapseSupersededLease(pubsub);
+        await recovering.registerRun(agent, second.output, options, pubsub, {
+          strict: true,
+          generation: 2,
+          ownershipLost: () => secondLost,
+        });
+        second.push(start);
+        first.end(firstLost ? 'failed' : 'success');
+        await nextTicks(60);
 
-      // The first execution handed its queue to the second. Leave it queued so
-      // the second execution must hand the same item to the earlier runtime.
-      secondLost = true;
-      lapseSupersededLease(pubsub);
-      await original.registerRun(agent, third.output, options, pubsub, { strict: true, generation: 3 });
-      third.push(start);
-      second.end('failed');
-      await nextTicks(60);
+        expect(
+          pubsub.deliveries
+            .slice(beforeHandoff)
+            .some(
+              ({ event }) =>
+                event.data?.type === 'user-message-admitted' &&
+                event.data.signalId === signal.id &&
+                event.data.admittedRunId === second.output.runId,
+            ),
+        ).toBe(true);
+        // The first execution handed its queue to the second. Leave it queued so
+        // the second execution must hand the same item to the earlier runtime.
+        secondLost = true;
+        lapseSupersededLease(pubsub);
+        await original.registerRun(agent, third.output, options, pubsub, { strict: true, generation: 3 });
+        third.push(start);
+        second.end('failed');
+        await nextTicks(60);
 
-      expect(original.drainPendingSignals('run-1', pubsub).map(entry => entry.contents)).toEqual(['follow-up']);
-      expect(original.drainPendingSignals('run-1', pubsub)).toEqual([]);
-    } finally {
-      recoveringSubscription.unsubscribe();
-      originalSubscription.unsubscribe();
-      third.end();
-      original.resetForTests(pubsub);
-      recovering.resetForTests(pubsub);
-    }
-  });
+        expect(original.drainPendingSignals('run-1', pubsub).map(entry => entry.contents)).toEqual([
+          'follow-up',
+          'later',
+        ]);
+        expect(original.drainPendingSignals('run-1', pubsub)).toEqual([]);
+      } finally {
+        recoveringSubscription.unsubscribe();
+        originalSubscription.unsubscribe();
+        third.end();
+        original.resetForTests(pubsub);
+        recovering.resetForTests(pubsub);
+      }
+    },
+  );
 
   it.each(['observer', 'prior host', 'prior host (local)', 'sender', 'sender missing the admission'])(
     'keeps one forwarded input when the %s recovers the run',
