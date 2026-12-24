@@ -621,6 +621,8 @@ function idleContinuationOptions(
   };
 }
 
+type DurableThreadStart = Awaited<ReturnType<typeof agentThreadStreamRuntime.waitForCrossAgentThreadRun>>;
+
 type DurableAgentResumeOptions<OUTPUT = undefined> = DurableAgentStreamOptions<OUTPUT> & {
   toolCallId?: string;
 };
@@ -19424,7 +19426,7 @@ export class Agent<
   async #onReservedThread<T>(
     runId: string,
     options: DurableAgentStreamOptions<TOutput> | undefined,
-    start: (thread: { held: boolean; reserved: boolean }) => Promise<T>,
+    start: (thread: DurableThreadStart) => Promise<T>,
   ): Promise<T> {
     const pubsub = this.getPubSub();
     const agent = this as unknown as Agent<any, any, any, any>;
@@ -19439,7 +19441,7 @@ export class Agent<
       agentThreadStreamRuntime.forgetAbortOfOtherExecution(runId, pubsub);
       // A run parked on this thread hands its lease over when the new run registers.
       if (reserved) await agentThreadStreamRuntime.claimThreadLease(agent, leased, pubsub);
-      return await start({ held: waited !== undefined, reserved });
+      return await start(waited);
     } catch (error) {
       // A thread already held under this run id belongs to whoever started the run: a signal wake,
       // a queued message, or an earlier call with the same run id. It stays theirs to release.
@@ -19454,7 +19456,7 @@ export class Agent<
     methodType: 'stream' | 'generate',
     runId: string,
     requestContext: RequestContext,
-    { held: holdsThread, reserved: reservedThread }: { held: boolean; reserved: boolean },
+    thread: DurableThreadStart,
   ): Promise<DurableAgentStreamResult<TOutput>> {
     if (options?.runId !== undefined && (await this.executionEngine.isRunIdSpent(runId))) {
       throw new MastraError({
@@ -19497,8 +19499,13 @@ export class Agent<
         methodType,
         durableAgentId: this.id,
         // A run that holds no thread runs beside the thread's run and leaves its signals to it.
-        signalsStored: holdsThread && this.__usesSharedRunLog(),
-        beginSignalStoreOpening: () => agentThreadStreamRuntime.beginSignalStoreOpening(runId, this.getPubSub()),
+        signalsStored: thread !== undefined && this.__usesSharedRunLog(),
+        // A parked predecessor keeps the reservation until this turn registers. Only a reservation
+        // already under our own run id can be released by an abort during the marker write.
+        beginSignalStoreOpening:
+          thread === 'reserved' || thread === 'held'
+            ? () => agentThreadStreamRuntime.beginSignalStoreOpening(runId, this.getPubSub())
+            : undefined,
         isAborted: () => agentThreadStreamRuntime.isRunAborted(runId, this.getPubSub()),
         durableAgentName: this.name,
       });
@@ -19656,7 +19663,7 @@ export class Agent<
       // A run aborted while it was prepared gives its thread up: it only has its aborted output left to deliver.
       const abortedBeforeStart = agentThreadStreamRuntime.isRunAborted(runId, this.getPubSub());
       if (abortedBeforeStart) {
-        if (reservedThread) agentThreadStreamRuntime.releaseThreadRunReservation(runId, this.getPubSub());
+        if (thread === 'reserved') agentThreadStreamRuntime.releaseThreadRunReservation(runId, this.getPubSub());
         await closeUnstartedSignalRun(registryEntry.pendingSignalsStore, runId, this.logger);
       }
       const producedThreadStream =
