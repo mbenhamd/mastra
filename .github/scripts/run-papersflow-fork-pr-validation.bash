@@ -11730,6 +11730,15 @@ NODE
   run_fixture "$head_sha" "$output"
   assert_contains 'Forcing PF-2044 owned suites to run for source-only changes:' "$output"
   assert_contains 'stores/libsql/src/storage/index.test.ts' "$output"
+  assert_line_count 1 '--filter ./observability/mastra --fail-if-no-match build' "$command_log"
+  if ! awk '
+    $0 == "--filter ./observability/mastra --fail-if-no-match build" { built = 1 }
+    $0 == "--filter ./stores/libsql --fail-if-no-match exec tsc --noEmit" { exit !built }
+  ' "$command_log"; then
+    echo 'libSQL must build observability before checking the cross-process fixtures.' >&2
+    cat "$command_log" >&2
+    exit 1
+  fi
   assert_contains '--filter ./stores/libsql --fail-if-no-match exec tsc --noEmit' "$command_log"
   assert_contains '--filter ./stores/libsql --fail-if-no-match build:lib' "$command_log"
   assert_contains '--filter ./stores/libsql --fail-if-no-match lint' "$command_log"
@@ -17756,6 +17765,15 @@ ensure_server_prerequisites() {
   server_prerequisites_built=true
 }
 
+observability_built=false
+ensure_observability_built() {
+  if [[ "$observability_built" == true ]]; then
+    return
+  fi
+  run_with_validation_budget 900 pnpm --filter ./observability/mastra --fail-if-no-match build
+  observability_built=true
+}
+
 fastify_prerequisites_built=false
 ensure_fastify_prerequisites() {
   if [[ "$fastify_prerequisites_built" == true ]]; then
@@ -17768,7 +17786,7 @@ ensure_fastify_prerequisites() {
   # none of those generated trees, so build the exact runtime prerequisites.
   ensure_server_prerequisites
   run_with_validation_budget 900 pnpm --filter ./stores/libsql --fail-if-no-match build:lib
-  run_with_validation_budget 900 pnpm --filter ./observability/mastra --fail-if-no-match build
+  ensure_observability_built
   run_with_validation_budget 900 pnpm --filter ./packages/mcp --fail-if-no-match build:lib
   fastify_prerequisites_built=true
 }
@@ -17797,7 +17815,7 @@ ensure_inngest_prerequisites() {
   # admitted Inngest test file.
   ensure_deployer_prerequisites
   run_with_validation_budget 900 pnpm --filter ./stores/libsql --fail-if-no-match build:lib
-  run_with_validation_budget 900 pnpm --filter ./observability/mastra --fail-if-no-match build
+  ensure_observability_built
   inngest_prerequisites_built=true
 }
 
@@ -18326,6 +18344,9 @@ if workspace_changed stores/convex; then
 fi
 
 if workspace_changed stores/libsql; then
+  # The cross-process fixtures import @mastra/observability through its dist
+  # declarations, which a clean runner doesn't have until the package builds.
+  ensure_observability_built
   run_with_validation_budget 600 pnpm --filter ./stores/libsql --fail-if-no-match exec tsc --noEmit
   run_with_validation_budget 900 pnpm --filter ./stores/libsql --fail-if-no-match build:lib
   run_with_validation_budget 600 pnpm --filter ./stores/libsql --fail-if-no-match lint
@@ -18390,7 +18411,7 @@ if workspace_changed observability/mastra; then
   # runner needs the build before tsc can resolve the package's own emitted types.
   # The package declares no `typecheck` script, so typechecking goes through `exec tsc`
   # exactly as Temporal's does.
-  run_with_validation_budget 900 pnpm --filter ./observability/mastra --fail-if-no-match build
+  ensure_observability_built
   run_with_validation_budget 600 pnpm --filter ./observability/mastra --fail-if-no-match exec tsc --noEmit
   run_with_validation_budget 600 pnpm --filter ./observability/mastra --fail-if-no-match lint
 fi
