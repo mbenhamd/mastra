@@ -7261,6 +7261,7 @@ describe('Agent signals', () => {
 
     it('distinguishes a replay from a handoff after observing another replica admit input', async () => {
       const live = { sourceId: 'owner', fromParked: false };
+      const successor = { sourceId: 'second', admittedRunId: 'successor', fromParked: false };
       const parked = { sourceId: 'stale', fromParked: true };
       const otherParked = { sourceId: 'other', fromParked: true };
       for (const { runId, sourceId, preRun, expected, admissions = [live], handoff = false } of [
@@ -7304,6 +7305,15 @@ describe('Agent signals', () => {
         { runId: 'previous', sourceId: 'owner', preRun: false, expected: 'pending' },
         { runId: 'successor', sourceId: 'owner', preRun: false, expected: 'pending' },
         { runId: 'successor', sourceId: 'sender', preRun: false, expected: 'dropped' },
+        // A broker can redeliver the previous run's admission after its successor accepted the queue.
+        {
+          runId: 'third',
+          sourceId: 'second',
+          preRun: false,
+          expected: 'pending',
+          admissions: [live, successor, live],
+          handoff: true,
+        },
       ]) {
         const pubsub = new ControlledLeasePubSub();
         const runtime = new AgentThreadStreamRuntime();
@@ -7316,7 +7326,7 @@ describe('Agent signals', () => {
           // Preparation installed the listener, but this runtime hasn't reserved the thread yet.
           await vi.waitFor(() => expect(pubsub.subscriberCount(topic)).toBe(1));
           for (const admission of admissions) {
-            if (handoff && admission !== admissions[0]) {
+            if (handoff && admission === admissions[1]) {
               await pubsub.publish(topic, {
                 type: 'signal-enqueued',
                 data: {
