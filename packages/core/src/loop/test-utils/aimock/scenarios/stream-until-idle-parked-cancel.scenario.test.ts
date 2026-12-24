@@ -210,10 +210,20 @@ describeForAllEngines('AIMock loop scenario: cancelling an untilIdle stream whil
     expect(resumedChunks.find(c => c.type === 'tool-call-approval')?.payload.toolCallId).toBe('transfer-2');
     expect(transfers).toEqual([42]);
 
-    const final = await agent.resumeStreamUntilIdle(
+    const resuming = agent.resumeStreamUntilIdle(
       { approved: true },
       { runId: first.runId, toolCallId: 'transfer-2', memory, maxIdleMs: 50 },
     );
+    if (engine === 'durable' || engine === 'evented' || engine === 'native-default' || engine === 'native-evented') {
+      // PF-1875 (PF-6640 sync): closing at the second approval dropped the run's in-process state, so this resume is a
+      // cold one. The fork refuses it for a memory-backed durable run, because request-local processor state was not
+      // persisted.
+      await expect(resuming).rejects.toMatchObject({ id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE' });
+      expect(transfers).toEqual([42]);
+      expect(llm.getRequests()).toHaveLength(2);
+      return;
+    }
+    const final = await resuming;
     expect(textOf(await collect(final.fullStream as AsyncIterable<unknown>))).toBe('Both transfers approved.');
     expect(transfers).toEqual([42, 7]);
     expect(JSON.stringify(llm.getRequests().at(-1)?.body?.messages)).toContain('transferred');

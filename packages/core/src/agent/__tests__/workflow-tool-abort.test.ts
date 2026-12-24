@@ -70,15 +70,20 @@ function workflowCallThenAnswerModel() {
   });
 }
 
-function createReviewWorkflow() {
+function createReviewWorkflow({ waitForTimeout = false } = {}) {
   const progress = { itemsDone: 0 };
   const item = z.object({ i: z.number() });
   const work = createStep({
     id: 'work',
     inputSchema: item,
     outputSchema: item,
-    execute: async ({ inputData }) => {
-      await new Promise(r => setTimeout(r, ITEM_MS));
+    execute: async ({ inputData, abortSignal }) => {
+      if (waitForTimeout && inputData.i === 2) {
+        // Keep a step in flight until the real background task deadline cancels the workflow.
+        await waitFor(() => abortSignal.aborted);
+      } else {
+        await sleep(ITEM_MS);
+      }
       progress.itemsDone++;
       return inputData;
     },
@@ -183,8 +188,8 @@ describe('workflow tool abort (#29890)', () => {
   });
 
   it.each(['cancel', 'timeout'] as const)('cancels the workflow run when its background task hits %s', async how => {
-    const { review, progress } = createReviewWorkflow();
-    const timeoutMs = how === 'timeout' ? ITEM_MS * 5 : 60_000;
+    const { review, progress } = createReviewWorkflow({ waitForTimeout: how === 'timeout' });
+    const timeoutMs = how === 'timeout' ? 1_000 : 60_000;
     const agent = new Agent({
       id: 'bg-abort-agent',
       name: 'BG Abort Agent',
@@ -216,9 +221,11 @@ describe('workflow tool abort (#29890)', () => {
       if (how === 'cancel') await manager.cancel(task.id);
       await waitFor(async () => (await runStatus()) === 'canceled');
       const itemsAtCancel = progress.itemsDone;
+      if (how === 'timeout') await waitFor(() => progress.itemsDone === 3);
       await sleep(ITEM_MS * 5);
 
       expect((await manager.getTask(task.id))?.status).toBe(how === 'cancel' ? 'cancelled' : 'timed_out');
+      if (how === 'timeout') expect(progress.itemsDone).toBe(3);
       expect(progress.itemsDone).toBeLessThanOrEqual(itemsAtCancel + 1);
       expect(progress.itemsDone).toBeLessThan(TOTAL);
     } finally {

@@ -30,9 +30,11 @@ import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
 import { AGENT_CONTROL_TOPIC, AgentControlEventTypes, AgentStreamEventTypes } from '../../streams/constants';
 import { AGENT_THREAD_STREAM_TOPIC_PREFIX } from '../../thread-stream-topic';
-import { publishSignalAvailable, requestAcknowledgedAbort } from '../abort-transport';
+import { publishSignalAvailable, requestBoundAcknowledgedAbort } from '../abort-transport';
 import { createEventedAgent } from '../create-evented-agent';
 import { __resetExecutionFencesForTests } from '../execution-fence';
+import { getRunRegistryEntry } from '../run-registry';
+import { allowWorkerRebuild } from '../test-utils/allow-worker-rebuild';
 
 /** Bounds a hang; every test settles on its own gates long before it. */
 const TEST_TIMEOUT_MS = 10_000;
@@ -498,6 +500,7 @@ async function apiAndWorker({
     agent: new Agent({ ...agentConfig, memory: new MockMemory({ storage }), tools: { wait: createTool(waitConfig) } }),
     pubsub: apiPubsub,
   });
+  allowWorkerRebuild(apiAgent);
   const api = new Mastra({ agents: { agent: apiAgent }, storage, pubsub: apiPubsub, workers: false, logger: false });
 
   let sender: { agent: typeof apiAgent; mastra: Mastra; pubsub: HintBrokerConnection } | undefined;
@@ -512,6 +515,7 @@ async function apiAndWorker({
       }),
       pubsub,
     });
+    allowWorkerRebuild(agent);
     const mastra = new Mastra({ agents: { agent }, storage: senderStorage, pubsub, workers: false, logger: false });
     sender = { agent, mastra, pubsub };
   }
@@ -567,6 +571,7 @@ async function apiAndWorker({
   });
   await worker.startWorkers();
   return {
+    api,
     apiAgent,
     apiPubsub,
     workerPubsub,
@@ -746,13 +751,12 @@ describe('a message sent to an evented run whose steps execute in another proces
       const sent = apiAgent.sendSignal({ type: 'user', contents: 'SENT_DURING_TOOL' }, scope);
       await expect(sent.accepted).resolves.toMatchObject({ action: 'deliver', runId: stream.runId });
       expect(apiPubsub.hints).toEqual([{ runId: stream.runId, signalId: sent.signal.id }]);
-      // Heard while the tool runs, when no model request can be cut short.
-      await workerPubsub.handled.when(sent.signal.id);
+      // A run listens for hints only during a model request; the next request claims the stored message.
       tool.release();
       await reasoned;
       expect(occurrences(prompts[1], 'SENT_DURING_TOOL')).toBe(1);
       await publishSignalAvailable(apiPubsub, stream.runId, sent.signal.id);
-      await workerPubsub.handled.whenCount(sent.signal.id, 2);
+      await workerPubsub.handled.when(sent.signal.id);
       secondRequest.release();
       await done;
 
@@ -1036,13 +1040,12 @@ describe('a message sent to an evented run whose steps execute in another proces
       await done;
       const claimsAtTheEnd = signals.claims;
 
-      // The worker still listens on the run's control topic, but no model request step is there to hear it.
+      // A run listens for hints only during a model request, so nothing hears this one.
       await expect(publishSignalAvailable(apiPubsub, stream.runId, 'after-the-end')).resolves.toBeUndefined();
-      await workerPubsub.handled.when('after-the-end');
 
       // With no hint, one claim before the model call.
       expect(modelSteps.atModelCall).toEqual([[[]]]);
-      expect(workerPubsub.delivered.ids).toEqual(['after-the-end']);
+      expect(workerPubsub.delivered.ids).toEqual([]);
       expect(signals.claims).toBe(claimsAtTheEnd);
       expect(prompts).toHaveLength(1);
     },
@@ -1056,7 +1059,7 @@ describe('a message sent to an evented run whose steps execute in another proces
       const { model, prompts } = scriptedModel(({ call, abortSignal }) =>
         call === 1 ? toolCallStream('wait') : reasoningStream(abortSignal, new Promise(() => {}), () => cutShort++),
       );
-      const { apiAgent, apiPubsub, workerPubsub, toolReached, tool } = await apiAndWorker({ model });
+      const { api, apiAgent, apiPubsub, workerPubsub, toolReached, tool } = await apiAndWorker({ model });
       let abortedSteps: Array<{ finishReason?: string }> | undefined;
       const scope = newScope();
       const stream = await startRun(apiAgent, scope, {
@@ -1069,14 +1072,15 @@ describe('a message sent to an evented run whose steps execute in another proces
       const sent = apiAgent.sendSignal({ type: 'user', contents: 'BEFORE_THE_ABORT' }, scope);
       await expect(sent.accepted).resolves.toMatchObject({ action: 'deliver', runId: stream.runId });
       expect(apiPubsub.hints).toEqual([{ runId: stream.runId, signalId: sent.signal.id }]);
-      await workerPubsub.handled.when(sent.signal.id);
       tool.release();
       await reasoned;
       // A hint for the message the request already has.
       await publishSignalAvailable(apiPubsub, stream.runId, sent.signal.id);
-      await workerPubsub.handled.whenCount(sent.signal.id, 2);
+      await workerPubsub.handled.when(sent.signal.id);
 
-      await expect(requestAcknowledgedAbort(apiPubsub, stream.runId)).resolves.toBe(true);
+      // Aborts go to the run's exact runtime binding.
+      const { runtimeBindingId } = getRunRegistryEntry(stream.runId, api)!;
+      await expect(requestBoundAcknowledgedAbort(apiPubsub, stream.runId, runtimeBindingId!)).resolves.toBe(true);
       await done;
 
       expect(cutShort).toBe(1);

@@ -7,18 +7,16 @@
  * first token, slow tool between steps) or suspended for approval, so an
  * existing observer follows the approved run to its finish without reconnecting.
  * An abort request against a suspended run does not end the suspension, so the
- * observation stays open until the run unwinds with its abort `finish`. PF-6995 (PF-6640 sync,
- * split A): the durable resume fence is deferred, so an approval after the abort is accepted and
- * the observation follows the run to its finish.
+ * observation stays open until an approval is refused and the run unwinds with its abort `finish`.
  *
  * observe() exists only on the durable engines, so `normal` and `fs` are skipped.
  */
 import { stepCountIs } from '@internal/ai-sdk-v5';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
-import { MockMemory } from '../../../../memory/mock';
 import { InMemoryServerCache } from '../../../../cache/inmemory';
 import { RUN_LOG_TTL_MS } from '../../../../events/topics';
+import { MockMemory } from '../../../../memory/mock';
 import { createTool } from '../../../../tools';
 import { createSharedAgent, describeForAllEngines, useLoopScenarioAimock } from '../aimock-scenario';
 
@@ -239,7 +237,7 @@ describeForAllEngines(
       }
     }, 30_000);
 
-    it('keeps observing a suspended run after an abort request and follows the accepted approval to its finish (PF-6995)', async () => {
+    it('keeps observing a suspended run after an abort request and closes once the approval is answered', async () => {
       const llm = getMock();
       llm.on(
         { endpoint: 'chat', hasToolResult: false },
@@ -270,21 +268,43 @@ describeForAllEngines(
         await new Promise(resolve => setTimeout(resolve, SILENCE_MS));
         expect(closed).toBe(false);
 
-        // PF-6995 (PF-6640 sync, split A): durable resume fence deferred. Upstream fences the run
-        // (#27617), rejects the approval and closes the observer on the abort finish (#27923).
-        // DurableAgent.resume() keeps fork-main behaviour: the approval is accepted, the parked
-        // run continues, and the observer follows it to its finish.
-        const approved = await agent.approveToolCall({ runId: run.runId, toolCallId: 'call_abort' });
-        for await (const _chunk of approved.fullStream) {
-          // Drain the approved run.
+        if (engine === 'inngest') {
+          // PF-6995 (PF-6640 sync, split A): the Inngest agent's own resume() has no fence yet, so the approval is
+          // accepted, the parked run continues, and the observer follows it to its finish.
+          const approved = await agent.approveToolCall({ runId: run.runId, toolCallId: 'call_abort' });
+          for await (const _chunk of approved.fullStream) {
+            // Drain the approved run.
+          }
+          const acrossAbort = await observing;
+          expect(acrossAbort.timedOut).toBe(false);
+          expect(acrossAbort.types).toContain('tool-call-approval');
+          expect(acrossAbort.types).not.toContain('abort');
+          expect(acrossAbort.types.at(-1)).toBe('finish');
+          expect(llm.getRequests()).toHaveLength(2);
+          expect(executed).toEqual(['alpha']);
+          return;
         }
+
+        // The abort fenced the run (#27617): the approval is rejected, and the observer
+        // still attached to the parked run closes on the abort finish.
+        await expect(agent.approveToolCall({ runId: run.runId, toolCallId: 'call_abort' })).rejects.toMatchObject({
+          id: 'AGENT_RESUME_ABORTED_RUN',
+        });
         const acrossAbort = await observing;
+
         expect(acrossAbort.timedOut).toBe(false);
         expect(acrossAbort.types).toContain('tool-call-approval');
-        expect(acrossAbort.types).not.toContain('abort');
+        expect(acrossAbort.types).toContain('abort');
         expect(acrossAbort.types.at(-1)).toBe('finish');
-        expect(llm.getRequests()).toHaveLength(2);
-        expect(executed).toEqual(['alpha']);
+        expect(textOf(acrossAbort.chunks)).toBe('');
+        expect(llm.getRequests()).toHaveLength(1);
+        expect(executed).toEqual([]);
+
+        // Observing the aborted run afterwards replays it and closes.
+        const replay = await drain(await agent.observe(run.runId), CLOSE_WITHIN_MS);
+        expect(replay.timedOut).toBe(false);
+        expect(replay.types).toContain('abort');
+        expect(replay.types.at(-1)).toBe('finish');
       } finally {
         run.cleanup?.();
       }

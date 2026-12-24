@@ -1204,7 +1204,9 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         const added = (second?.signals ?? []).filter(signal => !taken.has(signal.id));
         storedSignals = {
           signals: [...first.signals, ...added],
-          state: { [CONSUMED_SIGNAL_IDS_KEY]: [...taken, ...added.map(signal => signal.id)] },
+          state: {
+            [CONSUMED_SIGNAL_IDS_KEY]: [...new Set([...taken, ...(second?.state[CONSUMED_SIGNAL_IDS_KEY] ?? [])])],
+          },
         };
       }
       if (storedSignals) consumedSignalsState = storedSignals.state;
@@ -2642,7 +2644,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
                 const providerRunAbortSignal = providerRegistryEntry?.abortSignal
                   ? (ownership?.composeSignal(providerRegistryEntry.abortSignal) ?? providerRegistryEntry.abortSignal)
                   : runAbortSignal;
-                const providerAbortSignal = stopListening
+                const providerAbortSignal = listensForSignals
                   ? providerRunAbortSignal
                     ? AbortSignal.any([providerRunAbortSignal, interruption.signal])
                     : interruption.signal

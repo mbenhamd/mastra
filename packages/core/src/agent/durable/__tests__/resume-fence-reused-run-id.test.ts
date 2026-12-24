@@ -1,0 +1,689 @@
+/**
+ * An abort refuses a later answer to the suspension it stopped. The refusal names that execution, so a later run that
+ * reuses the caller-supplied run id stays resumable and keeps its snapshot.
+ */
+import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-sdk-v5/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod/v4';
+import { EventEmitterPubSub } from '../../../events/event-emitter';
+import { Mastra } from '../../../mastra';
+import { MockMemory } from '../../../memory/mock';
+import { InMemoryStore } from '../../../storage';
+import { createTool } from '../../../tools';
+import { Agent } from '../../agent';
+import { DurableStepIds } from '../constants';
+import { DurableAgent } from '../durable-agent';
+import { EventedAgent } from '../evented-agent';
+
+const TOOL_CALL_ID = 'call-1';
+const MEMORY = { resource: 'customer', thread: 'transfers' };
+
+/** Repeatable pseudo-random numbers in [0, 1) (mulberry32). */
+function seededRandom(seed: number) {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Asks for the gated tool with the amount of the user's request, then answers once its result is in the prompt. */
+function approvalModel() {
+  return new MockLanguageModelV2({
+    doStream: async ({ prompt }) => ({
+      rawCall: { rawPrompt: null, rawSettings: {} },
+      warnings: [],
+      stream: convertArrayToReadableStream([
+        { type: 'stream-start', warnings: [] },
+        { type: 'response-metadata', id: 'id-0', modelId: 'mock-model-id', timestamp: new Date(0) },
+        ...(prompt.some(message => message.role === 'tool')
+          ? [
+              { type: 'text-start' as const, id: 'text-1' },
+              { type: 'text-delta' as const, id: 'text-1', delta: 'done' },
+              { type: 'text-end' as const, id: 'text-1' },
+              {
+                type: 'finish' as const,
+                finishReason: 'stop' as const,
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+            ]
+          : [
+              {
+                type: 'tool-call' as const,
+                toolCallId: TOOL_CALL_ID,
+                toolName: 'transfer',
+                input: JSON.stringify({ amount: Number(/Transfer (\d+)/.exec(JSON.stringify(prompt))![1]) }),
+              },
+              {
+                type: 'finish' as const,
+                finishReason: 'tool-calls' as const,
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+            ]),
+      ]),
+    }),
+  });
+}
+
+/** Counts across engines: they share one process, and a late timer of a run finds the next one by its id. */
+let tests = 0;
+
+const ENGINES = ['native-default', 'native-evented', 'durable', 'evented'] as const;
+
+describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => [engine, storageVersion] as const)))(
+  'resume fence and reused run ids [%s, storage v%i]',
+  (engine, storageVersion) => {
+    let pubsub: EventEmitterPubSub;
+    let storage: InMemoryStore;
+    let mastra: Mastra;
+    let agent: Agent<any, any, any>;
+    let transfers: number[];
+    let runId: string;
+
+    /** An agent on its own server: its own bus, the shared storage. With `memory` its runs can be on a thread. */
+    function createServer(bus: EventEmitterPubSub, { memory = false, processors = false } = {}) {
+      const transfer = createTool({
+        id: 'transfer',
+        description: 'Transfer an approved amount',
+        inputSchema: z.object({ amount: z.number() }),
+        requireApproval: true,
+        execute: async ({ amount }) => {
+          transfers.push(amount);
+          return { transferred: amount };
+        },
+      });
+      const config = {
+        id: 'teller',
+        name: 'Teller',
+        instructions: 'Transfer money once approved.',
+        model: approvalModel(),
+        tools: { transfer },
+        // Without history no memory processor needs state of this process, so another server can resume its runs.
+        ...(memory ? { memory: new MockMemory({ storage, options: { lastMessages: false } }) } : {}),
+        ...(processors ? { inputProcessors: [{ id: 'passes', processInputStep: () => undefined }] } : {}),
+      };
+      const served: Agent<any, any, any> =
+        engine === 'durable'
+          ? new DurableAgent({ agent: new Agent(config), pubsub: bus, storageVersion })
+          : engine === 'evented'
+            ? new EventedAgent({ agent: new Agent(config), pubsub: bus, storageVersion })
+            : new Agent({
+                ...config,
+                durable: { executionEngine: engine === 'native-evented' ? 'evented' : 'default', storageVersion },
+              });
+      return { agent: served, mastra: new Mastra({ agents: { teller: served }, storage, pubsub: bus, logger: false }) };
+    }
+
+    beforeEach(() => {
+      pubsub = new EventEmitterPubSub();
+      storage = new InMemoryStore();
+      transfers = [];
+      // Tests get the same generated ids each time, so only their run ids keep a late timer of one out of the next.
+      runId = `caller-supplied-run-${++tests}`;
+      ({ agent, mastra } = createServer(pubsub));
+    });
+
+    afterEach(async () => {
+      await mastra.shutdown();
+      await pubsub.close();
+    });
+
+    /** Runs `use` with a second server over the same storage, as another process of the deployment is. */
+    async function onOtherServer(
+      use: (other: ReturnType<typeof createServer>) => Promise<void>,
+      options?: Parameters<typeof createServer>[1],
+    ) {
+      const bus = new EventEmitterPubSub();
+      const other = createServer(bus, options);
+      try {
+        await use(other);
+      } finally {
+        await other.mastra.shutdown();
+        await bus.close();
+      }
+    }
+
+    async function streamToApproval(on = agent, options: { memory?: typeof MEMORY } = {}, amount = 5) {
+      const run = await on.stream(`Transfer ${amount}`, { runId, ...options });
+      let asked = false;
+      for await (const chunk of run.fullStream) {
+        if (chunk.type !== 'tool-call-approval') continue;
+        asked = true;
+        break;
+      }
+      expect(asked).toBe(true);
+      return run as typeof run & { cleanup?: () => void; abort: () => Promise<void> };
+    }
+
+    async function approve(on = agent, options: { memory?: typeof MEMORY } = {}) {
+      const resumed = await on.approveToolCall({ runId, toolCallId: TOOL_CALL_ID, ...options });
+      const types: string[] = [];
+      for await (const chunk of resumed.fullStream) types.push(chunk.type);
+      return types;
+    }
+
+    const storedRun = async () =>
+      (await storage.getStore('workflows'))!.getWorkflowRunById({
+        runId,
+        workflowName: DurableStepIds.AGENTIC_LOOP,
+      });
+
+    async function storedStatus(): Promise<string | undefined> {
+      const snapshot = (await storedRun())?.snapshot;
+      return (typeof snapshot === 'string' ? JSON.parse(snapshot) : snapshot)?.status;
+    }
+
+    /** The approval prompt shows before the suspension is stored. */
+    const suspensionStored = () => vi.waitFor(async () => expect(await storedStatus()).toBe('suspended'));
+
+    /** An id can be used again once no stored run has it. An aborted run may have stayed, canceled. */
+    async function dropStoredRun() {
+      const workflows = (await storage.getStore('workflows'))!;
+      for (const workflowName of [DurableStepIds.AGENTIC_LOOP, DurableStepIds.AGENTIC_EXECUTION]) {
+        await workflows.deleteWorkflowRunById({ runId, workflowName });
+      }
+    }
+
+    /** The error id an approval was refused with, or the chunks of the run it resumed. */
+    const answerOf = (approving: Promise<string[]>) => approving.catch((error: { id?: string }) => error.id ?? error);
+
+    it('refuses the approval of an aborted run and drops its snapshot', async () => {
+      const run = await streamToApproval();
+
+      expect(agent.abortRunStream(runId)).toBe(true);
+
+      await expect(approve()).rejects.toMatchObject({ id: 'AGENT_RESUME_ABORTED_RUN' });
+      await expect(approve()).rejects.toMatchObject({ id: 'AGENT_RESUME_ABORTED_RUN' });
+      expect(transfers).toEqual([]);
+      expect(await storedRun()).toBeFalsy();
+      run.cleanup?.();
+    });
+
+    // With storage v1 an evented run needs its iterations admitted by the store, which never admits one under the id of
+    // a run it saw canceled.
+    const cannotReuse = storageVersion === 1 && (engine === 'native-evented' || engine === 'evented');
+
+    describe.runIf(cannotReuse).each([
+      ['without memory', {}],
+      ['on a thread', { memory: MEMORY }],
+    ])('a run %s that takes the id of an aborted run', (_kind, memory) => {
+      it.each(['the same server', 'another server'])('is refused on %s', async where => {
+        ({ agent, mastra } = createServer(pubsub, { memory: true }));
+        const stopped = await streamToApproval(agent, memory);
+        await suspensionStored();
+        await stopped.abort();
+        expect(await answerOf(approve(agent, memory))).toBe('AGENT_RESUME_ABORTED_RUN');
+        stopped.cleanup?.();
+
+        const start = async (on: typeof agent) =>
+          expect(await on.stream('Transfer 5', { runId, ...memory }).catch(error => error)).toMatchObject({
+            id: 'DURABLE_AGENT_RUN_ID_CONFLICT',
+          });
+        if (where === 'another server') await onOtherServer(other => start(other.agent), { memory: true });
+        else await start(agent);
+
+        // Nothing is left of either run, and the thread takes the next one.
+        expect((await (await storage.getStore('workflows'))!.listWorkflowRuns({})).runs).toEqual([]);
+        runId = `${runId}-next`;
+        const next = await streamToApproval(agent, memory);
+        expect(await answerOf(approve(agent, memory))).toContain('finish');
+        expect(transfers).toEqual([5]);
+        next.cleanup?.();
+      });
+    });
+
+    it('leaves no stored row of an aborted run, so its id can be told apart from one in use', async () => {
+      const stopped = await streamToApproval();
+      await suspensionStored();
+      agent.abortRunStream(runId);
+      await expect(approve()).rejects.toMatchObject({ id: 'AGENT_RESUME_ABORTED_RUN' });
+      stopped.cleanup?.();
+
+      expect((await (await storage.getStore('workflows'))!.listWorkflowRuns({})).runs).toEqual([]);
+    });
+
+    it.skipIf(cannotReuse)('resumes a later run that reuses the id of an aborted run', async () => {
+      const stopped = await streamToApproval();
+      agent.abortRunStream(runId);
+      await expect(approve()).rejects.toMatchObject({ id: 'AGENT_RESUME_ABORTED_RUN' });
+      stopped.cleanup?.();
+
+      const later = await streamToApproval();
+      expect(await approve()).toContain('finish');
+
+      expect(transfers).toEqual([5]);
+      later.cleanup?.();
+    });
+
+    it.skipIf(cannotReuse)('leaves a run alone that reuses the id on another server', async () => {
+      const stopped = await streamToApproval();
+      agent.abortRunStream(runId);
+      await expect(approve()).rejects.toMatchObject({ id: 'AGENT_RESUME_ABORTED_RUN' });
+      stopped.cleanup?.();
+
+      const otherBus = new EventEmitterPubSub();
+      const other = createServer(otherBus);
+      try {
+        const later = await streamToApproval(other.agent);
+        const refusal = await approve().then(
+          () => undefined,
+          error => error,
+        );
+        expect(refusal?.id).not.toBe('AGENT_RESUME_ABORTED_RUN');
+        if (refusal) {
+          expect(await storedRun()).toBeTruthy();
+          expect(await approve(other.agent)).toContain('finish');
+        }
+        expect(transfers).toEqual([5]);
+        later.cleanup?.();
+      } finally {
+        await other.mastra.shutdown();
+        await otherBus.close();
+      }
+    });
+
+    it('does not run the approved tool when the run is aborted while its resume is setting up', async () => {
+      const run = await streamToApproval();
+
+      const approving = approve();
+      agent.abortRunStream(runId);
+
+      // The resume was accepted before the abort, so it either ends as aborted or is refused.
+      const outcome = await approving.catch((error: { id?: string }) => error.id);
+      if (Array.isArray(outcome)) expect(outcome).not.toContain('tool-result');
+      else expect(outcome).toBe('AGENT_RESUME_ABORTED_RUN');
+      expect(transfers).toEqual([]);
+      run.cleanup?.();
+    });
+
+    it('resumes a run whose id was aborted before any run used it', async () => {
+      agent.abortRunStream(runId);
+
+      const run = await streamToApproval();
+      expect(await approve()).toContain('finish');
+
+      expect(transfers).toEqual([5]);
+      run.cleanup?.();
+    });
+
+    const isWrapper = engine === 'durable' || engine === 'evented';
+    type ParkedRun = Awaited<ReturnType<typeof streamToApproval>>;
+    const stops: Array<[string, (run: ParkedRun) => unknown]> = [
+      ["the run's abort()", run => run.abort()],
+      ["observe()'s abort()", async () => (await agent.observe(runId)).abort()],
+      ['the server route', () => agent.__abortRunAcknowledged(runId)],
+    ];
+
+    describe.each(['without memory', 'on a thread'] as const)('a run %s', kind => {
+      const memory = kind === 'on a thread' ? { memory: MEMORY } : {};
+      // The thread that knows a run is parked drops its stored run with the abort, and other aborts leave it canceled.
+      const stoppedInStorage = kind === 'on a thread' ? ['canceled', undefined] : ['canceled'];
+
+      beforeEach(() => {
+        ({ agent, mastra } = createServer(pubsub, { memory: true }));
+      });
+
+      it.each(stops)('is stopped for every server once %s settles', async (_how, stop) => {
+        const run = await streamToApproval(agent, memory);
+        await suspensionStored();
+
+        await stop(run);
+
+        // Storage has the abort, so another server refuses the approval too.
+        expect(stoppedInStorage).toContain(await storedStatus());
+        await onOtherServer(async other => expect(await answerOf(approve(other.agent, memory))).toBeTypeOf('string'), {
+          memory: true,
+        });
+        expect(await answerOf(approve(agent, memory))).toBe('AGENT_RESUME_ABORTED_RUN');
+        expect(transfers).toEqual([]);
+        run.cleanup?.();
+      });
+
+      it("refuses an approval sent before the run's abort() settled", async () => {
+        const run = await streamToApproval(agent, memory);
+        await suspensionStored();
+
+        const stopping = run.abort();
+        const answer = answerOf(approve(agent, memory));
+        await stopping;
+
+        expect(await answer).toBe('AGENT_RESUME_ABORTED_RUN');
+        expect(transfers).toEqual([]);
+        run.cleanup?.();
+      });
+
+      it('is stopped for every server by abortRunStream(), which does not wait for storage', async () => {
+        const run = await streamToApproval(agent, memory);
+        await suspensionStored();
+
+        expect(agent.abortRunStream(runId)).toBe(true);
+
+        await vi.waitFor(async () => expect(stoppedInStorage).toContain(await storedStatus()));
+        await onOtherServer(async other => expect(await answerOf(approve(other.agent, memory))).toBeTypeOf('string'), {
+          memory: true,
+        });
+        expect(transfers).toEqual([]);
+        run.cleanup?.();
+      });
+
+      it.each(stops.slice(0, 2))(
+        'is stopped by %s even when the stop request reaches no other server',
+        async (_how, stop) => {
+          const run = await streamToApproval(agent, memory);
+          await suspensionStored();
+          const publish = vi.spyOn(pubsub, 'publish').mockRejectedValue(new Error('broker unavailable'));
+
+          // The wrappers report the failed request once the run is stopped here.
+          await Promise.resolve(stop(run)).catch(error => expect(error.message).toBe('broker unavailable'));
+          publish.mockRestore();
+
+          expect(stoppedInStorage).toContain(await storedStatus());
+          expect(await answerOf(approve(agent, memory))).toBe('AGENT_RESUME_ABORTED_RUN');
+          expect(transfers).toEqual([]);
+          run.cleanup?.();
+        },
+      );
+
+      it("is stopped by observe()'s abort() on a server that never ran it", async () => {
+        const run = await streamToApproval(agent, memory);
+        await suspensionStored();
+
+        await onOtherServer(async other => (await other.agent.observe(runId)).abort(), { memory: true });
+
+        expect(await storedStatus()).toBe('canceled');
+        expect(await answerOf(approve(agent, memory))).toBe('AGENT_RESUME_ABORTED_RUN');
+        expect(transfers).toEqual([]);
+        run.cleanup?.();
+      });
+
+      it.skipIf(cannotReuse)(
+        'leaves a later run with its id alone, whichever handle aborts the ended one',
+        async () => {
+          const stopped = await streamToApproval(agent, memory);
+          await suspensionStored();
+          const observed = await agent.observe(runId);
+          // Its state left this process, as a finished stream's does after a while, before anyone aborted it.
+          stopped.cleanup?.();
+          await stopped.abort();
+          expect(await answerOf(approve(agent, memory))).toBeTypeOf('string');
+          await dropStoredRun();
+
+          const later = await streamToApproval(agent, memory);
+          await suspensionStored();
+          await stopped.abort();
+          await observed.abort();
+
+          expect(await storedStatus()).toBe('suspended');
+          expect(await answerOf(approve(agent, memory))).toContain('finish');
+          expect(transfers).toEqual([5]);
+          later.cleanup?.();
+        },
+      );
+
+      it.skipIf(cannotReuse)(
+        'keeps the run another server started with its id while its refusal was in progress',
+        async () => {
+          const stopped = await streamToApproval(agent, memory);
+          await suspensionStored();
+          await stopped.abort();
+          expect(await answerOf(approve(agent, memory))).toBe('AGENT_RESUME_ABORTED_RUN');
+          stopped.cleanup?.();
+
+          const workflows = (await storage.getStore('workflows'))!;
+          await onOtherServer(
+            async other => {
+              // The refusal of a second approval reads the stored run it is about to clean up only after the new run
+              // is stored: each of its reads in turn is the one that waits for it.
+              for (const heldRead of [1, 2, 3]) {
+                let reads = 0;
+                let later: ParkedRun | undefined;
+                const read = vi.spyOn(workflows, 'getWorkflowRunById').mockImplementation(async function (args) {
+                  if (args.workflowName === DurableStepIds.AGENTIC_LOOP && ++reads === heldRead) {
+                    read.mockRestore();
+                    later = await streamToApproval(other.agent, memory);
+                    await suspensionStored();
+                  }
+                  return Object.getPrototypeOf(workflows).getWorkflowRunById.call(workflows, args);
+                });
+                const refused = await answerOf(approve(agent, memory));
+                read.mockRestore();
+                if (!later) {
+                  expect(refused).toBeTypeOf('string');
+                  continue;
+                }
+                // Either the approval was refused and left the new run as it was, or it named the new run and answered it.
+                if (typeof refused === 'string') {
+                  expect(await storedStatus()).toBe('suspended');
+                  expect(await answerOf(approve(other.agent, memory))).toContain('finish');
+                } else expect(refused).toContain('finish');
+                expect(transfers).toEqual([5]);
+                transfers.length = 0;
+                later.cleanup?.();
+              }
+            },
+            { memory: true },
+          );
+        },
+      );
+
+      it.skipIf(cannotReuse)(
+        'keeps the run another server started with its id when storage fails to name it',
+        async () => {
+          const stopped = await streamToApproval(agent, memory);
+          await suspensionStored();
+          await stopped.abort();
+          expect(await answerOf(approve(agent, memory))).toBe('AGENT_RESUME_ABORTED_RUN');
+          stopped.cleanup?.();
+
+          const workflows = (await storage.getStore('workflows'))!;
+          await onOtherServer(
+            async other => {
+              const later = await streamToApproval(other.agent, memory);
+              await suspensionStored();
+              for (const failures of [1, 2]) {
+                const read = vi.spyOn(workflows, 'getWorkflowRunById');
+                for (let i = 0; i < failures; i++) read.mockRejectedValueOnce(new Error('storage unavailable'));
+                expect(await answerOf(approve(agent, memory))).not.toContain('finish');
+                read.mockRestore();
+                expect(await storedStatus()).toBe('suspended');
+              }
+              expect(await answerOf(approve(other.agent, memory))).toContain('finish');
+              expect(transfers).toEqual([5]);
+              later.cleanup?.();
+            },
+            { memory: true },
+          );
+        },
+      );
+    });
+
+    // A message can start a run on another bus than its agent's, which is also where the run is aborted.
+    it.skipIf(isWrapper)('refuses the approval of an aborted run that has a bus of its own', async () => {
+      ({ agent, mastra } = createServer(pubsub, { memory: true }));
+      const bus = new EventEmitterPubSub();
+      const sent = agent.sendSignal(
+        { type: 'user', contents: 'Transfer 5' },
+        {
+          resourceId: MEMORY.resource,
+          threadId: MEMORY.thread,
+          ifIdle: { streamOptions: { runId, _pubsub: bus } as object },
+        },
+      );
+      const accepted = await sent.accepted;
+      expect(accepted).toMatchObject({ action: 'wake', runId });
+      await suspensionStored();
+
+      expect(agent.abortRunStream(runId)).toBe(true);
+
+      expect(await answerOf(approve(agent, { memory: MEMORY }))).toBe('AGENT_RESUME_ABORTED_RUN');
+      expect(transfers).toEqual([]);
+      await bus.close();
+    });
+
+    it.skipIf(cannotReuse).each(Array.from({ length: 12 }, (_, seed) => seed))(
+      'keeps every abort to its own run and pays each run at most once, whatever the order of events [seed %i]',
+      async seed => {
+        const random = seededRandom(seed);
+        const pick = <T>(choices: readonly T[]) => choices[Math.floor(random() * choices.length)]!;
+        const memory = pick([{}, { memory: MEMORY }]);
+        ({ agent, mastra } = createServer(pubsub, { memory: true }));
+        await onOtherServer(
+          async other => {
+            const servers = [agent, other.agent];
+            // A native agent that keeps an ended run under the id can't answer another server's run with it.
+            const answering = (on: typeof agent) => (isWrapper ? pick(servers) : on);
+            const history: string[] = [];
+            const endedHandles: Array<() => Promise<unknown>> = [];
+            const stopped = new Set<number>();
+            const hosts = new Set<typeof agent>();
+            let started = 0;
+
+            for (let turn = 0; turn < 4; turn++) {
+              // Each run asks for an amount of its own, which tells whose tool ran.
+              const amount = ++started;
+              const server = pick(servers);
+              history.push(`start ${amount} on server ${servers.indexOf(server)}`);
+              await dropStoredRun();
+              const run = await streamToApproval(server, memory, amount);
+              await suspensionStored();
+              hosts.add(server);
+              const handles = [() => run.abort(), () => server.__abortRunAcknowledged(runId)];
+              // A server that still has an ended run under the id observes that one.
+              for (const observer of servers.filter(each => each === server || !hosts.has(each))) {
+                const observed = await observer.observe(runId).catch(() => undefined);
+                if (observed) handles.push(async () => observed.abort());
+              }
+
+              let parked = true;
+              while (parked) {
+                const step = pick(['approve', 'abort', 'approve and abort', 'abort an ended run', 'release'] as const);
+                history.push(step);
+                if (step === 'release') run.cleanup?.();
+                if (step === 'abort an ended run' && endedHandles.length) await pick(endedHandles)();
+                if (step === 'approve') {
+                  const answer = await answerOf(approve(answering(server), memory));
+                  // Refused by a server that can't resume it, or it paid.
+                  if (typeof answer !== 'string') parked = false;
+                  expect(
+                    transfers.filter(paid => paid === amount),
+                    history.join(),
+                  ).toHaveLength(parked ? 0 : 1);
+                  if (parked) expect(await storedStatus(), history.join()).toBe('suspended');
+                }
+                if (step === 'abort') {
+                  await pick(handles)();
+                  stopped.add(amount);
+                  parked = false;
+                }
+                if (step === 'approve and abort') {
+                  const racing = [() => answerOf(approve(answering(server), memory)), pick(handles)];
+                  if (random() < 0.5) racing.reverse();
+                  await Promise.all(racing.map(act => act()));
+                  if (!transfers.includes(amount)) stopped.add(amount);
+                  parked = false;
+                }
+              }
+              const paid = [...transfers];
+              for (const late of servers) await answerOf(approve(late, memory));
+              expect(transfers, history.join()).toEqual(paid);
+              run.cleanup?.();
+              await new Promise(resolve => setTimeout(resolve, 20));
+              endedHandles.push(() => run.abort(), ...handles.slice(2));
+            }
+            expect(new Set(transfers).size, history.join()).toBe(transfers.length);
+            expect(
+              transfers.filter(amount => stopped.has(amount)),
+              history.join(),
+            ).toEqual([]);
+          },
+          { memory: true },
+        );
+      },
+      30_000,
+    );
+
+    it.runIf(isWrapper)('tells only a caller that proves the thread that another server aborted the run', async () => {
+      ({ agent, mastra } = createServer(pubsub, { memory: true }));
+      const run = await streamToApproval(agent, { memory: MEMORY });
+      await suspensionStored();
+      await onOtherServer(
+        async other => {
+          const strangers = [{}, { memory: { ...MEMORY, resource: 'somebody-else' } }];
+          for (const stranger of strangers) {
+            expect(await answerOf(approve(other.agent, stranger))).toBe('DURABLE_AGENT_RESUME_OWNER_MISMATCH');
+          }
+          await agent.__abortRunAcknowledged(runId);
+          expect(await storedStatus()).toBe('canceled');
+          for (const stranger of strangers) {
+            expect(await answerOf(approve(other.agent, stranger))).toBe('DURABLE_AGENT_RESUME_OWNER_MISMATCH');
+          }
+          expect(await answerOf(approve(other.agent, { memory: MEMORY }))).toBe('AGENT_RESUME_ABORTED_RUN');
+        },
+        { memory: true },
+      );
+      run.cleanup?.();
+    });
+
+    it.runIf(isWrapper)('refuses a cold resume of an aborted run with processors as it does a live one', async () => {
+      ({ agent, mastra } = createServer(pubsub, { memory: true, processors: true }));
+      const run = await streamToApproval(agent, { memory: MEMORY });
+      await suspensionStored();
+      await onOtherServer(
+        async other => {
+          const unrecoverable = 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE';
+          expect(await answerOf(approve(other.agent, { memory: MEMORY }))).toBe(unrecoverable);
+          await agent.__abortRunAcknowledged(runId);
+          expect(await storedStatus()).toBe('canceled');
+          expect(await answerOf(approve(other.agent, { memory: MEMORY }))).toBe(unrecoverable);
+        },
+        { memory: true, processors: true },
+      );
+      run.cleanup?.();
+    });
+
+    it.runIf(engine === 'durable' && storageVersion === 2)(
+      'waits for a shared abort terminal before deleting a canceled run',
+      async () => {
+        const stopped = await streamToApproval();
+        await suspensionStored();
+        const runPubSub = agent.pubsub;
+        const publish = runPubSub.publish.bind(runPubSub);
+        let releaseTerminal!: () => void;
+        const terminalGate = new Promise<void>(resolve => {
+          releaseTerminal = resolve;
+        });
+        let terminalStarted = false;
+        const publishSpy = vi.spyOn(runPubSub, 'publish').mockImplementation(async (topic, event, options) => {
+          if (event.type === 'abort' && !terminalStarted) {
+            terminalStarted = true;
+            await terminalGate;
+          }
+          return publish(topic, event, options);
+        });
+        let refusalSettled = false;
+        try {
+          const stopping = stopped.abort();
+          await vi.waitFor(() => expect(terminalStarted).toBe(true));
+
+          const refusal = answerOf(approve()).then(answer => {
+            refusalSettled = true;
+            return answer;
+          });
+          await new Promise(resolve => setTimeout(resolve, 20));
+          expect(refusalSettled).toBe(false);
+
+          releaseTerminal();
+          await stopping;
+          expect(await refusal).toBe('AGENT_RESUME_ABORTED_RUN');
+          expect(await storedRun()).toBeFalsy();
+        } finally {
+          releaseTerminal();
+          publishSpy.mockRestore();
+          stopped.cleanup?.();
+        }
+      },
+    );
+  },
+);

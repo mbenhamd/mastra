@@ -774,6 +774,8 @@ describe('suspended run in-memory TTL', () => {
           run2.emitFinishPart();
           run2.settle('success');
           await expect(completion).rejects.toThrow(/did not acquire its exact lease owner/);
+          // Nobody stopped the refused run, so if it was a resume, its suspension can still be answered.
+          expect(otherRuntime.isResumeFenced('run-2', pubsub)).toBe(false);
           await flushPublishes();
           expect(watcher.has('run-registered', 'run-2')).toBe(false);
           expect(watcher.has('stream-part', 'run-2')).toBe(false);

@@ -763,6 +763,20 @@ function retireRuntimeBindingUntilSettled(runtimeBindingId: string, execution: P
   void execution.then(prune, prune);
 }
 
+/**
+ * The latest segment of the execution `runtimeBindingId` that this process ran, settled or not, also after its registry
+ * entry was released. @internal
+ */
+export function getExecutionSegment(
+  runId: string,
+  runtimeBindingId: string,
+  mastra: Mastra | undefined,
+): Promise<unknown> | undefined {
+  const entry = getRunRegistryEntry(runId, mastra);
+  const held = entry?.runtimeBindingId === runtimeBindingId ? entry.workflowExecution : undefined;
+  return held ?? retiredRuntimeBindings.get(runtimeBindingId);
+}
+
 /** Whether this process released `runtimeBindingId` while its execution still runs. @internal */
 export function isRuntimeBindingRetired(runtimeBindingId: string): boolean {
   return retiredRuntimeBindings.has(runtimeBindingId);

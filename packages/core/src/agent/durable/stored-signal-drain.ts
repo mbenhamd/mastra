@@ -3,7 +3,7 @@ import type { Mastra } from '../../mastra';
 import type { RequestContext } from '../../request-context';
 import type { MessageList } from '../message-list';
 import type { CreatedAgentSignal } from '../signals';
-import { pendingSignalsStoreOf, storedRowsToSignals } from '../stored-signals';
+import { pendingSignalsStoreOf, runTheRowExpiresWith, storedRowsToSignals } from '../stored-signals';
 import type { ThreadSignalsStore } from '../stored-signals';
 import { getRunRegistryEntry } from './run-registry';
 import type { DurableAgenticWorkflowInput } from './types';
@@ -11,7 +11,8 @@ import { resolveRunMemory } from './utils/resolve-runtime';
 
 /**
  * Workflow-state key of the ids of every signal a storage-backed run took into
- * its transcript, saved in the same state write as that transcript. A claim
+ * its transcript, saved in the same state write as that transcript, and of the
+ * ones it dropped because they expired with an earlier run. A claim
  * skips them, and the run's close deletes the ones that never reached memory.
  */
 export const CONSUMED_SIGNAL_IDS_KEY = 'consumedSignalIds';
@@ -177,7 +178,9 @@ export type StoredSignalDrain = {
  * back every taken row of the thread that the run's saved state doesn't list
  * as consumed. A step that fails before saving its result gets the same rows
  * again from its retry, except a row saved into the thread inside that step,
- * and a step that saved its result never gets them again.
+ * and a step that saved its result never gets them again. A row that expired
+ * with another run is not delivered: this run counts it as consumed, so its
+ * close deletes it.
  */
 export async function claimStoredSignals({
   queue: { store, threadId },
@@ -191,10 +194,16 @@ export async function claimStoredSignals({
   logger?: IMastraLogger;
 }): Promise<StoredSignalDrain> {
   const rows = await store.claimPendingSignals({ threadId, runId, consumedIds: [...consumed] });
-  const signals = storedRowsToSignals(rows, (id, error) =>
+  const ids = new Set(consumed);
+  const deliverable = rows.filter(row => {
+    const onlyRunId = runTheRowExpiresWith(row);
+    if (onlyRunId === undefined || onlyRunId === runId) return true;
+    ids.add(row.id);
+    return false;
+  });
+  const signals = storedRowsToSignals(deliverable, (id, error) =>
     logger?.warn?.('Skipped a stored agent signal this version cannot read', { runId, signalId: id, error }),
   );
-  const ids = new Set(consumed);
   for (const signal of signals) ids.add(signal.id);
   return { signals, state: { [CONSUMED_SIGNAL_IDS_KEY]: [...ids] } };
 }

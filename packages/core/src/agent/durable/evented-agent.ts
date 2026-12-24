@@ -301,6 +301,7 @@ export class EventedAgent<
           inputData: workflowInput,
           requestContext: entry?.requestContext,
           actor: workflowInput.options?.actor,
+          ...(workflowInput.signalsStored ? { outputOptions: { includeState: true } } : {}),
           ...createObservabilityContext({ currentSpan: entry?.agentSpan }),
         }),
       );
@@ -362,6 +363,7 @@ export class EventedAgent<
     await this.settleExecution(runId, executionFence, {
       status: result?.status,
       error: this.terminalWorkflowError(result, 'Workflow execution failed'),
+      ...(workflowInput.signalsStored ? { state: (result as { state?: unknown } | undefined)?.state } : {}),
     });
     return result;
   }

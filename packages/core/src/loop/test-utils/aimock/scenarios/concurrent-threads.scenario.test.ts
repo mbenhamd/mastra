@@ -113,11 +113,9 @@ describeForAllEngines('Concurrent conversations preserve replies and isolate can
         second = start(1);
         // A second run on a busy thread waits for the first (#30069). Inngest has its own
         // stream() that does not take the thread yet, so its runs still interleave.
-        // The fork's wrappers prepare the request before waiting for the thread.
-        const queuedDurable = sameThread && (engine === 'durable' || engine === 'evented');
-        const serialized = sameThread && !queuedDurable && engine !== 'inngest';
+        const serialized = sameThread && engine !== 'inngest';
         const interleaved = sameThread && engine === 'inngest';
-        if (!serialized && !queuedDurable) await entered[1]![0]!.promise;
+        if (!serialized) await entered[1]![0]!.promise;
         released[0]![0]!.release();
         await entered[0]![1]!.promise;
         if (variant === 'abort') {
@@ -132,18 +130,12 @@ describeForAllEngines('Concurrent conversations preserve replies and isolate can
         } else {
           released[0]![1]!.release();
         }
-        if (queuedDurable) {
-          await first;
-          released[1]![0]!.release();
-          await entered[1]![1]!.promise;
-          released[1]![1]!.release();
-        }
         if (serialized) {
           // The second run must not have called a tool while the first held the thread.
           await first;
           expect(started).toEqual(['0:1', '0:2']);
         }
-        if (!serialized && !interleaved && !queuedDurable) {
+        if (!serialized && !interleaved) {
           released[1]![0]!.release();
           await entered[1]![1]!.promise;
           released[1]![1]!.release();
@@ -157,7 +149,6 @@ describeForAllEngines('Concurrent conversations preserve replies and isolate can
         expect(commits).toHaveLength(variant === 'abort' ? 3 : serialized ? 2 : 4);
         expect(new Set(commits).size).toBe(commits.length);
         if (interleaved) expect(commits).toEqual(['0:1', '1:1', '0:2', '1:2']);
-        if (queuedDurable) expect(commits).toEqual(['0:1', '0:2', '1:1', '1:2']);
         // COR-1409: cancellation is clean on every engine (COR-1415 / #26345).
         expect(a.types).not.toContain('error');
         // PF-2246 (PF-6640 sync): an abort that wins at a step boundary (here, while a tool

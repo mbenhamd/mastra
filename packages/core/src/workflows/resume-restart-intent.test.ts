@@ -22,15 +22,8 @@ import type { MastraStorage } from '../storage';
 import { MockStore } from '../storage/mock';
 import { createWorkflow } from './create';
 import { createStep as createEventedStep, createWorkflow as createEventedWorkflow } from './evented';
-import { resumeAnswerIsPersistable } from './resume-claim';
 import type { WorkflowRunState, WorkflowRunStatus } from './types';
 import { createStep } from './workflow';
-
-// Counts the resume-claim probe; it still runs the real check.
-vi.mock('./resume-claim', async importOriginal => {
-  const actual = await importOriginal<typeof import('./resume-claim')>();
-  return { ...actual, resumeAnswerIsPersistable: vi.fn(actual.resumeAnswerIsPersistable) };
-});
 
 type Behaviour = 'block' | 'run';
 type Engine = 'default' | 'evented';
@@ -455,13 +448,16 @@ describe('resume data and the persistence options (PF-7806)', () => {
   // same workflow runs it.
   it('an already-claimed resume with pruneAgentLoopSnapshot does not run the check', async () => {
     const storage = new MockStore();
-    const probe = vi.mocked(resumeAnswerIsPersistable);
-    const a = await host(
-      'default',
-      storage,
-      { review: 'run', apply: 'run', publish: 'run' },
-      { pruneSnapshot: pruneAgentLoopSnapshot },
-    );
+    const probedAnswers: unknown[] = [];
+    const pruneSnapshot: PruneSnapshot = params => {
+      // The claim checks the resumed step while it is running. Later writes include its completed result.
+      const review = params.snapshot.context?.review;
+      if (review?.status === 'running' && 'resumePayload' in review && review.resumePayload !== undefined) {
+        probedAnswers.push(review.resumePayload);
+      }
+      return pruneAgentLoopSnapshot(params);
+    };
+    const a = await host('default', storage, { review: 'run', apply: 'run', publish: 'run' }, { pruneSnapshot });
     const store = (await storage.getStore('workflows'))!;
 
     const claimed = await a.workflow.createRun();
@@ -480,16 +476,14 @@ describe('resume data and the persistence options (PF-7806)', () => {
         },
       }),
     ).toBeTruthy();
-    probe.mockClear();
     const result = await claimed.resumeClaimed({ step: 'review', resumeData: revise, claimedSnapshot: snapshot });
     expect(result.status).toBe('success');
-    expect(probe).not.toHaveBeenCalled();
+    expect(probedAnswers).toEqual([]);
 
     const plain = await a.workflow.createRun();
     expect((await plain.start({ inputData: { draft: 'v1' } })).status).toBe('suspended');
-    probe.mockClear();
     expect((await plain.resume({ step: 'review', resumeData: revise })).status).toBe('success');
-    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probedAnswers).toEqual([revise]);
   });
 });
 

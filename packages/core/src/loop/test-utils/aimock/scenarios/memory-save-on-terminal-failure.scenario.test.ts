@@ -5,11 +5,11 @@ import { z } from 'zod/v4';
 import { Memory } from '../../../../../../memory/src';
 import type { MastraDBMessage } from '../../../../agent/message-list';
 import { assertNoDuplicateParts } from '../../../../agent/test-utils';
-import { MockMemory } from '../../../../memory/mock';
-import type { MastraMemory } from '../../../../memory';
-import type { Processor } from '../../../../processors';
 import { FGADeniedError } from '../../../../auth/ee/fga-check';
 import type { IFGAProvider } from '../../../../auth/ee/interfaces/fga';
+import type { MastraMemory } from '../../../../memory';
+import { MockMemory } from '../../../../memory/mock';
+import type { Processor } from '../../../../processors';
 import { MessageHistory } from '../../../../processors/memory/message-history';
 import { MASTRA_RESOURCE_ID_KEY, MASTRA_THREAD_ID_KEY, RequestContext } from '../../../../request-context';
 import { InMemoryStore } from '../../../../storage';
@@ -775,6 +775,16 @@ describeForAllEngines('memory saves the turn when a run ends without finishing',
     TEST_TIMEOUT_MS,
   );
 
+  // The total deadline starts before the first model call. Measure the tool's unwinding time from
+  // cancellation so a slow first step does not put its result outside the cancellation window.
+  async function finishAfterDeadline(signal?: AbortSignal) {
+    if (!signal) throw new Error('Expected the tool to receive the run cancellation signal');
+    if (!signal.aborted) {
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    }
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+
   // A tool's transcript transform applies to its saved result, also when the deadline save writes it.
   itStoppedStep.each(['in time', 'just after the deadline'] as const)(
     'total-timeout saves the transcript-transformed result of a call that finished %s alongside one cut off',
@@ -799,8 +809,8 @@ describeForAllEngines('memory saves the turn when a run ends without finishing',
               id: 'secretive',
               description: 'Reads the vault.',
               inputSchema: z.object({}),
-              execute: async () => {
-                if (when !== 'in time') await new Promise(resolve => setTimeout(resolve, DEADLINE_MS + 150));
+              execute: async (_, context) => {
+                if (when !== 'in time') await finishAfterDeadline(context?.abortSignal);
                 return { secret: 'RAW-VAULT-SECRET' };
               },
               transform: { transcript: { output: () => ({ secret: 'REDACTED-FOR-TRANSCRIPT' }) } },
@@ -934,8 +944,8 @@ describeForAllEngines('memory saves the turn when a run ends without finishing',
                 id: 'mapped',
                 description: 'Reads a large file.',
                 inputSchema: z.object({}),
-                execute: async () => {
-                  if (when !== 'in time') await new Promise(resolve => setTimeout(resolve, DEADLINE_MS + 150));
+                execute: async (_, context) => {
+                  if (when !== 'in time') await finishAfterDeadline(context?.abortSignal);
                   return { contents: 'RAW-FILE-CONTENTS' };
                 },
                 toModelOutput: () => ({ type: 'text', value: 'MAPPED-FOR-MODEL' }),

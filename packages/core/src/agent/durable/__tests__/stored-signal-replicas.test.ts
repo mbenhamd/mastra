@@ -22,6 +22,7 @@ import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
 import { agentThreadStreamTopic } from '../../thread-stream-topic';
 import { createEventedAgent } from '../create-evented-agent';
+import { allowWorkerRebuild } from '../test-utils/allow-worker-rebuild';
 
 function gate() {
   let release!: () => void;
@@ -269,7 +270,7 @@ function replicas(storage: InMemoryStore) {
   }) => {
     const pubsub = new ReplicaPubSub(events, leases);
     const base = new Agent({ id: AGENT_ID, name: AGENT_ID, instructions: 'Test', model, memory, tools: { wait } });
-    const agent = evented ? createEventedAgent({ agent: base, pubsub }) : base;
+    const agent = evented ? allowWorkerRebuild(createEventedAgent({ agent: base, pubsub })) : base;
     const mastra = new Mastra({
       agents: { [AGENT_ID]: agent },
       storage,

@@ -33,6 +33,23 @@ export async function pendingSignalsStoreOf(memory: MastraMemory | undefined): P
   return store?.supportsPendingSignals ? store : undefined;
 }
 
+/** Metadata key of a stored row that names the only run the signal may go to: it was sent with `ifActive.expireWithRun`. */
+const EXPIRES_WITH_RUN_KEY = 'expiresWithRunId';
+
+/** Mark a row before it is stored: only the run `runId` may take it. */
+export function expireRowWithRun(row: MastraDBMessage, runId: string): void {
+  row.content.metadata = { ...row.content.metadata, [EXPIRES_WITH_RUN_KEY]: runId };
+}
+
+/**
+ * The only run that may take a stored row, or `undefined` for a row any run of its thread may take. The signal
+ * read from the row doesn't carry the mark, so the message a run saves for it has none.
+ */
+export function runTheRowExpiresWith(row: MastraDBMessage): string | undefined {
+  const runId = row.content.metadata?.[EXPIRES_WITH_RUN_KEY];
+  return typeof runId === 'string' ? runId : undefined;
+}
+
 /**
  * Signals of stored rows. A row this release can't read is skipped: it is
  * neither consumed nor cancelled, so a release that can read it gets it.

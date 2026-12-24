@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { Memory } from '../../../../../memory/src';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
+import { resolveLeaseProvider } from '../../../events/pubsub';
 import type { Event, EventCallback, SubscribeOptions } from '../../../events/types';
 import { Mastra } from '../../../mastra';
 import type { MastraMemory } from '../../../memory/memory';
@@ -30,9 +31,9 @@ import {
 } from '../../run-ownership';
 import { createSignal } from '../../signals';
 import { AgentThreadStreamRuntime, agentThreadStreamRuntime } from '../../thread-stream-runtime';
-import { agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
+import { agentThreadStreamKey, agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
 import { createEventedAgent } from '../create-evented-agent';
-import { globalRunRegistry } from '../run-registry';
+import { evictLostRunRegistryEntry, globalRunRegistry } from '../run-registry';
 import { closeStoredSignalRun, storedSignalDrain } from '../stored-signal-drain';
 import type { RunRegistryEntry } from '../types';
 
@@ -326,10 +327,14 @@ async function stopClearing(
     agent.abortThreadStream({ ...scope, clearPendingSignals: true });
     return;
   }
+  const leaseOwner = await resolveLeaseProvider(agent.getPubSub()).getLeaseOwner(
+    agentThreadStreamKey(scope.resourceId, scope.threadId),
+  );
   await agent.getPubSub().publish(agentThreadStreamTopic(scope.resourceId, scope.threadId), {
     type: 'run-abort-requested',
     runId,
-    data: { type: 'run-abort-requested', runId, clearPendingSignals: true },
+    // Fork contract: a remote stop names the run's exact lease owner, or it is rejected.
+    data: { type: 'run-abort-requested', runId, leaseOwner, clearPendingSignals: true },
   });
 }
 
@@ -1239,14 +1244,19 @@ describe('signals of a running evented agent kept in memory storage', () => {
     };
     const starting = begin();
     await reserved.promise;
-    // Answered at once, as for a run that keeps its signals in memory; the signal waits in this process.
     const first = agent.sendSignal({ type: 'user', contents: 'FIRST_WHILE_RESERVED' }, scope);
     const second = agent.sendSignal({ type: 'user', contents: 'SECOND_WHILE_RESERVED' }, scope);
-    await expect(first.accepted).resolves.toMatchObject({ action: 'deliver' });
-    await expect(second.accepted).resolves.toMatchObject({ action: 'deliver' });
+    // The run can still fail to start, so neither sender hears yet that it will read the signal.
+    let answered = 0;
+    void first.accepted.finally(() => answered++);
+    void second.accepted.finally(() => answered++);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(answered).toBe(0);
     expect(memoryStore.calls.filter(call => call.op === 'enqueue')).toEqual([]);
     named.release();
     const { stream, done, chunks } = await starting;
+    await expect(first.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
+    await expect(second.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
     toolGate.release();
     await done;
 
@@ -1264,9 +1274,9 @@ describe('signals of a running evented agent kept in memory storage', () => {
     expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
   });
 
-  it("keeps a signal sent while stream() has reserved the thread when storing it fails, and the run's end starts a turn with it once", async () => {
+  it('rejects a signal sent while stream() has reserved the thread when storing it fails, and takes it when it is sent again', async () => {
     const memoryStore = new ObservedMemory();
-    const { agent, scope, prompts, toolGate, begin, afterFollowUps } = setup({ memoryStore });
+    const { agent, scope, prompts, toolGate, begin } = setup({ memoryStore });
     const reserved = gate();
     const named = gate();
     memoryStore.beforeSetSignalRun = async () => {
@@ -1277,22 +1287,22 @@ describe('signals of a running evented agent kept in memory storage', () => {
     const starting = begin();
     await reserved.promise;
     const sent = agent.sendSignal({ type: 'user', contents: 'STORE_FAILED_ONCE' }, scope);
-    await expect(sent.accepted).resolves.toMatchObject({ action: 'deliver' });
     // The run's registration moves the signal into the store, and that insert fails.
     memoryStore.failNextEnqueue = true;
+    const answer = expect(sent.accepted).rejects.toThrow('memory storage unavailable');
     named.release();
-    const { done } = await starting;
-    const followUpsDone = afterFollowUps();
+    const { stream, done } = await starting;
+    await answer;
+
+    // Its sender was told to send it again, so nothing else may deliver it.
+    const again = agent.sendSignal({ type: 'user', contents: 'STORE_FAILED_ONCE', id: sent.signal.id }, scope);
+    await expect(again.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
     toolGate.release();
     await done;
-    expect(prompts.slice(0, 2).some(prompt => textOf(prompt).includes('STORE_FAILED_ONCE'))).toBe(false);
-
-    // With no other run started, the run's end stores the signal for the thread and starts its next turn.
-    await followUpsDone;
-    const delivered = prompts.slice(2).filter(prompt => !textOf(prompt).includes(BARRIER));
-    expect(delivered).toHaveLength(1);
-    expect(occurrences(delivered[0], 'STORE_FAILED_ONCE')).toBe(1);
-    expect(memoryStore.calls.filter(call => call.op === 'enqueue')).toEqual([{ op: 'enqueue', id: sent.signal.id }]);
+    expect(occurrences(prompts[1], 'STORE_FAILED_ONCE')).toBe(1);
+    expect(memoryStore.calls.filter(call => call.op === 'enqueue')).toEqual([
+      { op: 'enqueue', id: sent.signal.id, toRunId: stream.runId },
+    ]);
     expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
   });
 
@@ -1317,8 +1327,8 @@ describe('signals of a running evented agent kept in memory storage', () => {
     await done;
     await preparing.promise;
     const joiner = agent.sendSignal({ type: 'user', contents: 'JOINED_THE_FAILED_TURN' }, scope);
-    await expect(joiner.accepted).resolves.toMatchObject({ action: 'deliver' });
     joined.release();
+    await expect(joiner.accepted).resolves.toMatchObject({ action: 'deliver' });
     await promptsReached(3);
 
     expect(prompts.slice(0, 2).some(prompt => textOf(prompt).includes('JOINED_THE_FAILED_TURN'))).toBe(false);
@@ -2694,12 +2704,18 @@ describe('messages another process queued behind a run in flight', () => {
 });
 
 describe('a parked run resumed in another process', () => {
-  it('receives a signal sent after its first resolution of the memory storage failed, and is closed', async () => {
+  /** A parked run whose memory storage keeps pending signals except while `availability.unavailable` is set. */
+  async function parkRun(options: Parameters<typeof setup>[0] = {}) {
     const memoryStore = new ObservedMemory();
-    // The memory storage keeps pending signals except while the test says it is unavailable.
-    let unavailable = false;
-    Object.defineProperty(memoryStore, 'supportsPendingSignals', { get: () => !unavailable, configurable: true });
-    const parked = setup({ memoryStore, park: true });
+    const availability = { unavailable: false, refused: 0 };
+    Object.defineProperty(memoryStore, 'supportsPendingSignals', {
+      get: () => {
+        if (availability.unavailable) availability.refused++;
+        return !availability.unavailable;
+      },
+      configurable: true,
+    });
+    const parked = setup({ memoryStore, park: true, ...options });
     const suspended = gate();
     let runId: string | undefined;
     await parked.mastra.pubsub.subscribe('workflows', event => {
@@ -2710,11 +2726,29 @@ describe('a parked run resumed in another process', () => {
     parked.toolGate.release();
     await stream.output.suspendPayload;
     await suspended.promise;
+    return { parked, memoryStore, availability, runId };
+  }
 
+  it('receives a signal sent after its first resolution of the memory storage failed, and is closed', async () => {
+    // Another process may resume a run whose memory adds no processors and is the memory the run started with. Unlike
+    // a database client, the in-memory store holds its rows, so it is left out of what identifies the memory.
+    const createMemory = (storage: InMemoryStore) => {
+      const memory = new MockMemory({ storage, options: { lastMessages: false } });
+      return Object.defineProperty(memory, '_storage', { enumerable: false });
+    };
+    const { parked, memoryStore, availability, runId } = await parkRun({ createMemory });
     // A second process on the same storage, with its own pubsub, resumes the run while the store can't be resolved.
-    const resuming = setup({ memoryStore, storage: parked.storage });
-    unavailable = true;
-    const resumed = await resuming.agent.approveToolCall({ runId, toolCallId: 'call-confirm' });
+    // It has no entry of the run, which both "processes" of this test would otherwise share.
+    const entry = globalRunRegistry.get(runId)!;
+    await entry.workflowExecution;
+    evictLostRunRegistryEntry(runId, entry);
+    const resuming = setup({ memoryStore, storage: parked.storage, createMemory });
+    availability.unavailable = true;
+    const resumed = await resuming.agent.approveToolCall({
+      runId,
+      toolCallId: 'call-confirm',
+      memory: { resource: parked.scope.resourceId, thread: parked.scope.threadId },
+    });
     const resumedDone = (async () => {
       for await (const _ of resumed.fullStream) {
         // drain
@@ -2722,7 +2756,8 @@ describe('a parked run resumed in another process', () => {
     })();
     // The resumed run's first model request asks for the tool that waits for the test.
     await resuming.toolReached.promise;
-    unavailable = false;
+    expect(availability.refused).toBeGreaterThan(0);
+    availability.unavailable = false;
     const sent = resuming.agent.sendSignal({ type: 'user', contents: 'AFTER_THE_RESUME' }, parked.scope);
     await expect(sent.accepted).resolves.toEqual({ action: 'deliver', runId });
     resuming.toolGate.release();
@@ -2731,6 +2766,28 @@ describe('a parked run resumed in another process', () => {
     expect(occurrences(resuming.prompts[1], 'AFTER_THE_RESUME')).toBe(1);
     expect(memoryStore.calls).toContainEqual({ op: 'close', runId, consumedIds: [sent.signal.id] });
     expect(await memoryStore.getSignalRun({ threadId: parked.scope.threadId })).toBeNull();
+  });
+
+  it('is not resumed by another process, with or without proof of its thread, and stays approvable', async () => {
+    const { parked, memoryStore, runId } = await parkRun();
+    // A second process on the same storage, with its own pubsub.
+    const resuming = setup({ memoryStore, storage: parked.storage });
+    await expect(resuming.agent.approveToolCall({ runId, toolCallId: 'call-confirm' })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_OWNER_MISMATCH',
+    });
+    // The agent's memory adds processors, whose request-local state no other process has.
+    const memory = { resource: parked.scope.resourceId, thread: parked.scope.threadId };
+    await expect(resuming.agent.approveToolCall({ runId, toolCallId: 'call-confirm', memory })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+    });
+    expect(resuming.prompts).toEqual([]);
+
+    const resumed = await parked.agent.approveToolCall({ runId, toolCallId: 'call-confirm' });
+    for await (const _ of resumed.fullStream) {
+      // drain
+    }
+    expect(parked.prompts).toHaveLength(3);
+    expect(textOf(parked.prompts[2])).toContain('confirmed');
   });
 });
 
@@ -2885,8 +2942,7 @@ describe('evented agents whose signals stay in the process that runs them', () =
     const { agent, scope } = setup({ memoryStore: new NoPendingSignalsMemory(), pubsub });
     const publish = vi.spyOn(pubsub, 'publish');
     const cancelling = agent.cancelQueuedMessages({ ...scope, signalIds: ['never-sent'] });
-    expect(publish).toHaveBeenCalledWith(
-      expect.any(String),
+    expect(publish.mock.calls.map(([, event]) => event)).toContainEqual(
       expect.objectContaining({
         type: 'signals-cancelled',
         data: expect.objectContaining({ signalIds: ['never-sent'] }),

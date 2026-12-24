@@ -97,6 +97,10 @@ export class DurableRunRuntime {
   readonly #unverifiedReaderFences = new WeakSet<ExecutionFence>();
   /** Canceled parked runs whose abort terminal this process already published. */
   readonly #canceledRunTerminals = new Set<string>();
+  /** Abort terminals currently being published, keyed by execution binding. */
+  readonly #canceledRunTerminalPublications = new Map<string, Promise<void>>();
+  /** Runs whose abort terminal this process published after it had released them, and with them their topics. */
+  readonly #abortsOnReleasedTopics = new Set<string>();
   readonly #recoveryAttempts = new Map<string, Promise<unknown>>();
 
   constructor(options: DurableRunRuntimeOptions) {
@@ -151,40 +155,69 @@ export class DurableRunRuntime {
    * the approval. Only the call that won the cancel publishes. A failed publish does
    * not undo the abort: the cancel is already stored, and a refused resume on this
    * server retries the publish.
+   * @param runtimeBindingId - The canceled execution, when known: a later run that reuses the id has its own abort
    * @param aroundPublish - Runs the publish, so a produced thread stream gets the abort before it and its end after it
    */
-  async announceCanceledRun(runId: string, pubsub: PubSub, aroundPublish?: TerminalPublishWrapper): Promise<void> {
+  async announceCanceledRun(
+    runId: string,
+    runtimeBindingId: string | undefined,
+    pubsub: PubSub,
+    aroundPublish?: TerminalPublishWrapper,
+  ): Promise<void> {
     try {
-      await this.publishCanceledRunTerminal(runId, pubsub, aroundPublish);
+      await this.publishCanceledRunTerminal(runId, runtimeBindingId, pubsub, aroundPublish);
     } catch (error) {
       this.#mastra?.getLogger?.()?.warn?.(`Failed to publish the abort of canceled run ${runId}`, { runId, error });
     }
   }
 
   /**
-   * Publish the abort terminal of a canceled run once per process. Reserved before the
-   * publish, so concurrent callers publish once; released if the publish fails, so the
-   * next caller retries it.
+   * Concurrent callers share the abort publication so none can delete the canceled run
+   * and free its ID while its terminal is still in flight. A failed publish can be retried.
    * @param aroundPublish - Runs the publish, so a produced thread stream gets the abort before it and its end after it
    */
   async publishCanceledRunTerminal(
     runId: string,
+    runtimeBindingId: string | undefined,
     pubsub: PubSub,
     aroundPublish?: TerminalPublishWrapper,
   ): Promise<void> {
-    if (this.#canceledRunTerminals.has(runId)) return;
-    this.#canceledRunTerminals.add(runId);
-    if (this.#canceledRunTerminals.size > 1000) {
-      this.#canceledRunTerminals.delete(this.#canceledRunTerminals.values().next().value!);
-    }
-    try {
+    const execution = runtimeBindingId ?? runId;
+    if (this.#canceledRunTerminals.has(execution)) return;
+    const inFlight = this.#canceledRunTerminalPublications.get(execution);
+    if (inFlight) return inFlight;
+
+    const publication = Promise.resolve().then(async () => {
       const data = { steps: [], text: '' };
       const publish = () => emitAbortEvent(pubsub, runId, data);
       await (aroundPublish ? aroundPublish(publish, { type: AgentStreamEventTypes.ABORT, runId, data }) : publish());
-    } catch (error) {
-      this.#canceledRunTerminals.delete(runId);
-      throw error;
+      if (!this.registry.get(runId) && !getRunRegistryEntry(runId, this.#mastra)) {
+        this.#abortsOnReleasedTopics.add(runId);
+        if (this.#abortsOnReleasedTopics.size > 1000) {
+          this.#abortsOnReleasedTopics.delete(this.#abortsOnReleasedTopics.values().next().value!);
+        }
+      }
+    });
+    this.#canceledRunTerminalPublications.set(execution, publication);
+    try {
+      await publication;
+      this.#canceledRunTerminals.add(execution);
+      if (this.#canceledRunTerminals.size > 1000) {
+        this.#canceledRunTerminals.delete(this.#canceledRunTerminals.values().next().value!);
+      }
+    } finally {
+      this.#canceledRunTerminalPublications.delete(execution);
     }
+  }
+
+  /**
+   * Clear the abort of an ended run from the topic a new run with its id is about to use. A run's topic is cleared
+   * when the run is released, so an abort published after that stays, and the new run would read it as its own end.
+   */
+  async clearAbortOfReleasedRun(runId: string): Promise<void> {
+    if (!this.#abortsOnReleasedTopics.delete(runId)) return;
+    const { pubsub } = this.#executionStreamBus.forRun(this.#agent.__usesSharedRunLog());
+    await pubsub.clearTopic(AGENT_STREAM_TOPIC(runId));
   }
 
   isReaderUnverified(executionFence: ExecutionFence): boolean {

@@ -1,0 +1,805 @@
+/**
+ * What a run owns between its call and its registration on a thread: the thread's reservation and lease, the name of
+ * the thread's signal run in storage, and the messages that join it meanwhile. A start that fails, is aborted or finds
+ * another run on the thread leaves all three to their rightful owner, and a sender only hears that a run reads its
+ * message once that is true.
+ */
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-sdk-v5/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod/v4';
+import { EventEmitterPubSub } from '../../../events/event-emitter';
+import type { PubSub } from '../../../events/pubsub';
+import type { Event } from '../../../events/types';
+import { UnixSocketPubSub } from '../../../events/unix-socket-pubsub';
+import { Mastra } from '../../../mastra';
+import { sharedBroker } from '../../../mastra/test-utils/shared-broker';
+import { MockMemory } from '../../../memory/mock';
+import { MASTRA_RESOURCE_ID_KEY, MASTRA_THREAD_ID_KEY, RequestContext } from '../../../request-context';
+import { InMemoryStore } from '../../../storage';
+import { createTool } from '../../../tools';
+import { Agent } from '../../agent';
+import { AgentThreadSignalAdmissionError, agentThreadStreamRuntime } from '../../thread-stream-runtime';
+import type { AgentConfig } from '../../types';
+import { DurableAgent } from '../durable-agent';
+import { EventedAgent } from '../evented-agent';
+
+const RUN_ID = 'caller-supplied-run';
+const SCOPE = { resourceId: 'customer', threadId: 'support' };
+const MEMORY = { resource: SCOPE.resourceId, thread: SCOPE.threadId };
+
+type Engine = 'durable' | 'evented' | 'native-default' | 'native-evented';
+const ENGINES: Engine[] = ['durable', 'evented', 'native-default', 'native-evented'];
+/** The engines that keep a run's signals in memory storage. */
+const STORES_SIGNALS: Engine[] = ['evented', 'native-evented'];
+const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => (release = resolve));
+  return { promise, release };
+}
+
+const isQuiet = (promise: Promise<unknown>, ms = 100) =>
+  Promise.race([
+    promise.then(
+      () => false,
+      () => false,
+    ),
+    new Promise<boolean>(resolve => setTimeout(() => resolve(true), ms)),
+  ]);
+
+const occurrences = (prompt: string, text: string) => prompt.split(text).length - 1;
+
+describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => {
+  const storesSignals = STORES_SIGNALS.includes(engine);
+  let storage: InMemoryStore;
+  let closing: Array<() => Promise<unknown>>;
+
+  beforeEach(() => {
+    storage = new InMemoryStore();
+    closing = [];
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const close of closing.reverse()) await close();
+  });
+
+  /** An agent on its own server. It asks to pay when the last message says so, and answers everything else. */
+  function createServer({
+    pubsub = new EventEmitterPubSub(),
+    onModel,
+    ...overrides
+  }: Partial<AgentConfig<any, any, any>> & {
+    pubsub?: PubSub;
+    /** Runs before a model request is answered. */
+    onModel?: (prompt: string) => Promise<void> | void;
+  } = {}) {
+    const prompts: string[] = [];
+    const model = new MockLanguageModelV2({
+      doStream: async ({ prompt }) => {
+        const text = JSON.stringify(prompt);
+        prompts.push(text);
+        await onModel?.(text);
+        const last = prompt.at(-1)!;
+        const pays = last.role === 'user' && JSON.stringify(last).includes('PAY');
+        return {
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream: convertArrayToReadableStream([
+            { type: 'stream-start', warnings: [] },
+            ...(pays
+              ? [{ type: 'tool-call' as const, toolCallId: 'call-1', toolName: 'pay', input: '{}' }]
+              : [
+                  { type: 'text-start' as const, id: 'text-1' },
+                  { type: 'text-delta' as const, id: 'text-1', delta: 'answered' },
+                  { type: 'text-end' as const, id: 'text-1' },
+                ]),
+            { type: 'finish', finishReason: pays ? 'tool-calls' : 'stop', usage },
+          ]),
+        };
+      },
+    });
+    const pay = createTool({
+      id: 'pay',
+      description: 'Pays once approved',
+      inputSchema: z.object({}),
+      requireApproval: true,
+      execute: async () => ({ paid: true }),
+    });
+    const config: AgentConfig<any, any, any> = {
+      id: 'clerk',
+      name: 'Clerk',
+      instructions: 'Help the customer.',
+      model,
+      tools: { pay },
+      memory: new MockMemory({ storage }),
+      ...overrides,
+    };
+    const agent: Agent<any, any, any> =
+      engine === 'durable'
+        ? new DurableAgent({ agent: new Agent(config), pubsub })
+        : engine === 'evented'
+          ? new EventedAgent({ agent: new Agent(config), pubsub })
+          : new Agent({
+              ...config,
+              durable: { executionEngine: engine === 'native-evented' ? 'evented' : 'default' },
+            });
+    const mastra = new Mastra({ agents: { clerk: agent }, storage, pubsub, logger: false });
+    closing.push(async () => {
+      await mastra.shutdown();
+      await (pubsub as { close?: () => Promise<void> }).close?.();
+    });
+    return { agent, mastra, pubsub, prompts };
+  }
+
+  const memoryStore = async () => (await storage.getStore('memory'))!;
+  const signalRun = async () => (await memoryStore()).getSignalRun(SCOPE);
+
+  /** Starts a run and reads it up to its approval prompt. */
+  async function parkOnApproval(agent: Agent<any, any, any>, options: Record<string, unknown>) {
+    const run = await agent.stream('PAY', options);
+    let asked = false;
+    for await (const chunk of run.fullStream) {
+      if (chunk.type !== 'tool-call-approval') continue;
+      asked = true;
+      break;
+    }
+    expect(asked).toBe(true);
+    return run;
+  }
+
+  /** Reads a run to its end: whether it paid, and what it answered. */
+  async function readToEnd(run: { fullStream: AsyncIterable<any> }) {
+    let paid = false;
+    let text = '';
+    for await (const chunk of run.fullStream) {
+      if (chunk.type === 'error') throw chunk.payload.error;
+      if (chunk.type === 'tool-result') paid = chunk.payload.result.paid;
+      if (chunk.type === 'text-delta') text += chunk.payload.text;
+    }
+    return { paid, text };
+  }
+
+  /** Approves the payment {@link RUN_ID} asked for, and reads the run to its end. */
+  const approve = async (agent: Agent<any, any, any>) =>
+    readToEnd(await agent.approveToolCall({ runId: RUN_ID, toolCallId: 'call-1' }));
+
+  /** Makes the next start fail once it is prepared, as it registers on its thread. */
+  function failNextRegistration() {
+    vi.spyOn(agentThreadStreamRuntime, 'registerRun').mockImplementationOnce(() => {
+      throw new Error('registration unavailable');
+    });
+  }
+
+  /** Dynamic instructions that hold the first preparation until the test lets it fail or go on. */
+  function heldPreparation() {
+    const reached = gate();
+    const held = gate();
+    let failure: Error | undefined;
+    let first = true;
+    return {
+      reached: reached.promise,
+      fail: () => {
+        failure = new Error('instructions unavailable');
+        held.release();
+      },
+      goOn: held.release,
+      instructions: async () => {
+        if (!first) return 'Help the customer.';
+        first = false;
+        reached.release();
+        await held.promise;
+        if (failure) throw failure;
+        return 'Help the customer.';
+      },
+    };
+  }
+
+  describe('a thread another call uses', () => {
+    it.each(['generate', 'stream'] as const)(
+      'goes to the second of two concurrent calls once the first parks on an approval [%s]',
+      async method => {
+        const { agent } = createServer();
+
+        const first =
+          method === 'generate'
+            ? agent.generate('PAY', { memory: MEMORY }).then(output => expect(output.finishReason).toBe('suspended'))
+            : parkOnApproval(agent, { memory: MEMORY });
+        const second = agent.generate('What now?', { memory: MEMORY });
+
+        await first;
+        expect((await second).text).toBe('answered');
+      },
+      15_000,
+    );
+
+    it.each(['generate', 'stream'] as const)(
+      'goes to a waiting %s() once the run it waits for parks on an approval nobody reads past',
+      async method => {
+        const modelReached = gate();
+        const modelHeld = gate();
+        const { agent } = createServer({
+          onModel: prompt => {
+            if (!prompt.includes('PAY')) return;
+            modelReached.release();
+            return modelHeld.promise;
+          },
+        });
+        const first = parkOnApproval(agent, { runId: RUN_ID, memory: MEMORY });
+        await modelReached.promise;
+
+        const second =
+          method === 'generate'
+            ? agent.generate('What now?', { memory: MEMORY }).then(output => output.text)
+            : agent.stream('What now?', { memory: MEMORY }).then(async run => (await readToEnd(run)).text);
+        expect(await isQuiet(second)).toBe(true);
+        modelHeld.release();
+        await first;
+
+        expect(await second).toBe('answered');
+        // The first run stays answerable.
+        expect(await approve(agent)).toEqual({ paid: true, text: 'answered' });
+      },
+      15_000,
+    );
+
+    it.each(['socket', 'local'] as const)(
+      'keeps an approval usable during a live turn on a %s bus',
+      async bus => {
+        const reached = gate();
+        const held = gate();
+        const dir = await mkdtemp(join(tmpdir(), 'approval-'));
+        closing.push(() => rm(dir, { recursive: true, force: true }));
+        const { agent } = createServer({
+          pubsub: bus === 'socket' ? new UnixSocketPubSub(join(dir, 'signals.sock')) : new EventEmitterPubSub(),
+          onModel: prompt => {
+            if (!prompt.includes('another turn') || prompt.includes('tool-result')) return;
+            reached.release();
+            return held.promise;
+          },
+        });
+        await parkOnApproval(agent, { runId: RUN_ID, memory: MEMORY });
+        const second = agent.generate('another turn', { memory: MEMORY, runId: 'live-turn' });
+        await reached.promise;
+        const sharedWorker = storesSignals && bus === 'socket';
+        try {
+          if (sharedWorker) {
+            await expect(approve(agent)).rejects.toMatchObject({ code: 'AGENT_THREAD_LEASE_CONFLICT' });
+            expect(agent.getActiveThreadRunId(SCOPE)).toBe('live-turn');
+            expect(await signalRun()).toBe('live-turn');
+          } else {
+            expect(await approve(agent)).toEqual({ paid: true, text: 'answered' });
+          }
+        } finally {
+          held.release();
+        }
+        expect((await second).text).toBe('answered');
+        if (sharedWorker) expect(await approve(agent)).toEqual({ paid: true, text: 'answered' });
+      },
+      15_000,
+    );
+
+    it('goes back to a parked run approved before the turn that used it since gave up its lease', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'start-ownership-'));
+      /** A socket pubsub that keeps the second run's lease until the approved run was refused it. */
+      class KeptLeasePubSub extends UnixSocketPubSub {
+        readonly refused = gate();
+
+        override async releaseLease(key: string, owner: string) {
+          if (owner.includes('second-run')) await this.refused.promise;
+          return super.releaseLease(key, owner);
+        }
+
+        override async acquireLease(key: string, owner: string, ttlMs: number) {
+          const lease = await super.acquireLease(key, owner, ttlMs);
+          if (!lease.acquired && owner.includes(RUN_ID) && lease.owner?.includes('second-run')) this.refused.release();
+          return lease;
+        }
+      }
+      const pubsub = new KeptLeasePubSub(join(dir, 'signals.sock'));
+      closing.push(
+        () => rm(dir, { recursive: true, force: true }),
+        async () => pubsub.refused.release(),
+      );
+      const { agent } = createServer({ pubsub });
+      await parkOnApproval(agent, { runId: RUN_ID, memory: MEMORY });
+      const second = await agent.generate('What now?', { runId: 'second-run', memory: MEMORY });
+      expect(second.text).toBe('answered');
+
+      expect(await approve(agent)).toEqual({ paid: true, text: 'answered' });
+    }, 30_000);
+
+    it('is waited for on another server before the start names itself in storage or reads the thread', async () => {
+      const broker = sharedBroker({ leases: true });
+      const modelReached = gate();
+      const modelHeld = gate();
+      const holder = createServer({
+        pubsub: broker.connect(),
+        onModel: () => (modelReached.release(), modelHeld.promise),
+      });
+      const contender = createServer({ pubsub: broker.connect() });
+      const first = holder.agent.generate('First question', { runId: RUN_ID, memory: MEMORY });
+      await modelReached.promise;
+
+      const second = contender.agent.generate('Second question', { runId: 'contender', memory: MEMORY });
+      const stopped = new AbortController();
+      const third = contender.agent.generate('Never asked', {
+        runId: 'given-up',
+        memory: { ...MEMORY },
+        abortSignal: stopped.signal,
+      });
+      const givenUp = third.then(
+        output => output.finishReason,
+        () => 'rejected',
+      );
+
+      expect(await isQuiet(second)).toBe(true);
+      expect(contender.prompts).toEqual([]);
+      if (storesSignals) expect(await signalRun()).toBe(RUN_ID);
+      stopped.abort();
+      expect(await givenUp).not.toBe('stop');
+
+      modelHeld.release();
+      expect((await first).text).toBe('answered');
+      expect((await second).text).toBe('answered');
+      // It read the thread only once the first run had written to it.
+      expect(contender.prompts).toHaveLength(1);
+      expect(contender.prompts[0]).toContain('First question');
+      expect(contender.prompts[0]).toContain('answered');
+    }, 20_000);
+  });
+
+  describe('messages that join it', () => {
+    /** Whether a later turn read the message, which none of them may read twice. */
+    function readsOnce(prompts: string[], text: string) {
+      const read = prompts.filter(prompt => prompt.includes(text));
+      expect(read.every(prompt => occurrences(prompt, text) === 1)).toBe(true);
+      return read.length > 0;
+    }
+
+    it.each([
+      ['generate', 'while it prepares'],
+      ['generate', 'after it prepared'],
+      ['stream', 'while it prepares'],
+      ['stream', 'after it prepared'],
+    ] as const)(
+      'are only reported delivered if a turn reads them, when the %s() they joined fails %s',
+      async (method, when) => {
+        const preparation = heldPreparation();
+        const { agent, prompts } = createServer({ instructions: preparation.instructions });
+        const failing = agent[method]('First question', { runId: RUN_ID, memory: MEMORY });
+        const failed = expect(failing).rejects.toThrow('unavailable');
+        await preparation.reached;
+
+        const joined = agent.sendSignal({ type: 'user', contents: 'JOINED_THE_START' }, SCOPE);
+        const answer = joined.accepted.then(
+          accepted => accepted.action,
+          (error: unknown) => error,
+        );
+        expect(await isQuiet(answer)).toBe(true);
+        if (when === 'while it prepares') {
+          preparation.fail();
+        } else {
+          failNextRegistration();
+          preparation.goOn();
+        }
+        await failed;
+
+        const outcome = await answer;
+        await agent.generate('Second question', { memory: MEMORY });
+        const read = readsOnce(prompts, 'JOINED_THE_START');
+        if (read) {
+          expect(outcome).toBe('deliver');
+        } else {
+          expect(outcome).toBeInstanceOf(AgentThreadSignalAdmissionError);
+          expect(outcome).toMatchObject({ reason: 'run-not-started' });
+          // The refused message left nothing behind, so it can be sent again.
+          const again = agent.sendSignal({ type: 'user', contents: 'JOINED_THE_START', id: joined.signal.id }, SCOPE);
+          const accepted = await again.accepted;
+          expect(accepted.action).toBe('wake');
+          if (accepted.action === 'wake') await accepted.output.getFullOutput();
+          expect(readsOnce(prompts, 'JOINED_THE_START')).toBe(true);
+        }
+        expect(await (await memoryStore()).listPendingSignals({ threadId: SCOPE.threadId })).toEqual([]);
+      },
+      15_000,
+    );
+
+    it.each(['while it prepares', 'after it prepared'] as const)(
+      'are only reported delivered if a turn reads them, when the wake they joined fails %s',
+      async when => {
+        const preparation = heldPreparation();
+        const { agent, prompts } = createServer({ instructions: preparation.instructions });
+        const wake = agent.sendSignal({ type: 'user', contents: 'WAKES' }, SCOPE);
+        const woken = wake.accepted.then(
+          accepted => accepted.action,
+          () => 'refused',
+        );
+        const joined = agent.sendSignal({ type: 'user', contents: 'JOINED_THE_WAKE' }, SCOPE);
+        const answer = joined.accepted.then(
+          accepted => accepted.action,
+          () => 'refused',
+        );
+        await preparation.reached;
+        expect(await isQuiet(answer)).toBe(true);
+        if (when === 'while it prepares') {
+          preparation.fail();
+        } else {
+          failNextRegistration();
+          preparation.goOn();
+        }
+
+        expect(await woken).toBe('refused');
+        const outcome = await answer;
+        await agent.generate('Next question', { memory: MEMORY });
+        const read = readsOnce(prompts, 'JOINED_THE_WAKE');
+        expect(outcome).toBe(read ? 'deliver' : 'refused');
+        expect(await (await memoryStore()).listPendingSignals({ threadId: SCOPE.threadId })).toEqual([]);
+      },
+      15_000,
+    );
+
+    it.each(['one message', 'another message queued before it'] as const)(
+      'reach a turn when they arrive between the run end and its last broadcast [%s]',
+      async queued => {
+        const dir = await mkdtemp(join(tmpdir(), 'start-ownership-'));
+        /** A socket pubsub that holds the run's end on its way to the thread's followers. */
+        class HeldEndPubSub extends UnixSocketPubSub {
+          readonly ending = gate();
+          readonly held = gate();
+
+          override async publish(
+            topic: string,
+            event: Omit<Event, 'id' | 'createdAt'>,
+            options?: { localOnly?: boolean },
+          ) {
+            if (event.type === 'run-completed' && event.runId === RUN_ID) {
+              this.ending.release();
+              await this.held.promise;
+            }
+            return super.publish(topic, event, options);
+          }
+        }
+        const pubsub = new HeldEndPubSub(join(dir, 'signals.sock'));
+        closing.push(() => rm(dir, { recursive: true, force: true }));
+        const modelReached = gate();
+        const modelHeld = gate();
+        const { agent, prompts } = createServer({
+          pubsub,
+          onModel: () => (modelReached.release(), modelHeld.promise),
+        });
+        const first = agent.generate('First question', { runId: RUN_ID, memory: MEMORY });
+        await modelReached.promise;
+        const waiting =
+          queued === 'one message' ? undefined : agent.queueMessage('QUEUED_BEHIND_THE_RUN', SCOPE).accepted;
+        modelHeld.release();
+        await pubsub.ending.promise;
+        await vi.waitFor(() => expect(agent.getActiveThreadRunId(SCOPE)).not.toBe(RUN_ID));
+
+        const arriving = agent.sendSignal({ type: 'user', contents: 'ARRIVED_AS_IT_ENDED' }, SCOPE).accepted;
+        await new Promise(resolve => setTimeout(resolve, 50));
+        pubsub.held.release();
+        await first;
+
+        const accepted = await arriving;
+        expect(accepted).not.toMatchObject({ runId: RUN_ID });
+        await waiting;
+        await vi.waitFor(() => expect(prompts.join()).toContain('ARRIVED_AS_IT_ENDED'), 10_000);
+        if (waiting) await vi.waitFor(() => expect(prompts.join()).toContain('QUEUED_BEHIND_THE_RUN'), 10_000);
+        await agent.generate('Last question', { memory: MEMORY });
+        expect(occurrences(prompts.at(-1)!, 'ARRIVED_AS_IT_ENDED')).toBe(1);
+        if (waiting) expect(occurrences(prompts.at(-1)!, 'QUEUED_BEHIND_THE_RUN')).toBe(1);
+      },
+      30_000,
+    );
+
+    it.each(['finished', 'was stopped', 'finished on a thread it took from a parked one'] as const)(
+      'reach a turn when they arrive before the release of its lease is through, after the run %s',
+      async ended => {
+        const dir = await mkdtemp(join(tmpdir(), 'start-ownership-'));
+        /** A socket pubsub on which the broker takes its time to free the run's lease. */
+        class SlowReleasePubSub extends UnixSocketPubSub {
+          readonly releasing = gate();
+          readonly held = gate();
+
+          override async releaseLease(key: string, owner: string) {
+            if (owner.includes(RUN_ID)) {
+              this.releasing.release();
+              await this.held.promise;
+            }
+            return super.releaseLease(key, owner);
+          }
+        }
+        const pubsub = new SlowReleasePubSub(join(dir, 'signals.sock'));
+        closing.push(() => rm(dir, { recursive: true, force: true }));
+        const modelReached = gate();
+        const modelHeld = gate();
+        const { agent, prompts } = createServer({
+          pubsub,
+          onModel: prompt => {
+            if (!prompt.includes('First question')) return;
+            modelReached.release();
+            return modelHeld.promise;
+          },
+        });
+        if (ended === 'finished on a thread it took from a parked one') {
+          await parkOnApproval(agent, { runId: 'parked-run', memory: MEMORY });
+        }
+        const first = await agent.stream('First question', { runId: RUN_ID, memory: MEMORY });
+        const read = (async () => {
+          for await (const _ of first.fullStream);
+        })();
+        await modelReached.promise;
+        if (ended === 'was stopped') agent.abortRunStream(RUN_ID);
+        modelHeld.release();
+        await pubsub.releasing.promise;
+
+        const arriving = agent.sendSignal({ type: 'user', contents: 'ARRIVED_AFTER_IT' }, SCOPE).accepted;
+        await vi.waitFor(() => expect(prompts.join()).toContain('ARRIVED_AFTER_IT'), 10_000);
+        pubsub.held.release();
+        await read;
+
+        expect(await arriving).toMatchObject({ action: 'wake', runId: expect.not.stringMatching(RUN_ID) });
+        await agent.generate('Last question', { memory: MEMORY });
+        expect(occurrences(prompts.at(-1)!, 'ARRIVED_AFTER_IT')).toBe(1);
+      },
+      30_000,
+    );
+
+    it('start no later turn when they expire with the run', async () => {
+      const ending = gate();
+      const held = gate();
+      let holds = true;
+      const { agent, prompts } = createServer({
+        outputProcessors: [
+          {
+            id: 'holds-the-end',
+            processOutputResult: async ({ messages }) => {
+              if (holds) {
+                holds = false;
+                ending.release();
+                await held.promise;
+              }
+              return messages;
+            },
+          },
+        ],
+      });
+      const first = agent.generate('First question', { runId: RUN_ID, memory: MEMORY });
+      await ending.promise;
+
+      const reminder = agent.sendSignal(
+        { type: 'system-reminder', contents: 'ONLY_FOR_THIS_RUN' },
+        { ...SCOPE, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+      );
+      const kept = agent.sendSignal({ type: 'user', contents: 'FOR_ANY_RUN' }, SCOPE);
+      await reminder.accepted;
+      held.release();
+      await first;
+      await kept.accepted;
+      await vi.waitFor(() => expect(prompts.join()).toContain('FOR_ANY_RUN'), 10_000);
+      await agent.generate('Last question', { memory: MEMORY });
+
+      expect(prompts.join()).not.toContain('ONLY_FOR_THIS_RUN');
+      expect(await (await memoryStore()).listPendingSignals({ threadId: SCOPE.threadId })).toEqual([]);
+    }, 20_000);
+  });
+
+  describe('a start that never runs', () => {
+    it('gives back the name of the signal run it took in storage', async () => {
+      let fails = false;
+      const { agent } = createServer({
+        inputProcessors: [
+          {
+            id: 'fails-on-demand',
+            processInput: async ({ messages }) => {
+              if (fails) throw new Error('processor unavailable');
+              return messages;
+            },
+          },
+        ],
+      });
+      await agent.generate('First question', { memory: MEMORY });
+      fails = true;
+
+      await expect(agent.generate('Second question', { runId: RUN_ID, memory: MEMORY })).rejects.toThrow();
+
+      expect(await signalRun()).toBeNull();
+    });
+
+    it('leaves the name of the signal run to a run that took it since', async () => {
+      const store = await memoryStore();
+      const { agent } = createServer({
+        inputProcessors: [
+          {
+            id: 'fails-after-a-takeover',
+            processInput: async () => {
+              await store.setSignalRun({ ...SCOPE, runId: 'successor' });
+              throw new Error('processor unavailable');
+            },
+          },
+        ],
+      });
+      await store.saveThread({
+        thread: {
+          id: SCOPE.threadId,
+          resourceId: SCOPE.resourceId,
+          title: '',
+          createdAt: new Date(0),
+          updatedAt: new Date(0),
+        },
+      });
+
+      await expect(agent.generate('Second question', { runId: RUN_ID, memory: MEMORY })).rejects.toThrow();
+
+      expect(await signalRun()).toBe('successor');
+    });
+
+    it.each(['while it prepares', 'after it prepared'] as const)(
+      'leaves its thread to the caller that reserved it when it fails %s',
+      async when => {
+        const { agent } = createServer({
+          instructions: () => {
+            if (when === 'while it prepares') throw new Error('instructions unavailable');
+            return 'Help the customer.';
+          },
+        });
+        if (when === 'after it prepared') failNextRegistration();
+        const options = { runId: RUN_ID, memory: MEMORY };
+        const release = agentThreadStreamRuntime.reserveRun(options, agent.getPubSub(), agent.id);
+        expect(agent.getActiveThreadRunId(SCOPE)).toBe(RUN_ID);
+
+        const starting = agent.stream('First question', {
+          ...options,
+          _threadRunReservationOwner: true,
+        } as typeof options);
+        await expect(starting).rejects.toThrow('unavailable');
+
+        expect(agent.getActiveThreadRunId(SCOPE)).toBe(RUN_ID);
+        release!();
+        expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+      },
+    );
+
+    it('stays off the thread when it was aborted while it prepared', async () => {
+      const preparation = heldPreparation();
+      const modelReached = gate();
+      const modelHeld = gate();
+      const { agent, prompts } = createServer({
+        instructions: preparation.instructions,
+        onModel: () => (modelReached.release(), modelHeld.promise),
+      });
+      const aborted = agent.stream('Aborted question', { runId: RUN_ID, memory: MEMORY }).then(
+        async run => {
+          for await (const chunk of run.fullStream) if (chunk.type === 'text-delta') return 'answered';
+          return 'ended';
+        },
+        () => 'refused',
+      );
+      await preparation.reached;
+      expect(agent.abortRunStream(RUN_ID)).toBe(true);
+      const next = agent.generate('Next question', { runId: 'next', memory: MEMORY });
+      await modelReached.promise;
+
+      preparation.goOn();
+      // It ends while the next run still executes, and takes neither the thread nor its signals from it.
+      expect(await aborted).not.toBe('answered');
+      expect(agent.getActiveThreadRunId(SCOPE)).toBe('next');
+      if (storesSignals) expect(await signalRun()).toBe('next');
+
+      modelHeld.release();
+      expect((await next).text).toBe('answered');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).not.toContain('Aborted question');
+    }, 15_000);
+  });
+
+  describe('the thread its options name', () => {
+    it.each(['thread', 'resource'] as const)(
+      'combines its default memory with a call that only names the %s',
+      async part => {
+        const modelReached = gate();
+        const modelHeld = gate();
+        const { agent, prompts } = createServer({
+          defaultOptions: { memory: MEMORY },
+          onModel: () => (modelReached.release(), modelHeld.promise),
+        });
+
+        const running = agent.generate('First question', { memory: { [part]: MEMORY[part] } as typeof MEMORY });
+        await modelReached.promise;
+        const runId = agent.getActiveThreadRunId(SCOPE);
+        expect(runId).toBeDefined();
+        if (storesSignals) expect(await signalRun()).toBe(runId);
+        const second = agent.generate('Second question', { memory: MEMORY });
+        expect(await isQuiet(second)).toBe(true);
+        modelHeld.release();
+
+        expect((await running).text).toBe('answered');
+        expect((await second).text).toBe('answered');
+        expect(prompts[1]).toContain('First question');
+      },
+      15_000,
+    );
+
+    it('is the one its default request context reserves', async () => {
+      const modelReached = gate();
+      const modelHeld = gate();
+      const { agent } = createServer({
+        defaultOptions: () => {
+          const requestContext = new RequestContext();
+          requestContext.set(MASTRA_RESOURCE_ID_KEY, SCOPE.resourceId);
+          requestContext.set(MASTRA_THREAD_ID_KEY, SCOPE.threadId);
+          return { requestContext };
+        },
+        onModel: () => (modelReached.release(), modelHeld.promise),
+      });
+
+      const running = agent.generate('First question', { runId: RUN_ID });
+      await modelReached.promise;
+      expect(agent.getActiveThreadRunId(SCOPE)).toBe(RUN_ID);
+      if (storesSignals) expect(await signalRun()).toBe(RUN_ID);
+      modelHeld.release();
+      expect((await running).text).toBe('answered');
+    }, 15_000);
+
+    it('is not taken by a run whose default memory only reads it', async () => {
+      const modelReached = gate();
+      const modelHeld = gate();
+      const { agent } = createServer({
+        defaultOptions: { memory: { ...MEMORY, options: { readOnly: true } } },
+        onModel: prompt => {
+          if (prompt.includes('Reads')) return;
+          modelReached.release();
+          return modelHeld.promise;
+        },
+      });
+      const writing = agent.generate('Writes', {
+        runId: RUN_ID,
+        memory: { ...MEMORY, options: { readOnly: false } },
+      });
+      await modelReached.promise;
+
+      // Neither waits for the thread nor takes it from the run that writes to it.
+      expect((await agent.generate('Reads', { memory: { thread: MEMORY.thread } as typeof MEMORY })).text).toBe(
+        'answered',
+      );
+      expect(agent.getActiveThreadRunId(SCOPE)).toBe(RUN_ID);
+      if (storesSignals) expect(await signalRun()).toBe(RUN_ID);
+      modelHeld.release();
+      expect((await writing).text).toBe('answered');
+    }, 15_000);
+
+    // A run parked on an approval keeps the signals sent to it in storage, where another server's resume finds them.
+    it.runIf(engine === 'evented')('keeps its signals in storage when prepare() made it ready first', async () => {
+      const { agent } = createServer();
+      const prepared = await (agent as EventedAgent).prepare('PAY', { runId: RUN_ID, memory: MEMORY });
+      expect(prepared.workflowInput.signalsStored).toBeFalsy();
+      expect(await signalRun()).toBeFalsy();
+      expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+
+      const run = await parkOnApproval(agent, { runId: RUN_ID, memory: MEMORY });
+      await expectSignalStored(agent);
+      (run as { cleanup?: () => void }).cleanup?.();
+    });
+
+    it.runIf(storesSignals)('keeps its signals in storage when only its scopes name the thread', async () => {
+      const { agent } = createServer();
+      const scopes = [`thread:${SCOPE.threadId}`, `resource:${SCOPE.resourceId}`];
+      const run = await parkOnApproval(agent, { runId: RUN_ID, scopes });
+      await expectSignalStored(agent);
+      (run as { cleanup?: () => void }).cleanup?.();
+    });
+
+    async function expectSignalStored(agent: Agent<any, any, any>) {
+      expect(await signalRun()).toBe(RUN_ID);
+      const sent = agent.sendSignal({ type: 'user', contents: 'WHILE_IT_IS_PARKED' }, SCOPE);
+      await expect(sent.accepted).resolves.toEqual({ action: 'deliver', runId: RUN_ID });
+      const rows = await (await memoryStore()).listPendingSignals({ threadId: SCOPE.threadId });
+      expect(rows.map(row => row.id)).toEqual([sent.signal.id]);
+    }
+  });
+});

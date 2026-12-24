@@ -1,7 +1,12 @@
 import type { CreatedAgentSignal } from './signals';
 
 /** A sender waiting for a reserved run to decide where the signal it queued for that run goes. */
-type PreRunSignalWaiter = { resolve: () => void; reject: (error: unknown) => void; settled: Promise<void> };
+type PreRunSignalWaiter = {
+  signal: CreatedAgentSignal;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+  settled: Promise<void>;
+};
 
 /**
  * What a thread runtime keeps in memory about signals kept in storage: runs
@@ -13,9 +18,9 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
   /** Remote runs whose registration said they keep their signals in storage, so a sender here may store for them. */
   const remoteStoredRunIds = new Set<string>();
   /**
-   * Per reserved run id, by signal id, senders whose answer waits for the
-   * signal they queued for that run to reach its store, until the run
-   * registers or ends.
+   * Per reserved run id, by signal id, senders whose answer waits until that
+   * run takes the signal they queued for it: when it registers, or when the
+   * signal reached its store.
    */
   const preRunSignalWaiters = new Map<string, Map<string, PreRunSignalWaiter>>();
   /** Per thread key, the last storage-backed run of this process that ended there, with the lease owner it held. */
@@ -36,12 +41,28 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
    * run instead of starting another follow-up.
    */
   const followUpInputs = new Map<string, Set<string>>();
+  /** Per thread key, stored signals that belong to one run (`ifActive.expireWithRun`), with that run. */
+  const runScoped = new Map<string, Map<string, string>>();
 
   const settlePreRunWaiters = (runId: string): void => {
     const waiters = preRunSignalWaiters.get(runId);
     if (!waiters) return;
     preRunSignalWaiters.delete(runId);
     for (const waiter of waiters.values()) waiter.resolve();
+  };
+
+  const failPreRunWaiters = (
+    runId: string,
+    error: unknown,
+    keeps: (signal: CreatedAgentSignal) => boolean = () => false,
+  ): void => {
+    const waiters = preRunSignalWaiters.get(runId);
+    if (!waiters) return;
+    preRunSignalWaiters.delete(runId);
+    for (const waiter of waiters.values()) {
+      if (keeps(waiter.signal)) waiter.resolve();
+      else waiter.reject(error);
+    }
   };
 
   return {
@@ -62,16 +83,16 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
     },
 
     /**
-     * A promise for a sender that queued `signalId` for the reserved run
+     * A promise for a sender that queued `signal` for the reserved run
      * `runId`, settled through the run's waiters. Rejections are handled, since
      * a sender whose reservation lost never reads it. A sender repeating an id
      * that already waits shares its promise: storage keeps one row per id, so
      * the first copy's insert answers both.
      */
-    preRunInsertWaiter(runId: string, signalId: string): Promise<void> {
+    preRunInsertWaiter(runId: string, signal: CreatedAgentSignal): Promise<void> {
       const waiters = preRunSignalWaiters.get(runId) ?? new Map<string, PreRunSignalWaiter>();
       preRunSignalWaiters.set(runId, waiters);
-      const waiting = waiters.get(signalId);
+      const waiting = waiters.get(signal.id);
       if (waiting) return waiting.settled;
       let resolve!: () => void;
       let reject!: (error: unknown) => void;
@@ -80,7 +101,7 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
         reject = rej;
       });
       void settled.catch(() => {});
-      waiters.set(signalId, { resolve, reject, settled });
+      waiters.set(signal.id, { signal, resolve, reject, settled });
       return settled;
     },
 
@@ -104,8 +125,15 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       };
     },
 
-    /** Releases the senders still waiting on `runId`'s decision: the run registered or ended. */
+    /** Releases the senders still waiting on `runId`: the run registered, or its input went where they were told. */
     settlePreRunWaiters,
+
+    /**
+     * Fails the senders still waiting on `runId`, a run that ended before it
+     * took their signals, so each can send its signal again. A signal `keeps`
+     * accepts still waits for the thread's next run, so its sender is released.
+     */
+    failPreRunWaiters,
 
     /**
      * Remembers `run` as the thread's last storage-backed run that ended here,
@@ -215,15 +243,37 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       followUpInputs.get(key)?.delete(signalId);
     },
 
-    /** Settles every waiter, then forgets everything. */
+    /** Notes that the stored signal expires with the run `runId`. */
+    noteRunScoped(key: string, signalId: string, runId: string): void {
+      const ids = runScoped.get(key) ?? new Map<string, string>();
+      ids.set(signalId, runId);
+      runScoped.set(key, ids);
+    },
+
+    /**
+     * Forgets and returns the thread's stored signals whose run ended or no longer holds the thread: every one that
+     * doesn't belong to `activeRunId`, and those of `endedRunId`. A run may have consumed some of them.
+     */
+    takeExpired(key: string, endedRunId: string, activeRunId: string | undefined): string[] {
+      const ids = runScoped.get(key);
+      if (!ids) return [];
+      const expired = [...ids].filter(([, runId]) => runId === endedRunId || runId !== activeRunId).map(([id]) => id);
+      for (const id of expired) ids.delete(id);
+      if (ids.size === 0) runScoped.delete(key);
+      return expired;
+    },
+
+    /** Fails every waiter, then forgets everything. */
     clear(): void {
       remoteStoredRunIds.clear();
-      for (const runId of [...preRunSignalWaiters.keys()]) settlePreRunWaiters(runId);
+      const cleared = new Error('The thread runtime was cleared before the run took this signal');
+      for (const runId of [...preRunSignalWaiters.keys()]) failPreRunWaiters(runId, cleared);
       endedRuns.clear();
       writes.clear();
       rowTimes.clear();
       endOfRunChecks.clear();
       followUpInputs.clear();
+      runScoped.clear();
     },
   };
 }

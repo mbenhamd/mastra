@@ -186,12 +186,11 @@ describeForAllEngines('A stopped approval cannot restart a run (#27617)', engine
           }
         }
         expect(aborted).toBe(true);
-        if (engine === 'durable' || engine === 'evented' || engine === 'inngest') {
-          // PF-6995 (PF-6640 sync, split A): durable resume fence deferred. DurableAgent.resume() and
-          // the Inngest agent's resume() (run by @mastra/inngest's aimock project) keep fork-main
-          // behaviour, which has no #27617 fence: the response after the abort is
-          // accepted and the parked run continues. An approval runs the tool once; a decline runs
-          // nothing. Either way the run requests its next model turn.
+        if (engine === 'inngest') {
+          // PF-6995 (PF-6640 sync, split A): the Inngest agent's own resume() (run by @mastra/inngest's aimock
+          // project) has no #27617 fence yet: the response after the abort is accepted and the parked run
+          // continues. An approval runs the tool once; a decline runs nothing. Either way the run requests its
+          // next model turn.
           expect(rejection).toBeUndefined();
           expect(executed).toEqual(method === 'declineToolCall' ? [] : ['alpha']);
           expect(llm.getRequests()).toHaveLength(2);

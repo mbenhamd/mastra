@@ -60,9 +60,12 @@ function setup({ withMemory = true } = {}) {
     const published = registrations.length;
     const completion = runtime.registerRun(agent, output, options, pubsub);
     void completion?.catch(() => {});
-    const registered = waitFor(() => registrations.slice(published).includes(runId));
     return {
-      registered,
+      completion,
+      // A refused run never publishes a registration.
+      get registered() {
+        return waitFor(() => registrations.slice(published).includes(runId));
+      },
       complete: () => {
         output.status = status;
         finish();
@@ -216,7 +219,7 @@ describe('thread topic trim', () => {
 
     const other = register('trim-run-other', 'success', new AgentThreadStreamRuntime());
     other.complete();
-    await settle();
+    await other.completion;
     expect(entriesFor('trim-run-other')).toEqual([]);
     // Only the refused run's own (empty) entries may be trimmed.
     expect(trim.mock.calls.every(([, options]) => options.runId === 'trim-run-other')).toBe(true);
