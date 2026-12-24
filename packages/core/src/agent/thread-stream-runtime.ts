@@ -7333,10 +7333,13 @@ export class AgentThreadStreamRuntime {
    * a successor until this operation has finished and the aborted run can
    * close the marker it may have written.
    */
-  beginSignalStoreOpening(runId: string, pubsub?: PubSub): (() => void) | undefined {
+  beginSignalStoreOpening(runId: string, pubsub?: PubSub): () => void {
     const state = this.#getState(pubsub);
     const key = state.threadKeysByRunId.get(runId);
-    if (!key || state.activeThreadRunIds.get(key) !== runId) return;
+    // A slow store lookup can outlast both the reservation and the abort cache.
+    if (!key || state.activeThreadRunIds.get(key) !== runId) {
+      throw new Error(`Agent thread run id "${runId}" lost its reservation before opening the signal store`);
+    }
 
     const openings = state.signalStoreOpeningsByRunId;
     const opening = openings.get(runId) ?? { key, pending: 0, aborted: false };
@@ -7353,6 +7356,9 @@ export class AgentThreadStreamRuntime {
       ) {
         return;
       }
+      // The write or close may have outlasted the bounded abort cache. Keep the decision visible
+      // to the rest of preparation after we remove the in-flight write.
+      if (!state.abortedRunIds.has(runId)) this.#rememberAbortedRun(state, runId);
       this.#releaseReservedRun(state, pubsub, key, runId, {
         rejectOutputWaiters: true,
         preserveQueuedInput: state.startingQueuedRunIds.has(runId),
@@ -7458,6 +7464,7 @@ export class AgentThreadStreamRuntime {
    */
   isRunAborted(runId: string, pubsub?: PubSub, runtimeBindingId?: string): boolean {
     const state = this.#getState(pubsub);
+    if (state.signalStoreOpeningsByRunId.get(runId)?.aborted) return true;
     if (!state.abortedRunIds.has(runId)) return false;
     const stopped = state.abortedRunBindingsByRunId.get(runId);
     return stopped === undefined || runtimeBindingId === undefined || stopped === runtimeBindingId;

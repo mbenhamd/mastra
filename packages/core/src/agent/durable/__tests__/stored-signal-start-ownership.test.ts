@@ -827,6 +827,40 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
     }, 15_000);
 
     it.runIf(storesSignals)(
+      'keeps an abort while a signal-store write outlasts the abort cache',
+      async () => {
+        const writing = gate();
+        const hold = gate();
+        const store = await memoryStore();
+        const setSignalRun = store.setSignalRun.bind(store);
+        vi.spyOn(store, 'setSignalRun').mockImplementationOnce(async args => {
+          writing.release();
+          await hold.promise;
+          return setSignalRun(args);
+        });
+        const { agent, prompts } = createServer();
+        const run = agent.stream('Aborted question', { runId: RUN_ID, memory: MEMORY }).then(
+          stream => readToEnd(stream),
+          () => undefined,
+        );
+        await writing.promise;
+        try {
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          expect(agent.abortRunStream(RUN_ID)).toBe(true);
+          vi.advanceTimersByTime(6 * 60_000);
+        } finally {
+          vi.useRealTimers();
+          hold.release();
+        }
+        await run;
+        expect(prompts).toEqual([]);
+        expect(await signalRun()).not.toBe(RUN_ID);
+        expect((await agent.generate('Next question', { memory: MEMORY })).text).toBe('answered');
+      },
+      15_000,
+    );
+
+    it.runIf(storesSignals)(
       'does not let a delayed marker write erase the successor after an abort',
       async () => {
         // Hold the real storage write for A after the public start has reserved the thread. Aborting A must

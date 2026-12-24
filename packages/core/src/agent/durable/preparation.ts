@@ -575,7 +575,7 @@ export interface PreparationOptions<OUTPUT = undefined> {
    */
   reserveThread?: (target: PreparationThreadTarget) => Promise<{ signalsStored: boolean }>;
   /** Keep a reserved thread until its signal-store marker has been opened and cleaned up if aborted. */
-  beginSignalStoreOpening?: () => (() => void) | undefined;
+  beginSignalStoreOpening?: () => () => void;
   /** Whether the run was aborted while it was prepared. It then never becomes the run its thread's signals go to. */
   isAborted?: () => boolean;
   resumedSignalsStored?: boolean;
@@ -678,7 +678,7 @@ export async function openRunSignalsStore(run: {
   resourceId?: string;
   memory?: MastraMemory;
   memoryOptions: AgentExecutionOptions<any>['memory'];
-  beginSignalStoreOpening?: () => (() => void) | undefined;
+  beginSignalStoreOpening?: () => () => void;
   isAborted?: () => boolean;
   logger?: IMastraLogger;
   mastra?: Mastra;
