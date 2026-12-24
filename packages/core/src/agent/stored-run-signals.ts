@@ -1,11 +1,13 @@
 import type { CreatedAgentSignal } from './signals';
 
+export type PreRunSignalDisposition = 'deliver' | 'discard';
+
 /** A sender waiting for a reserved run to decide where the signal it queued for that run goes. */
 type PreRunSignalWaiter = {
   signal: CreatedAgentSignal;
-  resolve: () => void;
+  resolve: (disposition: PreRunSignalDisposition) => void;
   reject: (error: unknown) => void;
-  settled: Promise<void>;
+  settled: Promise<PreRunSignalDisposition>;
 };
 
 /**
@@ -48,7 +50,7 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
     const waiters = preRunSignalWaiters.get(runId);
     if (!waiters) return;
     preRunSignalWaiters.delete(runId);
-    for (const waiter of waiters.values()) waiter.resolve();
+    for (const waiter of waiters.values()) waiter.resolve('deliver');
   };
 
   const failPreRunWaiters = (
@@ -60,7 +62,7 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
     if (!waiters) return;
     preRunSignalWaiters.delete(runId);
     for (const waiter of waiters.values()) {
-      if (keeps(waiter.signal)) waiter.resolve();
+      if (keeps(waiter.signal)) waiter.resolve('deliver');
       else waiter.reject(error);
     }
   };
@@ -89,14 +91,14 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
      * that already waits shares its promise: storage keeps one row per id, so
      * the first copy's insert answers both.
      */
-    preRunInsertWaiter(runId: string, signal: CreatedAgentSignal): Promise<void> {
+    preRunInsertWaiter(runId: string, signal: CreatedAgentSignal): Promise<PreRunSignalDisposition> {
       const waiters = preRunSignalWaiters.get(runId) ?? new Map<string, PreRunSignalWaiter>();
       preRunSignalWaiters.set(runId, waiters);
       const waiting = waiters.get(signal.id);
       if (waiting) return waiting.settled;
-      let resolve!: () => void;
+      let resolve!: (disposition: PreRunSignalDisposition) => void;
       let reject!: (error: unknown) => void;
-      const settled = new Promise<void>((res, rej) => {
+      const settled = new Promise<PreRunSignalDisposition>((res, rej) => {
         resolve = res;
         reject = rej;
       });
@@ -120,7 +122,7 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
           return waiter;
         },
         resolveRest(): void {
-          for (const waiter of waiters?.values() ?? []) waiter.resolve();
+          for (const waiter of waiters?.values() ?? []) waiter.resolve('deliver');
         },
       };
     },

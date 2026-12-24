@@ -66,7 +66,7 @@ import { createSignal, resolveDeliveryAttributes } from './signals';
 import type { PendingSignalListener, AgentMessageInput, AgentStateSignalInput, CreatedAgentSignal } from './signals';
 import { applyStateSignal } from './state-signals';
 import { createStoredRunSignals } from './stored-run-signals';
-import type { StoredRunSignals } from './stored-run-signals';
+import type { PreRunSignalDisposition, StoredRunSignals } from './stored-run-signals';
 import {
   expireRowWithRun,
   maySignalsBeStored,
@@ -3506,7 +3506,7 @@ export class AgentThreadStreamRuntime {
     key: string,
     signal: CreatedAgentSignal,
     reservation: PendingThreadAdmission,
-    options: { scoped: boolean; expiresWithRun: boolean; inserted?: Promise<void> },
+    options: { scoped: boolean; expiresWithRun: boolean; inserted?: Promise<PreRunSignalDisposition> },
   ): Promise<SendAgentSignalAccepted<any>> {
     const accepted = new Promise<SendAgentSignalAccepted<any>>((resolve, reject) => {
       let answered = false;
@@ -3542,7 +3542,10 @@ export class AgentThreadStreamRuntime {
           if (outcome.action === 'local') {
             if (!options.inserted) return deliver(outcome.runId);
             // The run moves the input into its store when it registers; that insert answers the sender.
-            options.inserted.then(() => deliver(outcome.runId), answer.fail);
+            options.inserted.then(
+              action => (action === 'discard' ? settle({ action }) : deliver(outcome.runId)),
+              answer.fail,
+            );
             return;
           }
           if (options.scoped) {
@@ -9641,36 +9644,38 @@ export class AgentThreadStreamRuntime {
       const waiter = waiters.take(signal.id);
       const expiresWithRun = runScoped.has(signal.id);
       const onlyRunId = expiresWithRun ? runId : undefined;
-      return this.#enqueueStoredSignal(state, key, store, signal, { runId, agent }, false, true, onlyRunId)
-        .then(written => {
-          if (written !== 'run-closed') return;
-          if (expiresWithRun) this.#publishCancelledUserMessages(pubsub, key, [signal.id]);
-          else leftForNextRun = true;
-        })
-        .then(
-          () => waiter?.resolve(),
-          error => {
-            if (waiter) {
-              this.#forgetLocallyQueuedSignal(state, key, signal.id);
-              return waiter.reject(error);
-            }
-            if (expiresWithRun) this.#markRunScopedSignal(state, key, signal.id, runId);
-            unstored.push(signal);
-            agent
-              .__getLogger?.()
-              ?.error?.(
-                "Could not store a signal sent while its run was starting; it waits in this process for the thread's next run",
-                {
-                  agentId: agent.id,
-                  runId,
-                  threadId: run.threadId,
-                  resourceId: run.resourceId,
-                  signalId: signal.id,
-                  error,
-                },
-              );
-          },
-        );
+      return this.#enqueueStoredSignal(state, key, store, signal, { runId, agent }, false, true, onlyRunId).then(
+        written => {
+          if (written === 'run-closed' && expiresWithRun) {
+            this.#publishCancelledUserMessages(pubsub, key, [signal.id]);
+            waiter?.resolve('discard');
+            return;
+          }
+          if (written === 'run-closed') leftForNextRun = true;
+          waiter?.resolve('deliver');
+        },
+        error => {
+          if (waiter) {
+            this.#forgetLocallyQueuedSignal(state, key, signal.id);
+            return waiter.reject(error);
+          }
+          if (expiresWithRun) this.#markRunScopedSignal(state, key, signal.id, runId);
+          unstored.push(signal);
+          agent
+            .__getLogger?.()
+            ?.error?.(
+              "Could not store a signal sent while its run was starting; it waits in this process for the thread's next run",
+              {
+                agentId: agent.id,
+                runId,
+                threadId: run.threadId,
+                resourceId: run.resourceId,
+                signalId: signal.id,
+                error,
+              },
+            );
+        },
+      );
     });
     // Waiters whose signal was no longer queued (cancelled, or taken elsewhere) have no insert to wait for.
     waiters.resolveRest();
@@ -9730,7 +9735,7 @@ export class AgentThreadStreamRuntime {
     state: AgentThreadRuntimeState,
     runId: string,
     signal: CreatedAgentSignal,
-  ): Promise<void> | undefined {
+  ): Promise<PreRunSignalDisposition> | undefined {
     if (state.threadRunsById.has(runId) || !state.threadKeysByRunId.has(runId)) return undefined;
     return state.storedSignals.preRunInsertWaiter(runId, signal);
   }
@@ -19065,7 +19070,7 @@ export class AgentThreadStreamRuntime {
             const pendingKey = key;
             const accepted = pendingAdmission.outcome.then(async admission => {
               if (admission.action === 'local') {
-                if (inserted) await inserted;
+                if (inserted && (await inserted) === 'discard') return { action: 'discard' as const };
                 return { action: 'deliver' as const, runId: admission.runId };
               }
               this.#discardQueuedPreRunSignal(state, pendingKey, signal.id);

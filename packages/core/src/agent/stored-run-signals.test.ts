@@ -147,7 +147,7 @@ describe('stored run signals', () => {
     signals.settlePreRunWaiters('run');
 
     expect(await isSettled(waiter)).toBe(true);
-    await expect(waiter).resolves.toBeUndefined();
+    await expect(waiter).resolves.toBe('deliver');
   });
 
   it('a taken waiter is settled only by its taker, and the rest are released together', async () => {
@@ -217,7 +217,7 @@ describe('stored run signals', () => {
 
     signals.failPreRunWaiters('run', new Error('the run never started'), signal => signal === kept);
 
-    await expect(keptWaiter).resolves.toBeUndefined();
+    await expect(keptWaiter).resolves.toBe('deliver');
     await expect(droppedWaiter).rejects.toThrow('the run never started');
     expect(await isSettled(otherWaiter)).toBe(false);
 
@@ -225,7 +225,7 @@ describe('stored run signals', () => {
     const later = signals.preRunInsertWaiter('run', message('dropped'));
     expect(await isSettled(later)).toBe(false);
     signals.settlePreRunWaiters('run');
-    await expect(later).resolves.toBeUndefined();
+    await expect(later).resolves.toBe('deliver');
   });
 
   it('clear fails waiting senders and forgets everything else', async () => {

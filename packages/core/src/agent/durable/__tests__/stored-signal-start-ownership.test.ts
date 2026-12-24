@@ -339,6 +339,36 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
         },
         15_000,
       );
+
+      if (engine === 'evented') {
+        it('reports an expireWithRun signal as discarded when its run closes before insertion', async () => {
+          const preparation = heldPreparation();
+          const { agent } = createServer({ instructions: preparation.instructions });
+          const store = await memoryStore();
+          const enqueue = store.enqueuePendingSignal.bind(store);
+          let closed = false;
+          vi.spyOn(store, 'enqueuePendingSignal').mockImplementation(async args => {
+            if (!closed && args.toRunId === RUN_ID) {
+              closed = true;
+              await store.closeSignalRun({ threadId: SCOPE.threadId, runId: RUN_ID, consumedIds: [] });
+            }
+            return enqueue(args);
+          });
+
+          const live = agent.generate('Live question', { runId: RUN_ID, memory: MEMORY });
+          await preparation.reached;
+
+          const reminder = agent.sendSignal(
+            { type: 'system-reminder', contents: 'ONLY_FOR_THIS_RUN' },
+            { ...SCOPE, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+          );
+          preparation.goOn();
+          await live;
+
+          await expect(reminder.accepted).resolves.toMatchObject({ action: 'discard' });
+          expect(closed).toBe(true);
+        }, 15_000);
+      }
     }
 
     it('goes back to a parked run approved before the turn that used it since gave up its lease', async () => {
