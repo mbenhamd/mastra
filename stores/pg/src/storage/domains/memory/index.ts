@@ -4198,8 +4198,12 @@ export class MemoryPG extends MemoryStorage {
     assertNotQueueThreadId(threadId, 'closeSignalRun');
     const threadsTable = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
     const messagesTable = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
+    const fence = snapshotRunFence(resolveRunFence(this, undefined));
     try {
       await this.#db.client.tx(async t => {
+        if (fence?.runId === runId) {
+          await assertRunFence(t, this.#runFencesTable(), fence, 'closeSignalRun');
+        }
         // Before any message row: a claim holding the shared lock commits first and its rows are
         // settled below. If this run is the signal run, a claim that comes later finds it cleared.
         const thread = await t.oneOrNone<{ signalRunId: string | null }>(
@@ -4218,6 +4222,7 @@ export class MemoryPG extends MemoryStorage {
         );
       }, READ_COMMITTED_READ_ONLY_UNTIL_BEGIN);
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw this.#signalError('CLOSE_SIGNAL_RUN', error, { threadId, runId });
     }
   }

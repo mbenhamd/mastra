@@ -2262,6 +2262,76 @@ describe('a run whose total deadline fires in the process that executes its step
     ).toEqual([]);
   });
 
+  it('lets a new run reuse an interrupted tool loop after its deadline', async () => {
+    const deadline = holdDeadline();
+    const memoryStore = new ObservedMemory();
+    const first = setup({ memoryStore, hangingCall: 2, totalMs: HELD_DEADLINE_MS });
+    const { stream, done } = await first.start();
+    first.toolGate.release();
+    await first.promptsReached(2);
+    deadline.elapse();
+    await expect(done).rejects.toMatchObject({ name: 'MastraTimeoutError' });
+
+    // A worker with the same storage must be able to run both iterations again.
+    const workflows = (await first.storage.getStore('workflows'))!;
+    await expect.poll(async () => (await workflows.listWorkflowRuns({})).runs.map(run => run.runId)).toEqual([]);
+    await stream.cleanup?.();
+    const next = setup({ memoryStore, storage: first.storage });
+    next.toolGate.release();
+    const result = await next.agent.generate('Successor question', {
+      runId: stream.runId,
+      memory: { thread: first.scope.threadId, resource: first.scope.resourceId },
+    });
+    expect(result.text).toBe('answer 2');
+    expect(next.prompts).toHaveLength(2);
+  });
+
+  it('leaves a later execution with the same run id open when a deadline close arrives late', async () => {
+    const deadline = holdDeadline();
+    const memoryStore = new ObservedMemory();
+    const { scope, promptsReached, toolGate, start } = setup({
+      memoryStore,
+      hangingCall: 2,
+      totalMs: HELD_DEADLINE_MS,
+    });
+    const { stream, done } = await start();
+    toolGate.release();
+    await promptsReached(2);
+    const { runId } = stream;
+    const { threadId } = scope;
+    const closing = gate();
+    const held = gate();
+    const closed = gate();
+    const close = memoryStore.closeSignalRun.bind(memoryStore);
+    vi.spyOn(memoryStore, 'closeSignalRun').mockImplementationOnce(async args => {
+      closing.release();
+      await held.promise;
+      try {
+        return await close(args);
+      } finally {
+        closed.release();
+      }
+    });
+
+    deadline.elapse();
+    const timedOut = expect(done).rejects.toMatchObject({ name: 'MastraTimeoutError' });
+    await closing.promise;
+    try {
+      // The deadline only holds its claim for a bounded time. A successor acquired the same id
+      // and opened its marker before the old close could reach storage.
+      expect(
+        await memoryStore.raiseRunFence({ runId, generation: Number.MAX_SAFE_INTEGER, ownerId: 'successor' }),
+      ).toBe(true);
+      await memoryStore.setSignalRun({ threadId, runId });
+    } finally {
+      held.release();
+    }
+    await Promise.all([closed.promise, timedOut]);
+    expect(await memoryStore.getSignalRun({ threadId })).toBe(runId);
+    await memoryStore.closeSignalRun({ threadId, runId, consumedIds: [] });
+    expect(await memoryStore.getSignalRun({ threadId })).toBeNull();
+  });
+
   it('returns taken signals to pending when the deadline transcript save fails', async () => {
     const deadline = holdDeadline();
     const memoryStore = new ObservedMemory();

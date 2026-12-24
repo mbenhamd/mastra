@@ -2771,6 +2771,9 @@ export class InMemoryMemory extends MemoryStorage {
     consumedIds: string[];
   }): Promise<void> {
     assertNotQueueThreadId(threadId, 'closeSignalRun');
+    // A deadline close can outlive the claim that issued it. A later execution may reuse the public id.
+    const fence = resolveRunFence(this, undefined);
+    if (fence?.runId === runId) this.assertFence(fence, 'closeSignalRun');
     // Taken rows belong to the thread. Only its signal run gives them back to pending; a later
     // close of an earlier run deletes what that run consumed. A second live run taking on this
     // thread is a bug outside storage; this does not guard against it. The delete goes by id;

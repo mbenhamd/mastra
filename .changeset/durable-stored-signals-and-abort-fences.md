@@ -11,8 +11,8 @@ Fixed durable and evented agents losing messages sent to a running thread, runni
 - With stored signals, a message that arrives just as a run ends can now start the next turn. Before, it could be reported as delivered to the ended run and never be read.
 - A message sent while a run is still starting is reported as delivered once the run has taken it. If the run fails to start, the message is either kept for the thread's next turn, or `accepted` rejects with an error that says it can be sent again. Before, it could be reported as delivered and dropped, or `accepted` never settled.
 - A signal sent with `ifActive.expireWithRun` is now also dropped with its run when the run's messages are stored. A later execution that reuses the same run ID cannot receive it.
-- When a total deadline ends a run before its transcript can be saved, accepted messages remain available to the next turn. If the run closes before a run-scoped message is stored, the sender receives `discard`.
-- Aborting a run while it opens the stored signal queue no longer lets a delayed write clear the next run's queue. Waiting for a busy thread can be canceled even if workflow storage stops responding.
+- When a total deadline ends a run before its transcript can be saved, accepted messages remain available to the next turn. If the run closes before a run-scoped message is stored, the sender receives `discard`. A later run reusing the same ID can complete its tool loop after the previous run timed out.
+- Aborting a run during preparation no longer lets a delayed write clear the next run's queue or a failed start delete its thread. Waiting for a busy thread can be canceled even if workflow storage stops responding.
 - An input processor that sends a message to its own thread must not wait for `accepted` before it returns: the run only takes the message after its input processors finished.
 
 **`generate()` and `stream()` on a busy thread**

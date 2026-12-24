@@ -834,6 +834,9 @@ export class DurableRunRuntime {
       }
       // The observable deadline must not wait for snapshot I/O.
       if (error) await reportError(error);
+      if (runInput?.runtimeBindingId && this.#agent.__usesSharedRunLog()) {
+        await this.#engine.deleteTimedOutIteration(runId, runInput.runtimeBindingId);
+      }
       if (finished) await this.#hooks.deleteRunSnapshots(runId);
       // Final runs no longer need abort listeners; suspended runs keep theirs for resume.
       if (finished) await releaseRemoteAbortListener(runId, this.#mastra);

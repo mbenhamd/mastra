@@ -3276,6 +3276,9 @@ export class DurableAgent<
         this.logger.warn(`Failed to release the abort listener for run ${runId}`, { runId, error: releaseError });
       }
       try {
+        if (deadlineRun?.input.runtimeBindingId && this.__usesSharedRunLog()) {
+          await this.executionEngine.deleteTimedOutIteration(runId, deadlineRun.input.runtimeBindingId);
+        }
         await this.deleteRunSnapshots(runId);
       } catch (deleteError) {
         // Fork (PF-1875): terminal cleanup is best-effort. Storage adapters

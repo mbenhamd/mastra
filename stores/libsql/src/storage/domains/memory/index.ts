@@ -2223,38 +2223,38 @@ export class MemoryLibSQL extends MemoryStorage {
   }): Promise<void> {
     assertNotQueueThreadId(threadId, 'closeSignalRun');
     const takenThreadId = takenQueueThreadId(threadId);
+    const check = this.#runFenceCheck(undefined, 'closeSignalRun');
+    const fence = check?.fence.runId === runId ? check : undefined;
     try {
       // Taken rows belong to the thread. Only its signal run gives them back to pending; a later
       // close of an earlier run deletes what that run consumed. A second live run taking on this
       // thread is a bug outside storage; this does not guard against it. The delete goes by id;
       // ids are assumed unique.
       // The move reads the signal run before the last statement clears it.
-      await this.#write('closeSignalRun', () =>
-        this.#client.batch(
-          [
-            {
-              sql: `DELETE FROM "${TABLE_MESSAGES}" WHERE thread_id = ? AND id IN (SELECT value FROM json_each(?))`,
-              args: [takenThreadId, JSON.stringify(consumedIds)],
-            },
-            {
-              sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
+      await this.#fencedWrite('closeSignalRun', fence, writer =>
+        writer.batch([
+          {
+            sql: `DELETE FROM "${TABLE_MESSAGES}" WHERE thread_id = ? AND id IN (SELECT value FROM json_each(?))`,
+            args: [takenThreadId, JSON.stringify(consumedIds)],
+          },
+          {
+            sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
                     WHERE thread_id = ? AND EXISTS (SELECT 1 FROM "${TABLE_THREADS}" WHERE id = ? AND "signalRunId" = ?)`,
-              args: [pendingQueueThreadId(threadId), takenThreadId, threadId, runId],
-            },
-            {
-              sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
+            args: [pendingQueueThreadId(threadId), takenThreadId, threadId, runId],
+          },
+          {
+            sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
                     WHERE thread_id = ? AND EXISTS (SELECT 1 FROM "${TABLE_THREADS}" WHERE id = ? AND "signalRunId" = ?)`,
-              args: [pendingQueueThreadId(threadId), queuedQueueThreadId(threadId), threadId, runId],
-            },
-            {
-              sql: `UPDATE "${TABLE_THREADS}" SET "signalRunId" = NULL WHERE id = ? AND "signalRunId" = ?`,
-              args: [threadId, runId],
-            },
-          ],
-          'write',
-        ),
+            args: [pendingQueueThreadId(threadId), queuedQueueThreadId(threadId), threadId, runId],
+          },
+          {
+            sql: `UPDATE "${TABLE_THREADS}" SET "signalRunId" = NULL WHERE id = ? AND "signalRunId" = ?`,
+            args: [threadId, runId],
+          },
+        ]),
       );
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw this.#pendingSignalError('CLOSE_SIGNAL_RUN', error, { threadId, runId });
     }
   }

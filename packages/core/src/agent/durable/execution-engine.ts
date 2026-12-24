@@ -690,6 +690,37 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     }
   }
 
+  /**
+   * An evented iteration interrupted by the total deadline never cleans up its own row.
+   * Its id is derived from the loop id and iteration number, so the next run could load
+   * the old step instead of calling its model. Only the loop names the row.
+   */
+  async deleteTimedOutIteration(runId: string, runtimeBindingId: string): Promise<void> {
+    try {
+      const store = await this.mastra?.getStorage()?.getStore('workflows');
+      if (!store?.supportsExecutionGenerationDeletes()) return;
+      const loop = (await this.#loadRow(store, DurableStepIds.AGENTIC_LOOP, runId))?.snapshot;
+      if (getDurableWorkflowInput(loop)?.runtimeBindingId !== runtimeBindingId) return;
+      const nestedId = resolveNestedExecutionRunId(runId, loop);
+      if (!nestedId) return;
+      const workflowName = DurableStepIds.AGENTIC_EXECUTION;
+      const iteration = (await this.#loadRow(store, workflowName, nestedId))?.snapshot;
+      if (
+        !iteration?.executionGeneration ||
+        getDurableWorkflowInput(iteration)?.runtimeBindingId !== runtimeBindingId
+      ) {
+        return;
+      }
+      await store.deleteWorkflowRunById({
+        workflowName,
+        runId: nestedId,
+        expectedExecutionGeneration: iteration.executionGeneration,
+      });
+    } catch (error) {
+      this.mastra?.getLogger?.()?.warn?.('Failed to clean up a timed-out agent iteration', { runId, error });
+    }
+  }
+
   /** Drop this engine's instance of a run that was canceled while it was parked: nothing settles it anymore. */
   forgetStoppedRun(runId: string): void {
     this.#workflow?.__forgetRun(runId);
