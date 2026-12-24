@@ -7305,6 +7305,25 @@ describe('Agent signals', () => {
         { runId: 'previous', sourceId: 'owner', preRun: false, expected: 'pending' },
         { runId: 'successor', sourceId: 'owner', preRun: false, expected: 'pending' },
         { runId: 'successor', sourceId: 'sender', preRun: false, expected: 'dropped' },
+        // The recovering execution may keep the same run ID. A duplicate acknowledgment from
+        // the first owner must not displace the replica that now holds the queue.
+        {
+          runId: 'previous',
+          sourceId: 'second',
+          preRun: false,
+          expected: 'pending',
+          admissions: [live, { ...live, sourceId: 'second' }, live],
+          handoffs: 1,
+        },
+        // The same replica may admit a different run on a later transfer.
+        {
+          runId: 'previous',
+          sourceId: 'owner',
+          preRun: false,
+          expected: 'pending',
+          admissions: [live, { ...live, sourceId: 'second' }, { ...live, admittedRunId: 'next' }],
+          handoffs: 2,
+        },
         // A broker can redeliver the previous run's admission after its successor accepted the queue.
         {
           runId: 'third',

@@ -926,6 +926,7 @@ type ObservedAdmission = {
   fromParked: boolean;
   handedOff?: boolean;
   retiredRunIds?: Set<string>;
+  retiredSourcesForRun?: Set<string>;
 };
 
 type ThreadControlSubscription = {
@@ -3844,21 +3845,30 @@ export class AgentThreadStreamRuntime {
             const previous = subscription.observedAdmissions.get(data.signalId);
             // A delayed admission from a previous run can arrive during a later handoff.
             if (previous?.retiredRunIds?.has(data.admittedRunId)) return;
-            // Compare competing live and parked copies within one run. A different run can take
-            // over only after a forward from the owner.
+            const sameRun = previous?.runId === data.admittedRunId;
+            // Recovery may keep the run ID. In that case the source distinguishes the old
+            // owner from the recovering one. A duplicate must not undo an observed forward.
+            if (sameRun && previous.retiredSourcesForRun?.has(data.sourceId)) return;
+            if (sameRun && previous.sourceId === data.sourceId && previous.fromParked === !!data.fromParked) return;
+            const transferred =
+              previous?.handedOff && (data.receivedFrom === undefined || data.receivedFrom === previous.sourceId);
+            // Live and parked replicas compete only within a run.
             if (
               !previous ||
-              (previous.handedOff && (data.receivedFrom === undefined || data.receivedFrom === previous.sourceId)) ||
-              (previous.runId === data.admittedRunId &&
-                (!data.fromParked || (previous.fromParked && previous.sourceId < data.sourceId)))
+              transferred ||
+              (sameRun && (!data.fromParked || (previous.fromParked && previous.sourceId < data.sourceId)))
             ) {
               let retiredRunIds = previous?.retiredRunIds;
-              if (previous && previous.runId !== data.admittedRunId) {
+              let retiredSourcesForRun = sameRun ? previous.retiredSourcesForRun : undefined;
+              if (previous && !sameRun) {
                 (retiredRunIds ??= new Set()).add(previous.runId);
+              } else if (previous && transferred && previous.sourceId !== data.sourceId) {
+                (retiredSourcesForRun ??= new Set()).add(previous.sourceId);
               }
               subscription.observedAdmissions.set(data.signalId, {
                 runId: data.admittedRunId,
                 retiredRunIds,
+                retiredSourcesForRun,
                 sourceId: data.sourceId,
                 fromParked: data.fromParked === true,
               });
