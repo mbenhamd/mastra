@@ -33,56 +33,55 @@ export async function pendingSignalsStoreOf(memory: MastraMemory | undefined): P
   return store?.supportsPendingSignals ? store : undefined;
 }
 
-/** Metadata key of a stored row that names the only run the signal may go to: it was sent with `ifActive.expireWithRun`. */
-const EXPIRES_WITH_RUN_KEY = 'expiresWithRunId';
+// A worker that predates execution binding skips unknown signal types. Leaving a normal
+// signal at the top level would let it deliver the row to another run during a rollback.
+const RUN_SCOPED_SIGNAL = 'run-scoped-v1';
 
-const EXPIRES_WITH_BINDING_KEY = 'expiresWithRunBindingId';
-
-/** A public run id can be reused after cleanup. Only the execution that accepted this row may take it. */
+/** Only the execution that accepted an `ifActive.expireWithRun` signal may read it. */
 export function expireRowWithRun(row: MastraDBMessage, runId: string, runtimeBindingId: string): void {
+  const metadata = row.content.metadata;
   row.content.metadata = {
-    ...row.content.metadata,
-    [EXPIRES_WITH_RUN_KEY]: runId,
-    [EXPIRES_WITH_BINDING_KEY]: runtimeBindingId,
+    ...metadata,
+    signal: { type: RUN_SCOPED_SIGNAL, runId, runtimeBindingId, signal: metadata?.signal },
   };
 }
 
-/** A row left by an interrupted close must not be delivered or shown under a replacement run. */
-export function canReadStoredSignal(
-  row: MastraDBMessage,
-  runId: string | null,
-  runtimeBindingId: string | undefined,
-): boolean {
-  const owner = runTheRowExpiresWith(row);
-  return (
-    owner === undefined ||
-    (owner === runId &&
-      runtimeBindingId !== undefined &&
-      row.content.metadata?.[EXPIRES_WITH_BINDING_KEY] === runtimeBindingId)
-  );
-}
-
 /**
- * The only run that may take a stored row, or `undefined` for a row any run of its thread may take. The signal
- * read from the row doesn't carry the mark, so the message a run saves for it has none.
- */
-export function runTheRowExpiresWith(row: MastraDBMessage): string | undefined {
-  const runId = row.content.metadata?.[EXPIRES_WITH_RUN_KEY];
-  return typeof runId === 'string' ? runId : undefined;
-}
-
-/**
- * Signals of stored rows. A row this release can't read is skipped: it is
- * neither consumed nor cancelled, so a release that can read it gets it.
+ * A row this release can't read is neither consumed nor cancelled. Only a claiming run
+ * retires expired rows. A history reader or a follow-up never takes ownership of them.
  */
 export function storedRowsToSignals(
   rows: MastraDBMessage[],
   onSkipped: (id: string, error: unknown) => void,
+  reader?: { runId: string | null; runtimeBindingId: string | undefined; onExpired?: (id: string) => void },
 ): CreatedAgentSignal[] {
   const signals: CreatedAgentSignal[] = [];
   for (const row of rows) {
     try {
-      signals.push(mastraDBMessageToSignal(row));
+      const metadata = row.content.metadata;
+      const scoped = metadata?.signal as Record<string, unknown> | undefined;
+      if (scoped?.type !== RUN_SCOPED_SIGNAL) {
+        signals.push(mastraDBMessageToSignal(row));
+        continue;
+      }
+      if (
+        !reader?.runtimeBindingId ||
+        reader.runId === null ||
+        scoped.runId !== reader.runId ||
+        scoped.runtimeBindingId !== reader.runtimeBindingId
+      ) {
+        reader?.onExpired?.(row.id);
+        continue;
+      }
+      if (!scoped.signal || typeof scoped.signal !== 'object' || Array.isArray(scoped.signal)) {
+        throw new Error('Missing run-scoped signal metadata');
+      }
+      signals.push(
+        mastraDBMessageToSignal({
+          ...row,
+          content: { ...row.content, metadata: { ...metadata, signal: scoped.signal } },
+        }),
+      );
     } catch (error) {
       onSkipped(row.id, error);
     }

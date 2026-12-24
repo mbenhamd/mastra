@@ -3,7 +3,7 @@ import type { Mastra } from '../../mastra';
 import type { RequestContext } from '../../request-context';
 import type { MessageList } from '../message-list';
 import type { CreatedAgentSignal } from '../signals';
-import { canReadStoredSignal, pendingSignalsStoreOf, storedRowsToSignals } from '../stored-signals';
+import { pendingSignalsStoreOf, storedRowsToSignals } from '../stored-signals';
 import type { ThreadSignalsStore } from '../stored-signals';
 import { getRunRegistryEntry } from './run-registry';
 import type { DurableAgenticWorkflowInput } from './types';
@@ -200,13 +200,11 @@ export async function claimStoredSignals({
 }): Promise<StoredSignalDrain> {
   const rows = await store.claimPendingSignals({ threadId, runId, consumedIds: [...consumed] });
   const ids = new Set(consumed);
-  const deliverable = rows.filter(row => {
-    if (canReadStoredSignal(row, runId, runtimeBindingId)) return true;
-    ids.add(row.id);
-    return false;
-  });
-  const signals = storedRowsToSignals(deliverable, (id, error) =>
-    logger?.warn?.('Skipped a stored agent signal this version cannot read', { runId, signalId: id, error }),
+  const signals = storedRowsToSignals(
+    rows,
+    (id, error) =>
+      logger?.warn?.('Skipped a stored agent signal this version cannot read', { runId, signalId: id, error }),
+    { runId, runtimeBindingId, onExpired: id => ids.add(id) },
   );
   for (const signal of signals) ids.add(signal.id);
   return { signals, state: { [CONSUMED_SIGNAL_IDS_KEY]: [...ids] } };

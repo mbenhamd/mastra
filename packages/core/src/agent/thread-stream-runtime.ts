@@ -67,14 +67,7 @@ import type { PendingSignalListener, AgentMessageInput, AgentStateSignalInput, C
 import { applyStateSignal } from './state-signals';
 import { createStoredRunSignals } from './stored-run-signals';
 import type { PreRunSignalDisposition, StoredRunSignals } from './stored-run-signals';
-import {
-  canReadStoredSignal,
-  expireRowWithRun,
-  maySignalsBeStored,
-  resolveThreadSignalsStore,
-  runTheRowExpiresWith,
-  storedRowsToSignals,
-} from './stored-signals';
+import { expireRowWithRun, maySignalsBeStored, resolveThreadSignalsStore, storedRowsToSignals } from './stored-signals';
 import type { ThreadSignalsStore } from './stored-signals';
 import { publishSignalAvailable } from './streams/abort-transport';
 import { hasDurableExecution } from './streams/execution-capability';
@@ -14065,10 +14058,8 @@ export class AgentThreadStreamRuntime {
         });
       }
       if (state.activeThreadRunIds.has(key)) return undefined;
-      // A row that expires with a run starts no other one: it is that run's, or its mark drops it at the next claim.
-      const startable = rows.filter(row => runTheRowExpiresWith(row) === undefined);
-      // A row this release can't read never starts a turn here; the thread's next run claims it.
-      const leftovers = storedRowsToSignals(startable, (id, error) =>
+      // No execution owns this follow-up, so it can only start from a thread-scoped signal.
+      const leftovers = storedRowsToSignals(rows, (id, error) =>
         previousRun.agent.__getLogger?.()?.warn?.('Skipped a stored agent signal this version cannot read', {
           runId: previousRun.runId,
           signalId: id,
@@ -17856,14 +17847,16 @@ export class AgentThreadStreamRuntime {
           : remote && remote.runId === current && remote.streamId === state.activeThreadStreamIds.get(key)
             ? remote.runtimeBindingId
             : undefined;
-        const live = rows.filter(row => canReadStoredSignal(row, current, binding));
-        storedPending = storedRowsToSignals(live, (id, error) =>
-          agent.__getLogger?.()?.warn('Skipped a stored agent signal this version cannot read', {
-            threadId: options.threadId,
-            resourceId: options.resourceId,
-            signalId: id,
-            error,
-          }),
+        storedPending = storedRowsToSignals(
+          rows,
+          (id, error) =>
+            agent.__getLogger?.()?.warn('Skipped a stored agent signal this version cannot read', {
+              threadId: options.threadId,
+              resourceId: options.resourceId,
+              signalId: id,
+              error,
+            }),
+          { runId: current, runtimeBindingId: binding },
         );
       } catch (error) {
         agent.__getLogger?.()?.warn('Could not read the pending input of the thread for its history', {

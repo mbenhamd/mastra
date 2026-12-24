@@ -29,7 +29,7 @@ import {
   AGENT_LEASE_RENEW_INTERVAL_MS as AGENT_THREAD_LEASE_RENEW_INTERVAL_MS,
   AGENT_LEASE_TTL_MS as AGENT_THREAD_LEASE_TTL_MS,
 } from '../../run-ownership';
-import { createSignal } from '../../signals';
+import { createSignal, mastraDBMessageToSignal } from '../../signals';
 import { expireRowWithRun } from '../../stored-signals';
 import { AgentThreadStreamRuntime, agentThreadStreamRuntime } from '../../thread-stream-runtime';
 import { agentThreadStreamKey, agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
@@ -1515,6 +1515,30 @@ describe('drains of a storage-backed run', () => {
     expect(prompts).toHaveLength(2);
     expect(occurrences(prompts[1], 'CLAIM_ANSWER_LOST')).toBe(1);
     expect(signalChunksOf(chunks, 'CLAIM_ANSWER_LOST')).toHaveLength(1);
+    expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+  });
+
+  it('keeps a run-scoped message unreadable to an older worker while its intended run can take it', async () => {
+    const { memoryStore, agent, scope, prompts, toolGate, start } = setup();
+    const { stream, done } = await start();
+    const targeted = agent.sendSignal(
+      { type: 'user', contents: 'ONLY_THIS_EXECUTION' },
+      { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+    );
+    const ordinary = agent.sendSignal({ type: 'user', contents: 'ANY_EXECUTION' }, scope);
+    await expect(targeted.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
+    await ordinary.accepted;
+    const pending = await memoryStore.listPendingSignals({ threadId: scope.threadId });
+    toolGate.release();
+    await done;
+
+    // Earlier workers call the plain message decoder and skip rows of an unknown signal type.
+    expect(() => mastraDBMessageToSignal(pending.find(row => row.id === targeted.signal.id)!)).toThrow(
+      'Invalid signal type',
+    );
+    expect(mastraDBMessageToSignal(pending.find(row => row.id === ordinary.signal.id)!).contents).toBe('ANY_EXECUTION');
+    expect(occurrences(prompts[1], 'ONLY_THIS_EXECUTION')).toBe(1);
+    expect(occurrences(prompts[1], 'ANY_EXECUTION')).toBe(1);
     expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
   });
 
