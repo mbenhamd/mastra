@@ -436,9 +436,32 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
       snapshot: makeSnapshot(runId, 'running'),
     });
 
-    // 1. Storage-v1 evaluates nested patch getter ONCE even if the getter triggers a reentrant row replacement.
+    // 1. Storage-v1 evaluates nested patch getter ONCE even when a stored-snapshot accessor triggers
+    // a reentrant row replacement during snapshot cloning (inmemory.ts:3465), forcing a retry loop read.
     const v1Map = (workflows as any).db.workflows as Map<string, any>;
     const entryKey = [...v1Map.keys()].find(k => v1Map.get(k)?.run_id === runId)!;
+    const initialRow = v1Map.get(entryKey);
+    const replacementRow = {
+      ...initialRow,
+      snapshot: makeSnapshot(runId, 'running'),
+    };
+    let storedCloneTriggers = 0;
+    Object.defineProperty(initialRow.snapshot, 'retryTrigger', {
+      enumerable: true,
+      get() {
+        storedCloneTriggers += 1;
+        if (storedCloneTriggers === 1) {
+          v1Map.set(entryKey, replacementRow);
+        }
+        return 'replaced-once';
+      },
+    });
+    let v1GetCount = 0;
+    const origGet = v1Map.get.bind(v1Map);
+    const getSpy = vi.spyOn(v1Map, 'get').mockImplementation((k: string) => {
+      if (k === entryKey) v1GetCount += 1;
+      return origGet(k);
+    });
     let reads = 0;
     const tracingContext = {};
     Object.defineProperty(tracingContext, 'traceId', {
@@ -446,22 +469,27 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
       get() {
         reads += 1;
         if (reads > 1) throw new Error('getter evaluated twice');
-        // Synchronously replace the v1 row once to exercise the retry path.
-        const existing = v1Map.get(entryKey);
-        if (existing) v1Map.set(entryKey, { ...existing });
         return 'trace-once';
       },
     });
-    const updated = await workflows.updateWorkflowState({
-      workflowName,
-      runId,
-      storageVersion: 1,
-      opts: { status: 'canceled', tracingContext } as any,
-    });
-    expect(updated?.status).toBe('canceled');
-    expect(reads).toBe(1);
+    try {
+      const updated = await workflows.updateWorkflowState({
+        workflowName,
+        runId,
+        storageVersion: 1,
+        opts: { status: 'canceled', tracingContext } as any,
+      });
+      expect(updated?.status).toBe('canceled');
+      expect(reads).toBe(1);
+      expect(storedCloneTriggers).toBe(1);
+      // Attempt 1 read + commit check saw replacement, then attempt 2 re-read + commit check succeeded.
+      expect(v1GetCount).toBeGreaterThanOrEqual(4);
+    } finally {
+      getSpy.mockRestore();
+    }
 
-    // 2. Storage-v1 updateWorkflowState refuses commit when a nested patch getter transfers ownership synchronously.
+    // 2. Storage-v1 updateWorkflowState refuses commit at the commit boundary when a stored-snapshot
+    // accessor transfers ownership AFTER the initial fence check has already passed.
     const fencedRunId = 'run-v1-patch-fence';
     await workflows.persistWorkflowSnapshot({
       workflowName,
@@ -470,18 +498,19 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
     });
     const claimA = await workflows.claimRunOwnership({ runId: fencedRunId, ownerId: 'owner-a', leaseMs: 30_000 });
     expect(claimA.acquired).toBe(true);
+    const fencedKey = [...v1Map.keys()].find(k => v1Map.get(k)?.run_id === fencedRunId)!;
+    const fencedRow = v1Map.get(fencedKey);
     let ownershipStolen = false;
-    const stealingTracingContext = {};
-    Object.defineProperty(stealingTracingContext, 'traceId', {
+    Object.defineProperty(fencedRow.snapshot, 'commitBoundarySteal', {
       enumerable: true,
       get() {
         const ownerRecord = (workflows as any).db.runOwners.get(fencedRunId);
-        if (ownerRecord) {
+        if (ownerRecord && !ownershipStolen) {
           ownerRecord.ownerId = 'owner-b';
           ownerRecord.generation = claimA.record!.generation + 1;
           ownershipStolen = true;
         }
-        return 'stolen';
+        return 'stolen-during-clone';
       },
     });
     await expect(
@@ -489,7 +518,7 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
         workflowName,
         runId: fencedRunId,
         storageVersion: 1,
-        opts: { status: 'canceled', tracingContext: stealingTracingContext } as any,
+        opts: { status: 'canceled' },
         fence: { runId: fencedRunId, ownerId: 'owner-a', generation: claimA.record!.generation },
       }),
     ).rejects.toThrow(/fence|ownership|generation|superseded/i);

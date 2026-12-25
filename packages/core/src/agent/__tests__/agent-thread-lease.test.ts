@@ -943,4 +943,269 @@ describe('registerRun thread lease', () => {
       sub.unsubscribe();
     }
   });
+
+  it('continues same-agent takeover polling across a resume-then-resuspend cycle, rejects successful-transfer collisions on another thread without overwriting it, and preserves deferAfterPendingWrites after retargetReservedRun', async () => {
+    const pubsub = new ControlledLeasePubSub();
+    const observerRuntime = new AgentThreadStreamRuntime();
+    const resourceId = 'res-resume-poll';
+    const thread1 = 'thread-resume-poll-1';
+    const thread2 = 'thread-resume-poll-2';
+    const key1 = [resourceId, thread1].join(AGENT_THREAD_KEY_SEPARATOR);
+    const key2 = [resourceId, thread2].join(AGENT_THREAD_KEY_SEPARATOR);
+    const topic1 = `agent.thread-stream.${encodeURIComponent(resourceId)}%00${encodeURIComponent(thread1)}`;
+    const parkedRunId = 'remote-resumed-then-reparked';
+    const owner1 = `mastra-thread-owner:${JSON.stringify([parkedRunId, 'remote-host', 'seg-1'])}`;
+    const owner2 = `mastra-thread-owner:${JSON.stringify([parkedRunId, 'remote-host', 'seg-2'])}`;
+    pubsub.owners.set(key1, owner1);
+
+    let storedWorkflowStatus: 'suspended' | 'running' = 'suspended';
+    let claimLive = true;
+    let statusReadCount = 0;
+    let ownershipCheckCount = 0;
+    const agentA = {
+      id: 'agent-a',
+      getMastraInstance: () => ({
+        getStorage: () => ({
+          getStore: async (name: string) =>
+            name === 'workflows'
+              ? {
+                  loadWorkflowRunStatus: async ({ workflowName, runId }: any) => {
+                    if (workflowName === 'durable-agentic-loop' && runId === parkedRunId) {
+                      statusReadCount += 1;
+                      return storedWorkflowStatus;
+                    }
+                    return null;
+                  },
+                  getWorkflowRunById: async ({ workflowName, runId }: any) =>
+                    workflowName === 'durable-agentic-loop' && runId === parkedRunId
+                      ? {
+                          runId,
+                          snapshot: {
+                            status: storedWorkflowStatus,
+                            context: { input: { __workflowKind: 'durable-agent', agentId: 'agent-a' } },
+                          },
+                        }
+                      : null,
+                  supportsRunFencing: async () => true,
+                  getRunOwnership: async ({ runId }: any) => {
+                    if (runId === parkedRunId) {
+                      ownershipCheckCount += 1;
+                      if (claimLive) {
+                        return {
+                          runId: parkedRunId,
+                          ownerId: 'remote-owner',
+                          generation: 1,
+                          live: true,
+                          expiresAt: new Date(Date.now() + 60_000),
+                        };
+                      }
+                    }
+                    return null;
+                  },
+                }
+              : undefined,
+        }),
+      }),
+    } as unknown as Agent<any, any, any, any>;
+
+    const sub1 = await observerRuntime.subscribeToThread(agentA, { resourceId, threadId: thread1 }, pubsub);
+    try {
+      // 1. S1 parks with live claim -> S2 resumes (status = 'running') -> S2 suspends again & claim releases.
+      await pubsub.publish(topic1, {
+        type: 'run-registered',
+        runId: parkedRunId,
+        data: {
+          type: 'run-registered',
+          runId: parkedRunId,
+          streamId: 'seg-1',
+          streamSeq: 1,
+          sourceId: 'remote-host',
+          leaseOwner: owner1,
+          agentId: 'agent-a',
+        },
+      });
+      await pubsub.publish(topic1, {
+        type: 'run-suspended',
+        runId: parkedRunId,
+        data: { type: 'run-suspended', runId: parkedRunId, streamId: 'seg-1', leaseOwner: owner1 },
+      });
+      await vi.waitFor(() =>
+        expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId: thread1 }, pubsub)).toBe(parkedRunId),
+      );
+      // Wait for subscribeToThread's run-suspended handler to finish checking storage and marking S1 suspended.
+      await vi.waitFor(() => expect(statusReadCount).toBeGreaterThanOrEqual(1));
+      await nextTick();
+
+      const waitOptions = {
+        runId: 'takeover-after-resuspend',
+        memory: { thread: thread1, resource: resourceId },
+      };
+      const takeoverPromise = observerRuntime.waitForThreadRunReservation(waitOptions, pubsub, 'agent-a', agentA);
+
+      // Wait until takeover polling has actually checked S1's live workflow ownership claim and entered
+      // `#waitForRemoteRunOrTakeover`, then resume as S2 (`running`) so the next poll observes `not-suspended`.
+      await vi.waitFor(() => expect(ownershipCheckCount).toBeGreaterThanOrEqual(1));
+      storedWorkflowStatus = 'running';
+      pubsub.owners.set(key1, owner2);
+      await pubsub.publish(topic1, {
+        type: 'run-registered',
+        runId: parkedRunId,
+        data: {
+          type: 'run-registered',
+          runId: parkedRunId,
+          streamId: 'seg-2',
+          streamSeq: 2,
+          sourceId: 'remote-host',
+          leaseOwner: owner2,
+          agentId: 'agent-a',
+        },
+      });
+      const readsBeforeRunningPoll = statusReadCount;
+      await vi.waitFor(() => expect(statusReadCount).toBeGreaterThan(readsBeforeRunningPoll));
+
+      // Now S2 suspends again and releases its workflow claim while keeping its renewable thread lease.
+      storedWorkflowStatus = 'suspended';
+      claimLive = false;
+      await pubsub.publish(topic1, {
+        type: 'run-suspended',
+        runId: parkedRunId,
+        data: { type: 'run-suspended', runId: parkedRunId, streamId: 'seg-2', leaseOwner: owner2 },
+      });
+
+      await takeoverPromise;
+      expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId: thread1 }, pubsub)).toBe(
+        'takeover-after-resuspend',
+      );
+      observerRuntime.releaseThreadRunReservation('takeover-after-resuspend', pubsub);
+      await vi.waitFor(() => expect(pubsub.owners.get(key1)).toBeUndefined());
+
+      // 2. Successful takeover collision: T1 delays transferLease for runId R; T2 reserves & claims R meanwhile.
+      // When T1's transferLease resolves, T1 must reject, release ONLY its unadopted attempt token on T1,
+      // and leave T2's reservation and lease completely intact.
+      const collidingRunId = 'colliding-run-id-R';
+      pubsub.owners.set(key1, owner2);
+      await pubsub.publish(topic1, {
+        type: 'run-registered',
+        runId: parkedRunId,
+        data: {
+          type: 'run-registered',
+          runId: parkedRunId,
+          streamId: 'seg-3',
+          streamSeq: 3,
+          sourceId: 'remote-host',
+          leaseOwner: owner2,
+          agentId: 'agent-a',
+        },
+      });
+      await pubsub.publish(topic1, {
+        type: 'run-suspended',
+        runId: parkedRunId,
+        data: { type: 'run-suspended', runId: parkedRunId, streamId: 'seg-3', leaseOwner: owner2 },
+      });
+      await vi.waitFor(() =>
+        expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId: thread1 }, pubsub)).toBe(parkedRunId),
+      );
+
+      let atTransfer!: () => void;
+      const transferPending = new Promise<void>(resolve => {
+        atTransfer = resolve;
+      });
+      let releaseTransfer!: (won: boolean) => void;
+      const transferGate = new Promise<boolean>(resolve => {
+        releaseTransfer = resolve;
+      });
+      let capturedAttemptOwner: string | undefined;
+      const releasedTokens: Array<{ key: string; owner: string }> = [];
+      const origTransfer = pubsub.transferLease.bind(pubsub);
+      const origRelease = pubsub.releaseLease.bind(pubsub);
+      const transferSpy = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+        if (k === key1) {
+          capturedAttemptOwner = to;
+          pubsub.owners.set(k, to);
+          atTransfer();
+          return await transferGate;
+        }
+        return origTransfer(k, from, to, ttl);
+      });
+      const releaseSpy = vi.spyOn(pubsub, 'releaseLease').mockImplementation(async (k, o) => {
+        releasedTokens.push({ key: k, owner: o });
+        return origRelease(k, o);
+      });
+
+      let releaseT2: (() => void) | undefined;
+      try {
+        const t1Takeover = observerRuntime.waitForThreadRunReservation(
+          { runId: collidingRunId, memory: { thread: thread1, resource: resourceId } },
+          pubsub,
+          'agent-a',
+          agentA,
+        );
+        await transferPending;
+
+        // Meanwhile T2 reserves and claims the same collidingRunId in the same runtime.
+        releaseT2 = observerRuntime.reserveRun(
+          { runId: collidingRunId, memory: { thread: thread2, resource: resourceId } },
+          pubsub,
+          'agent-a',
+        );
+        expect(releaseT2).toBeDefined();
+        const t2LeaseOwner = `mastra-thread-owner:${JSON.stringify([collidingRunId, 'local-t2', 'tok-2'])}`;
+        pubsub.owners.set(key2, t2LeaseOwner);
+        await pubsub.acquireLease(key2, t2LeaseOwner, 30_000);
+
+        // Release T1's delayed successful transfer ack.
+        releaseTransfer(true);
+        await expect(t1Takeover).rejects.toThrow(/already reserved for another thread/i);
+        expect(capturedAttemptOwner).toBeTruthy();
+        expect(releasedTokens.some(r => r.key === key1 && r.owner === capturedAttemptOwner)).toBe(true);
+        expect(releasedTokens.some(r => r.key === key2)).toBe(false);
+        expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId: thread2 }, pubsub)).toBe(collidingRunId);
+        expect(pubsub.owners.get(key2)).toBe(t2LeaseOwner);
+      } finally {
+        releaseTransfer(false);
+        releaseT2?.();
+        transferSpy.mockRestore();
+        releaseSpy.mockRestore();
+      }
+
+      // 3. retargetReservedRun keeps deferAfterPendingWrites synchronized with the retargeted thread key.
+      const retargetRunId = 'retarget-defer-write-run';
+      const origThread = 'retarget-origin-thread';
+      const destThread = 'retarget-dest-thread';
+      const releaseRetarget = observerRuntime.reserveRun(
+        { runId: retargetRunId, memory: { thread: origThread, resource: resourceId } },
+        pubsub,
+        'agent-a',
+      );
+      expect(releaseRetarget).toBeDefined();
+      const tracker = observerRuntime.trackPreparationAbort(retargetRunId, pubsub);
+      try {
+        expect(
+          observerRuntime.retargetReservedRun(
+            retargetRunId,
+            { resourceId, threadId: origThread },
+            { resourceId, threadId: destThread },
+            pubsub,
+            'agent-a',
+          ),
+        ).toBe(true);
+        const finishWrite = tracker.beginWrite();
+        expect(finishWrite).toBeDefined();
+        let hookRan = false;
+        expect(
+          tracker.deferAfterPendingWrites(async () => {
+            hookRan = true;
+          }),
+        ).toBe(true);
+        expect(hookRan).toBe(false);
+        finishWrite!();
+        await vi.waitFor(() => expect(hookRan).toBe(true));
+      } finally {
+        tracker.finish();
+        releaseRetarget?.();
+      }
+    } finally {
+      sub1.unsubscribe();
+    }
+  });
 });

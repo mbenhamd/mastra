@@ -1176,6 +1176,9 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           expect(await (agent as any).executionEngine.cancelParkedRun(runId, bindingA)).toBe(false);
           expect(persistSpy).not.toHaveBeenCalled();
           expect(await storedStatus()).toBe('suspended');
+          // Acknowledged abort must NOT report success while storage refuses cancellation and keeps the run suspended.
+          expect(await agent.__abortRunAcknowledged(runId)).toBe(false);
+          expect(await storedStatus()).toBe('suspended');
         } finally {
           persistSpy.mockRestore();
           genWriteSpy.mockRestore();
@@ -1268,6 +1271,109 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           deleteSpy.mockRestore();
           publishSpy.mockRestore();
           stopped.cleanup?.();
+        }
+      },
+    );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'prevents a delayed initial loadRunSnapshot in cancelFencedSuspendedRun from publishing abort onto a reused runId after direct deletion completes',
+      async () => {
+        const threadScope = { memory: { thread: `t-delayed-snap-${crypto.randomUUID()}`, resource: 'r-delayed-snap' } };
+        const stopped = await streamToApproval(agent, threadScope);
+        await suspensionStored();
+        const workflows = (await storage.getStore('workflows'))!;
+        const engineRef = (agent as any).executionEngine;
+
+        // Pause direct deletion after cancellation so a concurrent fenced refusal can capture
+        // canceled A from its initial loadRunSnapshot, then withhold returning that snapshot
+        // until direct deletion finishes and execution B reuses the same public runId.
+        const origDelete = workflows.deleteWorkflowRunById.bind(workflows);
+        let atLoopDelete!: () => void;
+        const loopDeleteEntered = new Promise<void>(resolve => {
+          atLoopDelete = resolve;
+        });
+        let releaseLoopDelete!: () => void;
+        const loopDeleteGate = new Promise<void>(resolve => {
+          releaseLoopDelete = resolve;
+        });
+        let deleteCompleted = false;
+        const deleteSpy = vi.spyOn(workflows, 'deleteWorkflowRunById').mockImplementation(async args => {
+          if (args.workflowName === DurableStepIds.AGENTIC_LOOP && args.runId === runId && !deleteCompleted) {
+            atLoopDelete();
+            await loopDeleteGate;
+            await origDelete(args);
+            deleteCompleted = true;
+            return;
+          }
+          return origDelete(args);
+        });
+
+        const origLoad = engineRef.loadRunSnapshot.bind(engineRef);
+        let snapshotCaptured!: () => void;
+        const capturedInitialCanceled = new Promise<void>(resolve => {
+          snapshotCaptured = resolve;
+        });
+        let releaseDelayedSnapshot!: () => void;
+        const delayedSnapshotGate = new Promise<void>(resolve => {
+          releaseDelayedSnapshot = resolve;
+        });
+        let delayedOnce = false;
+        const loadSpy = vi.spyOn(engineRef, 'loadRunSnapshot').mockImplementation(async (id: string) => {
+          const snap = await origLoad(id);
+          if (!delayedOnce && id === runId && snap?.status === 'canceled') {
+            delayedOnce = true;
+            snapshotCaptured();
+            await delayedSnapshotGate;
+          }
+          return snap;
+        });
+
+        let abortPublishedAfterReuse = false;
+        let reusedStarted = false;
+        const origPublish = pubsub.publish.bind(pubsub);
+        const publishSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event: any, options) => {
+          if (event?.type === 'abort' && reusedStarted) {
+            abortPublishedAfterReuse = true;
+          }
+          return origPublish(topic, event, options);
+        });
+
+        let successor: Awaited<ReturnType<typeof streamToApproval>> | undefined;
+        try {
+          const stopping = stopped.abort();
+          await loopDeleteEntered;
+
+          // Fenced refusal reads canceled A, then pauses before returning that snapshot.
+          const delayedRefusal = answerOf(approve(agent, threadScope));
+          await capturedInitialCanceled;
+
+          // Complete direct deletion so the deletion barrier disappears and storage is empty.
+          releaseLoopDelete();
+          await stopping;
+          expect(await storedRun()).toBeFalsy();
+
+          // Start a brand-new execution B reusing the exact same public runId.
+          reusedStarted = true;
+          successor = await streamToApproval(agent, threadScope);
+          await suspensionStored();
+
+          // Now release A's delayed initial snapshot read: cancelFencedSuspendedRun must revalidate
+          // storage + rebinding and NOT publish A's abort onto B's run topic.
+          releaseDelayedSnapshot();
+          expect(await delayedRefusal).toBe('AGENT_RESUME_ABORTED_RUN');
+          expect(abortPublishedAfterReuse).toBe(false);
+          expect(await storedStatus()).toBe('suspended');
+          const successorResumed = await approve(agent, threadScope);
+          expect(successorResumed).toContain('tool-result');
+          expect(transfers).toEqual([5]);
+        } finally {
+          releaseLoopDelete();
+          releaseDelayedSnapshot();
+          deleteSpy.mockRestore();
+          loadSpy.mockRestore();
+          publishSpy.mockRestore();
+          stopped.cleanup?.();
+          successor?.cleanup?.();
         }
       },
     );

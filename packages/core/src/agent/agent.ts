@@ -14348,8 +14348,10 @@ export class Agent<
     // Read before the abort, whose cleanup can drop the registry entry.
     const heldByCaller = this.executionRunRegistry.has(runId) || getRunRegistryEntry(runId, this.#mastra) !== undefined;
     const heldBindingId = this.#heldRuntimeBindingId(runId);
+    const runPubSub = this.#runPubSub(runId);
+    const wasParked = agentThreadStreamRuntime.isRunParked(runId, runPubSub);
     let parkedCancel: Promise<boolean> | undefined;
-    const held = agentThreadStreamRuntime.abortRun(runId, this.#runPubSub(runId), {
+    const held = agentThreadStreamRuntime.abortRun(runId, runPubSub, {
       heldByCaller,
       runtimeBindingId: heldBindingId,
       // A storage-backed parked run is closed once canceled, before its thread is checked for pending work.
@@ -14360,16 +14362,43 @@ export class Agent<
           () => undefined,
         ),
     });
+    const isStillSuspendedInStorage = async (bindingId: string | undefined): Promise<boolean> => {
+      const snapshot = await this.executionEngine.loadRunSnapshot(runId).catch(() => undefined);
+      return (
+        snapshot?.status === 'suspended' &&
+        (bindingId === undefined || getDurableWorkflowInput(snapshot)?.runtimeBindingId === bindingId)
+      );
+    };
     if (held) {
       engine.abortLocalExecution(runId, this.executionRunRegistry, this.#mastra);
-      void this.requestRemoteAbort(runId);
+      if (!wasParked) void this.requestRemoteAbort(runId);
       // The runtime closes only a storage-backed parked run, through `closeStoredRun`.
-      await (parkedCancel ?? this.cancelParkedExecution(runId, heldBindingId));
+      const canceled = await (parkedCancel ?? this.cancelParkedExecution(runId, heldBindingId));
+      if (!canceled) {
+        if (await isStillSuspendedInStorage(heldBindingId)) {
+          // Storage still holds this execution `suspended` (for example, a non-concurrent adapter
+          // lacking atomic execution-generation snapshot guards). Never report abort success while
+          // the parked run remains un-canceled in storage.
+          return false;
+        }
+        if (wasParked) {
+          const runtimeBindingId = heldBindingId ?? (await this.#resolveStoredRuntimeBindingId(runId));
+          return runtimeBindingId
+            ? requestBoundAcknowledgedAbort(pubsub, runId, runtimeBindingId)
+            : requestAcknowledgedAbort(pubsub, runId);
+        }
+      }
+      if (wasParked) void this.requestRemoteAbort(runId);
       return true;
     }
     try {
       const runtimeBindingId = heldBindingId ?? (await this.#resolveStoredRuntimeBindingId(runId));
       const canceled = await this.cancelParkedExecution(runId, runtimeBindingId);
+      if (!canceled && (await isStillSuspendedInStorage(runtimeBindingId))) {
+        // Storage refused to cancel the parked execution (e.g. unsupported non-concurrent adapter).
+        // Do not ask the parked run's remote abort listener to falsely confirm cancellation.
+        return false;
+      }
       const acknowledged = runtimeBindingId
         ? await requestBoundAcknowledgedAbort(pubsub, runId, runtimeBindingId)
         : await requestAcknowledgedAbort(pubsub, runId);
@@ -19499,32 +19528,32 @@ export class Agent<
         // verifying no deletion is active) so concurrent direct aborts wait for our publication
         // before entering `#inFlightStoppedDeletes`.
         const operation = (async () => {
-          let canceledSnapshot = snapshot.status === 'canceled' ? snapshot : undefined;
-          if (!canceledSnapshot) {
-            const canceled = await this.cancelParkedExecution(runId, runtimeBindingId);
-            // Wait for any concurrent local cancel (signal close + terminal publication) before checking storage.
-            await this.#waitForParkedCancelBarriers(runId, runtimeBindingId);
-            if (canceled) {
-              canceledSnapshot = { ...snapshot, status: 'canceled' as const };
-            } else {
-              // Another caller may have canceled (or resumed) the run while we were reading it.
-              // Only proceed if the exact matching execution is now canceled in storage.
-              const latest = await this.executionEngine.loadRunSnapshot(runId);
-              if (
-                latest?.status !== 'canceled' ||
-                getDurableWorkflowInput(latest)?.runtimeBindingId !== runtimeBindingId
-              ) {
-                return;
-              }
-              canceledSnapshot = latest;
-            }
-          } else {
-            await this.#waitForParkedCancelBarriers(runId, runtimeBindingId);
+          if (snapshot.status !== 'canceled') {
+            await this.cancelParkedExecution(runId, runtimeBindingId);
+          }
+          // Wait for any concurrent local cancel (signal close + terminal publication) before revalidating storage.
+          await this.#waitForParkedCancelBarriers(runId, runtimeBindingId);
+          // Revalidate the stored execution inside the coalesced operation before publishing any
+          // abort terminal. A delayed initial `loadRunSnapshot` can resolve after direct deletion
+          // already finished and another execution reused `runId`; publishing then would emit A's
+          // abort onto B's run topic.
+          if (runtimeBindingId !== undefined && this.#isRunIdReboundFrom(runId, runtimeBindingId)) {
+            return;
+          }
+          const latest = await this.executionEngine.loadRunSnapshot(runId);
+          if (latest?.status !== 'canceled' || getDurableWorkflowInput(latest)?.runtimeBindingId !== runtimeBindingId) {
+            return;
+          }
+          if (runtimeBindingId !== undefined && this.#isRunIdReboundFrom(runId, runtimeBindingId)) {
+            return;
           }
           // Always ensure the shared abort terminal has finished publishing before freeing the run ID.
           // This is a fast no-op if the winning cancel already published, joins if still in flight,
           // and throws on publish failure so the canceled row stays for a retry.
-          const canceledWrite = await this.#producedRunWrite(runId, { latest: true, snapshot: canceledSnapshot });
+          const canceledWrite = await this.#producedRunWrite(runId, { latest: true, snapshot: latest });
+          if (runtimeBindingId !== undefined && this.#isRunIdReboundFrom(runId, runtimeBindingId)) {
+            return;
+          }
           await this.#durableRuntime.publishCanceledRunTerminal(
             runId,
             runtimeBindingId,
