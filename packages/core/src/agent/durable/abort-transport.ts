@@ -263,11 +263,12 @@ export async function ensureRemoteAbortListener(
 export async function releaseRemoteAbortListener(
   runId: string,
   mastra?: Mastra,
-  expectedEntry?: RunRegistryEntry,
+  expected?: { entry?: RunRegistryEntry; listener?: RunRegistryEntry['remoteAbortListener'] },
 ): Promise<void> {
-  const entry = expectedEntry ?? getRunRegistryEntry(runId, mastra);
+  const entry = expected?.entry ?? getRunRegistryEntry(runId, mastra);
   const listener = entry?.remoteAbortListener;
   if (!entry || !listener) return;
+  if (expected && 'listener' in expected && listener !== expected.listener) return;
   entry.remoteAbortListener = undefined;
   await listener.detach();
 }

@@ -165,9 +165,10 @@ export class DurableRunRuntime {
     runtimeBindingId: string | undefined,
     pubsub: PubSub,
     aroundPublish?: TerminalPublishWrapper,
+    generation?: number,
   ): Promise<void> {
     try {
-      await this.publishCanceledRunTerminal(runId, runtimeBindingId, pubsub, aroundPublish);
+      await this.publishCanceledRunTerminal(runId, runtimeBindingId, pubsub, aroundPublish, generation);
     } catch (error) {
       this.#mastra?.getLogger?.()?.warn?.(`Failed to publish the abort of canceled run ${runId}`, { runId, error });
     }
@@ -177,12 +178,14 @@ export class DurableRunRuntime {
    * Concurrent callers share the abort publication so none can delete the canceled run
    * and free its ID while its terminal is still in flight. A failed publish can be retried.
    * @param aroundPublish - Runs the publish, so a produced thread stream gets the abort before it and its end after it
+   * @param generation - Claim generation to tag the abort event with so a newer execution's reader drops a delayed abort
    */
   async publishCanceledRunTerminal(
     runId: string,
     runtimeBindingId: string | undefined,
     pubsub: PubSub,
     aroundPublish?: TerminalPublishWrapper,
+    generation?: number,
   ): Promise<void> {
     const execution = runtimeBindingId ?? runId;
     if (this.#canceledRunTerminals.has(execution)) return;
@@ -191,8 +194,15 @@ export class DurableRunRuntime {
 
     const publication = Promise.resolve().then(async () => {
       const data = { steps: [], text: '' };
-      const publish = () => emitAbortEvent(pubsub, runId, data);
-      await (aroundPublish ? aroundPublish(publish, { type: AgentStreamEventTypes.ABORT, runId, data }) : publish());
+      const publish = () => emitAbortEvent(pubsub, runId, data, generation);
+      await (aroundPublish
+        ? aroundPublish(publish, {
+            type: AgentStreamEventTypes.ABORT,
+            runId,
+            data,
+            ...(generation !== undefined ? { generation } : {}),
+          })
+        : publish());
       if (!this.registry.get(runId) && !getRunRegistryEntry(runId, this.#mastra)) {
         this.#abortsOnReleasedTopics.add(runId);
         if (this.#abortsOnReleasedTopics.size > 1000) {

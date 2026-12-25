@@ -19,8 +19,9 @@ import { ensureRemoteAbortListener, requestBoundAcknowledgedAbort } from '../abo
 import { AgentControlEventTypes, AgentStreamEventTypes, DurableStepIds } from '../constants';
 import { DurableAgent } from '../durable-agent';
 import { EventedAgent } from '../evented-agent';
-import { setExecutionClaim } from '../execution-fence';
+import { ExecutionFence, setExecutionClaim } from '../execution-fence';
 import { deleteRunRegistryEntry, getRunRegistryEntry, setRunRegistryEntry } from '../run-registry';
+import { createDurableAgentStream } from '../stream-adapter';
 
 const TOOL_CALL_ID = 'call-1';
 const MEMORY = { resource: 'customer', thread: 'transfers' };
@@ -2032,6 +2033,130 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             }
           }
 
+          // Unbound ownership prevalidation paused on storage read while A releases its reservation and
+          // same-agent B reserves + prepares the same runId: must detect the new reservation token /
+          // prepared run and fail closed without aborting B's preparation.
+          const unboundResRunId = `${runId}-unbound-res-race`;
+          const resThread = { resource: 'customer', thread: `res-race-${unboundResRunId}` };
+          const agentABus = agentA.getPubSub()!;
+          await workflows.persistWorkflowSnapshot({
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            runId: unboundResRunId,
+            snapshot: {
+              runId: unboundResRunId,
+              status: 'running',
+              executionGeneration: 'gen-unbound-res-a',
+              value: {},
+              context: {
+                input: {
+                  __workflowKind: 'durable-agent',
+                  runId: unboundResRunId,
+                  agentId: 'sibling-agent-a',
+                },
+              },
+              serializedStepGraph: [],
+              activePaths: [],
+              activeStepsPath: {},
+              suspendedPaths: {},
+              resumeLabels: {},
+              waitingPaths: {},
+              timestamp: Date.now(),
+            } as any,
+          });
+          const ctrlUnboundA = new AbortController();
+          setRunRegistryEntry(
+            unboundResRunId,
+            {
+              isPlaceholder: true,
+              abortController: ctrlUnboundA,
+              abortSignal: ctrlUnboundA.signal,
+            } as any,
+            sharedMastra,
+          );
+          const releaseResA = agentThreadStreamRuntime.reserveRun(
+            { runId: unboundResRunId, memory: resThread } as any,
+            agentABus,
+            'sibling-agent-a',
+          );
+          let releaseResB: (() => void) | undefined;
+          let prepSignalB: AbortSignal | undefined;
+          const origGetRunRes = workflows.getWorkflowRunById.bind(workflows);
+          let atUnboundResRead!: () => void;
+          const unboundResReadEntered = new Promise<void>(resolve => {
+            atUnboundResRead = resolve;
+          });
+          let releaseUnboundResRead!: () => void;
+          const unboundResReadGate = new Promise<void>(resolve => {
+            releaseUnboundResRead = resolve;
+          });
+          const unboundResReadSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockImplementation(async args => {
+            if (args.runId === unboundResRunId) {
+              atUnboundResRead();
+              await unboundResReadGate;
+            }
+            return origGetRunRes(args);
+          });
+          try {
+            const ackPromise = agentA.__abortRunAcknowledged(unboundResRunId);
+            await unboundResReadEntered;
+            // Release A's reservation and install same-agent B's fresh reservation + preparation.
+            releaseResA?.();
+            releaseResB = agentThreadStreamRuntime.reserveRun(
+              { runId: unboundResRunId, memory: resThread } as any,
+              agentABus,
+              'sibling-agent-a',
+            );
+            const prepB = agentThreadStreamRuntime.prepareRunOptions(
+              { runId: unboundResRunId, memory: resThread } as any,
+              agentABus,
+              undefined,
+              undefined,
+              'sibling-agent-a',
+            );
+            prepSignalB = prepB.abortSignal;
+            releaseUnboundResRead();
+            expect(await ackPromise).toBe(false);
+            expect(prepSignalB?.aborted).toBe(false);
+          } finally {
+            releaseUnboundResRead();
+            unboundResReadSpy.mockRestore();
+            releaseResA?.();
+            releaseResB?.();
+            deleteRunRegistryEntry(unboundResRunId, sharedMastra);
+          }
+
+          // Registered owner A (threadRunsById) must NOT mask a coexisting foreign threadless preparation
+          // from sibling B (preparedRunsById): agentA's acknowledged abort must validate EVERY locally
+          // affected owner before mutating either record.
+          const coexistingRunId = `${runId}-coexisting-owners`;
+          const coexistingThread = { resource: 'customer', thread: `coexist-${coexistingRunId}` };
+          const runCoexistA = await agentA.stream('Transfer 19', {
+            runId: coexistingRunId,
+            memory: coexistingThread,
+          });
+          let prepCoexistB: { abortSignal?: AbortSignal } | undefined;
+          try {
+            for await (const chunk of runCoexistA.fullStream) {
+              if (chunk.type === 'tool-call-approval') break;
+            }
+            expect(agentThreadStreamRuntime.hasThreadRun(coexistingRunId, agentABus)).toBe(true);
+            prepCoexistB = agentThreadStreamRuntime.prepareRunOptions(
+              { runId: coexistingRunId } as any,
+              agentABus,
+              undefined,
+              undefined,
+              'sibling-agent-b',
+            );
+            expect(
+              agentThreadStreamRuntime.hasForeignLocalRunOwner(coexistingRunId, 'sibling-agent-a', agentABus),
+            ).toBe(true);
+            expect(await agentA.__abortRunAcknowledged(coexistingRunId)).toBe(false);
+            expect(prepCoexistB.abortSignal?.aborted).toBe(false);
+          } finally {
+            agentThreadStreamRuntime.abortRun(coexistingRunId, agentABus, { expectedAgentId: 'sibling-agent-b' });
+            (runCoexistA as any)?.cleanup?.();
+          }
+
           // Production threadless resumes (both approveToolCall -> agent.ts:16834 and approveToolCallGenerate ->
           // agent.ts:2161): a plain sibling agent sharing the same Mastra bus pauses inside #execute right after
           // prepareRunOptions (which omits abortHandoff on resumes) with no memory/thread; sibling durable agentA
@@ -2160,9 +2285,9 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             }
           }
 
-          // Agent B's parked run remains completely live and approves cleanly.
+          // Agent B's parked run remains completely live and approves cleanly (exact ordered transfers, no duplicates).
           expect(await answerOf(approve(agentB, { memory: MEMORY }))).toContain('finish');
-          expect(transfers).toContain(11);
+          expect(transfers).toEqual([13, 17, 11]);
         } finally {
           publishSpy.mockRestore();
           cancelSpyA.mockRestore();
@@ -2414,6 +2539,37 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           }
         });
 
+        // 3c. Initial strict read sees NO stored row (`stored: false`), then foreign unbound B appears in
+        // storage with a live listener BEFORE cancelParkedExecution runs: must fail closed without publishing
+        // a bare-runId remote abort against B.
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId,
+          snapshot: {
+            ...foreignSuspendedB(),
+            status: 'running',
+          } as any,
+        });
+        await onOtherServer(async other => {
+          let foreignListenerCalled = false;
+          const unsubForeign = await subscribeToAbortRequests(other.agent.getPubSub()!, runId, () => {
+            foreignListenerCalled = true;
+          });
+          const publishSpy = vi.spyOn(other.agent.getPubSub()!, 'publish');
+          const getRunOnceSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce(null);
+          try {
+            expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+            expect(foreignListenerCalled).toBe(false);
+            expect(
+              publishSpy.mock.calls.filter(([, ev]) => ev?.type === AgentControlEventTypes.ABORT_REQUEST),
+            ).toHaveLength(0);
+          } finally {
+            getRunOnceSpy.mockRestore();
+            publishSpy.mockRestore();
+            await unsubForeign();
+          }
+        });
+
         // 4. Successful legacy unbound cancellation followed by foreign replacement before cleanup/remote-abort:
         // must NOT publish terminal announcement on B's run topic, must NOT release B's listener, and must NOT
         // send a bare-runId remote abort to B.
@@ -2448,9 +2604,11 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           }
         });
 
-        // 5. Replacement B installs a live registry remoteAbortListener WHILE A's announceCanceledRun
-        // terminal publication is blocked: A's cleanup must NOT detach B's listener (verified via
-        // requestBoundAcknowledgedAbort reaching B's listener after A settles).
+        // 5. Replacement B installs a live registry remoteAbortListener (both on a new entry AND stamped
+        // in-place onto A's existing unbound placeholder object) AND attaches an actual run-stream reader
+        // (with minGeneration: 9) WHILE A's announceCanceledRun terminal publication is blocked:
+        // A's delayed ABORT must carry A's captured generation so B's reader drops it and stays open,
+        // and A's cleanup must NOT detach B's listener.
         await workflows.persistWorkflowSnapshot({
           workflowName: DurableStepIds.AGENTIC_LOOP,
           runId,
@@ -2460,6 +2618,10 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           const otherBus = other.agent.getPubSub()!;
           const rawOtherBus = otherBus.__rawBus();
           const origPublish = rawOtherBus.publish.bind(rawOtherBus);
+          // Seed an unbound placeholder for A (with no listener yet) BEFORE abort starts so A captures it.
+          const placeholderA = { isPlaceholder: true } as any;
+          setRunRegistryEntry(runId, placeholderA, other.mastra);
+
           let atAbortPublish!: () => void;
           const abortPublishEntered = new Promise<void>(resolve => {
             atAbortPublish = resolve;
@@ -2468,20 +2630,26 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           const abortPublishGate = new Promise<void>(resolve => {
             releaseAbortPublish = resolve;
           });
+          let publishedAbortGeneration: unknown;
           let holdOnce = true;
           const publishSpy = vi.spyOn(rawOtherBus, 'publish').mockImplementation(async (topic, event, options) => {
             if (holdOnce && topic === AGENT_STREAM_TOPIC(runId) && event?.type === AgentStreamEventTypes.ABORT) {
               holdOnce = false;
+              publishedAbortGeneration = (event as { generation?: unknown }).generation;
               atAbortPublish();
               await abortPublishGate;
             }
             return origPublish(topic, event, options);
           });
+          let readerBCleanup: (() => Promise<void>) | undefined;
           try {
             const ackPromise = other.agent.__abortRunAcknowledged(runId);
             await abortPublishEntered;
+            expect(typeof publishedAbortGeneration).toBe('number');
+            expect(publishedAbortGeneration as number).toBeLessThan(9);
 
-            // While A's terminal publication is in flight, replacement B installs a registry listener.
+            // While A's terminal publication is in flight, replacement B stamps its binding + listener
+            // IN-PLACE onto that same placeholder object AND opens B's actual run-stream reader (minGeneration: 9).
             await ensureRemoteAbortListener(
               otherBus,
               runId,
@@ -2491,13 +2659,59 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               'other-agent',
             );
             const entryB = getRunRegistryEntry(runId, other.mastra);
+            expect(entryB).toBe(placeholderA);
+            expect(entryB?.runtimeBindingId).toBe('binding-replacement-b-5');
             expect(entryB?.remoteAbortListener).toBeDefined();
             expect(entryB?.abortController?.signal.aborted).toBe(false);
 
+            let readerBAborted = false;
+            const readerB = createDurableAgentStream({
+              pubsub: otherBus,
+              runId,
+              minGeneration: 9,
+              messageId: 'msg-reader-b-5',
+              model: { modelId: 'test', provider: 'test', version: 'v3' },
+              onAbort: () => {
+                readerBAborted = true;
+              },
+            });
+            readerBCleanup = readerB.cleanup;
+            await readerB.ready;
+            const readerBChunks: any[] = [];
+            const readerBConsume = (async () => {
+              for await (const chunk of readerB.output.fullStream) readerBChunks.push(chunk);
+            })();
+
+            // Release A's delayed ABORT publication while B's reader is live.
             releaseAbortPublish();
             expect(await ackPromise).toBe(true);
 
-            // Replacement B's listener must still be attached and responsive after A's cleanup finishes.
+            // Publish B's own chunk + finish at generation 9: B's reader MUST still be open and receive them!
+            await origPublish(AGENT_STREAM_TOPIC(runId), {
+              type: AgentStreamEventTypes.CHUNK,
+              runId,
+              generation: 9,
+              data: { type: 'text-delta', runId, from: 'AGENT', payload: { id: 't1', text: 'alive-B' } },
+            } as any);
+            await origPublish(AGENT_STREAM_TOPIC(runId), {
+              type: AgentStreamEventTypes.FINISH,
+              runId,
+              generation: 9,
+              data: {
+                stepResult: { reason: 'stop', warnings: [], isContinued: false },
+                output: {
+                  usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                  steps: [],
+                  text: 'alive-B',
+                },
+              },
+            } as any);
+            await readerBConsume;
+            expect(readerBAborted).toBe(false);
+            expect(readerBChunks.some(c => c.type === 'abort')).toBe(false);
+            expect(readerBChunks.some(c => c.type === 'text-delta' && c.payload?.text === 'alive-B')).toBe(true);
+
+            // Replacement B's in-place listener must still be attached and responsive after A's cleanup finishes.
             expect(getRunRegistryEntry(runId, other.mastra)).toBe(entryB);
             expect(entryB?.remoteAbortListener).toBeDefined();
             expect(entryB?.abortController?.signal.aborted).toBe(false);
@@ -2506,6 +2720,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           } finally {
             releaseAbortPublish();
             publishSpy.mockRestore();
+            await readerBCleanup?.();
             getRunRegistryEntry(runId, other.mastra)?.cleanup?.();
             deleteRunRegistryEntry(runId, other.mastra);
           }
@@ -2780,6 +2995,107 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           await crossServer.mastra.shutdown();
           await crossProcessBus.close();
         }
+
+        // Part C: Pause A's real closeSignalRun AFTER beforeClose succeeds, let replacement B take over
+        // the execution fence (higher generation) and reopen `(threadA, runId)` with a taken signal, then
+        // release A's delayed closeSignalRun. The storage run fence must atomically reject A's stale close
+        // without clearing B's signalRunIds marker or returning B's taken signal back to pending.
+        const fencedCloseRunId = `${runId}-fenced-signal-close`;
+        await memoryStore.setSignalRun({ threadId: threadA, runId: fencedCloseRunId });
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId: fencedCloseRunId,
+          snapshot: {
+            ...legacySnapA,
+            runId: fencedCloseRunId,
+            executionGeneration: 'gen-evented-fenced-a',
+            context: {
+              input: {
+                __workflowKind: 'durable-agent',
+                runId: fencedCloseRunId,
+                agentId: 'teller',
+                signalsStored: true,
+                state: { threadId: threadA, resourceId: 'customer' },
+              },
+            },
+          } as any,
+        });
+        await onOtherServer(
+          async other => {
+            const origClose = memoryStore.closeSignalRun.bind(memoryStore);
+            let atCloseSignal!: () => void;
+            const closeSignalEntered = new Promise<void>(resolve => {
+              atCloseSignal = resolve;
+            });
+            let releaseCloseSignal!: () => void;
+            const closeSignalGate = new Promise<void>(resolve => {
+              releaseCloseSignal = resolve;
+            });
+            let closeSpyRejected = false;
+            const closeSpy = vi.spyOn(memoryStore, 'closeSignalRun').mockImplementation(async args => {
+              if (args.runId === fencedCloseRunId) {
+                atCloseSignal();
+                await closeSignalGate;
+              }
+              try {
+                return await origClose(args);
+              } catch (err) {
+                closeSpyRejected = true;
+                throw err;
+              }
+            });
+            let fenceB: ExecutionFence | undefined;
+            try {
+              const ackPromise = other.agent.__abortRunAcknowledged(fencedCloseRunId);
+              await closeSignalEntered;
+
+              // While A's closeSignalRun is paused AFTER beforeClose succeeded, replacement B takes over
+              // the run's execution fence, covers memory (raising the memory fence generation), and
+              // claims a signal on the same `(threadA, fencedCloseRunId)`.
+              fenceB = await ExecutionFence.claim({
+                workflowsStore: workflows,
+                agentId: 'teller',
+                runId: fencedCloseRunId,
+                mode: 'takeover',
+              });
+              await fenceB.coverMemory(memoryStore);
+              await fenceB.run(async () => {
+                await memoryStore.setSignalRun({ threadId: threadA, runId: fencedCloseRunId });
+                await memoryStore.enqueuePendingSignal({
+                  toRunId: fencedCloseRunId,
+                  message: {
+                    id: `sig-taken-by-b-${fencedCloseRunId}`,
+                    role: 'signal',
+                    threadId: threadA,
+                    resourceId: 'customer',
+                    createdAt: new Date(),
+                    content: { format: 2, parts: [{ type: 'text', text: 'taken by B' }] },
+                  } as any,
+                });
+                const claimedByB = await memoryStore.claimPendingSignals({
+                  threadId: threadA,
+                  runId: fencedCloseRunId,
+                  consumedIds: [],
+                });
+                expect(claimedByB.map(m => m.id)).toEqual([`sig-taken-by-b-${fencedCloseRunId}`]);
+              });
+
+              // Release A's delayed closeSignalRun: must fail atomically via RunFenceConflictError and
+              // leave B's signalRunIds marker + taken signal completely intact.
+              releaseCloseSignal();
+              expect(await ackPromise).toBe(true);
+              expect(closeSpyRejected).toBe(true);
+              expect(await memoryStore.getSignalRun({ threadId: threadA })).toBe(fencedCloseRunId);
+              // B's taken signal must NOT have been returned to pending.
+              expect(await memoryStore.listPendingSignals({ threadId: threadA })).toEqual([]);
+            } finally {
+              releaseCloseSignal();
+              closeSpy.mockRestore();
+              if (fenceB) await fenceB.settle(async () => {}).catch(() => {});
+            }
+          },
+          { memory: true },
+        );
       },
     );
   },

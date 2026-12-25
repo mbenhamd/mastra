@@ -129,7 +129,7 @@ import {
 } from './durable-stream-until-idle';
 import type { DurableStreamUntilIdleHandoff } from './durable-stream-until-idle';
 import { closeParkedStoredSignalRun } from './execution-engine';
-import type { StrictCancelIdentity } from './execution-engine';
+import type { CloseParkedSignalsOptions } from './execution-engine';
 import {
   DurableExecutionFenceError,
   EXECUTION_ABANDONED_ERROR_ID,
@@ -1981,10 +1981,10 @@ export class DurableAgent<
   protected override closeParkedStoredSignals(
     runId: string,
     runtimeBindingId?: string,
-    strictIdentity?: StrictCancelIdentity,
+    options?: CloseParkedSignalsOptions,
   ): Promise<boolean> | undefined {
     if (!this.__usesSharedRunLog()) return undefined;
-    return closeParkedStoredSignalRun(this.#mastra, runId, runtimeBindingId, strictIdentity);
+    return closeParkedStoredSignalRun(this.#mastra, runId, runtimeBindingId, options);
   }
 
   /** @internal */
@@ -6981,7 +6981,10 @@ export class DurableAgent<
                   (error.id === 'WORKFLOW_RUN_NOT_SUSPENDED' || error.id === 'WORKFLOW_RESUME_ALREADY_CLAIMED')
                 ) {
                   // An abort cancels the stored run the same way, and then no resume ran it.
-                  const canceled = await this.isRunCanceledInStorage(runId).catch(() => false);
+                  const canceledSnap = await workflowsStore
+                    ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
+                    .catch(() => undefined);
+                  const canceled = canceledSnap?.status === 'canceled';
                   const lost = canceled
                     ? this.abortedRunError(runId)
                     : new MastraError({
@@ -7001,6 +7004,19 @@ export class DurableAgent<
                   await executionFence.settle(async () => {});
                   for (const span of ownResumeSpans) span?.error({ error: lost, endSpan: true });
                   await failResumeStream(lost);
+                  // If storage confirmed THIS execution was canceled after `continueRun` unparked our
+                  // local thread record, finalize/release it so the thread does not remain wedged.
+                  if (
+                    canceled &&
+                    (runtimeBindingId === undefined ||
+                      (getDurableWorkflowInput(canceledSnap)?.runtimeBindingId === runtimeBindingId &&
+                        agentThreadStreamRuntime.getThreadRunBindingId(runId, this.getPubSub()) === runtimeBindingId))
+                  ) {
+                    agentThreadStreamRuntime.abortRun(runId, this.getPubSub(), {
+                      runtimeBindingId,
+                      expectedAgentId: this.id,
+                    });
+                  }
                   return;
                 }
                 throw error;

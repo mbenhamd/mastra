@@ -5,6 +5,8 @@ import type { MessageList } from '../message-list';
 import type { CreatedAgentSignal } from '../signals';
 import { pendingSignalsStoreOf, storedRowsToSignals } from '../stored-signals';
 import type { ThreadSignalsStore } from '../stored-signals';
+import { supportsRunFencing } from './execution-fence';
+import type { ExecutionFence } from './execution-fence';
 import { getRunRegistryEntry } from './run-registry';
 import type { DurableAgenticWorkflowInput } from './types';
 import { resolveRunMemory } from './utils/resolve-runtime';
@@ -79,11 +81,12 @@ export function durableRunSignalsStore({
 }): Promise<ThreadSignalsStore | undefined> | undefined {
   if (!input?.signalsStored) return undefined;
   const rawEntry = getRunRegistryEntry(runId, mastra);
+  const entryAgentId = rawEntry?.agentId ?? rawEntry?.agent?.id;
   // A later execution reusing `runId` owns its own store and thread; never read or mutate it from a stale or unbound execution.
   const entry =
     rawEntry &&
     rawEntry.runtimeBindingId === input.runtimeBindingId &&
-    (input.runtimeBindingId !== undefined || rawEntry.agentId === undefined || rawEntry.agentId === input.agentId)
+    (input.runtimeBindingId !== undefined || (input.agentId !== undefined && entryAgentId === input.agentId))
       ? rawEntry
       : undefined;
   if (entry?.pendingSignalsStore && entry.pendingSignalsStore.threadId === input.state?.threadId) {
@@ -140,6 +143,8 @@ export function closeStoredSignalRun({
   state,
   deadline,
   beforeClose,
+  fence,
+  requireFencedMemory,
 }: {
   mastra: Mastra | undefined;
   runId: string;
@@ -151,6 +156,10 @@ export function closeStoredSignalRun({
   deadline?: boolean;
   /** Optional final identity check immediately before mutating the signal store. */
   beforeClose?: () => Promise<boolean>;
+  /** Execution fence to cover the memory store and atomically guard `closeSignalRun`. */
+  fence?: ExecutionFence;
+  /** When true, fail closed without mutating if the resolved memory store cannot enforce a run fence. */
+  requireFencedMemory?: boolean;
 }): Promise<boolean> | undefined {
   const resolving = durableRunSignalsStore({ mastra, runId, input, requestContext });
   if (!resolving) return undefined;
@@ -158,10 +167,11 @@ export function closeStoredSignalRun({
   // Only the deadline's close knows that set, so when this process's deadline is going to close the run, the run's
   // other endings leave the close to it.
   const rawEntry = getRunRegistryEntry(runId, mastra);
+  const entryAgentId = rawEntry?.agentId ?? rawEntry?.agent?.id;
   const boundEntry =
     rawEntry &&
     rawEntry.runtimeBindingId === input?.runtimeBindingId &&
-    (input?.runtimeBindingId !== undefined || rawEntry.agentId === undefined || rawEntry.agentId === input?.agentId)
+    (input?.runtimeBindingId !== undefined || (input?.agentId !== undefined && entryAgentId === input.agentId))
       ? rawEntry
       : undefined;
   if (!deadline && boundEntry?.deadlineClosesStoredSignals) return undefined;
@@ -180,6 +190,23 @@ export function closeStoredSignalRun({
         return false;
       }
       const saved = typeof state === 'function' ? await state() : state;
+      if (fence) {
+        const memoryFenced = fence.generation !== undefined && (await supportsRunFencing(queue.store));
+        if (!memoryFenced && requireFencedMemory) return false;
+        if (memoryFenced) await fence.coverMemory(queue.store);
+        let closed = false;
+        await fence.run(async () => {
+          if (beforeClose && !(await beforeClose())) return;
+          await queue.store.closeSignalRun({
+            threadId: queue.threadId,
+            runId,
+            consumedIds: readConsumedSignalIds(saved),
+          });
+          closed = true;
+        });
+        return closed;
+      }
+      if (requireFencedMemory) return false;
       if (beforeClose && !(await beforeClose())) return false;
       await queue.store.closeSignalRun({ threadId: queue.threadId, runId, consumedIds: readConsumedSignalIds(saved) });
       return true;

@@ -7971,9 +7971,10 @@ export class AgentThreadStreamRuntime {
     const preparedRun = state.preparedRunsById.get(runId);
     const registeredRecord = state.threadRunsById.get(runId);
     if (options.expectedAgentId !== undefined) {
-      const ownerAgentId = this.#resolveLocalRunAgentId(state, runId);
-      if (ownerAgentId !== undefined && ownerAgentId !== options.expectedAgentId) {
-        return false;
+      for (const ownerAgentId of this.#collectLocalRunAgentIds(state, runId)) {
+        if (ownerAgentId !== options.expectedAgentId) {
+          return false;
+        }
       }
     }
     // The record names the execution registered here, also after its registry entry is gone or another run reused it.
@@ -8986,33 +8987,77 @@ export class AgentThreadStreamRuntime {
     return this.#getState(pubsub).threadRunsById.get(runId)?.runtimeBindingId;
   }
 
-  /** Resolve the owning agent id for any locally tracked run (registered, prepared, reserved, inflight, draining, or pending idle). */
-  #resolveLocalRunAgentId(state: AgentThreadRuntimeState, runId: string): string | undefined {
+  /** Collect every owning agent id across all locally tracked structures for `runId`. */
+  #collectLocalRunAgentIds(state: AgentThreadRuntimeState, runId: string): Set<string> {
+    const owners = new Set<string>();
     const registeredAgentId = state.threadRunsById.get(runId)?.agent.id;
-    if (registeredAgentId !== undefined) return registeredAgentId;
+    if (registeredAgentId !== undefined) owners.add(registeredAgentId);
     const preparedRun = state.preparedRunsById.get(runId);
     const preparedAgentId = preparedRun?.agentId ?? preparedRun?.abortHandoff?.agent.id;
-    if (preparedAgentId !== undefined) return preparedAgentId;
+    if (preparedAgentId !== undefined) owners.add(preparedAgentId);
     const reservedAgentId = state.reservedAgentIdsByRunId.get(runId);
-    if (reservedAgentId !== undefined) return reservedAgentId;
+    if (reservedAgentId !== undefined) owners.add(reservedAgentId);
     const inflightAgentId = state.inflightIdleAgentIdsByRunId.get(runId);
-    if (inflightAgentId !== undefined) return inflightAgentId;
+    if (inflightAgentId !== undefined) owners.add(inflightAgentId);
     const pendingIdleKey = state.pendingIdleThreadKeysByRunId.get(runId);
     if (pendingIdleKey !== undefined) {
       const pendingItem = state.pendingIdleSignalsByThread.get(pendingIdleKey)?.find(item => item.runId === runId);
-      if (pendingItem?.agent?.id !== undefined) return pendingItem.agent.id;
+      if (pendingItem?.agent?.id !== undefined) owners.add(pendingItem.agent.id);
     }
     const drainingKey = state.threadKeysByRunId.get(runId) ?? state.inflightIdleThreadKeysByRunId.get(runId);
     if (drainingKey !== undefined) {
       const draining = state.drainingIdleSignalsByThread.get(drainingKey);
-      if (draining?.runId === runId && draining.agent?.id !== undefined) return draining.agent.id;
+      if (draining?.runId === runId && draining.agent?.id !== undefined) owners.add(draining.agent.id);
     }
-    return undefined;
+    return owners;
+  }
+
+  /** Whether any locally tracked record, preparation, reservation, or idle item for `runId` belongs to another agent. */
+  hasForeignLocalRunOwner(runId: string, expectedAgentId: string, pubsub?: PubSub): boolean {
+    for (const owner of this.#collectLocalRunAgentIds(this.#getState(pubsub), runId)) {
+      if (owner !== expectedAgentId) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Snapshot of the exact local thread-runtime objects and reservation token currently representing `runId`.
+   * Allows callers that await storage validation to verify an unbound execution was not replaced meanwhile.
+   */
+  getLocalRunIdentityToken(
+    runId: string,
+    pubsub?: PubSub,
+  ): {
+    threadRecord?: object;
+    preparedRun?: object;
+    reservationToken?: string;
+    pendingIdleItem?: object;
+    drainingIdleItem?: object;
+    inflightIdleKey?: string;
+  } {
+    const state = this.#getState(pubsub);
+    const pendingKey = state.pendingIdleThreadKeysByRunId.get(runId);
+    const pendingIdleItem =
+      pendingKey !== undefined
+        ? state.pendingIdleSignalsByThread.get(pendingKey)?.find(item => item.runId === runId)
+        : undefined;
+    const drainingKey = state.threadKeysByRunId.get(runId) ?? state.inflightIdleThreadKeysByRunId.get(runId);
+    const draining = drainingKey !== undefined ? state.drainingIdleSignalsByThread.get(drainingKey) : undefined;
+    return {
+      threadRecord: state.threadRunsById.get(runId),
+      preparedRun: state.preparedRunsById.get(runId),
+      reservationToken: state.reservationOwnerTokensByRunId.get(runId),
+      pendingIdleItem,
+      drainingIdleItem: draining?.runId === runId ? draining : undefined,
+      inflightIdleKey: state.inflightIdleThreadKeysByRunId.get(runId),
+    };
   }
 
   /** The agent id owning any locally tracked run (registered, prepared, reserved, inflight, or pending idle) of `runId`, if known. */
   getThreadRunAgentId(runId: string, pubsub?: PubSub): string | undefined {
-    return this.#resolveLocalRunAgentId(this.#getState(pubsub), runId);
+    const owners = this.#collectLocalRunAgentIds(this.#getState(pubsub), runId);
+    if (owners.size === 0) return undefined;
+    return owners.values().next().value;
   }
 
   hasThreadRun(runId: string, pubsub?: PubSub): boolean {

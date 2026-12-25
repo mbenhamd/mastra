@@ -1808,6 +1808,19 @@ describe('drains of a storage-backed run', () => {
       });
       expect(resolvedNew?.store).toBe(storeB);
 
+      // Foreign unbound registry entry (agentId: 'other-agent', no runtimeBindingId) and unattributed
+      // unbound entry (no agentId, no runtimeBindingId) must NOT route agent's signals to storeB via
+      // resolveRunMemory().
+      for (const foreignUnboundEntry of [{ agentId: 'other-agent', memory: memoryB }, { memory: memoryB }] as const) {
+        globalRunRegistry.set(runId, foreignUnboundEntry as unknown as RunRegistryEntry);
+        const resolvedForAgentA = await durableRunSignalsStore({
+          mastra,
+          runId,
+          input: { signalsStored: true, agentId: agent.id, state: scope },
+        });
+        expect(resolvedForAgentA?.store).toBe(storeA);
+      }
+
       // P2 #7 & P3 #12: an unbound legacy llm-execution step MUST NOT write completedStepsState into
       // a stamped successor's globalRunRegistry entry installed AFTER the step's initial binding checks
       // (while emitting the signal chunk right before the deadline write boundary at llm-execution.ts:1255).

@@ -696,7 +696,13 @@ export async function resolveRunMemory(options: {
 }): Promise<MastraMemory | undefined> {
   const { mastra, runId, input } = options;
   const rawEntry = getRunRegistryEntry(runId, mastra);
-  const entry = rawEntry && rawEntry.runtimeBindingId === input.runtimeBindingId ? rawEntry : undefined;
+  const entryAgentId = rawEntry?.agentId ?? rawEntry?.agent?.id;
+  const entry =
+    rawEntry &&
+    rawEntry.runtimeBindingId === input.runtimeBindingId &&
+    (input.runtimeBindingId !== undefined || (input.agentId !== undefined && entryAgentId === input.agentId))
+      ? rawEntry
+      : undefined;
   if (entry?.memory) return entry.memory;
   const agent = await resolveRunAgent(mastra, input.agentId, runId, input.agentVersionId);
   return agent.getMemory({

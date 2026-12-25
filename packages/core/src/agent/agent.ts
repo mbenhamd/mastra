@@ -249,6 +249,7 @@ import type { DurableAgent } from './durable/durable-agent';
 import { runDurableStreamUntilIdle, runResumeDurableStreamUntilIdle } from './durable/durable-stream-until-idle';
 import { executionEngineClass } from './durable/execution-engine';
 import type {
+  CloseParkedSignalsOptions,
   DefaultAgentExecutionEngine,
   ExecutionCompletion,
   InheritedExecutionOptions,
@@ -14065,6 +14066,15 @@ export class Agent<
       return true;
     };
     let targetGlobalEntry = entryMatchesTarget(initialGlobalEntry) ? initialGlobalEntry : undefined;
+    let targetRemoteAbortListener = targetGlobalEntry?.remoteAbortListener;
+    const runPubSub = this.#runPubSub(runId);
+    const preCancelGeneration =
+      targetGlobalEntry?.executionFence?.generation ??
+      getExecutionClaim(targetGlobalEntry?.requestContext, runId)?.generation ??
+      (runtimeBindingId === undefined ||
+      agentThreadStreamRuntime.getThreadRunBindingId(runId, runPubSub) === runtimeBindingId
+        ? agentThreadStreamRuntime.getThreadRunGeneration(runId, runPubSub)
+        : undefined);
     const executionKey = runtimeBindingId ?? runId;
     // Register the per-execution settlement BEFORE awaiting cancelParkedRun so concurrent
     // deletion paths (`#deleteAbortedSuspendedRun`, `cancelFencedSuspendedRun`) always wait
@@ -14078,10 +14088,28 @@ export class Agent<
     this.#inFlightParkedCancels.set(executionKey, barriers);
     try {
       if (segment) await this.#storedRunSettledBy(runId, segment);
-      if (!(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId, strictIdentity))) return false;
+      let canceledSnapshot: WorkflowRunState | undefined;
+      let preCancelOwnershipGen: number | undefined;
+      let workflowsFenced = false;
+      if (
+        !(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId, strictIdentity, info => {
+          canceledSnapshot = info.snapshot;
+          preCancelOwnershipGen = info.preCancelOwnershipGen;
+          workflowsFenced = info.workflowsFenced;
+        }))
+      ) {
+        return false;
+      }
       // Best effort: the canceled run's end must reach its followers even when its stored signals cannot be closed.
+      let signalCloseGeneration: number | undefined;
       try {
-        await (closing ?? this.#closeParkedRunSignals(runId, runtimeBindingId, strictIdentity));
+        await (closing ??
+          this.#closeParkedRunSignals(runId, runtimeBindingId, {
+            strictIdentity,
+            onClaimGeneration: gen => {
+              signalCloseGeneration = gen;
+            },
+          }));
       } catch (error) {
         this.logger.warn('Failed to close the stored signals of a canceled parked run', { runId, error });
       }
@@ -14095,7 +14123,9 @@ export class Agent<
         const afterInput = after ? getDurableWorkflowInput(after) : undefined;
         const currentLocal = this.executionRunRegistry.get(runId);
         const currentGlobal = getRunRegistryEntry(runId, this.#mastra);
-        const localThreadAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, this.#runPubSub(runId));
+        const hasForeignLocalThreadOwner =
+          strictIdentity.expectedAgentId !== undefined &&
+          agentThreadStreamRuntime.hasForeignLocalRunOwner(runId, strictIdentity.expectedAgentId, runPubSub);
         const stillSameCanceledUnbound =
           after?.status === 'canceled' &&
           afterInput?.runId === runId &&
@@ -14103,11 +14133,9 @@ export class Agent<
           afterInput.runtimeBindingId === undefined &&
           (strictIdentity.expectedExecutionGeneration === undefined ||
             after.executionGeneration === strictIdentity.expectedExecutionGeneration) &&
-          (!currentLocal || currentLocal === initialLocalEntry) &&
-          (!currentGlobal || currentGlobal === initialGlobalEntry) &&
-          (localThreadAgentId === undefined ||
-            strictIdentity.expectedAgentId === undefined ||
-            localThreadAgentId === strictIdentity.expectedAgentId);
+          (!currentLocal || (currentLocal === initialLocalEntry && currentLocal.runtimeBindingId === undefined)) &&
+          (!currentGlobal || (currentGlobal === initialGlobalEntry && currentGlobal.runtimeBindingId === undefined)) &&
+          !hasForeignLocalThreadOwner;
         if (!stillSameCanceledUnbound) return true;
         verifiedAfterSnapshot = after;
       }
@@ -14115,22 +14143,45 @@ export class Agent<
         const currentGlobal = getRunRegistryEntry(runId, this.#mastra);
         if (currentGlobal && currentGlobal.runtimeBindingId === runtimeBindingId) {
           targetGlobalEntry = currentGlobal;
+          targetRemoteAbortListener = currentGlobal.remoteAbortListener;
         }
+      } else if (
+        targetGlobalEntry &&
+        !targetRemoteAbortListener &&
+        runtimeBindingId !== undefined &&
+        targetGlobalEntry.runtimeBindingId === runtimeBindingId
+      ) {
+        targetRemoteAbortListener = targetGlobalEntry.remoteAbortListener;
       }
       // Capture any produced thread target for THIS execution before announcing so asynchronous
       // terminal publication cannot later select a replacement run's claim.
       const shouldAnnounce = announce && !this.#inFlightStoppedDeletes.get(executionKey)?.size;
+      const snapshotForTarget = verifiedAfterSnapshot !== undefined ? verifiedAfterSnapshot : canceledSnapshot;
       const producedWrite = shouldAnnounce
         ? this.#producesThreadStream(false)
           ? ((await this.#producedRunWrite(runId, {
               latest: true,
-              ...(verifiedAfterSnapshot !== undefined ? { snapshot: verifiedAfterSnapshot } : {}),
+              ...(snapshotForTarget !== undefined ? { snapshot: snapshotForTarget } : {}),
               runtimeBindingId,
               strictIdentity,
             })) ?? null)
           : null
         : undefined;
       if (runtimeBindingId !== undefined && this.#isRunIdReboundFrom(runId, runtimeBindingId)) return true;
+      const canceledClaimGen = snapshotForTarget?.requestContext
+        ? getExecutionClaim(new RequestContext<unknown>(Object.entries(snapshotForTarget.requestContext)), runId)
+            ?.generation
+        : undefined;
+      const baseGeneration =
+        producedWrite?.claim.generation ?? canceledClaimGen ?? preCancelGeneration ?? preCancelOwnershipGen;
+      const abortGeneration =
+        signalCloseGeneration !== undefined
+          ? Math.max(baseGeneration ?? 0, signalCloseGeneration)
+          : baseGeneration !== undefined
+            ? baseGeneration
+            : workflowsFenced
+              ? 0
+              : undefined;
       this.forgetStoppedRun(runId);
       if (shouldAnnounce && !this.#inFlightStoppedDeletes.get(executionKey)?.size) {
         await this.#durableRuntime.announceCanceledRun(
@@ -14138,12 +14189,16 @@ export class Agent<
           runtimeBindingId,
           this.#executionStreamBus.forRun(this.__usesSharedRunLog()).pubsub,
           this.#canceledRunTerminal(runId, producedWrite),
+          abortGeneration,
         );
       }
-      // Only detach the listener belonging to the exact registry entry captured for this execution,
-      // never a replacement execution that installed a new entry while publication was pending.
-      if (targetGlobalEntry) {
-        await releaseRemoteAbortListener(runId, this.#mastra, targetGlobalEntry);
+      // Only detach the exact listener captured for this execution before announcement, never a
+      // replacement listener installed on a new entry or stamped onto an existing placeholder.
+      if (targetGlobalEntry && targetRemoteAbortListener) {
+        await releaseRemoteAbortListener(runId, this.#mastra, {
+          entry: targetGlobalEntry,
+          listener: targetRemoteAbortListener,
+        });
       }
       return true;
     } finally {
@@ -14451,11 +14506,10 @@ export class Agent<
     // Validate ownership BEFORE capturing controllers, adopting `heldBindingId`, or fencing.
     let initialLocalEntry = this.executionRunRegistry.get(runId);
     let initialGlobalEntry = getRunRegistryEntry(runId, this.#mastra);
-    let threadRunAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, runPubSub);
     if (
       (initialLocalEntry?.agentId !== undefined && initialLocalEntry.agentId !== this.id) ||
       (initialGlobalEntry?.agentId !== undefined && initialGlobalEntry.agentId !== this.id) ||
-      (threadRunAgentId !== undefined && threadRunAgentId !== this.id)
+      agentThreadStreamRuntime.hasForeignLocalRunOwner(runId, this.id, runPubSub)
     ) {
       return false;
     }
@@ -14472,18 +14526,40 @@ export class Agent<
       const origLocalEntry = initialLocalEntry;
       const origGlobalEntry = initialGlobalEntry;
       const origGlobalBindingId = origGlobalEntry.runtimeBindingId;
+      const origLocalThreadIdentity = agentThreadStreamRuntime.getLocalRunIdentityToken(runId, runPubSub);
       const checked = await this.#readStoredExecution(runId, { strict: true }).catch(() => undefined);
       // Fail closed when storage cannot validate ownership or has no record for the entry.
       if (!checked || !checked.stored) return false;
       if (checked.runtimeBindingId !== origGlobalBindingId) return false;
       if (checked.runtimeBindingId === undefined && !checked.executionGeneration) return false;
       prevalidatedStored = checked;
-      // Re-read local state after awaiting storage and require every live entry/binding to still
-      // represent the exact execution validated by storage, never a replacement that arrived meanwhile.
+      // Re-read local state after awaiting storage and require every live entry, binding, and
+      // thread-runtime token/record to still represent the exact execution validated by storage,
+      // never a replacement that arrived meanwhile.
       const refreshedLocal = this.executionRunRegistry.get(runId);
       const refreshedGlobal = getRunRegistryEntry(runId, this.#mastra);
-      const refreshedThreadAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, runPubSub);
       const refreshedThreadBindingId = agentThreadStreamRuntime.getThreadRunBindingId(runId, runPubSub);
+      const refreshedLocalThreadIdentity = agentThreadStreamRuntime.getLocalRunIdentityToken(runId, runPubSub);
+      const hasAnyLiveThreadState =
+        refreshedLocalThreadIdentity.threadRecord !== undefined ||
+        refreshedLocalThreadIdentity.preparedRun !== undefined ||
+        refreshedLocalThreadIdentity.reservationToken !== undefined ||
+        refreshedLocalThreadIdentity.pendingIdleItem !== undefined ||
+        refreshedLocalThreadIdentity.drainingIdleItem !== undefined ||
+        refreshedLocalThreadIdentity.inflightIdleKey !== undefined;
+      const unboundThreadIdentityIntact =
+        (refreshedLocalThreadIdentity.threadRecord === undefined ||
+          refreshedLocalThreadIdentity.threadRecord === origLocalThreadIdentity.threadRecord) &&
+        (refreshedLocalThreadIdentity.preparedRun === undefined ||
+          refreshedLocalThreadIdentity.preparedRun === origLocalThreadIdentity.preparedRun) &&
+        (refreshedLocalThreadIdentity.reservationToken === undefined ||
+          refreshedLocalThreadIdentity.reservationToken === origLocalThreadIdentity.reservationToken) &&
+        (refreshedLocalThreadIdentity.pendingIdleItem === undefined ||
+          refreshedLocalThreadIdentity.pendingIdleItem === origLocalThreadIdentity.pendingIdleItem) &&
+        (refreshedLocalThreadIdentity.drainingIdleItem === undefined ||
+          refreshedLocalThreadIdentity.drainingIdleItem === origLocalThreadIdentity.drainingIdleItem) &&
+        (refreshedLocalThreadIdentity.inflightIdleKey === undefined ||
+          refreshedLocalThreadIdentity.inflightIdleKey === origLocalThreadIdentity.inflightIdleKey);
       const matchesValidatedEntry = (
         entry: RunRegistryEntry | undefined,
         origEntry: RunRegistryEntry | undefined,
@@ -14496,12 +14572,11 @@ export class Agent<
         return entry === origEntry && entry.runtimeBindingId === undefined;
       };
       if (
-        (refreshedThreadAgentId !== undefined &&
-          (refreshedThreadAgentId !== this.id ||
-            (checked.runtimeBindingId !== undefined
-              ? refreshedThreadBindingId !== checked.runtimeBindingId
-              : threadRunAgentId === undefined))) ||
+        agentThreadStreamRuntime.hasForeignLocalRunOwner(runId, this.id, runPubSub) ||
         (refreshedThreadBindingId !== undefined && refreshedThreadBindingId !== checked.runtimeBindingId) ||
+        (checked.runtimeBindingId !== undefined
+          ? hasAnyLiveThreadState && refreshedThreadBindingId !== checked.runtimeBindingId
+          : !unboundThreadIdentityIntact) ||
         !matchesValidatedEntry(refreshedLocal, origLocalEntry) ||
         !matchesValidatedEntry(refreshedGlobal, origGlobalEntry)
       ) {
@@ -14509,7 +14584,6 @@ export class Agent<
       }
       initialLocalEntry = refreshedLocal;
       initialGlobalEntry = refreshedGlobal;
-      threadRunAgentId = refreshedThreadAgentId;
     }
     const initialLocalController = initialLocalEntry?.abortController;
     const initialGlobalController = initialGlobalEntry?.abortController;
@@ -14617,6 +14691,11 @@ export class Agent<
           // bare-runId remote abort targets that execution rather than a replacement.
           return bindingId === undefined && wasStored ? 'foreign' : 'clear';
         }
+        if (bindingId === undefined && !wasStored) {
+          // The initial strict read saw no stored row; any snapshot that appeared afterwards
+          // belongs to a newly started replacement execution and must not authorize a bare abort.
+          return 'foreign';
+        }
         const snapshotInput = getDurableWorkflowInput(snapshot);
         if (
           !snapshotInput ||
@@ -14667,9 +14746,9 @@ export class Agent<
           if (runtimeBindingId) {
             return requestBoundAcknowledgedAbort(pubsub, runId, runtimeBindingId);
           }
-          // A stored legacy unbound execution cannot be targeted unambiguously over the bare
-          // runId control topic; fail closed when parked cancellation did not apply.
-          if (stored) return false;
+          // On a storage-backed durable agent, an unbound execution whose parked cancellation did
+          // not apply cannot be targeted unambiguously over the bare runId control topic; fail closed.
+          if (stored || this.#mastra?.getStorage()) return false;
           return requestAcknowledgedAbort(pubsub, runId);
         }
       }
@@ -14700,12 +14779,13 @@ export class Agent<
           // Never follow up with a bare-runId remote abort that could target a replacement.
           return true;
         }
-        if (stored) {
-          // A running or missing stored legacy unbound execution cannot be targeted unambiguously
-          // over the bare runId control topic (another unbound execution could subscribe before
-          // publication settles); fail closed.
+        if (stored || this.#mastra?.getStorage()) {
+          // On a storage-backed durable agent, a running, missing, or replaced unbound execution
+          // cannot be targeted unambiguously over the bare runId control topic; fail closed.
           return false;
         }
+        const verification = await verifyNotStillSuspended(undefined, executionGeneration, false);
+        if (verification !== 'clear') return false;
         return await requestAcknowledgedAbort(pubsub, runId);
       }
       if (!canceled) {
@@ -14732,18 +14812,18 @@ export class Agent<
   #closeParkedRunSignals(
     runId: string,
     runtimeBindingId?: string,
-    strictIdentity?: StrictCancelIdentity,
+    options?: CloseParkedSignalsOptions,
   ): Promise<boolean> | undefined {
-    return this.closeParkedStoredSignals(runId, runtimeBindingId, strictIdentity);
+    return this.closeParkedStoredSignals(runId, runtimeBindingId, options);
   }
 
   protected closeParkedStoredSignals(
     runId: string,
     runtimeBindingId?: string,
-    strictIdentity?: StrictCancelIdentity,
+    options?: CloseParkedSignalsOptions,
   ): Promise<boolean> | undefined {
     if (!this.__usesSharedRunLog()) return undefined;
-    return this.#resolveExecutionEngine()?.closeParkedRunSignals(runId, runtimeBindingId, strictIdentity);
+    return this.#resolveExecutionEngine()?.closeParkedRunSignals(runId, runtimeBindingId, options);
   }
 
   /**
@@ -14772,9 +14852,11 @@ export class Agent<
       throw error;
     }
     let closed = false;
-    await executionFence.settle(async () => {
-      closed = (await this.#closeParkedRunSignals(runId, runtimeBindingId)) ?? false;
-    });
+    try {
+      closed = (await this.#closeParkedRunSignals(runId, runtimeBindingId, { activeFence: executionFence })) ?? false;
+    } finally {
+      await executionFence.settle(async () => {});
+    }
     return closed;
   }
 
@@ -19688,14 +19770,13 @@ export class Agent<
     if (entryClaim?.threadStream) candidates.push(entryClaim);
     const pubsub = this.getPubSub();
     const threadBindingId = agentThreadStreamRuntime.getThreadRunBindingId(runId, pubsub);
-    const threadAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, pubsub);
+    const hasForeignThreadOwner =
+      strictIdentity?.expectedAgentId !== undefined &&
+      agentThreadStreamRuntime.hasForeignLocalRunOwner(runId, strictIdentity.expectedAgentId, pubsub);
     const threadMatches =
       (runtimeBindingId === undefined || threadBindingId === runtimeBindingId) &&
       (strictIdentity === undefined ||
-        ((!strictIdentity.requireUnbound || threadBindingId === undefined) &&
-          (threadAgentId === undefined ||
-            strictIdentity.expectedAgentId === undefined ||
-            threadAgentId === strictIdentity.expectedAgentId)));
+        ((!strictIdentity.requireUnbound || threadBindingId === undefined) && !hasForeignThreadOwner));
     const streamId = threadMatches ? agentThreadStreamRuntime.getThreadRunStreamId(runId, pubsub) : undefined;
     const thread = threadMatches ? agentThreadStreamRuntime.getThreadRunTarget(runId, pubsub) : undefined;
     if (streamId !== undefined && thread && streamId !== entryClaim?.threadStream?.streamId) {
@@ -19911,15 +19992,24 @@ export class Agent<
           // Always ensure the shared abort terminal has finished publishing before freeing the run ID.
           // This is a fast no-op if the winning cancel already published, joins if still in flight,
           // and throws on publish failure so the canceled row stays for a retry.
-          const canceledWrite = await this.#producedRunWrite(runId, { latest: true, snapshot: latest });
+          const canceledWrite = await this.#producedRunWrite(runId, {
+            latest: true,
+            snapshot: latest,
+            runtimeBindingId,
+          });
           if (runtimeBindingId !== undefined && this.#isRunIdReboundFrom(runId, runtimeBindingId)) {
             return;
           }
+          const fencedClaimGen = latest.requestContext
+            ? getExecutionClaim(new RequestContext<unknown>(Object.entries(latest.requestContext)), runId)?.generation
+            : undefined;
+          const fencedAbortGen = canceledWrite?.claim.generation ?? fencedClaimGen;
           await this.#durableRuntime.publishCanceledRunTerminal(
             runId,
             runtimeBindingId,
             this.#executionStreamBus.forRun(this.__usesSharedRunLog()).pubsub,
             canceledWrite ? this.#canceledRunTerminal(runId, canceledWrite) : undefined,
+            fencedAbortGen,
           );
           if (runtimeBindingId !== undefined) {
             await this.#deleteStoppedRun(runId, runtimeBindingId, {
@@ -21615,7 +21705,10 @@ export class Agent<
                 (error.id === 'WORKFLOW_RUN_NOT_SUSPENDED' || error.id === 'WORKFLOW_RESUME_ALREADY_CLAIMED')
               ) {
                 // An abort cancels the stored run the same way, and then no resume ran it.
-                const canceled = await this.isRunCanceledInStorage(runId).catch(() => false);
+                const canceledSnap = await workflowsStore
+                  ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
+                  .catch(() => undefined);
+                const canceled = canceledSnap?.status === 'canceled';
                 const lost = canceled
                   ? this.abortedRunError(runId)
                   : new MastraError({
@@ -21635,6 +21728,21 @@ export class Agent<
                 await executionFence.settle(async () => {});
                 for (const span of ownResumeSpans) span?.error({ error: lost, endSpan: true });
                 await failResumeStream(lost);
+                // If storage confirmed THIS execution was canceled after `continueRun` unparked our
+                // local thread record, finalize/release that local thread record so the thread does
+                // not remain wedged in `running` for `runId`.
+                const resumedBindingId = entry.runtimeBindingId ?? globalEntry?.runtimeBindingId;
+                if (
+                  canceled &&
+                  !this.#isRunIdReboundFrom(runId, resumedBindingId) &&
+                  (resumedBindingId === undefined ||
+                    getDurableWorkflowInput(canceledSnap)?.runtimeBindingId === resumedBindingId)
+                ) {
+                  agentThreadStreamRuntime.abortRun(runId, this.getPubSub(), {
+                    runtimeBindingId: resumedBindingId,
+                    expectedAgentId: this.id,
+                  });
+                }
                 return;
               }
               throw error;

@@ -34,6 +34,7 @@ import {
 import type { UntrackedRunLiveness } from './execution-fence';
 import {
   DurableExecutionFenceError,
+  EXECUTION_CONFLICT_ERROR_ID,
   EXECUTION_UNVERIFIED_ERROR_ID,
   ExecutionFence,
   fencePubSub,
@@ -589,10 +590,22 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     runId: string,
     runtimeBindingId?: string,
     strictIdentity?: StrictCancelIdentity,
+    onCanceledSnapshot?: (canceled: {
+      snapshot: WorkflowRunState;
+      preCancelOwnershipGen?: number;
+      workflowsFenced: boolean;
+    }) => void,
   ): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
     if (!workflowsStore) return false;
-    return this.#cancelParkedRow(workflowsStore, DurableStepIds.AGENTIC_LOOP, runId, runtimeBindingId, strictIdentity);
+    return this.#cancelParkedRow(
+      workflowsStore,
+      DurableStepIds.AGENTIC_LOOP,
+      runId,
+      runtimeBindingId,
+      strictIdentity,
+      onCanceledSnapshot,
+    );
   }
 
   async #cancelParkedRow(
@@ -601,6 +614,11 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     runId: string,
     runtimeBindingId: string | undefined,
     strictIdentity?: StrictCancelIdentity,
+    onCanceledSnapshot?: (canceled: {
+      snapshot: WorkflowRunState;
+      preCancelOwnershipGen?: number;
+      workflowsFenced: boolean;
+    }) => void,
   ): Promise<boolean> {
     const concurrent = workflowsStore.supportsConcurrentUpdates();
     for (let attempt = 0; attempt < MAX_CANCEL_PARKED_RUN_ATTEMPTS; attempt++) {
@@ -650,18 +668,30 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
             return false;
           }
         }
+        const workflowsFenced = onCanceledSnapshot
+          ? await supportsRunFencing(workflowsStore).catch(() => false)
+          : false;
+        const preCancelOwnershipGen =
+          onCanceledSnapshot && workflowsFenced
+            ? (await workflowsStore.getRunOwnership({ runId }).catch(() => undefined))?.generation
+            : undefined;
         try {
+          const canceledSnapshot: WorkflowRunState = { ...snapshot, status: 'canceled' };
           const written = await workflowsStore.persistWorkflowSnapshot({
             workflowName,
             runId,
             resourceId: run?.persisted.resourceId,
-            snapshot: { ...snapshot, status: 'canceled' },
+            snapshot: canceledSnapshot,
             expectedStatus: 'suspended',
             ...(snapshot.executionGeneration !== undefined
               ? { expectedExecutionGeneration: snapshot.executionGeneration }
               : {}),
           });
-          return written !== false;
+          if (written !== false) {
+            onCanceledSnapshot?.({ snapshot: canceledSnapshot, preCancelOwnershipGen, workflowsFenced });
+            return true;
+          }
+          return false;
         } catch (error) {
           if (error instanceof WorkflowStaleSnapshotPersistError) return false;
           throw error;
@@ -672,6 +702,11 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
         // foreign unbound replacement landing between read and update cannot be overwritten.
         return false;
       }
+      const workflowsFenced = onCanceledSnapshot ? await supportsRunFencing(workflowsStore).catch(() => false) : false;
+      const preCancelOwnershipGen =
+        onCanceledSnapshot && workflowsFenced
+          ? (await workflowsStore.getRunOwnership({ runId }).catch(() => undefined))?.generation
+          : undefined;
       const updated = await workflowsStore.updateWorkflowState({
         workflowName,
         runId,
@@ -681,7 +716,10 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
           expectedExecutionGeneration: snapshot.executionGeneration ?? null,
         },
       });
-      if (updated !== undefined) return true;
+      if (updated !== undefined) {
+        onCanceledSnapshot?.({ snapshot: updated, preCancelOwnershipGen, workflowsFenced });
+        return true;
+      }
       // The run moved on since the read. It is read again: a resume may have parked it once more.
     }
     return false;
@@ -697,7 +735,7 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
   closeParkedRunSignals(
     _runId: string,
     _runtimeBindingId?: string,
-    _strictIdentity?: StrictCancelIdentity,
+    _options?: CloseParkedSignalsOptions,
   ): Promise<boolean> | undefined {
     return undefined;
   }
@@ -1488,9 +1526,9 @@ export class EventedAgentExecutionEngine extends DefaultAgentExecutionEngine {
   override closeParkedRunSignals(
     runId: string,
     runtimeBindingId?: string,
-    strictIdentity?: StrictCancelIdentity,
+    options?: CloseParkedSignalsOptions,
   ): Promise<boolean> | undefined {
-    return this.#closeParkedRunSignals(runId, runtimeBindingId, strictIdentity);
+    return this.#closeParkedRunSignals(runId, runtimeBindingId, options);
   }
 
   /**
@@ -1503,9 +1541,9 @@ export class EventedAgentExecutionEngine extends DefaultAgentExecutionEngine {
   async #closeParkedRunSignals(
     runId: string,
     runtimeBindingId: string | undefined,
-    strictIdentity?: StrictCancelIdentity,
+    options?: CloseParkedSignalsOptions,
   ): Promise<boolean> {
-    return closeParkedStoredSignalRun(this.mastra, runId, runtimeBindingId, strictIdentity);
+    return closeParkedStoredSignalRun(this.mastra, runId, runtimeBindingId, options);
   }
 
   // Workers elsewhere run the steps when this instance runs none (e.g. `MASTRA_WORKERS=false`).
@@ -1772,6 +1810,15 @@ export type StrictCancelIdentity = {
   requireUnbound?: boolean;
 };
 
+/** Options for closing stored signals of a parked/canceled run under strict identity and execution fencing. */
+export type CloseParkedSignalsOptions = {
+  strictIdentity?: StrictCancelIdentity;
+  /** Caller-owned live execution fence covering this close (skips claiming a nested fence). */
+  activeFence?: ExecutionFence;
+  /** Called with the fence claim generation when a storage fence is acquired for this close. */
+  onClaimGeneration?: (generation: number) => void;
+};
+
 function matchesParkedSnapshotIdentity(
   snapshot: WorkflowRunState | null | undefined,
   runId: string,
@@ -1804,8 +1851,9 @@ export async function closeParkedStoredSignalRun(
   mastra: Mastra | undefined,
   runId: string,
   runtimeBindingId?: string,
-  strictIdentity?: StrictCancelIdentity,
+  options?: CloseParkedSignalsOptions,
 ): Promise<boolean> {
+  const strictIdentity = options?.strictIdentity;
   const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
   const snapshot = await workflowsStore
     ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
@@ -1814,30 +1862,81 @@ export async function closeParkedStoredSignalRun(
   if (!matchesParkedSnapshotIdentity(snapshot, runId, runtimeBindingId, strictIdentity)) {
     return false;
   }
-  const context = snapshot.context as Record<string, any> | undefined;
-  if (!context?.input?.signalsStored) return true;
-  const committed = await parkedRunState(workflowsStore!, snapshot);
-  if (!committed) return false;
-  const revalidateBeforeClose =
-    runtimeBindingId !== undefined || strictIdentity !== undefined
-      ? async () => {
-          const current = await workflowsStore
-            ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
-            .catch(() => null);
-          return (
-            matchesParkedSnapshotIdentity(current, runId, runtimeBindingId, strictIdentity) &&
-            (current.status === 'suspended' || current.status === 'canceled')
-          );
+  const initialContext = snapshot.context as Record<string, any> | undefined;
+  if (!initialContext?.input?.signalsStored) return true;
+
+  // Claim an execution fence (unless caller already holds one) so `closeSignalRun` executes
+  // under an atomic storage run fence. If a replacement execution claims `runId` after
+  // `beforeClose` succeeds, the memory store atomically rejects A's stale fence instead of
+  // clearing B's active signal marker or returning B's taken signals to pending.
+  let claimedFence: ExecutionFence | undefined;
+  let fence = options?.activeFence;
+  if (!fence && (strictIdentity !== undefined || runtimeBindingId !== undefined)) {
+    const workflowsFenced = await supportsRunFencing(workflowsStore);
+    if (!workflowsFenced) {
+      if (strictIdentity !== undefined) return false;
+    } else {
+      const snapshotInput = getDurableWorkflowInput(snapshot);
+      try {
+        claimedFence = await ExecutionFence.claim({
+          leaseProvider: resolveLeaseProvider(mastra?.pubsub),
+          workflowsStore,
+          agentId: snapshotInput?.agentId ?? strictIdentity?.expectedAgentId ?? '',
+          runId,
+          mode: 'acquire',
+        });
+        fence = claimedFence;
+        if (claimedFence.generation !== undefined) {
+          options?.onClaimGeneration?.(claimedFence.generation);
         }
-      : undefined;
-  // `undefined`: the run's deadline closes it, or its store can't be named; either way it is still open.
-  return (
-    (await closeStoredSignalRun({
-      mastra,
-      runId,
-      input: context.input,
-      state: committed.state,
-      beforeClose: revalidateBeforeClose,
-    })) ?? false
-  );
+      } catch (error) {
+        if (error instanceof MastraError && error.id === EXECUTION_CONFLICT_ERROR_ID) return false;
+        if (strictIdentity !== undefined) return false;
+        throw error;
+      }
+    }
+  }
+
+  try {
+    const currentSnapshot = claimedFence
+      ? await workflowsStore
+          ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
+          .catch(() => null)
+      : snapshot;
+    if (!matchesParkedSnapshotIdentity(currentSnapshot, runId, runtimeBindingId, strictIdentity)) {
+      return false;
+    }
+    const context = currentSnapshot.context as Record<string, any> | undefined;
+    if (!context?.input?.signalsStored) return true;
+    const committed = await parkedRunState(workflowsStore!, currentSnapshot);
+    if (!committed) return false;
+    const revalidateBeforeClose =
+      runtimeBindingId !== undefined || strictIdentity !== undefined
+        ? async () => {
+            const current = await workflowsStore
+              ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
+              .catch(() => null);
+            return (
+              matchesParkedSnapshotIdentity(current, runId, runtimeBindingId, strictIdentity) &&
+              (current.status === 'suspended' || current.status === 'canceled')
+            );
+          }
+        : undefined;
+    // `undefined`: the run's deadline closes it, or its store can't be named; either way it is still open.
+    return (
+      (await closeStoredSignalRun({
+        mastra,
+        runId,
+        input: context.input,
+        state: committed.state,
+        beforeClose: revalidateBeforeClose,
+        fence,
+        requireFencedMemory: strictIdentity !== undefined,
+      })) ?? false
+    );
+  } finally {
+    if (claimedFence) {
+      await claimedFence.settle(async () => {}).catch(() => {});
+    }
+  }
 }
