@@ -6,7 +6,7 @@ import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { createStep } from '../../../../workflows/workflow';
 import { ensureRemoteAbortListener } from '../../abort-transport';
 import { DurableStepIds } from '../../constants';
-import { getBoundRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getReusableRunRegistryEntry } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
 import type { SerializableDurableOptions } from '../../types';
 import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
@@ -94,7 +94,7 @@ export function createDurableBackgroundTaskCheckStep() {
         }
       }
 
-      const registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, params.mastra);
+      const registryEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, params.mastra);
       const bgManager = registryEntry?.backgroundTaskManager;
       const waitTimeoutMs = registryEntry?.backgroundTasksConfig?.waitTimeoutMs ?? bgManager?.config?.waitTimeoutMs;
 

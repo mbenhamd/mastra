@@ -105,10 +105,13 @@ export async function installOutputProcessors(options: {
   const entry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
   if (!entry) {
     const raw = getRunRegistryEntry(runId, mastra);
-    const previousListener = isLegacyUnboundPlaceholderForBoundRun(raw, input.runtimeBindingId)
-      ? raw?.remoteAbortListener
-      : undefined;
-    if (previousListener && raw) raw.remoteAbortListener = undefined;
+    const rebinding = isLegacyUnboundPlaceholderForBoundRun(raw, input.runtimeBindingId);
+    const previousListener = rebinding ? raw?.remoteAbortListener : undefined;
+    const previousCleanup = rebinding ? raw?.cleanup : undefined;
+    if (rebinding && raw) {
+      raw.remoteAbortListener = undefined;
+      raw.cleanup = undefined;
+    }
     // Not hydrated: the next step in this process that needs the run's tools or model still rebuilds them.
     setRunRegistryEntry(
       runId,
@@ -124,6 +127,11 @@ export async function installOutputProcessors(options: {
       } as unknown as RunRegistryEntry,
       mastra,
     );
+    try {
+      previousCleanup?.();
+    } catch {
+      // Best-effort teardown of superseded unbound placeholder wiring.
+    }
     if (previousListener) void previousListener.detach().catch(() => {});
     return getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
   }

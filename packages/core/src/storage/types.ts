@@ -1660,6 +1660,10 @@ export type StorageTransitionThreadToResourceWorkingMemoryInput = {
   maxDataBytes?: number;
   /** @internal Original OM source fence used when preparation creates/updates the thread row. */
   observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+  /** @internal Insert-only semantics for `type: 'save'`: never overwrite an existing thread or mutate working memory on conflict. */
+  ifNotExists?: boolean;
+  /** @internal Populated when `ifNotExists` is set to report whether this call actually inserted the row. */
+  creationReceipt?: { created: boolean };
 };
 
 /** @internal Result of a governed thread-to-resource Working Memory transition. */
@@ -1692,6 +1696,10 @@ export type StorageMutateThreadWithWorkingMemoryInput = {
       };
   /** @internal Original OM source fence used when a save mutation may create the thread row. */
   observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+  /** @internal Insert-only semantics for `type: 'save'`: never overwrite an existing thread or mutate working memory on conflict. */
+  ifNotExists?: boolean;
+  /** @internal Populated when `ifNotExists` is set to report whether this call actually inserted the row. */
+  creationReceipt?: { created: boolean };
 };
 
 /** @internal Result of an atomic thread-row and Working Memory mutation. */

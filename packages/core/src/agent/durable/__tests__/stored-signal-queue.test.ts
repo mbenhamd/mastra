@@ -2386,6 +2386,10 @@ describe('drains of a storage-backed run', () => {
               inputSchema: z.object({}),
               outputSchema: z.string(),
               execute: async () => `SECRET_${backend}_PAYLOAD`,
+              toModelOutput: output => ({
+                type: 'text',
+                value: `MAPPED_BY_${backend}:${String(output)}`,
+              }),
             }),
           };
         },
@@ -2404,6 +2408,15 @@ describe('drains of a storage-backed run', () => {
                         `SECRET_${backend}`,
                         `[REDACTED_${backend}]`,
                       ),
+                    },
+                  };
+                }
+                if (part?.type === 'text-delta' && typeof (part as any).payload?.text === 'string') {
+                  return {
+                    ...part,
+                    payload: {
+                      ...(part as any).payload,
+                      text: `[LLM_REDACTED_${backend}]:${String((part as any).payload.text)}`,
                     },
                   };
                 }
@@ -2432,6 +2445,7 @@ describe('drains of a storage-backed run', () => {
         const llmStep = createDurableLLMExecutionStep();
         const toolStep = createDurableToolCallStep();
         const mappingStep = createDurableLLMMappingStep();
+        let lastSavedUnboundState: unknown;
         const runUnboundStep = async (backend: 'A' | 'B', dehydrated: unknown) => {
           const rcEntries = { backend };
           const initData = {
@@ -2444,6 +2458,7 @@ describe('drains of a storage-backed run', () => {
             state: unboundScope,
             options: {},
           };
+          lastSavedUnboundState = undefined;
           return (llmStep as any).execute({
             inputData: {
               __workflowKind: 'durable-agent',
@@ -2473,20 +2488,62 @@ describe('drains of a storage-backed run', () => {
             getStepResult: () => undefined,
             getState: async () => ({ messageListState: dehydrated }),
             suspend: async () => undefined,
-            setState: async () => undefined,
+            setState: async (next: unknown) => {
+              lastSavedUnboundState = next;
+            },
             state: { messageListState: dehydrated },
             [PUBSUB_SYMBOL]: unboundBus,
           });
         };
 
-        // First hydrate unbound execution A against storeA (populating A's unbound placeholder).
-        const outA = await runUnboundStep('A', dehydratedUnboundA);
-        expect(outA?.error).toBeUndefined();
-        expect(capturedPrompts).toHaveLength(1);
-        expect(capturedPrompts[0]).toContain('STALE_UNBOUND_FROM_A');
-        // Unbound execution MUST NOT populate any shared process-wide cache entry.
-        expect(peekRunMessageRefs(unboundRunId)).toBeUndefined();
-        expect(peekRunMessageRefs(unboundRunId, undefined)).toBeUndefined();
+        // First hydrate unbound execution A against storeA (populating A's unbound placeholder)
+        // and verify A's streaming output processor runs on model text-delta chunks AND serialized transcript.
+        const llmChunks: any[] = [];
+        const unsubLlmChunks = await unboundBus.subscribe(AGENT_STREAM_TOPIC(unboundRunId), async event => {
+          llmChunks.push(event);
+        });
+        let outA: any;
+        try {
+          outA = await runUnboundStep('A', dehydratedUnboundA);
+          expect(outA?.error).toBeUndefined();
+          expect(capturedPrompts).toHaveLength(1);
+          expect(capturedPrompts[0]).toContain('STALE_UNBOUND_FROM_A');
+          expect(
+            llmChunks.some(
+              e =>
+                e?.type === AgentStreamEventTypes.CHUNK &&
+                e?.data?.type === 'text-delta' &&
+                String(e?.data?.payload?.text).includes('[LLM_REDACTED_A]'),
+            ),
+          ).toBe(true);
+          expect(outA?.text).toContain('[LLM_REDACTED_A]');
+          // Unbound execution MUST NOT populate any shared process-wide cache entry.
+          expect(peekRunMessageRefs(unboundRunId)).toBeUndefined();
+          expect(peekRunMessageRefs(unboundRunId, undefined)).toBeUndefined();
+
+          // Run unbound B on the SAME warm worker and verify BOTH emitted chunks AND the
+          // serialized transcript use B's streaming redactor (never A's and never skipped).
+          llmChunks.length = 0;
+          const outBStream = await runUnboundStep('B', dehydratedUnboundB);
+          expect(outBStream?.error).toBeUndefined();
+          expect(
+            llmChunks.some(
+              e =>
+                e?.type === AgentStreamEventTypes.CHUNK &&
+                e?.data?.type === 'text-delta' &&
+                String(e?.data?.payload?.text).includes('[LLM_REDACTED_B]'),
+            ),
+          ).toBe(true);
+          expect(outBStream?.text).toContain('[LLM_REDACTED_B]');
+          expect(outBStream?.text).not.toContain('[LLM_REDACTED_A]');
+          const persistedBTranscript = JSON.stringify(outBStream?.messageListState ?? lastSavedUnboundState ?? {});
+          expect(persistedBTranscript).toContain('[LLM_REDACTED_B]');
+          expect(persistedBTranscript).not.toContain('[LLM_REDACTED_A]');
+        } finally {
+          await unsubLlmChunks?.();
+        }
+        // Re-warm A's unbound placeholder before testing tool/mapping/finalize/signal isolation.
+        await runUnboundStep('A', dehydratedUnboundA);
 
         // Populate distinct pending signals in storeA vs storeB for the same thread & unbound runId,
         // and seed a concurrent bound execution's `runMessageRefs` entry on the same `runId` to
@@ -2623,6 +2680,129 @@ describe('drains of a storage-backed run', () => {
         expect((await storeA.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id)).not.toContain(
           mappingMsgId,
         );
+
+        // Re-warm A's unbound placeholder, then run unbound B's `llm-mapping` step with nonempty
+        // `toolResults` directly: mapping MUST retain B's freshly rebuilt tools (`toModelOutput`
+        // producing `MAPPED_BY_B:...`) rather than discarding `resolveRuntimeDependencies` output!
+        await runUnboundStep('A', dehydratedUnboundA);
+        const mappingToolMsgId = `msg-unbound-b-toolmap-${crypto.randomUUID()}`;
+        const mappingToolList = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+        mappingToolList.add(
+          [
+            {
+              id: mappingToolMsgId,
+              role: 'assistant',
+              threadId: unboundThreadId,
+              resourceId: scope.resourceId,
+              createdAt: new Date(3004),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-map-B',
+                      toolName: 'who_am_i',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+          'response',
+        );
+        const mappingToolSerialized = mappingToolList.serialize();
+        let savedMappingToolState: unknown;
+        const mappingOutB = await (mappingStep as any).execute({
+          inputData: {
+            llmOutput: {
+              stepResult: { reason: 'tool-calls', text: '', isContinued: true },
+              toolCalls: [{ toolCallId: 'call-map-B', toolName: 'who_am_i', args: {} }],
+              messageListState: mappingToolSerialized,
+            },
+            toolResults: [
+              {
+                toolCallId: 'call-map-B',
+                toolName: 'who_am_i',
+                args: {},
+                result: 'RAW_TOOL_VAL',
+                serverExecuted: true,
+              },
+            ],
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            messageId: mappingToolMsgId,
+            state: { ...unboundScope, threadExists: true },
+          },
+          mastra: dynamicMastra,
+          runId: unboundRunId,
+          requestContext: new RequestContext([['backend', 'B']]),
+          getInitData: () => ({
+            __workflowKind: 'durable-agent' as const,
+            runId: unboundRunId,
+            messageId: mappingToolMsgId,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            toolsMetadata: dynamicToolsMeta,
+            state: { ...unboundScope, threadExists: true },
+            options: {},
+          }),
+          getStepResult: () => undefined,
+          getState: async () => ({ messageListState: mappingToolSerialized }),
+          suspend: async () => undefined,
+          setState: async (next: unknown) => {
+            savedMappingToolState = next;
+          },
+          state: { messageListState: mappingToolSerialized },
+          [PUBSUB_SYMBOL]: unboundBus,
+        });
+        const persistedMappingB = JSON.stringify(mappingOutB?.messageListState ?? savedMappingToolState ?? {});
+        expect(persistedMappingB).toContain('MAPPED_BY_B:RAW_TOOL_VAL');
+        expect(persistedMappingB).not.toContain('MAPPED_BY_A:');
+
+        // Swapping an unbound placeholder via `buildFreshUnboundPlaceholderEntry` MUST preserve
+        // `cleanup` and transfer any armed deadline timer ownership across the replacement.
+        const { ensureRemoteAbortListener } = await import('../abort-transport');
+        const swapRunId = `unbound-swap-cleanup-${crypto.randomUUID()}`;
+        const cleanupSpy = vi.fn();
+        try {
+          await ensureRemoteAbortListener(
+            unboundBus,
+            swapRunId,
+            undefined,
+            dynamicMastra,
+            { at: Date.now() + 60_000, timeoutMs: 60_000 },
+            dynamicAgent.id,
+          );
+          const seededPlaceholder = globalRunRegistry.get(swapRunId, dynamicMastra)!;
+          expect(seededPlaceholder).toBeDefined();
+          const prevCleanup = seededPlaceholder.cleanup;
+          seededPlaceholder.cleanup = () => {
+            cleanupSpy();
+            prevCleanup?.();
+          };
+          await rebuildRunToolsFromMastra({
+            mastra: dynamicMastra,
+            runId: swapRunId,
+            agentId: dynamicAgent.id,
+            runtimeBindingId: undefined,
+            state: { ...unboundScope, threadExists: true },
+            toolsMetadata: dynamicToolsMeta,
+            requestContext: new RequestContext([['backend', 'B']]),
+            rehydrateProcessors: false,
+          });
+          const swappedPlaceholder = globalRunRegistry.get(swapRunId, dynamicMastra)!;
+          expect(swappedPlaceholder).not.toBe(seededPlaceholder);
+          expect(typeof swappedPlaceholder.cleanup).toBe('function');
+          // Clearing deadline on the swapped entry must succeed without throwing and retain cleanup.
+          await ensureRemoteAbortListener(unboundBus, swapRunId, undefined, dynamicMastra, undefined, dynamicAgent.id);
+          swappedPlaceholder.cleanup?.();
+          expect(cleanupSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          globalRunRegistry.delete(swapRunId, dynamicMastra);
+        }
 
         // Re-warm A's unbound placeholder, then run unbound B's production `runDurableFinishSideEffects`
         // directly (finalize-first without B's LLM step): B's final response MUST persist ONLY to storeB!

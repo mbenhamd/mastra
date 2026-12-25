@@ -1154,13 +1154,16 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
        * run or agent run stopping, or the loss of its claim. On a server new to the run the agent run's abort
        * listener would only be armed after the rebuild, so it is armed here first.
        */
+      const getRunAbortSignal = (): AbortSignal | undefined =>
+        getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined)?.abortSignal ??
+        registryEntry?.abortSignal;
       const rebuildStopSignalForStep = async () => {
         // Subscribing arms the run's abort signal at once, but the subscription can take seconds to be
         // confirmed (a missing membership acknowledgement), so the step waits for it only until it stops.
         const listening = pubsub
           ? listenForRunAbort(pubsub, runId, mastra as Mastra | undefined, requestContext, logger, initData.agentId)
           : undefined;
-        const runSignal = getRunRegistryEntry(runId, mastra as Mastra | undefined)?.abortSignal;
+        const runSignal = getRunAbortSignal();
         const stopSignal = rebuildStopSignal(params.abortSignal, runSignal, ownership);
         if (listening) await untilSettledOrAborted(listening, stopSignal);
         return stopSignal;
@@ -1170,7 +1173,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         ...typedInput,
         result: TOOL_ABORT_NOTICE,
         aborted: true as const,
-        ...runStopOf(stopSignal, getRunRegistryEntry(runId, mastra as Mastra | undefined)?.abortSignal),
+        ...runStopOf(stopSignal, getRunAbortSignal()),
       });
       // A local approval decline never executes the tool: rebuilding tools for
       // the resumed segment is unnecessary, and an abort fired right after the
@@ -1333,6 +1336,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               errorProcessors: rebuilt.errorProcessors,
               processorStates: rebuilt.processorStates,
               agent: rebuilt.agent,
+              backgroundTaskManager: rebuilt.backgroundTaskManager,
+              backgroundTasksConfig: rebuilt.backgroundTasksConfig,
               requestContext: rebuilt.requestContext,
               requestContextRebuilt: true,
             } as RunRegistryEntry;
@@ -1934,7 +1939,18 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         approvalToolName?: string;
         approvalArgs?: unknown;
       }) => {
-        const metadataMessageList = messageList ?? resumeMessageList;
+        let metadataMessageList = messageList ?? resumeMessageList;
+        if (!metadataMessageList && contextMessageList) {
+          const invocation = [...contextMessageList.get.all.db()].reverse().find(hasInvocation);
+          if (invocation) {
+            resumeMessageList = createRunMessageList({
+              mastra,
+              threadId: state?.threadId,
+              resourceId: state?.resourceId,
+            }).add(invocation, 'memory');
+            metadataMessageList = resumeMessageList;
+          }
+        }
         if (!metadataMessageList) return;
         const metadataKey = opts.type === 'suspension' ? 'suspendedTools' : 'pendingToolApprovals';
         const entry = {
@@ -2211,12 +2227,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             logger?.warn?.(`[DurableAgent] Failed to emit tool-output-denied chunk for ${toolName}: ${emitError}`);
           }
         }
+        const declineAbortSignal = getRunAbortSignal();
         return {
           ...typedInput,
           args,
           ...resumeTarget,
           approval,
-          ...runStopOf(registryEntry?.abortSignal, registryEntry?.abortSignal),
+          ...runStopOf(declineAbortSignal, declineAbortSignal),
           ...(processorDataParts.length ? { processorDataParts } : {}),
         };
       }
@@ -2320,15 +2337,17 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       // aborted inside that window must not proceed to approval or dispatch —
       // mirror the in-flight abort outcome (an error result; the loop's abort
       // arbitration stops the iteration with finishReason 'abort').
-      if (registryEntry?.abortSignal?.aborted) {
+      const postHookAbortSignal = getRunAbortSignal();
+      if (postHookAbortSignal?.aborted) {
         return {
           ...typedInput,
           args,
           ...resumeTarget,
           error: serializeError(
-            (registryEntry.abortSignal as AbortSignal & { reason?: unknown }).reason ??
+            (postHookAbortSignal as AbortSignal & { reason?: unknown }).reason ??
               new DOMException('The operation was aborted.', 'AbortError'),
           ),
+          ...runStopOf(postHookAbortSignal, postHookAbortSignal),
         };
       }
       if (
@@ -2750,7 +2769,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             readRunDeadline(requestContext),
             initData.agentId,
           );
-          registryEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined) ?? registryEntry;
+          registryEntry =
+            getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined) ?? registryEntry;
         } catch (error) {
           logger?.warn?.('Failed to subscribe to cross-process abort requests', {
             runId,
@@ -2759,12 +2779,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         }
       }
 
-      // Forward abort signal from the run registry so tools can observe
-      // cancellation (mirrors the non-durable tool-call-step). Read from the raw
-      // registry entry as well so an unbound worker's abort-listener placeholder
-      // still propagates aborts while step-local rebuilt dependencies stay isolated.
-      const abortEntrySignal =
-        getRunRegistryEntry(runId, mastra as Mastra | undefined)?.abortSignal ?? registryEntry?.abortSignal;
+      // Forward abort signal from the binding-checked run registry so tools observe
+      // cancellation without ever reading a rebound successor's controller or sharing
+      // an unbound worker placeholder's non-abort dependencies.
+      const abortEntrySignal = getRunAbortSignal();
       const toolAbortSignal = ownership?.composeSignal(abortEntrySignal) ?? abortEntrySignal;
 
       // A queued step must not start tool side effects after its run has stopped.
@@ -2773,7 +2791,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           ...typedInput,
           result: TOOL_ABORT_NOTICE,
           aborted: true,
-          ...runStopOf(toolAbortSignal, registryEntry?.abortSignal),
+          ...runStopOf(toolAbortSignal, abortEntrySignal),
         };
       }
 
@@ -3327,7 +3345,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               runner: pipeline.runner,
               processorStates: pipeline.processorStates,
               requestContext: pipelineRequestContext(
-                getRunRegistryEntry(runId, mastra as Mastra | undefined),
+                getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined) ?? registryEntry,
                 runId,
                 requestContext,
               ),
@@ -3595,7 +3613,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               backgroundCompletionPublished = backgroundCompletionPublished.then(() =>
                 publishBackgroundCompletion(bgRunId, completionChunks, task, completion),
               );
-              const runEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined) ?? registryEntry;
+              const runEntry =
+                getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined) ?? registryEntry;
               if (runEntry) {
                 trackCompletionPublish(runEntry, backgroundCompletionPublished, async () => {
                   // The run finishes without the processed result: the stream gets a terminal outcome for
@@ -3816,7 +3835,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               args: cleanedArgs,
               result: TOOL_ABORT_NOTICE,
               aborted: true,
-              ...runStopOf(toolAbortSignal, registryEntry?.abortSignal),
+              ...runStopOf(toolAbortSignal, getRunAbortSignal()),
             };
           }
           if (completedTask.status === 'suspended') {
@@ -3897,7 +3916,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         }
 
         // Lets the background check wait for this task's result to be applied once it finishes.
-        const dispatchEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined);
+        const dispatchEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
         if (dispatchEntry) recordBackgroundResult(dispatchEntry, bgOutcome.taskId, toolCallId, reconciliationComplete);
 
         if (bgOutcome.status === 'started') {
@@ -4454,7 +4473,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           ...(isResumingFromSuspension ? { resumedFromSuspension: true as const } : {}),
           scopeGrant: effectiveScopeGrant(),
           ...(outcome.status === 'aborted' ? { aborted: true } : {}),
-          ...runStopOf(toolAbortSignal, registryEntry?.abortSignal),
+          ...runStopOf(toolAbortSignal, getRunAbortSignal()),
           ...(resultHidden ? { resultHidden: true } : {}),
           ...(approvalGrant ?? {}),
           ...(processorDataParts.length ? { processorDataParts } : {}),
@@ -4467,7 +4486,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         // processed: save it as cut off, never with its unprocessed result or as a failure. The run's
         // abort reason marks the deadline before `deadlineError` does: that is set only once the
         // replacement claim is in place, and the call can return while it is still being acquired.
-        const deadlineReason = registryEntry?.abortSignal?.reason;
+        const deadlineReason = getRunAbortSignal()?.reason;
         if (
           registryEntry &&
           recordedAtStepEnd &&
@@ -4489,7 +4508,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             ...typedInput,
             scopeGrant: effectiveScopeGrant(),
             mappingError: serializeError(error),
-            ...runStopOf(toolAbortSignal, registryEntry?.abortSignal),
+            ...runStopOf(toolAbortSignal, getRunAbortSignal()),
           };
         }
         // Output processor failures and authorization denials must fail the run
@@ -4566,7 +4585,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           ...(approvalGrant ?? {}),
           ...(processorDataParts.length ? { processorDataParts } : {}),
           ...(errorTransformMetadata ? { transformMetadata: errorTransformMetadata } : {}),
-          ...runStopOf(toolAbortSignal, registryEntry?.abortSignal),
+          ...runStopOf(toolAbortSignal, getRunAbortSignal()),
           // A hook may bail on a FAILED delegation too (success: false).
           ...consumeDelegationBailSignal(),
           ...consumeEndRunSignal(),

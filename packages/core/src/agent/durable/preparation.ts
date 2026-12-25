@@ -1006,6 +1006,7 @@ async function prepareInScope<OUTPUT>(
   let threadExists = false;
   let processorMemory: MastraMemory | undefined;
   let createdThreadDuringPreparation = false;
+  let createdThreadRollbackCondition: EmptyThreadRollbackCondition | undefined;
   let openedSignalsStore: ThreadSignalsStore | undefined;
   const inheritedMastraMemory = requestContext.get('MastraMemory');
   let agentSpan: RunRegistryEntry['agentSpan'];
@@ -1144,9 +1145,12 @@ async function prepareInScope<OUTPUT>(
         } else {
           await options.executionFence.coverMemory(prepMemoryStore);
         }
+        // Discard any pre-fence thread lookup: an older generation's rollback could have deleted
+        // the thread between `resolveMemoryAndThread` and raising this generation's memory fence.
+        existingThread = undefined;
       }
-      // Another writer may have created the thread while the group resolved, so read it again
-      // right before deciding to create it.
+      // Another writer may have created (or rolled back) the thread while the group resolved, so
+      // read it post-fence before deciding whether to create it.
       existingThread ??= (await memory.getThreadById({ threadId })) ?? undefined;
       if (existingThread) {
         assertThreadOwnedByResource({ thread: existingThread, resourceId, agentName: publicAgentName });
@@ -1172,6 +1176,20 @@ async function prepareInScope<OUTPUT>(
             : await createThreadCall();
         assertThreadOwnedByResource({ thread: threadObject, resourceId, agentName: publicAgentName });
         createdThreadDuringPreparation = creationReceipt.created;
+        if (createdThreadDuringPreparation) {
+          const createdAt = threadObject.createdAt ? new Date(threadObject.createdAt) : undefined;
+          const updatedAt = threadObject.updatedAt ? new Date(threadObject.updatedAt) : undefined;
+          // Capture an immutable rollback condition immediately after insertion, BEFORE exposing
+          // `threadObject` in `requestContext` where processors can mutate it in-place.
+          createdThreadRollbackCondition = {
+            runId,
+            resourceId,
+            ...(createdAt && Number.isFinite(createdAt.getTime()) ? { createdAt } : {}),
+            ...(updatedAt && Number.isFinite(updatedAt.getTime()) ? { updatedAt } : {}),
+            title: threadObject.title ?? '',
+            metadata: threadObject.metadata ? structuredClone(threadObject.metadata) : {},
+          };
+        }
       }
       threadExists = true;
       requestContext.set('MastraMemory', {
@@ -1989,7 +2007,14 @@ async function prepareInScope<OUTPUT>(
         }
       }
     }
-    if (createdThreadDuringPreparation && processorMemory && threadId && resourceId && threadObject && !isFenceLost()) {
+    if (
+      createdThreadDuringPreparation &&
+      createdThreadRollbackCondition &&
+      processorMemory &&
+      threadId &&
+      resourceId &&
+      !isFenceLost()
+    ) {
       // A new run can already be using this thread if the failed start was aborted or lost its fence.
       // Keep the reservation through the delete, skip rollback after fence loss, verify execution
       // ownership before touching memory, and require atomic conditional empty-thread deletion so
@@ -1998,16 +2023,7 @@ async function prepareInScope<OUTPUT>(
       if (!options.beginPreparationWrite || finishRollback) {
         try {
           const rollbackStore = await processorMemory.storage?.getStore?.('memory');
-          const createdAt = threadObject.createdAt ? new Date(threadObject.createdAt) : undefined;
-          const updatedAt = threadObject.updatedAt ? new Date(threadObject.updatedAt) : undefined;
-          const onlyIfEmptyForRun: EmptyThreadRollbackCondition = {
-            runId,
-            resourceId,
-            ...(createdAt && Number.isFinite(createdAt.getTime()) ? { createdAt } : {}),
-            ...(updatedAt && Number.isFinite(updatedAt.getTime()) ? { updatedAt } : {}),
-            title: threadObject.title ?? '',
-            metadata: threadObject.metadata ? structuredClone(threadObject.metadata) : {},
-          };
+          const onlyIfEmptyForRun = createdThreadRollbackCondition;
           if (options.executionFence) {
             const needsMemoryFence = options.executionFence.generation !== undefined;
             const canRollbackAtomically =

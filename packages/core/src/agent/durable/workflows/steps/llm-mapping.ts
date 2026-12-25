@@ -31,7 +31,7 @@ import { ensureRemoteAbortListener } from '../../abort-transport';
 import { DurableStepIds } from '../../constants';
 import { assertExecutionOwned, isExecutionFenceError } from '../../execution-fence';
 import { authorizeDurableMemory, getDurableMemoryAuthorizationChecks } from '../../memory-fga';
-import { getReusableRunRegistryEntry, getRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getReusableRunRegistryEntry, getRunRegistryEntry } from '../../run-registry';
 import { liveSegmentSpan, segmentAgentSpan, segmentOwnsStep, segmentSpanData } from '../../segment-spans';
 import { emitChunkEvent } from '../../stream-adapter';
 import type {
@@ -278,8 +278,9 @@ export function createDurableLLMMappingStep() {
       // Fork (PF-11637): only tool results need the run's tools here (toModelOutput, terminal delivery).
       // A step without them hydrates nothing, so a worker that cannot list the input processors still
       // finishes, and the goal step rebuilds the output processors itself (upstream).
+      let resolvedRuntime: Awaited<ReturnType<typeof resolveRuntimeDependencies>> | undefined;
       if (toolResults.length > 0 && needsRuntimeHydration && mastra) {
-        await resolveRuntimeDependencies({
+        resolvedRuntime = await resolveRuntimeDependencies({
           mastra: mastra as Mastra,
           runId: _runId,
           agentId: _agentId,
@@ -293,7 +294,11 @@ export function createDurableLLMMappingStep() {
         });
         registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
       }
-      const registryTools = registryEntry?.tools;
+      const registryTools = registryEntry?.tools ?? resolvedRuntime?.tools;
+      const effectiveOutputProcessors = registryEntry?.outputProcessors ?? resolvedRuntime?.outputProcessors;
+      const runAbortSignal =
+        getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra)?.abortSignal ??
+        registryEntry?.abortSignal;
 
       // Rebuild the MODEL_STEP span early so MAPPING child spans can nest under it
       let stepSpan:
@@ -578,7 +583,7 @@ export function createDurableLLMMappingStep() {
       // processor or payload transform could otherwise redact/block the tool
       // result. Those policies retain the ordinary model continuation path.
       const terminalDeliveryIsSafe =
-        outputProcessorsAllowTerminalToolResult(registryEntry?.outputProcessors) &&
+        outputProcessorsAllowTerminalToolResult(effectiveOutputProcessors) &&
         toolPayloadTransformAllowsTerminalToolResult(
           registryEntry?.toolPayloadTransform,
           durableInitData.options?.transform !== undefined,
@@ -593,7 +598,7 @@ export function createDurableLLMMappingStep() {
             calls: toolResults,
             tools: registryTools as any,
             runId: _runId,
-            abortSignal: registryEntry?.abortSignal,
+            abortSignal: runAbortSignal,
             onPolicyFailure: error =>
               (mastra as Mastra | undefined)
                 ?.getLogger?.()

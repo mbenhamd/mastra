@@ -204,10 +204,17 @@ export async function ensureRemoteAbortListener(
       } as RunRegistryEntry;
       abortListenerSeeds.add(freshEntry);
       if (!setRunRegistryEntry(runId, freshEntry, mastra)) return;
-      if (rawEntry?.remoteAbortListener) {
+      if (rawEntry) {
         const previousListener = rawEntry.remoteAbortListener;
+        const previousCleanup = rawEntry.cleanup;
         rawEntry.remoteAbortListener = undefined;
-        void previousListener.detach().catch(() => {});
+        rawEntry.cleanup = undefined;
+        try {
+          previousCleanup?.();
+        } catch {
+          // Best-effort teardown of superseded unbound placeholder wiring.
+        }
+        if (previousListener) void previousListener.detach().catch(() => {});
       }
       entry = freshEntry;
     }
@@ -352,6 +359,28 @@ const armedDeadlines = new WeakMap<
   { at: number; controller?: AbortController; timer?: ReturnType<typeof setTimeout> }
 >();
 
+/** Tracks which entry currently owns the deadline cleanup hook so placeholder swaps preserve timer teardown. */
+const deadlineCleanupOwners = new WeakMap<RunRegistryEntry, { current: RunRegistryEntry }>();
+
+/**
+ * Transfer any armed run-deadline timer and its cleanup ownership when an unbound worker
+ * placeholder object is replaced in `globalRunRegistry`.
+ */
+export function transferArmedRunDeadline(from: RunRegistryEntry, to: RunRegistryEntry): void {
+  if (from === to) return;
+  const armed = armedDeadlines.get(from);
+  if (armed) {
+    armedDeadlines.set(to, armed);
+    armedDeadlines.delete(from);
+  }
+  const owner = deadlineCleanupOwners.get(from);
+  if (owner) {
+    owner.current = to;
+    deadlineCleanupOwners.set(to, owner);
+    deadlineCleanupOwners.delete(from);
+  }
+}
+
 /** Arm the entry's deadline, replacing a timer armed for a different deadline. */
 function syncRunDeadline(entry: RunRegistryEntry, deadline: RunDeadline | undefined): void {
   const armed = armedDeadlines.get(entry);
@@ -368,14 +397,16 @@ function syncRunDeadline(entry: RunRegistryEntry, deadline: RunDeadline | undefi
   if (armed?.at === deadline.at && armed.controller === entry.abortController) return;
   if (armed) {
     clearTimeout(armed.timer);
-  } else {
+  } else if (!deadlineCleanupOwners.has(entry)) {
+    const owner = { current: entry };
+    deadlineCleanupOwners.set(entry, owner);
     const previousCleanup = entry.cleanup;
     entry.cleanup = () => {
       try {
         previousCleanup?.();
       } finally {
-        clearTimeout(armedDeadlines.get(entry)?.timer);
-        armedDeadlines.delete(entry);
+        clearTimeout(armedDeadlines.get(owner.current)?.timer);
+        armedDeadlines.delete(owner.current);
       }
     };
   }

@@ -63,7 +63,12 @@ import {
   withExecutionFence,
 } from '../execution-fence';
 import { withExecutionStreamProducer } from '../execution-stream-publisher';
-import { getBoundRunRegistryEntry, getRunRegistryEntry, takeRunScorerInstances } from '../run-registry';
+import {
+  getBoundRunRegistryEntry,
+  getReusableRunRegistryEntry,
+  getRunRegistryEntry,
+  takeRunScorerInstances,
+} from '../run-registry';
 import { liveOrRebuiltAgentSpan, liveSegmentSpan, segmentSpanData } from '../segment-spans';
 import {
   CONSUMED_SIGNAL_IDS_KEY,
@@ -424,7 +429,8 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
     const initData = predicateParams.getInitData() as DurableAgenticWorkflowInput;
     const mastra = predicateParams.mastra as Mastra | undefined;
     const runId = state.runId ?? initData.runId;
-    const registryEntry = getBoundRunRegistryEntry(runId, initData.runtimeBindingId, mastra as Mastra | undefined);
+    const abortEntry = getBoundRunRegistryEntry(runId, initData.runtimeBindingId, mastra as Mastra | undefined);
+    const registryEntry = getReusableRunRegistryEntry(runId, initData.runtimeBindingId, mastra as Mastra | undefined);
     const agentId = state.agentId ?? initData.agentId;
     const pubsub = predicateParams[PUBSUB_SYMBOL] as PubSub | undefined;
     return {
@@ -436,7 +442,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       maxSteps: state.options?.maxSteps ?? initData.options?.maxSteps ?? this.#maxSteps,
       mastra,
       logger: mastra?.getLogger?.(),
-      abortSignal: registryEntry?.abortSignal,
+      abortSignal: abortEntry?.abortSignal,
       stopWhen: registryEntry?.stopWhen,
       onIterationComplete: registryEntry?.onIterationComplete,
       // runId is pre-bound at registry-entry creation; scope defaults to
@@ -488,7 +494,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
        */
       captureForDeadline: (messageListState: SerializedMessageListState) => {
         const entry = getRunRegistryEntry(rt.runId, rt.mastra);
-        if (entry?.timeoutTotalMs && entry.runtimeBindingId === initBindingId) {
+        if (entry?.timeoutTotalMs && entry.isPlaceholder !== true && entry.runtimeBindingId === initBindingId) {
           entry.completedStepsState = JSON.parse(JSON.stringify(messageListState));
         }
       },
@@ -518,9 +524,10 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
   ): void | Promise<void> {
     if (!runtime.pubsub) return;
     // A process without the call's own outputProcessors leaves every chunk to the reader, unmarked.
+    const initData = params.getInitData() as DurableAgenticWorkflowInput;
     const leaves = leavesOutputProcessorsToCaller(
-      (params.getInitData() as DurableAgenticWorkflowInput).options,
-      getRunRegistryEntry(runtime.runId, runtime.mastra),
+      initData.options,
+      getReusableRunRegistryEntry(runtime.runId, initData.runtimeBindingId, runtime.mastra),
       params.requestContext,
       runtime.runId,
     );
@@ -1715,7 +1722,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
             // A process without the call's own outputProcessors leaves every chunk to the reader, unmarked.
             const finalMark = leavesOutputProcessorsToCaller(
               initData.options,
-              getRunRegistryEntry(state.runId, mastra as Mastra | undefined),
+              getReusableRunRegistryEntry(state.runId, initData.runtimeBindingId, mastra as Mastra | undefined),
               requestContext,
               state.runId,
             )

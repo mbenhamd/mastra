@@ -2367,6 +2367,10 @@ export class InMemoryMemory extends MemoryStorage {
       if (input.mutation.type === 'update' && !currentThread) {
         throw new Error(`Thread with id ${threadId} not found`);
       }
+      if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
+        if (input.creationReceipt) input.creationReceipt.created = false;
+        return { thread: cloneThreadBoundary(currentThread) };
+      }
 
       const proposedMetadata =
         input.mutation.type === 'save' ? input.mutation.thread.metadata : input.mutation.metadata;
@@ -2446,6 +2450,9 @@ export class InMemoryMemory extends MemoryStorage {
             );
       this.db.threads.set(threadId, thread);
       this.rotateThreadGeneration(threadId);
+      if (input.mutation.type === 'save' && input.creationReceipt) {
+        input.creationReceipt.created = !currentThread;
+      }
       return {
         thread: cloneThreadBoundary(thread),
         ...(workingMemory === undefined ? {} : { workingMemory: structuredClone(workingMemory) }),
@@ -2470,6 +2477,13 @@ export class InMemoryMemory extends MemoryStorage {
       const currentThread = this.db.threads.get(threadId);
       if (input.mutation.type === 'update' && !currentThread) {
         throw new Error(`Thread with id ${threadId} not found`);
+      }
+      if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
+        if (input.creationReceipt) input.creationReceipt.created = false;
+        return {
+          thread: cloneThreadBoundary(currentThread),
+          workingMemory: structuredClone(input.preparation.destinationResource.snapshot),
+        };
       }
       if (input.observationalMemorySourceWriteGuard) {
         this.assertSourceWriteGuardForThread(input.observationalMemorySourceWriteGuard, threadId, resourceId);
@@ -2532,6 +2546,9 @@ export class InMemoryMemory extends MemoryStorage {
       this.db.resources.set(resource.id, resource);
       this.db.threads.set(thread.id, thread);
       this.rotateThreadGeneration(thread.id);
+      if (input.mutation.type === 'save' && input.creationReceipt) {
+        input.creationReceipt.created = !currentThread;
+      }
       return {
         thread: cloneThreadBoundary(thread),
         workingMemory: structuredClone(next),

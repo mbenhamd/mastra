@@ -6,7 +6,7 @@ import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { createStep } from '../../../../workflows/workflow';
 import { ensureRemoteAbortListener } from '../../abort-transport';
 import { DurableStepIds } from '../../constants';
-import { getBoundRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getReusableRunRegistryEntry } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
 import { createRunMessageList } from '../../utils/run-message-list';
 
@@ -60,7 +60,7 @@ export function createDurableSignalDrainStep() {
           });
         }
       }
-      const registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
+      const registryEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra);
       if (!registryEntry?.drainPendingSignals) return execOutput;
 
       try {

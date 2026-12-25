@@ -1666,7 +1666,13 @@ export class MemoryLibSQL extends MemoryStorage {
               });
               if ((insertResult.rowsAffected ?? 0) > 0) {
                 if (creationReceipt) creationReceipt.created = true;
-                return thread;
+                return {
+                  ...thread,
+                  title: thread.title ?? '',
+                  metadata: metadataJson === null ? undefined : JSON.parse(metadataJson),
+                  createdAt: new Date(createdAtIso),
+                  updatedAt: new Date(updatedAtIso),
+                };
               }
               if (creationReceipt) creationReceipt.created = false;
               return (await this.#readThreadInTransaction(tx, thread.id)) ?? thread;

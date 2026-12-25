@@ -131,6 +131,7 @@ import type {
   DurableAgenticWorkflowInput,
   DurableLLMStepOutput,
   DurableToolCallInput,
+  RunRegistryEntry,
   SerializableDurableState,
 } from '../../types';
 import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
@@ -468,7 +469,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       // not. They bound a later response-only recovery step.
       let recoveryToolCeiling: string[] | undefined = typedInput.recoveryToolCeiling;
       const liveRequestContext = getLiveRunRequestContext(
-        getBoundRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined),
+        getReusableRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined),
         runId,
         params.requestContext,
       );
@@ -533,6 +534,34 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         outputProcessors: resolvedOutputProcessors,
       } = resolved;
 
+      // For legacy unbound worker executions (`runtimeBindingId === undefined`), hold this
+      // step's freshly resolved runtime dependencies locally so streaming/terminal/error
+      // processors run with this execution's own state without reading or mutating any shared
+      // unbound placeholder in `globalRunRegistry`.
+      const stepLocalUnboundEntry: RunRegistryEntry = {
+        isPlaceholder: true,
+        ...(agentId ? { agentId } : {}),
+        tools: resolved.tools,
+        model: resolved.model,
+        modelList: resolved.modelList,
+        memory: resolved.memory,
+        saveQueueManager: resolved.saveQueueManager,
+        workspace: resolved.workspace,
+        inputProcessors: resolved.inputProcessors,
+        llmRequestInputProcessors: resolved.llmRequestInputProcessors,
+        outputProcessors: resolved.outputProcessors,
+        errorProcessors: resolved.errorProcessors,
+        processorStates: resolved.processorStates,
+        agent: resolved.agent,
+        backgroundTaskManager: resolved.backgroundTaskManager,
+        backgroundTasksConfig: resolved.backgroundTasksConfig,
+        requestContext: resolved.requestContext,
+        requestContextRebuilt: true,
+      } as RunRegistryEntry;
+      const getStepRuntimeEntry = (): RunRegistryEntry | undefined =>
+        getReusableRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined) ??
+        (typedInput.runtimeBindingId === undefined ? stepLocalUnboundEntry : undefined);
+
       // Serialization ends this list's writable lifetime, before asynchronous
       // storage begins. Later sends must use the run queue, whose drain owns
       // transcript insertion, message rotation and the single stream echo.
@@ -542,7 +571,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         stepLifetime.closed = true;
         return storeMessageListState(params, messageList.serialize(), consumedSignalsState);
       };
-      const signalOwner = getRunRegistryEntry(runId, mastra as Mastra | undefined);
+      const signalOwner = getReusableRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined);
       // A call that passed its own outputProcessors holds them only in the process that prepared the run.
       // Anywhere else this step runs no output processors, not even the agent's own, which the call
       // replaced, and publishes every chunk unmarked, so the starting process's reader applies them.
@@ -669,7 +698,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         isValid: (processed: T) => boolean = () => true,
       ): Promise<{ chunk: T; final: boolean }> => {
         if (leavesOutputToCaller) return { chunk, final: false };
-        const entry = getRunRegistryEntry(runId, mastra as Mastra | undefined);
+        const entry = getStepRuntimeEntry();
         const outputProcessors = entry?.outputProcessors ?? resolvedOutputProcessors ?? [];
         if (outputProcessors.length === 0) return { chunk, final: true };
         // Processors without their states (an entry evicted mid-step): the reader runs them on the chunk.
@@ -833,7 +862,12 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         typedInput.runtimeBindingId,
         mastra as Mastra | undefined,
       );
-      let latestModelSpanData = (registryEntryAfterAbortListener?.resumeModelSpanData ?? typedInput.modelSpanData) as
+      const reusableEntryAfterAbortListener = getReusableRunRegistryEntry(
+        runId,
+        typedInput.runtimeBindingId,
+        mastra as Mastra | undefined,
+      );
+      let latestModelSpanData = (reusableEntryAfterAbortListener?.resumeModelSpanData ?? typedInput.modelSpanData) as
         | ExportedSpan<SpanType.MODEL_GENERATION>
         | undefined;
       let hasSnapshottedModelSpanData = false;
@@ -870,12 +904,12 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       // If an input processor called abort() during preparation, the tripwire
       // data is stored on the registry entry, with a serialized fallback for
       // separate workers. Emit a tripwire chunk and bail before calling the model.
-      const registryTripwire = registryEntryAfterAbortListener?.tripwire ?? typedInput.inputTripwire;
+      const registryTripwire = reusableEntryAfterAbortListener?.tripwire ?? typedInput.inputTripwire;
       if (registryTripwire) {
         // Clear it so it doesn't fire again on a subsequent iteration (shouldn't
         // happen since the loop will stop, but belt-and-suspenders).
         // The tripwire may come from the serialized input when this worker has no entry (#27730).
-        if (registryEntryAfterAbortListener) registryEntryAfterAbortListener.tripwire = undefined;
+        if (reusableEntryAfterAbortListener) reusableEntryAfterAbortListener.tripwire = undefined;
         recordTermination(agentLoopTermination({ tripwire: registryTripwire }));
 
         logger?.warn?.('Input processor tripwire triggered (from preparation)', {
@@ -965,10 +999,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       let skipUnavailableAttachments = false;
       const maxProcessorRetries = resolveMaxProcessorRetries({
         maxProcessorRetries: typedInput.options?.maxProcessorRetries,
-        hasErrorProcessors: Boolean(
-          getBoundRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined)?.errorProcessors
-            ?.length,
-        ),
+        hasErrorProcessors: Boolean(getStepRuntimeEntry()?.errorProcessors?.length),
         hasConfiguredErrorProcessors: Boolean(typedInput.options?.hasErrorProcessors),
         agentId,
         logger,
@@ -1545,11 +1576,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
               typedInput.runtimeBindingId,
               mastra as Mastra | undefined,
             );
-            const registryEntry = getReusableRunRegistryEntry(
-              runId,
-              typedInput.runtimeBindingId,
-              mastra as Mastra | undefined,
-            );
+            const registryEntry = getStepRuntimeEntry();
             const selectedRunAbortSignal = abortRegistryEntry?.abortSignal ?? abortSignal;
             if (selectedRunAbortSignal) {
               const endAbortedAttempt = () => {
@@ -3798,7 +3825,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
                 // same request again.
                 if (finalization?.error) {
                   const structuredOutputError = finalization.error;
-                  const errorEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined);
+                  const errorEntry = getStepRuntimeEntry();
                   if (errorEntry?.errorProcessors?.length) {
                     let retry = false;
                     try {
@@ -3966,11 +3993,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
               modelRejectedBeforeStream = modelRequestRejected;
 
               // Try processAPIError before deciding retry/break
-              const registryEntryInner = getBoundRunRegistryEntry(
-                runId,
-                typedInput.runtimeBindingId,
-                mastra as Mastra | undefined,
-              );
+              const registryEntryInner = getStepRuntimeEntry();
               const canRetryErrorInner =
                 !responseRecoveryReserved &&
                 maxProcessorRetries !== undefined &&
@@ -4766,11 +4789,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
             // Error processor retry for non-stream errors (e.g. provider
             // rejections that throw before the stream opens). Stream-level
             // errors are already handled in the inner catch above.
-            const registryEntry = getBoundRunRegistryEntry(
-              runId,
-              typedInput.runtimeBindingId,
-              mastra as Mastra | undefined,
-            );
+            const registryEntry = getStepRuntimeEntry();
             const canRetryError =
               !responseRecoveryReserved &&
               maxProcessorRetries !== undefined &&

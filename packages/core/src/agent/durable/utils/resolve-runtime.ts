@@ -42,7 +42,7 @@ import { formatToolName, rawToolNamesOf, recordRawToolNames } from '../../tool-n
 import { createToolSurfaceFence } from '../../tool-surface-fence';
 import type { ToolsInput, ToolsetsInput } from '../../types';
 import { isDurableAgentLike } from '../../types';
-import { isAbortListenerSeed } from '../abort-transport';
+import { isAbortListenerSeed, transferArmedRunDeadline } from '../abort-transport';
 import { recordRunSavedMessages } from '../run-message-refs';
 import {
   getBoundRunRegistryEntry,
@@ -345,27 +345,40 @@ export interface ResolvedRuntimeDependencies {
   processorStates?: Map<string, ProcessorState>;
   /** Resolved inner agent instance */
   agent?: Agent<any, any, any, any>;
+  /** Restored RequestContext used to resolve tools/processors */
+  requestContext?: RequestContext;
+  /** Resolved background task manager (if configured) */
+  backgroundTaskManager?: RunRegistryEntry['backgroundTaskManager'];
+  /** Resolved background task configuration (if configured) */
+  backgroundTasksConfig?: RunRegistryEntry['backgroundTasksConfig'];
 }
 
 /**
- * Replace an untrusted unbound worker placeholder with a fresh object that preserves ONLY abort
- * wiring and run-scope bookkeeping, discarding every execution-specific cache (`outputProcessorRunner`,
- * `outputProcessorWriter`, `pendingSignalsStore`, `baseTools`, `requestTools`, `messageList`,
- * `memoryAuthorizationChecks`, tools, memory, saveQueueManager, processors, requestContext).
+ * Replace an untrusted unbound worker placeholder with a fresh object that preserves ONLY abort,
+ * signal-hint, cleanup, and run-scope wiring, discarding every execution-specific cache
+ * (`outputProcessorRunner`, `outputProcessorWriter`, `pendingSignalsStore`, `baseTools`,
+ * `requestTools`, `messageList`, `memoryAuthorizationChecks`, tools, memory, saveQueueManager,
+ * processors, requestContext).
  */
 export function buildFreshUnboundPlaceholderEntry(
   previous: RunRegistryEntry,
   patch: Partial<RunRegistryEntry>,
 ): RunRegistryEntry {
-  return {
+  const next = {
     isPlaceholder: true,
     ...(previous.abortController ? { abortController: previous.abortController } : {}),
     ...(previous.abortSignal ? { abortSignal: previous.abortSignal } : {}),
     ...(previous.remoteAbortListener ? { remoteAbortListener: previous.remoteAbortListener } : {}),
+    ...(previous.cleanup ? { cleanup: previous.cleanup } : {}),
+    ...(previous.onSignalAvailable ? { onSignalAvailable: previous.onSignalAvailable } : {}),
+    ...(previous.interruptStepForSignals ? { interruptStepForSignals: previous.interruptStepForSignals } : {}),
+    ...(previous.stopStepSignalListener ? { stopStepSignalListener: previous.stopStepSignalListener } : {}),
     ...(previous.runScope ? { runScope: previous.runScope } : {}),
     ...(previous.mastra ? { mastra: previous.mastra } : {}),
     ...patch,
   } as RunRegistryEntry;
+  transferArmedRunDeadline(previous, next);
+  return next;
 }
 
 /**
@@ -1215,8 +1228,15 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
     if (initialRawEntry) {
       if (rebindingUnboundPlaceholder) {
         const previousListener = initialRawEntry.remoteAbortListener;
+        const previousCleanup = initialRawEntry.cleanup;
         initialRawEntry.remoteAbortListener = undefined;
+        initialRawEntry.cleanup = undefined;
         setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra);
+        try {
+          previousCleanup?.();
+        } catch {
+          // Best-effort teardown of superseded unbound placeholder wiring.
+        }
         if (previousListener) void previousListener.detach().catch(() => {});
       } else if (!canReuseEntry) {
         setRunRegistryEntry(runId, buildFreshUnboundPlaceholderEntry(initialRawEntry, rebuilt), mastra);
@@ -1251,6 +1271,11 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
     errorProcessors,
     processorStates,
     agent: rebuiltAgent ?? (canReuseEntry ? globalEntry.agent : undefined),
+    requestContext: toolsRequestContext ?? (canReuseEntry ? globalEntry.requestContext : undefined),
+    backgroundTaskManager:
+      backgroundTasks?.backgroundTaskManager ?? (canReuseEntry ? globalEntry.backgroundTaskManager : undefined),
+    backgroundTasksConfig:
+      backgroundTasks?.backgroundTasksConfig ?? (canReuseEntry ? globalEntry.backgroundTasksConfig : undefined),
   };
 }
 
@@ -1268,6 +1293,8 @@ export interface RebuiltRunTools {
   errorProcessors?: ErrorProcessorOrWorkflow[];
   processorStates?: Map<string, ProcessorState>;
   agent?: Agent<any, any, any, any>;
+  backgroundTaskManager?: RunRegistryEntry['backgroundTaskManager'];
+  backgroundTasksConfig?: RunRegistryEntry['backgroundTasksConfig'];
   /**
    * The restored RequestContext the rebuilt tools were BUILT with (their
    * closures capture this instance, not the step's own). Exposed so the
@@ -1574,13 +1601,20 @@ async function buildRunTools(
       existing !== undefined && (options.runtimeBindingId !== undefined || existing.isPlaceholder !== true);
     if (!existing && isLegacyUnboundPlaceholderForBoundRun(rawExisting, options.runtimeBindingId)) {
       const previousListener = rawExisting!.remoteAbortListener;
+      const previousCleanup = rawExisting!.cleanup;
       rawExisting!.remoteAbortListener = undefined;
+      rawExisting!.cleanup = undefined;
       existing = {
         isPlaceholder: true,
         runtimeBindingId: options.runtimeBindingId,
         ...patch,
       } as RunRegistryEntry;
       setRunRegistryEntry(runId, existing, mastra);
+      try {
+        previousCleanup?.();
+      } catch {
+        // Best-effort teardown of superseded unbound placeholder wiring.
+      }
       if (previousListener) void previousListener.detach().catch(() => {});
     } else if (existing) {
       if (options.runtimeBindingId !== undefined && existing.runtimeBindingId === undefined) {
@@ -1655,6 +1689,12 @@ async function buildRunTools(
       errorProcessors: preserveReusableFields ? existing.errorProcessors : rebuiltProcessors.errorProcessors,
       processorStates: preserveReusableFields ? existing.processorStates : rebuiltProcessors.processorStates,
       agent: preserveReusableFields ? existing.agent : processorAgent,
+      backgroundTaskManager: preserveReusableFields
+        ? existing.backgroundTaskManager
+        : backgroundTasks.backgroundTaskManager,
+      backgroundTasksConfig: preserveReusableFields
+        ? existing.backgroundTasksConfig
+        : backgroundTasks.backgroundTasksConfig,
       requestContext: resolveRequestContext,
     };
     return { restore, result };

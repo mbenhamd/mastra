@@ -5126,7 +5126,12 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
         // (3) generic-error after B claims workflows gen-2 BEFORE B calls coverMemory (workflows verify),
         // (4) concurrent other runIdB enqueuing a pending signal on the thread right before atomic delete,
         // (5) concurrent same-timestamp metadata change on the thread right before atomic delete,
-        // (6) concurrent thread creation race before A's `ifNotExists` insert-only receipt.
+        // (6) concurrent thread creation race before A's `ifNotExists` insert-only receipt,
+        // (7) production `Memory` with `workingMemory: { enabled: true }` rolling back an untouched empty thread,
+        // (8) production `Memory` with `workingMemory: { enabled: true }` preserving a concurrent writer's thread,
+        // (9) in-place mutation of `requestContext.get('MastraMemory').thread.metadata` + same-timestamp save by an input processor,
+        // (10) pre-fence thread lookup deleted by an older generation before the successor raises the memory fence.
+        const { Memory: ProdMemory } = await import('../../../../../memory/src');
         for (const failureKind of [
           'fence-conflict',
           'generic-error',
@@ -5134,17 +5139,52 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           'other-run-pending-signal',
           'same-timestamp-metadata-change',
           'concurrent-creation-receipt',
+          'working-memory-rollback',
+          'working-memory-concurrent-create',
+          'in-place-mutated-thread-metadata',
+          'pre-fence-deleted-before-cover-memory',
         ] as const) {
           const rollbackRunId = `${runId}-missing-thread-rollback-${failureKind}`;
           const rollbackThread = `thread-missing-rollback-${failureKind}-${runId}`;
           const rollbackBusA = new EventEmitterPubSub();
+          const usesProdWorkingMemory =
+            failureKind === 'working-memory-rollback' || failureKind === 'working-memory-concurrent-create';
+          const rollbackMemory = usesProdWorkingMemory
+            ? new ProdMemory({
+                storage,
+                options: { lastMessages: false, workingMemory: { enabled: true } },
+              })
+            : new MockMemory({ storage, options: { lastMessages: false } });
           const rollbackEventedA = new EventedAgent({
             agent: new Agent({
               id: 'teller',
               name: 'Teller',
               instructions: 'Transfer money once approved.',
               model: approvalModel(),
-              memory: new MockMemory({ storage, options: { lastMessages: false } }),
+              memory: rollbackMemory,
+              ...(failureKind === 'in-place-mutated-thread-metadata'
+                ? {
+                    inputProcessors: [
+                      {
+                        id: 'mutate-thread-in-place-and-fail',
+                        processInput: async ({ requestContext: rc }: any) => {
+                          const mastraMem = rc?.get('MastraMemory') as { thread?: any } | undefined;
+                          if (mastraMem?.thread) {
+                            // Mutate the exposed thread object in-place AND persist the same-timestamp
+                            // metadata change before failing: rollback must compare the immutable
+                            // post-creation snapshot and preserve the modified row.
+                            mastraMem.thread.metadata = {
+                              ...(mastraMem.thread.metadata ?? {}),
+                              processorSaved: true,
+                            };
+                            await memoryStore.saveThread({ thread: { ...mastraMem.thread } });
+                          }
+                          throw new Error('simulated processor failure after same-timestamp metadata save');
+                        },
+                      },
+                    ],
+                  }
+                : {}),
             }),
             pubsub: rollbackBusA,
             storageVersion,
@@ -5157,6 +5197,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           });
           const origSetForH = memoryStore.setSignalRun.bind(memoryStore);
           const origSaveForH = memoryStore.saveThread.bind(memoryStore);
+          const origRaiseForH = memoryStore.raiseRunFence.bind(memoryStore);
           const deleteSpyH = vi.spyOn(memoryStore, 'deleteThread');
           let atSetH!: () => void;
           const setEnteredH = new Promise<void>(resolve => {
@@ -5168,9 +5209,10 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           });
           let holdFirstH = true;
           let injectedConcurrentCreate = false;
+          let deletedBeforeRaise = false;
           const saveSpyH = vi.spyOn(memoryStore, 'saveThread').mockImplementation(async args => {
             if (
-              failureKind === 'concurrent-creation-receipt' &&
+              (failureKind === 'concurrent-creation-receipt' || failureKind === 'working-memory-concurrent-create') &&
               !injectedConcurrentCreate &&
               args.thread.id === rollbackThread &&
               args.ifNotExists
@@ -5191,8 +5233,27 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             }
             return origSaveForH(args);
           });
+          const raiseSpyH = vi.spyOn(memoryStore, 'raiseRunFence').mockImplementation(async fence => {
+            if (
+              failureKind === 'pre-fence-deleted-before-cover-memory' &&
+              !deletedBeforeRaise &&
+              fence.runId === rollbackRunId
+            ) {
+              deletedBeforeRaise = true;
+              // Simulate gen-1 deleting the thread right after gen-2's pre-fence `resolveMemoryAndThread`
+              // lookup saw it and immediately before gen-2 raises `memory_run_fences`!
+              await memoryStore.deleteThread({ threadId: rollbackThread });
+            }
+            return origRaiseForH(fence);
+          });
           const setSpyH = vi.spyOn(memoryStore, 'setSignalRun').mockImplementation(async args => {
-            if (holdFirstH && args.runId === rollbackRunId && args.threadId === rollbackThread) {
+            if (
+              failureKind !== 'pre-fence-deleted-before-cover-memory' &&
+              failureKind !== 'in-place-mutated-thread-metadata' &&
+              holdFirstH &&
+              args.runId === rollbackRunId &&
+              args.threadId === rollbackThread
+            ) {
               holdFirstH = false;
               atSetH();
               await setGateH;
@@ -5205,6 +5266,58 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           let streamAH: Promise<any> | undefined;
           let fenceBH: ExecutionFence | undefined;
           try {
+            if (failureKind === 'pre-fence-deleted-before-cover-memory') {
+              // Seed an empty thread that gen-2 observes pre-fence in `resolveMemoryAndThread`,
+              // then delete it immediately before `raiseRunFence` commits: gen-2 MUST discard the
+              // stale pre-fence lookup, recreate the thread post-fence, and open the signal run!
+              await origSaveForH({
+                thread: {
+                  id: rollbackThread,
+                  resourceId: 'customer',
+                  title: 'stale-gen1-thread',
+                  metadata: {},
+                  createdAt: new Date(),
+                  updatedAt: new Date(),
+                },
+              });
+              const streamPreFence = await rollbackEventedA.stream('Transfer 77', {
+                runId: rollbackRunId,
+                memory: { resource: 'customer', thread: rollbackThread },
+              });
+              try {
+                expect(deletedBeforeRaise).toBe(true);
+                expect(await memoryStore.getThreadById({ threadId: rollbackThread })).not.toBeNull();
+                expect(await memoryStore.getSignalRun({ threadId: rollbackThread })).toBe(rollbackRunId);
+              } finally {
+                await Promise.resolve(streamPreFence.abort()).catch(() => {});
+                await Promise.resolve(streamPreFence.cleanup?.()).catch(() => {});
+              }
+              continue;
+            }
+
+            if (failureKind === 'in-place-mutated-thread-metadata') {
+              expect(await memoryStore.getThreadById({ threadId: rollbackThread })).toBeNull();
+              await expect(
+                rollbackEventedA.stream('Transfer 77', {
+                  runId: rollbackRunId,
+                  memory: { resource: 'customer', thread: rollbackThread },
+                }),
+              ).rejects.toThrow(/Input processor error|simulated processor failure/);
+              expect(deleteSpyH).toHaveBeenCalledWith(
+                expect.objectContaining({
+                  threadId: rollbackThread,
+                  onlyIfEmptyForRun: expect.objectContaining({
+                    runId: rollbackRunId,
+                    resourceId: 'customer',
+                  }),
+                }),
+              );
+              const preserved = await memoryStore.getThreadById({ threadId: rollbackThread });
+              expect(preserved).not.toBeNull();
+              expect(preserved?.metadata).toMatchObject({ processorSaved: true });
+              continue;
+            }
+
             // Note: `rollbackThread` does NOT exist yet, so A enters creation!
             expect(await memoryStore.getThreadById({ threadId: rollbackThread })).toBeNull();
             streamAH = rollbackEventedA.stream('Transfer 77', {
@@ -5238,9 +5351,14 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                   metadata: { ...(createdRow!.metadata ?? {}), writtenByOther: true },
                 },
               });
-            } else if (failureKind === 'concurrent-creation-receipt') {
+            } else if (
+              failureKind === 'concurrent-creation-receipt' ||
+              failureKind === 'working-memory-concurrent-create'
+            ) {
               // B already created the thread before A's `ifNotExists` insert; verify B's title survived.
               expect(createdRow?.title).toBe('created-by-concurrent-B');
+            } else if (failureKind === 'working-memory-rollback') {
+              // Untouched newly created empty thread with production workingMemory enabled MUST roll back!
             } else {
               // Remote B takes over the same runId in workflows.
               const ownerAH = await workflows.getRunOwnership({ runId: rollbackRunId });
@@ -5277,11 +5395,16 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               }
             }
 
-            // Release A: preparation fails and enters rollback, which MUST preserve B's thread & data/signals!
+            // Release A: preparation fails and enters rollback, which MUST preserve B's thread & data/signals
+            // (or delete the untouched empty thread in `working-memory-rollback`)!
             releaseSetH();
             await expect(streamAH).rejects.toThrow();
-            if (failureKind === 'other-run-pending-signal' || failureKind === 'same-timestamp-metadata-change') {
-              // Prove atomic storage rejection ran (rather than rollback being skipped).
+            if (
+              failureKind === 'other-run-pending-signal' ||
+              failureKind === 'same-timestamp-metadata-change' ||
+              failureKind === 'working-memory-rollback'
+            ) {
+              // Prove atomic storage rejection/deletion ran (rather than rollback being skipped).
               expect(deleteSpyH).toHaveBeenCalledWith(
                 expect.objectContaining({
                   threadId: rollbackThread,
@@ -5295,24 +5418,32 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               expect(deleteSpyH).not.toHaveBeenCalled();
             }
             const afterRollbackThread = await memoryStore.getThreadById({ threadId: rollbackThread });
-            expect(afterRollbackThread).not.toBeNull();
-            if (failureKind === 'other-run-pending-signal') {
-              const pendingAfterRollback = await memoryStore.listPendingSignals({ threadId: rollbackThread });
-              expect(pendingAfterRollback.map(m => m.id)).toContain(otherRunSignalId);
-            } else if (failureKind === 'same-timestamp-metadata-change') {
-              expect(afterRollbackThread?.metadata).toMatchObject({ writtenByOther: true });
-            } else if (failureKind === 'concurrent-creation-receipt') {
-              expect(afterRollbackThread?.title).toBe('created-by-concurrent-B');
-              expect(afterRollbackThread?.metadata).toMatchObject({ creator: 'B' });
-            } else if (failureKind !== 'workflows-superseded-before-cover-memory') {
-              const savedAfterRollback = await memoryStore.listMessages({ threadId: rollbackThread });
-              expect(savedAfterRollback.messages.map(m => m.id)).toContain(successorMsgId);
+            if (failureKind === 'working-memory-rollback') {
+              expect(afterRollbackThread).toBeNull();
+            } else {
+              expect(afterRollbackThread).not.toBeNull();
+              if (failureKind === 'other-run-pending-signal') {
+                const pendingAfterRollback = await memoryStore.listPendingSignals({ threadId: rollbackThread });
+                expect(pendingAfterRollback.map(m => m.id)).toContain(otherRunSignalId);
+              } else if (failureKind === 'same-timestamp-metadata-change') {
+                expect(afterRollbackThread?.metadata).toMatchObject({ writtenByOther: true });
+              } else if (
+                failureKind === 'concurrent-creation-receipt' ||
+                failureKind === 'working-memory-concurrent-create'
+              ) {
+                expect(afterRollbackThread?.title).toBe('created-by-concurrent-B');
+                expect(afterRollbackThread?.metadata).toMatchObject({ creator: 'B' });
+              } else if (failureKind !== 'workflows-superseded-before-cover-memory') {
+                const savedAfterRollback = await memoryStore.listMessages({ threadId: rollbackThread });
+                expect(savedAfterRollback.messages.map(m => m.id)).toContain(successorMsgId);
+              }
             }
           } finally {
             releaseSetH();
             await streamAH?.then(s => s?.cleanup?.()).catch(() => {});
             await fenceBH?.settle(async () => {}).catch(() => {});
             saveSpyH.mockRestore();
+            raiseSpyH.mockRestore();
             setSpyH.mockRestore();
             deleteSpyH.mockRestore();
             await rollbackMastraA.shutdown();
