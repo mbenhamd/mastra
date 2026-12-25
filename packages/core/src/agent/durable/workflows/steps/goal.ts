@@ -52,8 +52,11 @@ export function createDurableGoalStep() {
         state?: { scopeGrant?: unknown };
         backgroundTaskPending?: boolean;
         terminalToolResult?: unknown;
+        runAborted?: boolean;
+        deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
       };
       if (state.lastStepResult?.signalPreempted) return state;
+      if (state.runAborted === true || state.deadlineTimeout !== undefined) return state;
       const pubsub = (params as any)[PUBSUB_SYMBOL] as PubSub | undefined;
       const initData = getInitData() as {
         agentId?: string;

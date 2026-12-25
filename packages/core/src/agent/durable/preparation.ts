@@ -1790,7 +1790,13 @@ async function prepareInScope<OUTPUT>(
         backgroundTaskPolicy: execOptions?.backgroundTaskPolicy,
         tracingOptions: execOptions?.tracingOptions,
         actor: execOptions?.actor,
-        transform: toolPayloadTransform?.targets ? { targets: toolPayloadTransform.targets } : undefined,
+        // Serialize transform presence even when `targets` is omitted (omitted targets apply
+        // to all targets), so cold workers without the live policy closure still fail closed.
+        transform: toolPayloadTransform
+          ? toolPayloadTransform.targets
+            ? { targets: toolPayloadTransform.targets }
+            : {}
+          : undefined,
         isTaskComplete: execOptions?.isTaskComplete
           ? {
               fromAgentDefaults: (() => {

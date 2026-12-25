@@ -236,4 +236,140 @@ describe('durable tool-call remote abort listener', () => {
       },
     );
   });
+
+  describe('approval cancellation race windows', () => {
+    it('returns serialized abort flags when cancelled during a rejecting beforeApproval hook', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const entry = {
+        runtimeBindingId: 'binding-approval-abort',
+        abortController,
+        abortSignal: abortController.signal,
+        tools: {
+          gated: {
+            id: 'gated',
+            requireApproval: true,
+            beforeApproval: async () => {
+              abortController.abort(new Error('cancelled during beforeApproval'));
+              return { action: 'reject', output: { rejected: true } };
+            },
+            execute: vi.fn(),
+          },
+        },
+        model: {},
+        saveQueueManager: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(RUN_ID, entry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const suspend = vi.fn();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: 'call-before-approval', toolName: 'gated', args: {} },
+          suspend,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-approval-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(suspend).not.toHaveBeenCalled();
+        expect(output.aborted).toBe(true);
+        expect(output.runAborted).toBe(true);
+      } finally {
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
+
+    it('reconciles persisted pending approval metadata and does not suspend when cancelled during approval flush', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const messageList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      messageList.add(
+        {
+          id: 'assistant-msg-approval',
+          role: 'assistant',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: 'call-flush-abort', toolName: 'gatedFlush', args: {} },
+              },
+            ],
+          },
+        },
+        'response',
+      );
+      const flushedSnapshots: Array<Record<string, any> | undefined> = [];
+      let flushCount = 0;
+      const saveQueueManager = {
+        flushMessages: vi.fn(async (list: MessageList) => {
+          flushCount += 1;
+          const msg = list.get.all.db().find(m => m.id === 'assistant-msg-approval');
+          flushedSnapshots.push(structuredClone(msg?.content?.metadata as Record<string, any> | undefined));
+          // Cancel the run while the pre-suspension flush is settling:
+          if (flushCount === 1) {
+            abortController.abort(new Error('cancelled during approval flush'));
+          }
+        }),
+      };
+      const entry = {
+        runtimeBindingId: 'binding-flush-abort',
+        abortController,
+        abortSignal: abortController.signal,
+        messageList,
+        saveQueueManager,
+        tools: {
+          gatedFlush: {
+            id: 'gatedFlush',
+            requireApproval: true,
+            execute: vi.fn(),
+          },
+        },
+        model: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(RUN_ID, entry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const suspend = vi.fn();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: 'call-flush-abort', toolName: 'gatedFlush', args: {} },
+          suspend,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-flush-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(suspend).not.toHaveBeenCalled();
+        expect(output.aborted).toBe(true);
+        expect(output.runAborted).toBe(true);
+        // First flush wrote pendingToolApprovals; reconciliation flush cleared it!
+        expect(flushCount).toBe(2);
+        expect(flushedSnapshots[0]?.pendingToolApprovals?.['call-flush-abort']).toBeDefined();
+        expect(flushedSnapshots[1]?.pendingToolApprovals).toBeUndefined();
+      } finally {
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
+  });
 });

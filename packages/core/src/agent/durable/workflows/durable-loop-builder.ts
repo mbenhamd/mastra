@@ -574,10 +574,16 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       execute: async stepParams => {
         const execOutput = stepParams.inputData as Record<string, any>;
         if (execOutput.stepResult?.signalPreempted && !execOutput.stepResult.isContinued) return execOutput;
+        if (execOutput.runAborted === true || execOutput.deadlineTimeout !== undefined) return execOutput;
         // Never drain queued signals into a run whose initial input was rejected by
-        // processInput: doing so would forward the rejected transcript to the model
-        // and then drop the follow-up at finalize-run's inputTripwire guard.
-        if (stepParams.getInitData<{ inputTripwire?: unknown }>()?.inputTripwire) {
+        // processInput or whose execution already stopped on another worker: doing so
+        // would forward the stopped transcript to the model or drop follow-up signals.
+        const iterInit = stepParams.getInitData<{
+          inputTripwire?: unknown;
+          runAborted?: boolean;
+          deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
+        }>();
+        if (iterInit?.inputTripwire || iterInit?.runAborted === true || iterInit?.deadlineTimeout !== undefined) {
           return execOutput;
         }
         const rt = this.resolveRuntime(stepParams);
@@ -1031,22 +1037,26 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       };
 
       // ── Abort check ────────────────────────────────────────────────
-      // If the abort signal has fired, stop the loop immediately.
-      // The llm-execution step may have already emitted the ABORT event
-      // and returned a clean output, but the signal may also have fired
-      // between steps (e.g. inside a tool). Override the stepResult
-      // reason so the FINISH event carries 'abort' and the client sees
-      // the correct finishReason.
-      if (rt.abortSignal?.aborted) {
+      // If the abort signal has fired — either locally or serialized from a
+      // tool step on another worker (`state.runAborted` / `state.deadlineTimeout`)
+      // — stop the loop immediately. The llm-execution step may have already
+      // emitted the ABORT event and returned a clean output, but the signal may
+      // also have fired between steps (e.g. inside a tool). Override the
+      // stepResult reason so the FINISH event carries 'abort' (or 'error' for
+      // total deadlines) and the client sees the correct finishReason.
+      const localAborted = rt.abortSignal?.aborted === true;
+      const abortReason = localAborted ? getAbortReason(rt.abortSignal) : undefined;
+      const isLocalTotalTimeout = isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
+      const isTotalTimeout = isLocalTotalTimeout || state.deadlineTimeout !== undefined;
+      const isRunAborted = (localAborted && !isLocalTotalTimeout) || state.runAborted === true;
+      if (isTotalTimeout || isRunAborted) {
         // A run-level budget expiry (`modelSettings.timeout.totalMs`, #21724)
         // is a failure, not a cancellation. If the budget expired between
-        // steps (e.g. inside a tool call), run one more llm-execution
-        // iteration: its early abort guard routes total timeouts through the
-        // fatal error path (error chunk + stepResult.reason 'error'), after
-        // which this guard sees reason 'error' and stops the loop keeping
-        // that reason intact.
-        const abortReason = getAbortReason(rt.abortSignal);
-        const isTotalTimeout = isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
+        // steps (e.g. inside a tool call, possibly on another worker), run one
+        // more llm-execution iteration: its early abort guard routes total
+        // timeouts through the fatal error path (error chunk + stepResult.reason
+        // 'error'), after which this guard sees reason 'error' and stops the
+        // loop keeping that reason intact.
         if (isTotalTimeout && state.lastStepResult?.reason !== 'error' && !initData.inputTripwire) {
           await emitStepFinish(true);
           return true;
@@ -1637,13 +1647,23 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
                 details: { agentId: state.agentId, runId: state.runId },
               });
             }
-            if (registryEntry?.abortSignal?.aborted) {
+            if (
+              registryEntry?.abortSignal?.aborted ||
+              state.runAborted === true ||
+              state.deadlineTimeout !== undefined
+            ) {
+              const localReason = registryEntry?.abortSignal?.aborted
+                ? getAbortReason(registryEntry.abortSignal)
+                : undefined;
+              const isTotalTimeout =
+                (isMastraTimeoutError(localReason) && localReason.timeoutType === 'total') ||
+                state.deadlineTimeout !== undefined;
               state.terminalToolResult = undefined;
               state.deferredStepFinishChunk = undefined;
-              // A run-level budget expiry already settled as a failure
-              // ('error', #21724); only a cancellation is reported as abort.
+              // A run-level budget expiry settles as a failure ('error', #21724);
+              // only a cancellation is reported as abort.
               if (state.lastStepResult && state.lastStepResult.reason !== 'error') {
-                state.lastStepResult.reason = 'abort';
+                state.lastStepResult.reason = isTotalTimeout ? 'error' : 'abort';
                 state.lastStepResult.isContinued = false;
               }
             }

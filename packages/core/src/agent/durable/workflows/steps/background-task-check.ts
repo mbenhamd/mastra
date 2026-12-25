@@ -56,6 +56,7 @@ export function createDurableBackgroundTaskCheckStep() {
       const pubsub = (params as any)[PUBSUB_SYMBOL] as PubSub | undefined;
       const typedInput = inputData as Record<string, any>;
       if (typedInput.stepResult?.signalPreempted && !typedInput.stepResult.isContinued) return typedInput;
+      if (typedInput.runAborted === true || typedInput.deadlineTimeout !== undefined) return typedInput;
 
       const initData = getInitData<{
         runId: string;
@@ -65,8 +66,12 @@ export function createDurableBackgroundTaskCheckStep() {
         options?: Pick<SerializableDurableOptions, 'skipBgTaskWait' | 'callOutputProcessors'>;
         state?: { threadId?: string; resourceId?: string };
         inputTripwire?: unknown;
+        runAborted?: boolean;
+        deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
       }>();
-      if (initData.inputTripwire) return typedInput;
+      if (initData.inputTripwire || initData.runAborted === true || initData.deadlineTimeout !== undefined) {
+        return typedInput;
+      }
       const { runId, runtimeBindingId, agentId } = initData;
       const registryEntryBeforeAbortListener = getBoundRunRegistryEntry(runId, runtimeBindingId, params.mastra);
       if (

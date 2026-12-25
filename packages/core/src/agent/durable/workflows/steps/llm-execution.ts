@@ -37,8 +37,7 @@ import {
   TOOL_CALL_TERMINAL_FINISH_REASONS,
 } from '../../../../loop/shared/terminal-finish-reasons';
 import { applyToolPayloadTransformToChunk } from '../../../../loop/shared/tool-payload-transform';
-import { getAbortReason, isMastraTimeoutError } from '../../../../loop/timeout';
-import type { MastraTimeoutError } from '../../../../loop/timeout';
+import { getAbortReason, isMastraTimeoutError, MastraTimeoutError } from '../../../../loop/timeout';
 import { buildMessagesFromChunks } from '../../../../loop/workflows/agentic-execution/build-messages-from-chunks';
 import type { CollectedChunk } from '../../../../loop/workflows/agentic-execution/build-messages-from-chunks';
 import { getToolResultInvocationState } from '../../../../loop/workflows/agentic-execution/provider-tool-result-state';
@@ -231,6 +230,9 @@ const durableLLMInputSchema = z.object({
   // Step index for continuation (step: 0, 1, 2, ...)
   stepIndex: z.number().optional(),
   signalPreempted: z.boolean().optional(),
+  // Serialized run-stop signals carried from an earlier step on another worker.
+  deadlineTimeout: baseIterationStateSchema.shape.deadlineTimeout,
+  runAborted: baseIterationStateSchema.shape.runAborted,
   // Step results from previous iterations, passed to processor hooks as `steps`
   accumulatedSteps: z.array(z.any()).optional(),
 });
@@ -874,11 +876,19 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       const selectedAbortSignal = registryEntryAfterAbortListener?.abortSignal ?? abortSignal;
       const executionAbortSignalEarly = ownership?.composeSignal(selectedAbortSignal) ?? selectedAbortSignal;
       ownership?.throwIfLost();
-      if (executionAbortSignalEarly?.aborted) {
+      const serializedEarlyTimeout = typedInput.deadlineTimeout
+        ? new MastraTimeoutError({
+            timeoutType: typedInput.deadlineTimeout.timeoutType,
+            timeoutMs: typedInput.deadlineTimeout.timeoutMs,
+          })
+        : undefined;
+      if (executionAbortSignalEarly?.aborted || serializedEarlyTimeout || typedInput.runAborted === true) {
         // A run-level budget expiry between iterations (e.g. while a tool
-        // call was running) must fail the run, not settle it as a clean
-        // abort (#21724).
-        const earlyTimeout = resolveTotalTimeoutAbort(executionAbortSignalEarly);
+        // call was running, possibly on another worker) must fail the run, not
+        // settle it as a clean abort (#21724).
+        const earlyTimeout =
+          (executionAbortSignalEarly?.aborted ? resolveTotalTimeoutAbort(executionAbortSignalEarly) : undefined) ??
+          serializedEarlyTimeout;
         if (earlyTimeout) {
           return emitFatalErrorBail(earlyTimeout, typedInput.modelConfig?.modelId ?? 'unknown', {
             signalPreempted: inputData.signalPreempted === true,

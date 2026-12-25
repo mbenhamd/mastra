@@ -13,7 +13,7 @@ import {
   resolveTerminalToolResult,
 } from '../../../../loop/shared/terminal-tool-result';
 import { takeEndRunAfterStep } from '../../../../loop/shared/tool-ended-run';
-import { getAbortReason, isMastraTimeoutError } from '../../../../loop/timeout';
+import { getAbortReason, isMastraTimeoutError, MastraTimeoutError } from '../../../../loop/timeout';
 import type { Mastra } from '../../../../mastra';
 import type { SpanType, ExportedSpan, SpanTermination } from '../../../../observability';
 import { getSpanErrorOrigin, setSpanErrorOrigin } from '../../../../observability/error-count';
@@ -21,6 +21,7 @@ import { extractUsageMetrics } from '../../../../observability/usage';
 import { persistProcessorDataChunk } from '../../../../stream/base/output';
 import { ChunkFrom } from '../../../../stream/types';
 import {
+  resolveRunToolPayloadTransform,
   toolPayloadTransformAllowsTerminalToolResult,
   withToolPayloadTransformProviderMetadata,
 } from '../../../../tools/payload-transform';
@@ -547,6 +548,12 @@ export function createDurableLLMMappingStep() {
       const recoverFromToolErrors =
         toolResults.some(r => r.error !== undefined) &&
         !TOOL_CALL_TERMINAL_FINISH_REASONS.has(llmOutput.stepResult.reason);
+      // A tool the total deadline aborted, possibly on another worker, ends the run as the deadline.
+      const deadlineTimeout = toolResults.find(r => r?.deadlineTimeout)?.deadlineTimeout;
+      // abort() stopped a tool, possibly on a worker the next step never hears from.
+      const runAborted = toolResults.some(r => r?.runAborted === true);
+      const runStopped = runAborted || deadlineTimeout !== undefined;
+
       // A pending client call ends the turn so the client can answer it. Without this the
       // loop re-invoked the model on a result nobody produced.
       const hasPendingHITL = toolResults.some(isPendingClientCall);
@@ -557,7 +564,11 @@ export function createDurableLLMMappingStep() {
       const endedHere = takeEndRunAfterStep(requestContext);
       const toolEndedRun = endedHere || toolResults.some(r => r?.endsRun === true);
       const isContinued =
-        hasPendingHITL || toolEndedRun ? false : recoverFromToolErrors ? true : llmOutput.stepResult.isContinued;
+        runStopped || hasPendingHITL || toolEndedRun
+          ? false
+          : recoverFromToolErrors
+            ? true
+            : llmOutput.stepResult.isContinued;
 
       // Check if any delegation hook called ctx.bail(). The primary channel
       // is the tool-call step's serializable output: the hook writes the flag
@@ -575,19 +586,35 @@ export function createDurableLLMMappingStep() {
       // Keep the first failure, so a later bail with no failure can't hide it.
       const tracingDelegationFailure = toolResults.find(r => r?.tracingDelegationFailure)?.tracingDelegationFailure;
 
-      // A tool the total deadline aborted, possibly on another worker, ends the run as the deadline.
-      const deadlineTimeout = toolResults.find(r => r?.deadlineTimeout)?.deadlineTimeout;
-      // abort() stopped a tool, possibly on a worker the next step never hears from.
-      const runAborted = toolResults.some(r => r?.runAborted === true);
+      // When the live registry policy is absent and the serialized shadow is also absent
+      // (e.g. a legacy snapshot predating `options.transform`), still check agent/Mastra-level
+      // transforms so cold workers cannot bypass a redacting policy. Never consult fallbacks
+      // when `options.transform` is defined: a per-call redacting policy must fail closed.
+      const fallbackToolPayloadTransform =
+        !registryEntry?.toolPayloadTransform && durableInitData.options?.transform === undefined && mastra
+          ? resolveRunToolPayloadTransform({
+              agentTransform: (() => {
+                try {
+                  return (mastra.getAgentById?.(_agentId) as any)?.getToolPayloadTransform?.();
+                } catch {
+                  return undefined;
+                }
+              })(),
+              mastra: mastra as any,
+            })
+          : undefined;
 
-      // Terminal delivery bypasses the model, so fail closed whenever a
-      // processor or payload transform could otherwise redact/block the tool
-      // result. Those policies retain the ordinary model continuation path.
+      // Terminal delivery bypasses the model, so fail closed whenever the run
+      // stopped, any call aborted, or a processor/payload transform could
+      // otherwise redact/block the tool result. Those policies retain the
+      // ordinary model continuation path.
       const terminalDeliveryIsSafe =
+        !runStopped &&
+        !toolResults.some(r => r?.aborted === true) &&
         !leavesOutputProcessorsToCaller(durableInitData.options, registryEntry, requestContext, _runId) &&
         outputProcessorsAllowTerminalToolResult(effectiveOutputProcessors) &&
         toolPayloadTransformAllowsTerminalToolResult(
-          registryEntry?.toolPayloadTransform,
+          registryEntry?.toolPayloadTransform ?? fallbackToolPayloadTransform,
           durableInitData.options?.transform !== undefined,
         ) &&
         llmOutput.stepResult.reason !== 'tripwire' &&
@@ -708,7 +735,14 @@ export function createDurableLLMMappingStep() {
           const termination = interrupted
             ? isMastraTimeoutError(abortReason)
               ? executionFailureTermination(abortReason)
-              : agentLoopTermination({ finishReason: 'abort' })
+              : deadlineTimeout
+                ? executionFailureTermination(
+                    new MastraTimeoutError({
+                      timeoutType: deadlineTimeout.timeoutType,
+                      timeoutMs: deadlineTimeout.timeoutMs,
+                    }),
+                  )
+                : agentLoopTermination({ finishReason: 'abort' })
             : agentLoopTermination({
                 stopCause: 'model_finished',
                 finishReason: tripwire ? 'tripwire' : llmOutput.stepResult.reason,

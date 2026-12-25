@@ -5462,7 +5462,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           });
           const resWmThread = `thread-managed-res-wm-${runId}`;
           const resWmResource = `resource-managed-res-wm-${runId}`;
-          const rWin = { created: false };
+          const rWin: { created: boolean; status?: 'created' | 'existing' } = { created: false };
           await resWmMemory.createThread({
             threadId: resWmThread,
             resourceId: resWmResource,
@@ -5471,7 +5471,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             ifNotExists: true,
             creationReceipt: rWin,
           });
-          expect(rWin.created).toBe(true);
+          expect(rWin).toEqual({ created: true, status: 'created' });
           expect((await memoryStore.getResourceById({ resourceId: resWmResource }))?.workingMemory).toBe(
             '# WINNER_RES_WM',
           );
@@ -5480,7 +5480,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             threadId: resWmThread,
             resourceId: resWmResource,
           });
-          const rLose = { created: true };
+          const rLose: { created: boolean; status?: 'created' | 'existing' } = { created: true };
           const transConflict = await memoryStore.transitionThreadToResourceWorkingMemory({
             mutation: {
               type: 'save',
@@ -5498,7 +5498,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             ifNotExists: true,
             creationReceipt: rLose,
           });
-          expect(rLose.created).toBe(false);
+          expect(rLose).toEqual({ created: false, status: 'existing' });
           expect(transConflict.thread.title).toBe('winner-res-wm');
           expect((await memoryStore.getResourceById({ resourceId: resWmResource }))?.workingMemory).toBe(
             '# WINNER_RES_WM',
@@ -5509,7 +5509,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             options: { lastMessages: false, workingMemory: { enabled: true, scope: 'thread' } },
           });
           const threadWmId = `thread-managed-thread-wm-${runId}`;
-          const tWin = { created: false };
+          const tWin: { created: boolean; status?: 'created' | 'existing' } = { created: false };
           await threadWmMemory.createThread({
             threadId: threadWmId,
             resourceId: resWmResource,
@@ -5518,8 +5518,8 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             ifNotExists: true,
             creationReceipt: tWin,
           });
-          expect(tWin.created).toBe(true);
-          const tLose = { created: true };
+          expect(tWin).toEqual({ created: true, status: 'created' });
+          const tLose: { created: boolean; status?: 'created' | 'existing' } = { created: true };
           const mutConflict = await memoryStore.mutateThreadWithWorkingMemory({
             mutation: {
               type: 'save',
@@ -5541,9 +5541,153 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             ifNotExists: true,
             creationReceipt: tLose,
           });
-          expect(tLose.created).toBe(false);
+          expect(tLose).toEqual({ created: false, status: 'existing' });
           expect(mutConflict.thread.title).toBe('winner-thread-wm');
           expect(mutConflict.thread.metadata?.workingMemory).toBe('# WINNER_THREAD_WM');
+
+          // Non-revisioned fallback adapters:
+          // (1) Unsupported adapter (ignores `ifNotExists`/`creationReceipt`): must still persist
+          //     initial working memory while leaving `created === false` and `status === undefined`.
+          const makeNonRevisionedStorage = (
+            mode: 'unsupported' | 'legacy-boolean-conflict' | 'non-revisioned-created',
+          ) => {
+            const backing = new InMemoryStore();
+            const backingMemPromise = backing.getStore('memory');
+            return {
+              backing,
+              storage: new Proxy(backing, {
+                get(target, prop, receiver) {
+                  if (prop === 'getStore') {
+                    return async (domain: string) => {
+                      const store = (await target.getStore(domain as any)) as any;
+                      if (domain !== 'memory' || !store) return store;
+                      return new Proxy(store, {
+                        get(mTarget, mProp, mReceiver) {
+                          if (mProp === 'supportsRevisionedWorkingMemory') return false;
+                          if (mProp === 'getThreadById' && mode === 'legacy-boolean-conflict') {
+                            let seenFirst = false;
+                            return async (args: any) => {
+                              // Simulate a concurrent creator winning between initial read and atomic saveThread:
+                              if (!seenFirst) {
+                                seenFirst = true;
+                                return null;
+                              }
+                              return mTarget.getThreadById(args);
+                            };
+                          }
+                          if (mProp === 'saveThread') {
+                            return async (args: any) => {
+                              if (mode === 'unsupported') {
+                                // Ignore `ifNotExists` and leave `creationReceipt` untouched.
+                                return mTarget.saveThread({ thread: args.thread });
+                              }
+                              if (mode === 'legacy-boolean-conflict') {
+                                // Legacy boolean-only adapter reports conflict via `created = false` without `status`.
+                                if (args.creationReceipt) args.creationReceipt.created = false;
+                                return (await mTarget.getThreadById({ threadId: args.thread.id })) ?? args.thread;
+                              }
+                              return mTarget.saveThread(args);
+                            };
+                          }
+                          const value = Reflect.get(mTarget, mProp, mReceiver);
+                          return typeof value === 'function' ? value.bind(mTarget) : value;
+                        },
+                      });
+                    };
+                  }
+                  const value = Reflect.get(target, prop, receiver);
+                  return typeof value === 'function' ? value.bind(target) : value;
+                },
+              }),
+              backingMemPromise,
+            };
+          };
+
+          // (1) Unsupported adapter (resource-scoped): persists initial WM, keeps created=false.
+          const unsupported = makeNonRevisionedStorage('unsupported');
+          const unsupportedMem = new ProdMemory({
+            storage: unsupported.storage,
+            options: { lastMessages: false, workingMemory: { enabled: true, scope: 'resource' } },
+          });
+          const unsupportedReceipt: { created: boolean; status?: 'created' | 'existing' } = { created: false };
+          await unsupportedMem.createThread({
+            threadId: `thread-unsupported-${runId}`,
+            resourceId: `res-unsupported-${runId}`,
+            title: 'unsupported-wm',
+            metadata: { workingMemory: '# UNSUPPORTED_INITIAL_WM' },
+            ifNotExists: true,
+            creationReceipt: unsupportedReceipt,
+          });
+          expect(unsupportedReceipt.created).toBe(false);
+          expect(unsupportedReceipt.status).toBeUndefined();
+          expect(
+            (await (await unsupported.backingMemPromise)!.getResourceById({ resourceId: `res-unsupported-${runId}` }))
+              ?.workingMemory,
+          ).toBe('# UNSUPPORTED_INITIAL_WM');
+
+          // (2) Legacy boolean-only conflict adapter (resource-scoped): must NOT overwrite winner WM.
+          const legacyConflict = makeNonRevisionedStorage('legacy-boolean-conflict');
+          const legacyBackingMem = (await legacyConflict.backingMemPromise)!;
+          const legacyThreadId = `thread-legacy-conflict-${runId}`;
+          const legacyResId = `res-legacy-conflict-${runId}`;
+          await legacyBackingMem.saveThread({
+            thread: {
+              id: legacyThreadId,
+              resourceId: legacyResId,
+              title: 'winner-legacy',
+              metadata: {},
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+          });
+          await legacyBackingMem.saveResource({
+            resource: {
+              id: legacyResId,
+              workingMemory: '# WINNER_LEGACY_WM',
+              metadata: {},
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+          });
+          const legacyMem = new ProdMemory({
+            storage: legacyConflict.storage,
+            options: { lastMessages: false, workingMemory: { enabled: true, scope: 'resource' } },
+          });
+          const legacyReceipt: { created: boolean; status?: 'created' | 'existing' } = { created: true };
+          await legacyMem.createThread({
+            threadId: legacyThreadId,
+            resourceId: legacyResId,
+            title: 'loser-legacy',
+            metadata: { workingMemory: '# LOSER_LEGACY_WM' },
+            ifNotExists: true,
+            creationReceipt: legacyReceipt,
+          });
+          expect(legacyReceipt.created).toBe(false);
+          expect(legacyReceipt.status).toBeUndefined();
+          expect((await legacyBackingMem.getResourceById({ resourceId: legacyResId }))?.workingMemory).toBe(
+            '# WINNER_LEGACY_WM',
+          );
+
+          // (3) Non-revisioned thread-scoped adapter (LibSQL shape): persists initial WM AND clears
+          //     `created` to `false` before the non-atomic reread so rollback cannot capture a racer's write.
+          const nonRevThread = makeNonRevisionedStorage('non-revisioned-created');
+          const nonRevThreadMem = new ProdMemory({
+            storage: nonRevThread.storage,
+            options: { lastMessages: false, workingMemory: { enabled: true, scope: 'thread' } },
+          });
+          const nonRevThreadId = `thread-nonrev-thread-${runId}`;
+          const nonRevReceipt: { created: boolean; status?: 'created' | 'existing' } = { created: false };
+          const nonRevSaved = await nonRevThreadMem.createThread({
+            threadId: nonRevThreadId,
+            resourceId: `res-nonrev-${runId}`,
+            title: 'nonrev-thread-wm',
+            metadata: { workingMemory: '# NONREV_THREAD_WM' },
+            ifNotExists: true,
+            creationReceipt: nonRevReceipt,
+          });
+          expect(nonRevSaved.metadata?.workingMemory).toBe('# NONREV_THREAD_WM');
+          expect(nonRevReceipt.status).toBe('created');
+          expect(nonRevReceipt.created).toBe(false);
         }
       },
     );

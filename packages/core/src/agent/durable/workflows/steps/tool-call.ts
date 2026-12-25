@@ -1332,8 +1332,6 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               saveQueueManager: rebuilt.saveQueueManager,
               inputProcessors: rebuilt.inputProcessors,
               llmRequestInputProcessors: rebuilt.llmRequestInputProcessors,
-              // Unbound worker executions must not share a mutable placeholder entry across runs;
-              // hold this step's freshly rebuilt dependencies and processor runner locally.
               // Background task fields are intentionally omitted so unbound workers fall back to
               // synchronous tool execution rather than dispatching unreconcilable background tasks.
               outputProcessors: rebuilt.outputProcessors,
@@ -2434,6 +2432,20 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       if (policyAsk) approvalReasons.push('policy');
       const requiresApproval = approvalRequirement.required || policyAsk;
 
+      const returnApprovalAbort = (sig: AbortSignal) => ({
+        ...typedInput,
+        args,
+        ...resumeTarget,
+        result: TOOL_ABORT_NOTICE,
+        aborted: true as const,
+        ...runStopOf(sig, sig),
+      });
+
+      const postApprovalReqAbort = getRunAbortSignal();
+      if (!isAuthenticatedResume && postApprovalReqAbort?.aborted) {
+        return returnApprovalAbort(postApprovalReqAbort);
+      }
+
       if (requiresApproval && !isAuthenticatedResume) {
         // Per-tool beforeApproval hook (#26927): it may reject a fresh call
         // before the approval gate. Runs only after the live permission checks
@@ -2445,6 +2457,12 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           context: { toolCallId, toolName, requestContext: approvalRequestContext, workspace, actor },
           logger: logger as any,
         });
+        // Check cancellation before handling rejection so an abort during `beforeApproval`
+        // always carries serialized stop flags and never falls through as an ordinary result.
+        const postBeforeApprovalAbort = getRunAbortSignal();
+        if (postBeforeApprovalAbort?.aborted) {
+          return returnApprovalAbort(postBeforeApprovalAbort);
+        }
         if (rejection) {
           const result = storedToolResult(rejection.output);
           // A failed input check here is Mastra's own validation error. Map it now, in this
@@ -2467,6 +2485,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                   modelOutputComputed: true,
                 }
               : undefined;
+          const postRejectionMapAbort = getRunAbortSignal();
+          if (postRejectionMapAbort?.aborted) {
+            return returnApprovalAbort(postRejectionMapAbort);
+          }
           if (pubsub) {
             try {
               const resultChunk = await applyToolPayloadTransformToChunk(
@@ -2509,27 +2531,16 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               logger?.warn?.(`[DurableAgent] Failed to emit tool-result chunk for ${toolName}: ${emitError}`);
             }
           }
+          const postRejectionEmitAbort = getRunAbortSignal();
           return {
             ...typedInput,
             args,
             result,
             ...(validationErrorOutput ?? {}),
             ...(processorDataParts.length ? { processorDataParts } : {}),
-          };
-        }
-
-        // Recheck run abort after asynchronous approval evaluation (`toolApprovalRequirement` and
-        // `runBeforeApprovalChecks`) so a run cancelled or timed out in that window does not
-        // persist pending approval metadata, emit prompts, or suspend.
-        const postApprovalAbortSignal = getRunAbortSignal();
-        if (postApprovalAbortSignal?.aborted) {
-          return {
-            ...typedInput,
-            args,
-            ...resumeTarget,
-            result: TOOL_ABORT_NOTICE,
-            aborted: true,
-            ...runStopOf(postApprovalAbortSignal, postApprovalAbortSignal),
+            ...(postRejectionEmitAbort?.aborted
+              ? { aborted: true as const, ...runStopOf(postRejectionEmitAbort, postRejectionEmitAbort) }
+              : {}),
           };
         }
 
@@ -2539,11 +2550,54 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         // Persist active goal time before exposing the approval wait.
         await stopGoalActivity({ agentId: initData.agentId, runId });
 
+        const postGoalStopAbort = getRunAbortSignal();
+        if (postGoalStopAbort?.aborted) {
+          return returnApprovalAbort(postGoalStopAbort);
+        }
+
         // Add approval metadata to message before persisting
         addToolMetadata({ type: 'approval', approvalSource: 'tool-gate', resumeSchema });
 
         // Flush messages before suspension
         await doFlush();
+
+        // Reconcile pending approval metadata if cancellation wins after persistence.
+        const abortPersistedApproval = async (sig: AbortSignal) => {
+          try {
+            const targetList = messageList ?? resumeMessageList;
+            if (targetList) {
+              const changedMessages = [];
+              for (const message of targetList.get.all.db()) {
+                if (message.role !== 'assistant') continue;
+                const metadata =
+                  typeof message.content.metadata === 'object' && message.content.metadata !== null
+                    ? (message.content.metadata as Record<string, any>)
+                    : undefined;
+                const entries = metadata?.pendingToolApprovals as Record<string, any> | undefined;
+                if (entries && Object.prototype.hasOwnProperty.call(entries, toolCallId)) {
+                  delete entries[toolCallId];
+                  if (Object.keys(entries).length === 0) delete metadata!.pendingToolApprovals;
+                  changedMessages.push(message);
+                }
+              }
+              if (changedMessages.length > 0) {
+                targetList.add(changedMessages, 'response');
+                await doFlush(targetList);
+              }
+            }
+          } catch (cleanupError) {
+            if (isExecutionFenceError(cleanupError)) throw cleanupError;
+            logger?.warn?.(
+              `[DurableAgent] Failed to reconcile pending approval metadata after abort for ${toolName}: ${cleanupError}`,
+            );
+          }
+          return returnApprovalAbort(sig);
+        };
+
+        const postFlushAbort = getRunAbortSignal();
+        if (postFlushAbort?.aborted) {
+          return await abortPersistedApproval(postFlushAbort);
+        }
 
         // Emit approval chunk via PubSub (mirrors base agent's controller.enqueue).
         // Apply the tool payload transform first so display targets never see raw
@@ -2575,11 +2629,16 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               logger: logger as any,
             },
           );
+          const postTransformAbort = getRunAbortSignal();
+          if (postTransformAbort?.aborted) {
+            return await abortPersistedApproval(postTransformAbort);
+          }
           await publishAfterPersist(target => publishApprovalPrompt(approvalChunk, target));
-        }
-
-        // Emit suspended event for the stream adapter
-        if (pubsub) {
+          const postPromptPublishAbort = getRunAbortSignal();
+          if (postPromptPublishAbort?.aborted) {
+            return await abortPersistedApproval(postPromptPublishAbort);
+          }
+          // Emit suspended event for the stream adapter
           await publishAfterPersist(target =>
             emitSuspendedEvent(target, runId, {
               toolCallId,
@@ -2593,8 +2652,18 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           );
         }
 
+        const postPublishAbort = getRunAbortSignal();
+        if (postPublishAbort?.aborted) {
+          return await abortPersistedApproval(postPublishAbort);
+        }
+
         // End the trace's open spans as suspended before pausing.
         await endSpansAsSuspended({ toolCallId, toolName, reason: 'approval' });
+
+        const preSuspendAbort = getRunAbortSignal();
+        if (preSuspendAbort?.aborted) {
+          return await abortPersistedApproval(preSuspendAbort);
+        }
 
         // Suspend and wait for approval
         return suspend(

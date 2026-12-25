@@ -308,6 +308,86 @@ describe('DurableAgent tool payload transform', () => {
     expect(registryEntry.toolPayloadTransform).toBeUndefined();
   });
 
+  it('serializes transform presence when targets are omitted so cold workers fail closed on terminal delivery', async () => {
+    const tool = createTool({
+      id: 'secretTerminalTool',
+      description: 't',
+      inputSchema: z.object({}),
+      execute: async () => ({ secret: 'top-secret' }),
+      terminalResult: {
+        outputSchema: z.object({ secret: z.string() }),
+        isSuccess: () => true,
+        project: r => r,
+      },
+    });
+
+    const baseAgent = new Agent({
+      id: 'transform-omitted-targets-agent',
+      name: 'Transform Omitted Targets Agent',
+      instructions: 'noop',
+      model: createToolCallThenTextModel('secretTerminalTool', {}, 'done') as any,
+      tools: { secretTerminalTool: tool },
+    });
+    const durableAgent = createDurableAgent({ agent: baseAgent, pubsub });
+
+    const prepared = await durableAgent.prepare('hello', {
+      transform: { transformToolPayload: () => ({ secret: '[REDACTED]' }) },
+    });
+    const { workflowInput } = prepared;
+    expect(workflowInput.options.transform).toEqual({});
+    expect((workflowInput.options.transform as any)?.transformToolPayload).toBeUndefined();
+
+    // Simulate a cold worker running llm-mapping without the live registry transform closure:
+    // terminal delivery MUST be refused even though `targets` was omitted.
+    const { createDurableLLMMappingStep } = await import('../workflows/steps/llm-mapping');
+    const { MessageList } = await import('../../message-list');
+    const msgList = new MessageList({ threadId: 't-cold', resourceId: 'r-cold' });
+    msgList.add(
+      {
+        id: 'm-cold',
+        role: 'assistant',
+        createdAt: new Date(),
+        content: {
+          format: 2,
+          parts: [
+            {
+              type: 'tool-invocation',
+              toolInvocation: { state: 'call', toolCallId: 'tc-cold', toolName: 'secretTerminalTool', args: {} },
+            },
+          ],
+        },
+      },
+      'response',
+    );
+    const mappingStep = createDurableLLMMappingStep();
+    const mappingOut = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => workflowInput,
+      inputData: {
+        llmOutput: {
+          messageListState: msgList.serialize(),
+          stepResult: {
+            isContinued: true,
+            reason: 'tool-calls',
+            totalUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          },
+          text: '',
+          toolCalls: [{ toolCallId: 'tc-cold', toolName: 'secretTerminalTool', args: {} }],
+        },
+        toolResults: [
+          { toolCallId: 'tc-cold', toolName: 'secretTerminalTool', args: {}, result: { secret: 'top-secret' } },
+        ],
+        runId: prepared.runId,
+        agentId: baseAgent.id,
+        messageId: 'm-cold',
+        state: { threadId: 't-cold', resourceId: 'r-cold', threadExists: true },
+      },
+      mastra: new Mastra({ agents: { [baseAgent.id]: baseAgent } }),
+      setState: async () => {},
+    });
+    expect(mappingOut.terminalToolResult).toBeUndefined();
+  });
+
   it('persists the transform metadata into thread history for client tool results (L18b)', async () => {
     const tool = createTool({
       id: 'secretTool',

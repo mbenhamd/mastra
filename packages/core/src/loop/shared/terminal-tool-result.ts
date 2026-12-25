@@ -63,6 +63,9 @@ type SettledToolCall = {
   args?: unknown;
   result?: unknown;
   error?: unknown;
+  aborted?: boolean;
+  runAborted?: boolean;
+  deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
   providerExecuted?: boolean;
   approval?: { approved?: boolean };
   /** True when this result was produced by resuming an in-tool suspension. */
@@ -191,6 +194,9 @@ export async function resolveTerminalToolResult(options: {
       if (
         call.providerExecuted ||
         call.error !== undefined ||
+        call.aborted === true ||
+        call.runAborted === true ||
+        call.deadlineTimeout !== undefined ||
         call.result === undefined ||
         call.disposition === 'denied' ||
         // A declined approval is never a terminal success, opt-in or not.

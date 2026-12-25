@@ -354,4 +354,222 @@ describe('durable mapping step when the run stopped while a call settled', () =>
       runMappingStep([{ toolCallId: TOOL_CALL_ID, toolName: TOOL_NAME, args: TOOL_ARGS, mappingError }]),
     ).rejects.toThrow('tool output mapping failed');
   });
+
+  it.each([
+    ['runAborted', { runAborted: true as const }],
+    ['deadlineTimeout', { deadlineTimeout: { timeoutType: 'total' as const, timeoutMs: 100 } }],
+  ])(
+    'refuses terminal delivery and forces isContinued: false on serialized %s even with permissive terminal policy',
+    async (_label, stop) => {
+      const { z } = await import('zod');
+      globalRunRegistry.set(RUN_ID, {
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        tools: {
+          [SERVER_TOOL]: {
+            id: SERVER_TOOL,
+            terminalResult: {
+              outputSchema: z.any(),
+              isSuccess: () => true,
+              project: (r: unknown) => r,
+            },
+          },
+        },
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as any);
+      const { output } = await runMappingStep(
+        [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            args: SERVER_ARGS,
+            result: 'Tool execution was aborted',
+            aborted: true,
+            ...stop,
+          },
+        ],
+        [{ toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS }],
+      );
+      expect(output.terminalToolResult).toBeUndefined();
+      expect(output.stepResult.isContinued).toBe(false);
+      expect(output).toMatchObject(stop);
+    },
+  );
+
+  it('rejects aborted calls directly inside resolveTerminalToolResult', async () => {
+    const { z } = await import('zod');
+    const { resolveTerminalToolResult } = await import('../../../../loop/shared/terminal-tool-result');
+    const tools = {
+      [SERVER_TOOL]: {
+        id: SERVER_TOOL,
+        terminalResult: {
+          outputSchema: z.any(),
+          isSuccess: () => true,
+          project: (r: unknown) => r,
+        },
+      },
+    } as any;
+    await expect(
+      resolveTerminalToolResult({
+        calls: [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            result: 'Tool execution was aborted',
+            aborted: true,
+          },
+        ],
+        tools,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      resolveTerminalToolResult({
+        calls: [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            result: 'Tool execution was aborted',
+            runAborted: true,
+          },
+        ],
+        tools,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      resolveTerminalToolResult({
+        calls: [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            result: 'Tool execution was aborted',
+            deadlineTimeout: { timeoutType: 'total', timeoutMs: 100 },
+          },
+        ],
+        tools,
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('stops cross-worker continuation on serialized runAborted and preserves total-deadline error bail without calling the model', async () => {
+    const { DurableAgenticLoopBuilder } = await import('../durable-loop-builder');
+    const { createDurableLLMExecutionStep } = await import('./llm-execution');
+
+    class ExposedBuilder extends DurableAgenticLoopBuilder {
+      getPredicate() {
+        return this.buildContinuationPredicate();
+      }
+    }
+    const builder = new ExposedBuilder();
+    const predicate = builder.getPredicate();
+    const baseState = {
+      runId: RUN_ID,
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      agentId: AGENT_ID,
+      messageId: 'msg-1',
+      iterationCount: 1,
+      messageListState: seedMessageListState([
+        { toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS },
+      ]),
+      accumulatedSteps: [],
+      accumulatedUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      lastStepResult: { reason: 'tool-calls', warnings: [], isContinued: true },
+      terminalToolResult: {
+        status: 'success' as const,
+        items: [{ toolName: SERVER_TOOL, toolCallId: SERVER_CALL_ID, status: 'success' as const, value: 'stale' }],
+      },
+      state: { threadId: THREAD_ID, resourceId: RESOURCE_ID, threadExists: true },
+      options: {},
+      modelConfig: { provider: 'mock', modelId: 'mock-model' },
+    };
+
+    // 1. Serialized runAborted on a worker without a local abortSignal stops immediately as 'abort'.
+    const abortState = structuredClone({ ...baseState, runAborted: true });
+    const shouldContinueAbort = await predicate({
+      inputData: abortState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(shouldContinueAbort).toBe(false);
+    expect(abortState.lastStepResult.reason).toBe('abort');
+    expect(abortState.lastStepResult.isContinued).toBe(false);
+    expect(abortState.terminalToolResult).toBeUndefined();
+
+    // 2. Serialized deadlineTimeout routes one pass into llm-execution, which bails with fatal 'error'
+    //    without invoking the model, and then stops the loop keeping reason 'error'.
+    const timeoutState = structuredClone({
+      ...baseState,
+      deadlineTimeout: { timeoutType: 'total' as const, timeoutMs: 100 },
+    });
+    const shouldRunFatalBail = await predicate({
+      inputData: timeoutState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(shouldRunFatalBail).toBe(true);
+
+    const doStream = vi.fn(() => {
+      throw new Error('model must not be called after serialized deadlineTimeout');
+    });
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      model: { doStream, modelId: 'mock-model', provider: 'mock', specificationVersion: 'v2' },
+      tools: {},
+      outputProcessors: [],
+      inputProcessors: [],
+      processorStates: new Map(),
+    } as any);
+    const llmStep = createDurableLLMExecutionStep();
+    const bailOut = await (llmStep as any).execute({
+      inputData: {
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        messageListState: baseState.messageListState,
+        modelConfig: { provider: 'mock', modelId: 'mock-model' },
+        options: {},
+        state: baseState.state,
+        deadlineTimeout: { timeoutType: 'total', timeoutMs: 100 },
+      },
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(doStream).not.toHaveBeenCalled();
+    expect(bailOut.stepResult.reason).toBe('error');
+    expect(bailOut.stepResult.isContinued).toBe(false);
+
+    timeoutState.lastStepResult = { ...bailOut.stepResult };
+    const shouldContinueAfterBail = await predicate({
+      inputData: timeoutState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(shouldContinueAfterBail).toBe(false);
+    expect(timeoutState.lastStepResult.reason).toBe('error');
+  });
 });

@@ -2368,20 +2368,43 @@ export class Memory extends MastraMemory {
               });
               return transitioned.thread;
             }
-            const effectiveReceipt: { created: boolean; status?: 'created' | 'existing' } | undefined = ifNotExists
-              ? (creationReceipt ?? { created: false })
+            // Track whether the underlying store actively wrote to `creationReceipt` so we can
+            // distinguish (a) confirmed conflicts (`status === 'existing'` OR a legacy boolean-only
+            // adapter explicitly writing `created = false`) from (b) unsupported adapters that
+            // ignore `ifNotExists`/`creationReceipt` altogether and still need initial working
+            // memory persisted (while keeping `created === false` so preparation does not roll back).
+            let receiptTouched = false;
+            let receiptCreated = creationReceipt?.created ?? false;
+            let receiptStatus = creationReceipt?.status;
+            const probeReceipt: { created: boolean; status?: 'created' | 'existing' } | undefined = ifNotExists
+              ? {
+                  get created() {
+                    return receiptCreated;
+                  },
+                  set created(value: boolean) {
+                    receiptTouched = true;
+                    receiptCreated = value;
+                    if (creationReceipt) creationReceipt.created = value;
+                  },
+                  get status() {
+                    return receiptStatus;
+                  },
+                  set status(value: 'created' | 'existing' | undefined) {
+                    receiptTouched = true;
+                    receiptStatus = value;
+                    if (creationReceipt) creationReceipt.status = value;
+                  },
+                }
               : creationReceipt;
             const savedThread = await memoryStore.saveThread({
               thread: threadForStorage,
               observationalMemorySourceWriteGuard,
               ...(ifNotExists ? { ifNotExists } : {}),
-              ...(effectiveReceipt ? { creationReceipt: effectiveReceipt } : {}),
+              ...(probeReceipt ? { creationReceipt: probeReceipt } : {}),
             });
-            // Skip observer working-memory writes ONLY on a confirmed insert-only conflict
-            // (`status === 'existing'`). Adapters that ignore `ifNotExists`/`creationReceipt`
-            // leave `status === undefined` and still need the initial working memory persisted
-            // (while keeping `created === false` so preparation does not attempt rollback).
-            if (!ifNotExists || effectiveReceipt?.status !== 'existing') {
+            const confirmedExisting =
+              ifNotExists && (receiptStatus === 'existing' || (receiptTouched && !receiptCreated));
+            if (!confirmedExisting) {
               await this.writeObserverWorkingMemory({
                 memoryStore,
                 coordinates: { scope: 'resource', resourceId: thread.resourceId, threadId: thread.id },
@@ -2452,8 +2475,28 @@ export class Memory extends MastraMemory {
           });
           return result.thread;
         }
-        const effectiveReceipt: { created: boolean; status?: 'created' | 'existing' } | undefined = ifNotExists
-          ? (creationReceipt ?? { created: false })
+        let receiptTouched = false;
+        let receiptCreated = creationReceipt?.created ?? false;
+        let receiptStatus = creationReceipt?.status;
+        const probeReceipt: { created: boolean; status?: 'created' | 'existing' } | undefined = ifNotExists
+          ? {
+              get created() {
+                return receiptCreated;
+              },
+              set created(value: boolean) {
+                receiptTouched = true;
+                receiptCreated = value;
+                if (creationReceipt) creationReceipt.created = value;
+              },
+              get status() {
+                return receiptStatus;
+              },
+              set status(value: 'created' | 'existing' | undefined) {
+                receiptTouched = true;
+                receiptStatus = value;
+                if (creationReceipt) creationReceipt.status = value;
+              },
+            }
           : creationReceipt;
         const savedThread = await memoryStore.saveThread({
           thread: {
@@ -2465,9 +2508,10 @@ export class Memory extends MastraMemory {
           },
           observationalMemorySourceWriteGuard,
           ...(ifNotExists ? { ifNotExists } : {}),
-          ...(effectiveReceipt ? { creationReceipt: effectiveReceipt } : {}),
+          ...(probeReceipt ? { creationReceipt: probeReceipt } : {}),
         });
-        if (!ifNotExists || effectiveReceipt?.status !== 'existing') {
+        const confirmedExisting = ifNotExists && (receiptStatus === 'existing' || (receiptTouched && !receiptCreated));
+        if (!confirmedExisting) {
           await this.writeObserverWorkingMemory({
             memoryStore,
             coordinates: { scope: 'thread', resourceId: thread.resourceId, threadId: thread.id },
@@ -2483,8 +2527,9 @@ export class Memory extends MastraMemory {
           });
           // Multi-operation fallback (saveThread + writeObserverWorkingMemory + reread) is not
           // atomic against concurrent updates between patch and reread: disable rollback
-          // ownership so preparation never captures another writer's update as its delete target.
-          if (effectiveReceipt) effectiveReceipt.created = false;
+          // ownership so preparation never captures another writer's update as its delete target
+          // (an orphaned empty thread left by a failed preparation is adopted safely on retry).
+          if (creationReceipt) creationReceipt.created = false;
           return (await memoryStore.getThreadById({ threadId: thread.id })) ?? savedThread;
         }
         return savedThread;

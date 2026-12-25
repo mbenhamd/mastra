@@ -2823,6 +2823,37 @@ describe('drains of a storage-backed run', () => {
           expect(cleanupSpy).toHaveBeenCalledTimes(1);
           await vi.advanceTimersByTimeAsync(1_500);
           expect(swappedPlaceholder.abortSignal?.aborted).toBe(false);
+
+          // Also verify that an uncancelled transferred deadline actually fires on the replacement
+          // with MastraTimeoutError (`timeoutType: 'total'`) when time crosses its expiry.
+          const fireRunId = `unbound-swap-deadline-fires-${crypto.randomUUID()}`;
+          try {
+            await ensureRemoteAbortListener(
+              unboundBus,
+              fireRunId,
+              undefined,
+              dynamicMastra,
+              { at: Date.now() + 500, timeoutMs: 500 },
+              dynamicAgent.id,
+            );
+            await rebuildRunToolsFromMastra({
+              mastra: dynamicMastra,
+              runId: fireRunId,
+              agentId: dynamicAgent.id,
+              runtimeBindingId: undefined,
+              state: { ...unboundScope, threadExists: true },
+              toolsMetadata: dynamicToolsMeta,
+              requestContext: new RequestContext([['backend', 'B']]),
+              rehydrateProcessors: false,
+            });
+            const firingEntry = globalRunRegistry.get(fireRunId, dynamicMastra)!;
+            expect(firingEntry.abortSignal?.aborted).toBe(false);
+            await vi.advanceTimersByTimeAsync(600);
+            expect(firingEntry.abortSignal?.aborted).toBe(true);
+            expect((firingEntry.abortSignal as AbortSignal & { reason?: any })?.reason?.timeoutType).toBe('total');
+          } finally {
+            globalRunRegistry.delete(fireRunId, dynamicMastra);
+          }
         } finally {
           globalRunRegistry.delete(swapRunId, dynamicMastra);
           vi.useRealTimers();

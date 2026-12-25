@@ -38,13 +38,18 @@ export function createDurableSignalDrainStep() {
     execute: async params => {
       const { inputData, getInitData } = params;
       const execOutput = inputData as Record<string, any>;
+      if (execOutput.runAborted === true || execOutput.deadlineTimeout !== undefined) return execOutput;
       const initData = getInitData<{
         runId: string;
         agentId?: string;
         runtimeBindingId?: string;
         inputTripwire?: unknown;
+        runAborted?: boolean;
+        deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
       }>();
-      if (initData.inputTripwire) return execOutput;
+      if (initData.inputTripwire || initData.runAborted === true || initData.deadlineTimeout !== undefined) {
+        return execOutput;
+      }
       const { runId, agentId, runtimeBindingId } = initData;
       const mastra = params.mastra as Mastra | undefined;
       getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
