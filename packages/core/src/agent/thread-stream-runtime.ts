@@ -1246,6 +1246,7 @@ type AgentThreadRuntimeState = {
   pendingIdleThreadKeysByRunId: Map<string, string>;
   inflightIdleThreadKeysByRunId: Map<string, string>;
   inflightIdleAgentIdsByRunId: Map<string, string>;
+  inflightIdleTokensByRunId: Map<string, string>;
   /**
    * Idle messages this runtime forwarded to another process's lease-owning run, keyed by thread key and then
    * signal ID. A forward can reach the owner after its run has finished locally, and the owner then drops it, so
@@ -1921,6 +1922,7 @@ function createRuntimeState(): AgentThreadRuntimeState {
     pendingIdleThreadKeysByRunId: new Map(),
     inflightIdleThreadKeysByRunId: new Map(),
     inflightIdleAgentIdsByRunId: new Map(),
+    inflightIdleTokensByRunId: new Map(),
     forwardedIdleSignalsByThread: new Map(),
     forwardedIdleLeaseChecks: new Map(),
     sweptLeasedRunIds: new Map(),
@@ -5740,6 +5742,7 @@ export class AgentThreadStreamRuntime {
       state.activeThreadRunIds.set(key, runId);
       state.threadKeysByRunId.set(runId, key);
       state.reservedAgentIdsByRunId.set(runId, owner.agent.id);
+      state.reservationOwnerTokensByRunId.set(runId, globalThis.crypto.randomUUID());
       let settleThreadAdmission!: (outcome: ThreadAdmissionOutcome) => void;
       let failThreadAdmission!: (error: unknown) => void;
       const threadAdmission = new Promise<ThreadAdmissionOutcome>((resolve, reject) => {
@@ -7593,6 +7596,7 @@ export class AgentThreadStreamRuntime {
     if (ownsInflightIdle) {
       state.inflightIdleThreadKeysByRunId.delete(runId);
       state.inflightIdleAgentIdsByRunId.delete(runId);
+      state.inflightIdleTokensByRunId.delete(runId);
     }
     this.#forgetRejectedRunError(state, runId);
     state.activeThreadRunIds.set(key, runId);
@@ -8025,6 +8029,7 @@ export class AgentThreadStreamRuntime {
         }
         state.inflightIdleThreadKeysByRunId.delete(runId);
         state.inflightIdleAgentIdsByRunId.delete(runId);
+        state.inflightIdleTokensByRunId.delete(runId);
         this.#forgetCallerSignalsForRun(state, runId);
         this.#rejectPendingOutputWaiters(state, runId, new Error(`Agent thread run id "${runId}" has been aborted`));
         this.#publish(pubsub, inflightIdleKey, { type: 'run-aborted', runId });
@@ -9031,9 +9036,11 @@ export class AgentThreadStreamRuntime {
     threadRecord?: object;
     preparedRun?: object;
     reservationToken?: string;
+    threadKey?: string;
     pendingIdleItem?: object;
     drainingIdleItem?: object;
     inflightIdleKey?: string;
+    inflightIdleToken?: string;
   } {
     const state = this.#getState(pubsub);
     const pendingKey = state.pendingIdleThreadKeysByRunId.get(runId);
@@ -9047,9 +9054,11 @@ export class AgentThreadStreamRuntime {
       threadRecord: state.threadRunsById.get(runId),
       preparedRun: state.preparedRunsById.get(runId),
       reservationToken: state.reservationOwnerTokensByRunId.get(runId),
+      threadKey: state.threadKeysByRunId.get(runId),
       pendingIdleItem,
       drainingIdleItem: draining?.runId === runId ? draining : undefined,
       inflightIdleKey: state.inflightIdleThreadKeysByRunId.get(runId),
+      inflightIdleToken: state.inflightIdleTokensByRunId.get(runId),
     };
   }
 
@@ -9398,6 +9407,7 @@ export class AgentThreadStreamRuntime {
     state.pendingIdleThreadKeysByRunId.clear();
     state.inflightIdleThreadKeysByRunId.clear();
     state.inflightIdleAgentIdsByRunId.clear();
+    state.inflightIdleTokensByRunId.clear();
     state.forwardedIdleSignalsByThread.clear();
     for (const check of state.forwardedIdleLeaseChecks.values()) clearInterval(check);
     state.forwardedIdleLeaseChecks.clear();
@@ -11539,6 +11549,94 @@ export class AgentThreadStreamRuntime {
   }
 
   /**
+   * Finalize and release a local thread record whose continued resume segment (`continueRun`)
+   * lost to a storage-confirmed cancellation, even when the record is owned by a stored/produced
+   * watcher without `finalizeAbort` (where `abortRun` returns `false` and would leave the thread
+   * occupied if the original reader never observes a cancellation terminal).
+   *
+   * Guarded by the exact thread record, continued segment output, owning agent, and binding.
+   */
+  finalizeCanceledContinuation(
+    runId: string,
+    expectedOutput: MastraModelOutput<any>,
+    options: { runtimeBindingId?: string; expectedAgentId: string },
+    pubsub?: PubSub,
+  ): boolean {
+    const resolvedPubSub = this.#getPubSub(pubsub);
+    const state = this.#getState(resolvedPubSub);
+    const record = state.threadRunsById.get(runId);
+    if (!record) return false;
+    if ((record.currentSegmentOutput ?? record.output) !== expectedOutput) return false;
+    if (record.agent.id !== options.expectedAgentId) return false;
+    if (options.runtimeBindingId !== undefined && record.runtimeBindingId !== options.runtimeBindingId) {
+      return false;
+    }
+    if (this.hasForeignLocalRunOwner(runId, options.expectedAgentId, resolvedPubSub)) {
+      return false;
+    }
+    const runtimeBindingId = record.runtimeBindingId ?? options.runtimeBindingId;
+    if (!record.storedWatcher && !record.produced && record.finalizeAbort) {
+      return this.abortRun(runId, resolvedPubSub, {
+        runtimeBindingId,
+        expectedAgentId: options.expectedAgentId,
+      });
+    }
+    this.#rememberParkedAbort(state, runId, runtimeBindingId);
+    this.#fenceResume(state, runId, runtimeBindingId);
+    const key = state.threadKeysByRunId.get(runId) ?? this.#threadKey(record.resourceId, record.threadId);
+    this.#clearSuspendedRun(state, runId);
+    record.lifecycle = 'completed';
+    state.displacedRecords.set(record, 'aborted');
+    this.#stopReadingDisplacedRun(state, runId, record.streamId);
+    state.threadRunsByStreamId.delete(record.streamId);
+    if (state.threadRunsById.get(runId) === record) state.threadRunsById.delete(runId);
+    if (state.threadKeysByRunId.get(runId) === key) state.threadKeysByRunId.delete(runId);
+    const ownedActive = state.activeThreadRunIds.get(key) === runId;
+    if (ownedActive) {
+      state.activeThreadRunIds.delete(key);
+      if (state.activeThreadStreamIds.get(key) === record.streamId) {
+        state.activeThreadStreamIds.delete(key);
+      }
+    }
+    this.#resolveReservationWaiters(state, runId);
+    this.#notifyThreadEvents(state);
+    if (!ownedActive) return true;
+    if (!record.produced) {
+      this.#publish(resolvedPubSub, key, {
+        type: 'run-aborted',
+        runId,
+        streamId: record.streamId,
+        leaseOwner: record.leaseOwner ?? this.#leaseOwnerForRun(state, runId),
+        superseded: record.ownershipLost?.() || record.lateRetakeHandoff,
+      });
+    }
+    const storageBacked = this.#isStorageBacked(record);
+    if (storageBacked) {
+      const queued = this.#hasPendingThreadWork(state, key);
+      if (!queued) this.#releaseEndedStoredRun(state, resolvedPubSub, key, record);
+      const check = () =>
+        this.#startDrainingPendingSignals(state, resolvedPubSub, key, record, { freshLease: !queued });
+      const claimReleased = record.produced
+        ? this.#waitForRunClaimRelease(record, this.#claimWaitWanted(resolvedPubSub, state, key, record))
+        : undefined;
+      if (claimReleased) {
+        void Promise.allSettled([claimReleased]).then(([wait]) => {
+          if (wait.status !== 'fulfilled' || wait.value !== false) check();
+        });
+      } else {
+        check();
+      }
+      return true;
+    }
+    if (this.#hasPendingThreadWork(state, key)) {
+      this.#startDrainingPendingSignals(state, resolvedPubSub, key, record);
+    } else {
+      this.#releaseThreadLease(resolvedPubSub, key, runId);
+    }
+    return true;
+  }
+
+  /**
    * A parked run whose lease lapsed keeps its record (its snapshot is still needed) but holds no
    * lease, renewal or deadline. A resume can start executing before it re-registers, and non-strict
    * registration runs on even when another owner holds the lease, so the resume must take the lease
@@ -12190,6 +12288,7 @@ export class AgentThreadStreamRuntime {
     if (inflightIdleKey) {
       state.inflightIdleThreadKeysByRunId.delete(output.runId);
       state.inflightIdleAgentIdsByRunId.delete(output.runId);
+      state.inflightIdleTokensByRunId.delete(output.runId);
     }
     const { streamId, streamSeq } = this.#nextStreamIdentity(state, output.runId);
     const leaseOwner = this.#leaseOwnerForRun(state, output.runId);
@@ -14051,6 +14150,7 @@ export class AgentThreadStreamRuntime {
         nextRunId = globalThis.crypto.randomUUID();
         state.activeThreadRunIds.set(key, nextRunId);
         state.threadKeysByRunId.set(nextRunId, key);
+        state.reservationOwnerTokensByRunId.set(nextRunId, globalThis.crypto.randomUUID());
         draining = { signal, cancelled: false, handedOff: false };
         state.drainingPendingSignalsByThread.set(key, draining);
         const leaseFromRunId = options?.freshLease ? undefined : previousRun.runId;
@@ -15045,6 +15145,7 @@ export class AgentThreadStreamRuntime {
       const next = { runId, draining: { signal, cancelled: false, handedOff: false, runId, store }, store };
       state.activeThreadRunIds.set(key, next.runId);
       state.threadKeysByRunId.set(next.runId, key);
+      state.reservationOwnerTokensByRunId.set(next.runId, globalThis.crypto.randomUUID());
       state.drainingPendingSignalsByThread.set(key, next.draining);
       return { next };
     });
@@ -15210,6 +15311,7 @@ export class AgentThreadStreamRuntime {
     if (fromRunId) {
       state.activeThreadRunIds.set(key, pending.runId);
       state.threadKeysByRunId.set(pending.runId, key);
+      state.reservationOwnerTokensByRunId.set(pending.runId, globalThis.crypto.randomUUID());
       // Operation provenance, captured BEFORE the lease operation's provider
       // await: the predecessor's exact renewal-timer identity, used to fence
       // the fail-closed stop below against a successor adopted meanwhile.
@@ -15266,6 +15368,9 @@ export class AgentThreadStreamRuntime {
   ) {
     state.activeThreadRunIds.set(key, pending.runId);
     state.threadKeysByRunId.set(pending.runId, key);
+    if (!state.reservationOwnerTokensByRunId.has(pending.runId)) {
+      state.reservationOwnerTokensByRunId.set(pending.runId, globalThis.crypto.randomUUID());
+    }
     // Mirror the pending-signal startup contract (see #drainPendingSignals):
     // the runtime already owns this run's optimistic reservation and lease
     // handoff, so establish the reserved agent identity and pass the internal
@@ -15437,6 +15542,7 @@ export class AgentThreadStreamRuntime {
     });
     state.inflightIdleThreadKeysByRunId.delete(runId);
     state.inflightIdleAgentIdsByRunId.delete(runId);
+    state.inflightIdleTokensByRunId.delete(runId);
     this.#notifyThreadEvents(state);
     rejection?.();
     this.#publish(pubsub, key, {
@@ -15622,9 +15728,11 @@ export class AgentThreadStreamRuntime {
       state.activeThreadRunIds.set(key, pendingIdle.runId);
       state.threadKeysByRunId.set(pendingIdle.runId, key);
       state.reservedAgentIdsByRunId.set(pendingIdle.runId, pendingIdle.agent.id);
+      state.reservationOwnerTokensByRunId.set(pendingIdle.runId, globalThis.crypto.randomUUID());
     } else {
       state.inflightIdleThreadKeysByRunId.set(pendingIdle.runId, key);
       state.inflightIdleAgentIdsByRunId.set(pendingIdle.runId, pendingIdle.agent.id);
+      state.inflightIdleTokensByRunId.set(pendingIdle.runId, globalThis.crypto.randomUUID());
     }
 
     // A queued idle signal may be draining either in the process that just
@@ -15696,6 +15804,7 @@ export class AgentThreadStreamRuntime {
       } else {
         state.inflightIdleThreadKeysByRunId.delete(pendingIdle.runId);
         state.inflightIdleAgentIdsByRunId.delete(pendingIdle.runId);
+        state.inflightIdleTokensByRunId.delete(pendingIdle.runId);
         this.#rejectPendingOutputWaiters(state, pendingIdle.runId, getErrorFromUnknown(err));
         this.#resolveReservationWaiters(state, pendingIdle.runId);
       }
@@ -15817,6 +15926,7 @@ export class AgentThreadStreamRuntime {
       } else {
         state.inflightIdleThreadKeysByRunId.delete(pendingIdle.runId);
         state.inflightIdleAgentIdsByRunId.delete(pendingIdle.runId);
+        state.inflightIdleTokensByRunId.delete(pendingIdle.runId);
       }
       // If another process owns the lease, hand the already-accepted signal to
       // that run's owner; drop the draining marker either way.
@@ -15947,6 +16057,7 @@ export class AgentThreadStreamRuntime {
       });
       state.inflightIdleThreadKeysByRunId.delete(pendingIdle.runId);
       state.inflightIdleAgentIdsByRunId.delete(pendingIdle.runId);
+      state.inflightIdleTokensByRunId.delete(pendingIdle.runId);
 
       const registeredRecord = state.threadRunsById.get(pendingIdle.runId) ?? state.threadRunsById.get(output.runId);
       if (!registeredRecord) {
@@ -16013,6 +16124,7 @@ export class AgentThreadStreamRuntime {
       } else {
         state.inflightIdleThreadKeysByRunId.delete(pendingIdle.runId);
         state.inflightIdleAgentIdsByRunId.delete(pendingIdle.runId);
+        state.inflightIdleTokensByRunId.delete(pendingIdle.runId);
         this.#forgetSignalAdmissionsForRun(state, key, pendingIdle.runId);
         this.rejectUnregisteredRun(pendingIdle.runId, pubsub);
       }
@@ -21442,9 +21554,11 @@ export class AgentThreadStreamRuntime {
       state.activeThreadRunIds.set(key, runId);
       state.threadKeysByRunId.set(runId, key);
       state.reservedAgentIdsByRunId.set(runId, agent.id);
+      state.reservationOwnerTokensByRunId.set(runId, globalThis.crypto.randomUUID());
     } else {
       state.inflightIdleThreadKeysByRunId.set(runId, key);
       state.inflightIdleAgentIdsByRunId.set(runId, agent.id);
+      state.inflightIdleTokensByRunId.set(runId, globalThis.crypto.randomUUID());
     }
     const reservedKey = key;
     const reservedRunId = runId;
@@ -21476,6 +21590,7 @@ export class AgentThreadStreamRuntime {
       } else {
         state.inflightIdleThreadKeysByRunId.delete(reservedRunId);
         state.inflightIdleAgentIdsByRunId.delete(reservedRunId);
+        state.inflightIdleTokensByRunId.delete(reservedRunId);
         this.#forgetCallerSignalsForRun(state, reservedRunId);
         if (rejectRun) {
           this.#forgetSignalAdmissionsForRun(state, reservedKey, reservedRunId);
@@ -21514,6 +21629,7 @@ export class AgentThreadStreamRuntime {
         ) {
           state.inflightIdleThreadKeysByRunId.delete(reservedRunId);
           state.inflightIdleAgentIdsByRunId.delete(reservedRunId);
+          state.inflightIdleTokensByRunId.delete(reservedRunId);
         }
         if (state.activeThreadRunIds.get(reservedKey) === reservedRunId) {
           state.activeThreadRunIds.delete(reservedKey);
@@ -21850,6 +21966,7 @@ export class AgentThreadStreamRuntime {
         );
         state.inflightIdleThreadKeysByRunId.delete(reservedRunId);
         state.inflightIdleAgentIdsByRunId.delete(reservedRunId);
+        state.inflightIdleTokensByRunId.delete(reservedRunId);
         this.#answerReservedRunInput(state, reservedRunId);
         this.#forgetAdmissionIfRunFailsBeforeModelStep(
           state,

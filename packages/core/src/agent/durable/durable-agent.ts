@@ -5146,9 +5146,11 @@ export class DurableAgent<
         // Upstream #28030: invalid default timeouts fail before the run is claimed. The
         // defaults are resolved once here and handed to preparation (fork: one resolution).
         const defaultsForClaim = await this.#resolveDefaultsBeforeClaim(options, idleLoopHandoff?.defaultOptions);
-        // The memory store is covered once preparation resolved the run's own
-        // memory (fork: one memory resolution per public call).
+        // The memory store is covered before preparation opens the signal marker
+        // (and after preparation if no signal store was opened), keeping one
+        // memory resolution per public call.
         executionFence = await this.#claimExecution(allocatedRunId, 'acquire');
+        let memoryCovered = false;
         preparation = await prepareForDurableExecution<TOutput>({
           agent: this.#wrappedAgent as Agent<string, any, TOutput>,
           signalAgent: this,
@@ -5165,6 +5167,10 @@ export class DurableAgent<
               ? startReservation.beginWrite()
               : agentThreadStreamRuntime.beginPreparationWrite(allocatedRunId, this.getPubSub()),
           onPreparationAbortCleanup: cleanup => startReservation?.onAbortCleanup?.(cleanup),
+          beforeOpenSignalsStore: async (mem, rc) => {
+            await this.#coverMemory(executionFence!, rc, false, { value: mem });
+            memoryCovered = true;
+          },
           isAborted: () =>
             Boolean(startReservation?.isAborted?.()) ||
             agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
@@ -5177,12 +5183,14 @@ export class DurableAgent<
           durableAgentName: this.name,
         });
         preparation.workflowInput.runtimeResolution = 'registry-required';
-        await this.#coverMemory(
-          executionFence,
-          preparation.registryEntry.requestContext ?? claimRequestContext,
-          false,
-          { value: preparation.registryEntry.memory },
-        );
+        if (!memoryCovered) {
+          await this.#coverMemory(
+            executionFence,
+            preparation.registryEntry.requestContext ?? claimRequestContext,
+            false,
+            { value: preparation.registryEntry.memory },
+          );
+        }
       }
     } catch (error) {
       await this.#closeUnstartedSignalRunGuarded(
@@ -7005,17 +7013,24 @@ export class DurableAgent<
                   for (const span of ownResumeSpans) span?.error({ error: lost, endSpan: true });
                   await failResumeStream(lost);
                   // If storage confirmed THIS execution was canceled after `continueRun` unparked our
-                  // local thread record, finalize/release it so the thread does not remain wedged.
-                  if (
+                  // local thread record, finalize/release that exact continued record so the thread
+                  // does not remain wedged even when its original stored-watcher reader misses the terminal.
+                  const canceledInput = canceledSnap ? getDurableWorkflowInput(canceledSnap) : undefined;
+                  const canceledMatchesExecution =
                     canceled &&
-                    (runtimeBindingId === undefined ||
-                      (getDurableWorkflowInput(canceledSnap)?.runtimeBindingId === runtimeBindingId &&
-                        agentThreadStreamRuntime.getThreadRunBindingId(runId, this.getPubSub()) === runtimeBindingId))
-                  ) {
-                    agentThreadStreamRuntime.abortRun(runId, this.getPubSub(), {
-                      runtimeBindingId,
-                      expectedAgentId: this.id,
-                    });
+                    canceledInput?.runId === runId &&
+                    canceledInput?.agentId === this.id &&
+                    (runtimeBindingId !== undefined
+                      ? canceledInput.runtimeBindingId === runtimeBindingId &&
+                        agentThreadStreamRuntime.getThreadRunBindingId(runId, this.getPubSub()) === runtimeBindingId
+                      : canceledInput.runtimeBindingId === undefined);
+                  if (canceledMatchesExecution) {
+                    agentThreadStreamRuntime.finalizeCanceledContinuation(
+                      runId,
+                      output,
+                      { runtimeBindingId, expectedAgentId: this.id },
+                      this.getPubSub(),
+                    );
                   }
                   return;
                 }
@@ -7847,8 +7862,10 @@ export class DurableAgent<
       }
       // Upstream #28030: invalid default timeouts fail before the run is claimed.
       const defaultsForClaim = await this.#resolveDefaultsBeforeClaim(options);
-      // The memory store is covered once preparation resolved the run's own memory.
+      // The memory store is covered before preparation opens the signal marker
+      // (and after preparation if no signal store was opened).
       executionFence = await this.#claimExecution(allocatedRunId, 'acquire');
+      let memoryCovered = false;
       preparation = await prepareForDurableExecution<TOutput>({
         agent: this.#wrappedAgent as Agent<string, any, TOutput>,
         signalAgent: this,
@@ -7864,6 +7881,10 @@ export class DurableAgent<
             ? startReservation.beginWrite()
             : agentThreadStreamRuntime.beginPreparationWrite(allocatedRunId, this.getPubSub()),
         onPreparationAbortCleanup: cleanup => startReservation?.onAbortCleanup?.(cleanup),
+        beforeOpenSignalsStore: async (mem, rc) => {
+          await this.#coverMemory(executionFence!, rc, false, { value: mem });
+          memoryCovered = true;
+        },
         isAborted: () =>
           Boolean(startReservation?.isAborted?.()) ||
           agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
@@ -7877,9 +7898,16 @@ export class DurableAgent<
         durableAgentName: this.name,
       });
       preparation.workflowInput.runtimeResolution = 'registry-required';
-      await this.#coverMemory(executionFence, preparation.registryEntry.requestContext ?? claimRequestContext, false, {
-        value: preparation.registryEntry.memory,
-      });
+      if (!memoryCovered) {
+        await this.#coverMemory(
+          executionFence,
+          preparation.registryEntry.requestContext ?? claimRequestContext,
+          false,
+          {
+            value: preparation.registryEntry.memory,
+          },
+        );
+      }
     } catch (error) {
       await this.#closeUnstartedSignalRunGuarded(
         preparation?.registryEntry.pendingSignalsStore,

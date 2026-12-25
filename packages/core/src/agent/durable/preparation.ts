@@ -578,6 +578,11 @@ export interface PreparationOptions<OUTPUT = undefined> {
   beginPreparationWrite?: () => (() => void) | undefined;
   /** Registers an exact-owner cleanup that runs immediately if preparation is aborted before release. */
   onPreparationAbortCleanup?: (cleanup: () => Promise<void>) => void;
+  /**
+   * Runs right before `openRunSignalsStore` writes `setSignalRun` so the caller can raise
+   * the execution's memory fence against the resolved memory store before opening the marker.
+   */
+  beforeOpenSignalsStore?: (memory: MastraMemory | undefined, requestContext: RequestContext) => Promise<void>;
   /** Whether the run was aborted while it was prepared. It then never becomes the run its thread's signals go to. */
   isAborted?: () => boolean;
   resumedSignalsStored?: boolean;
@@ -1123,6 +1128,7 @@ async function prepareInScope<OUTPUT>(
       const store = await pendingSignalsStoreOf(memory);
       if (store) signalsStore = { store, threadId, resourceId };
     } else if (signalsStoredOption && resumedSignalsStored === undefined && !options.isAborted?.()) {
+      await options.beforeOpenSignalsStore?.(memory, requestContext);
       signalsStore = await openRunSignalsStore({
         runId,
         threadId,

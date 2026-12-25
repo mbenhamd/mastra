@@ -405,9 +405,9 @@ describe('DurableAgent.__abortRunAcknowledged', () => {
           : undefined;
       expect(storedStatus).toBe('canceled');
 
-      // 2. Preparing threaded DurableAgent run (`held === true`, `wasParked === false`, bindingless):
-      // must use the bindingless fallback with rejection handling rather than invoking
-      // `DurableAgent.requestBoundRemoteAbort(runId, undefined)` or leaking an unhandled rejection.
+      // 2. Preparing threaded DurableAgent run on a storage-backed Mastra instance (`held === true`,
+      // `wasParked === false`, bindingless): must fail closed on bare-runId ABORT_REQUEST publication
+      // so a remote unbound replacement reusing the runId cannot be aborted before storage validation.
       const prepRunId = `abort-reject-prep-${crypto.randomUUID()}`;
       const prepPromise = preparingAgent.stream('Go', {
         runId: prepRunId,
@@ -423,8 +423,55 @@ describe('DurableAgent.__abortRunAcknowledged', () => {
       releasePrepInstructions();
       await prepPromise.then(res => res.cleanup()).catch(() => {});
       await new Promise(resolve => setTimeout(resolve, 25));
-      expect(rejectedAbortPublishCount).toBe(2);
+      expect(rejectedAbortPublishCount).toBe(1);
       expect(unhandled).toHaveLength(0);
+
+      // 3. Preparing threaded DurableAgent run WITHOUT storage (`held === true`, `wasParked === false`,
+      // bindingless): uses the bindingless control-topic fallback with rejection handling rather than
+      // invoking `DurableAgent.requestBoundRemoteAbort(runId, undefined)` or leaking an unhandled rejection.
+      let atNoStoragePrep!: () => void;
+      const enteredNoStoragePrep = new Promise<void>(resolve => {
+        atNoStoragePrep = resolve;
+      });
+      let releaseNoStoragePrep!: () => void;
+      const noStoragePrepGate = new Promise<void>(resolve => {
+        releaseNoStoragePrep = resolve;
+      });
+      const preparingAgentNoStorage = createDurableAgent({
+        agent: new Agent({
+          id: 'abort-ack-reject-preparing-nostorage',
+          name: 'Abort Ack Reject Preparing NoStorage',
+          instructions: async () => {
+            atNoStoragePrep();
+            await noStoragePrepGate;
+            return 'Test';
+          },
+          model: parkedModel as LanguageModelV2,
+          memory: memoryInstance,
+        }),
+        pubsub,
+      });
+      try {
+        const noStorageRunId = `abort-reject-prep-nostorage-${crypto.randomUUID()}`;
+        const noStoragePromise = preparingAgentNoStorage.stream('Go', {
+          runId: noStorageRunId,
+          memory: {
+            resource: 'abort-reject-res',
+            thread: `abort-reject-prep-nostorage-thread-${crypto.randomUUID()}`,
+          },
+        });
+        noStoragePromise.catch(() => {});
+        await enteredNoStoragePrep;
+
+        await expect(preparingAgentNoStorage.__abortRunAcknowledged(noStorageRunId)).resolves.toBe(true);
+        releaseNoStoragePrep();
+        await noStoragePromise.then(res => res.cleanup()).catch(() => {});
+        await new Promise(resolve => setTimeout(resolve, 25));
+        expect(rejectedAbortPublishCount).toBe(2);
+        expect(unhandled).toHaveLength(0);
+      } finally {
+        releaseNoStoragePrep();
+      }
     } finally {
       releasePrepInstructions();
       process.off('unhandledRejection', onUnhandled);

@@ -1213,6 +1213,17 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
         try {
           expect(agent.abortRunStream(RUN_ID)).toBe(true);
           await closeReached.promise;
+          // `closeParkedStoredSignalRun` holds an execution fence while `closeSignalRun` is in flight;
+          // release that claim here to simulate a delayed close acknowledgment outliving its claim lease
+          // so Execution 2 can claim `RUN_ID` while Execution 1's `#expireStoredSignals` is still pending.
+          const closeOwner = await workflows.getRunOwnership({ runId: RUN_ID });
+          if (closeOwner) {
+            await workflows.releaseRunOwnership({
+              runId: RUN_ID,
+              generation: closeOwner.generation,
+              ownerId: closeOwner.ownerId,
+            });
+          }
           // Let exec1's claim-release check observe the idle run before exec2 claims RUN_ID;
           // exec1's end-of-run check still stays parked on `closeHeld`.
           await new Promise(resolve => setTimeout(resolve, 20));

@@ -1146,7 +1146,18 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
       throw new Error('Durable runtime changed while resolving run ' + runId);
     }
     if (globalEntry) {
-      Object.assign(globalEntry, rebuilt);
+      if (
+        globalEntry.isPlaceholder === true &&
+        globalEntry.runtimeBindingId === undefined &&
+        input.runtimeBindingId !== undefined
+      ) {
+        const previousListener = globalEntry.remoteAbortListener;
+        globalEntry.remoteAbortListener = undefined;
+        setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra);
+        if (previousListener) void previousListener.detach().catch(() => {});
+      } else {
+        Object.assign(globalEntry, rebuilt);
+      }
     } else {
       setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra);
     }
@@ -1489,7 +1500,22 @@ async function buildRunTools(
     };
     // A sibling may have published during construction. Keep lookup, merge and return synchronous.
     existing = getBoundRunRegistryEntry(runId, options.runtimeBindingId, mastra);
-    if (existing) {
+    if (
+      existing &&
+      existing.isPlaceholder === true &&
+      existing.runtimeBindingId === undefined &&
+      options.runtimeBindingId !== undefined
+    ) {
+      const previousListener = existing.remoteAbortListener;
+      existing.remoteAbortListener = undefined;
+      existing = {
+        isPlaceholder: true,
+        runtimeBindingId: options.runtimeBindingId,
+        ...patch,
+      } as RunRegistryEntry;
+      setRunRegistryEntry(runId, existing, mastra);
+      if (previousListener) void previousListener.detach().catch(() => {});
+    } else if (existing) {
       if (options.rehydrateProcessors && !existing.requestContext) {
         existing.requestContext = resolveRequestContext;
         existing.requestContextRebuilt = true;

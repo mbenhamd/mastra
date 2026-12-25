@@ -70,6 +70,22 @@ export interface DurableRunRuntimeOptions {
 
 export type DurableRunOutcome = { status?: string; error?: Error; state?: unknown; ran?: boolean };
 
+/**
+ * Deduplication and barrier key for a canceled parked execution.
+ * Uses `runtimeBindingId` for bound executions and `(runId, executionGeneration)` for legacy
+ * unbound executions so two sequential unbound executions sharing `runId` never suppress each
+ * other's terminal publication.
+ */
+export function canceledRunExecutionKey(
+  runId: string,
+  runtimeBindingId: string | undefined,
+  executionGeneration?: string,
+): string {
+  if (runtimeBindingId !== undefined) return runtimeBindingId;
+  if (executionGeneration !== undefined) return `${runId}\0gen:${executionGeneration}`;
+  return runId;
+}
+
 export interface DurableRunHooks {
   emitError(runId: string, error: Error, generation?: number, thread?: 'end' | 'none'): Promise<void>;
   settleExecution(runId: string, fence: ExecutionFence | undefined, outcome: DurableRunOutcome): Promise<void>;
@@ -166,9 +182,17 @@ export class DurableRunRuntime {
     pubsub: PubSub,
     aroundPublish?: TerminalPublishWrapper,
     generation?: number,
+    executionGeneration?: string,
   ): Promise<void> {
     try {
-      await this.publishCanceledRunTerminal(runId, runtimeBindingId, pubsub, aroundPublish, generation);
+      await this.publishCanceledRunTerminal(
+        runId,
+        runtimeBindingId,
+        pubsub,
+        aroundPublish,
+        generation,
+        executionGeneration,
+      );
     } catch (error) {
       this.#mastra?.getLogger?.()?.warn?.(`Failed to publish the abort of canceled run ${runId}`, { runId, error });
     }
@@ -179,6 +203,7 @@ export class DurableRunRuntime {
    * and free its ID while its terminal is still in flight. A failed publish can be retried.
    * @param aroundPublish - Runs the publish, so a produced thread stream gets the abort before it and its end after it
    * @param generation - Claim generation to tag the abort event with so a newer execution's reader drops a delayed abort
+   * @param executionGeneration - Persisted execution generation for legacy unbound executions so sequential runs sharing `runId` stay distinct
    */
   async publishCanceledRunTerminal(
     runId: string,
@@ -186,8 +211,9 @@ export class DurableRunRuntime {
     pubsub: PubSub,
     aroundPublish?: TerminalPublishWrapper,
     generation?: number,
+    executionGeneration?: string,
   ): Promise<void> {
-    const execution = runtimeBindingId ?? runId;
+    const execution = canceledRunExecutionKey(runId, runtimeBindingId, executionGeneration);
     if (this.#canceledRunTerminals.has(execution)) return;
     const inFlight = this.#canceledRunTerminalPublications.get(execution);
     if (inFlight) return inFlight;
@@ -223,11 +249,17 @@ export class DurableRunRuntime {
   }
 
   /**
-   * Returns any in-flight abort terminal publication for `(runId, runtimeBindingId)` so
-   * concurrent deletion paths can wait for it before freeing the run ID.
+   * Returns any in-flight abort terminal publication for `(runId, runtimeBindingId, executionGeneration)`
+   * so concurrent deletion paths can wait for it before freeing the run ID.
    */
-  pendingCanceledRunTerminal(runId: string, runtimeBindingId: string | undefined): Promise<void> | undefined {
-    return this.#canceledRunTerminalPublications.get(runtimeBindingId ?? runId);
+  pendingCanceledRunTerminal(
+    runId: string,
+    runtimeBindingId: string | undefined,
+    executionGeneration?: string,
+  ): Promise<void> | undefined {
+    return this.#canceledRunTerminalPublications.get(
+      canceledRunExecutionKey(runId, runtimeBindingId, executionGeneration),
+    );
   }
 
   /**
@@ -381,11 +413,16 @@ export class DurableRunRuntime {
    * memory writes fail the same way. Warns about a memory store that can't
    * fence when the run is being recovered, or when recovery is automatic.
    */
-  async coverMemory(fence: ExecutionFence, requestContext: RequestContext, recovering = false): Promise<void> {
+  async coverMemory(
+    fence: ExecutionFence,
+    requestContext: RequestContext,
+    recovering = false,
+    resolvedMemory?: { value: Awaited<ReturnType<DurableRunAgent['getMemory']>> },
+  ): Promise<void> {
     if (fence.generation === undefined) return;
     let store: MemoryStorage | undefined;
     try {
-      const memory = await this.#agent.getMemory({ requestContext });
+      const memory = resolvedMemory ? resolvedMemory.value : await this.#agent.getMemory({ requestContext });
       store = memory ? await memory.storage.getStore('memory') : undefined;
     } catch (error) {
       this.#logger.warn(`[DurableAgent] run ${fence.runId}: memory is not fenced, failed to resolve its store`, {

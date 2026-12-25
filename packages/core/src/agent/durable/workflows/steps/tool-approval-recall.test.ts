@@ -427,6 +427,7 @@ describe('cross-process durable step handoff', () => {
       RUNTIME_BINDING_ID,
       expect.anything(),
       undefined,
+      AGENT_ID,
     );
   });
 
@@ -466,7 +467,14 @@ describe('cross-process durable step handoff', () => {
       [PUBSUB_SYMBOL]: pubsub,
     });
 
-    expect(ensureRemoteAbortListener).toHaveBeenCalledWith(pubsub, RUN_ID, RUNTIME_BINDING_ID, expect.anything());
+    expect(ensureRemoteAbortListener).toHaveBeenCalledWith(
+      pubsub,
+      RUN_ID,
+      RUNTIME_BINDING_ID,
+      expect.anything(),
+      undefined,
+      AGENT_ID,
+    );
     expect(resolveRuntimeDependencies).toHaveBeenCalledWith(expect.objectContaining({ runId: RUN_ID, requestContext }));
   });
 });

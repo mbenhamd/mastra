@@ -113,7 +113,19 @@ export function durableRunSignalsStore({
       });
     }
     const resolved = { store, threadId, resourceId };
-    if (entry) entry.pendingSignalsStore = resolved;
+    if (entry) {
+      // Revalidate registry identity, binding, and agent ownership after async resolution so a
+      // placeholder rebound or replaced during the awaits never inherits this stale store cache.
+      const currentEntry = getRunRegistryEntry(runId, mastra);
+      const currentAgentId = currentEntry?.agentId ?? currentEntry?.agent?.id;
+      if (
+        currentEntry === entry &&
+        entry.runtimeBindingId === input.runtimeBindingId &&
+        (input.runtimeBindingId !== undefined || currentAgentId === agentId)
+      ) {
+        entry.pendingSignalsStore = resolved;
+      }
+    }
     return resolved;
   })().catch(error => {
     reportRunOnce(logger, runId, 'Could not resolve the memory storage that keeps the signals of this run', {

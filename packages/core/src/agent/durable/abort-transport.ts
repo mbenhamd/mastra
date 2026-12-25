@@ -189,8 +189,29 @@ export async function ensureRemoteAbortListener(
 ): Promise<void> {
   let entry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
   if (entry?.isPlaceholder) {
-    if (runtimeBindingId) entry.runtimeBindingId = runtimeBindingId;
-    if (agentId && !entry.agentId) entry.agentId = agentId;
+    if (runtimeBindingId && entry.runtimeBindingId === undefined) {
+      // Rebinding an unbound placeholder to a bound execution: never inherit the prior
+      // unbound placeholder object, its AbortController, or its unbound remoteAbortListener.
+      // Install a fresh bound placeholder entry so delayed cleanup or controller aborts from
+      // the superseded unbound execution cannot abort or detach this bound execution.
+      const previousEntry = entry;
+      const freshEntry = {
+        isPlaceholder: true,
+        runtimeBindingId,
+        ...(agentId ? { agentId } : {}),
+      } as RunRegistryEntry;
+      abortListenerSeeds.add(freshEntry);
+      if (!setRunRegistryEntry(runId, freshEntry, mastra)) return;
+      if (previousEntry.remoteAbortListener) {
+        const previousListener = previousEntry.remoteAbortListener;
+        previousEntry.remoteAbortListener = undefined;
+        void previousListener.detach().catch(() => {});
+      }
+      entry = freshEntry;
+    } else {
+      if (runtimeBindingId) entry.runtimeBindingId = runtimeBindingId;
+      if (agentId && !entry.agentId) entry.agentId = agentId;
+    }
   }
   if (!entry && runtimeBindingId && isRuntimeBindingRetired(runtimeBindingId)) return;
 

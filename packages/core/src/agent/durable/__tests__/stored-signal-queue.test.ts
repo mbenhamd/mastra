@@ -1821,6 +1821,52 @@ describe('drains of a storage-backed run', () => {
         expect(resolvedForAgentA?.store).toBe(storeA);
       }
 
+      // Async rebind race: while unbound A awaits `storeA.getThreadById`, the placeholder entry is
+      // rebound in-place to `binding-B`. A's late resolution must NOT overwrite B's `pendingSignalsStore` cache.
+      const rebindPlaceholder = {
+        isPlaceholder: true,
+        agentId: agent.id,
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(runId, rebindPlaceholder, mastra);
+      const origGetThreadById = storeA.getThreadById.bind(storeA);
+      let atGetThread!: () => void;
+      const getThreadEntered = new Promise<void>(resolve => {
+        atGetThread = resolve;
+      });
+      let releaseGetThread!: () => void;
+      const getThreadGate = new Promise<void>(resolve => {
+        releaseGetThread = resolve;
+      });
+      const getThreadSpy = vi.spyOn(storeA, 'getThreadById').mockImplementationOnce(async args => {
+        atGetThread();
+        await getThreadGate;
+        return origGetThreadById(args);
+      });
+      try {
+        const resolveA = durableRunSignalsStore({
+          mastra,
+          runId,
+          input: { signalsStored: true, agentId: agent.id, state: scope },
+        });
+        await getThreadEntered;
+        // Rebind the placeholder in-place to B (same threadId, different memory storeB) before A finishes.
+        rebindPlaceholder.runtimeBindingId = 'binding-B-rebound';
+        rebindPlaceholder.memory = memoryB;
+        releaseGetThread();
+        expect((await resolveA)?.store).toBe(storeA);
+        // A must NOT have poisoned B's `pendingSignalsStore` cache on the rebound entry.
+        expect(rebindPlaceholder.pendingSignalsStore).toBeUndefined();
+        const resolvedForB = await durableRunSignalsStore({
+          mastra,
+          runId,
+          input: { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-B-rebound' },
+        });
+        expect(resolvedForB?.store).toBe(storeB);
+      } finally {
+        releaseGetThread();
+        getThreadSpy.mockRestore();
+      }
+
       // P2 #7 & P3 #12: an unbound legacy llm-execution step MUST NOT write completedStepsState into
       // a stamped successor's globalRunRegistry entry installed AFTER the step's initial binding checks
       // (while emitting the signal chunk right before the deadline write boundary at llm-execution.ts:1255).

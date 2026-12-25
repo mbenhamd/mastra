@@ -1815,8 +1815,10 @@ export type CloseParkedSignalsOptions = {
   strictIdentity?: StrictCancelIdentity;
   /** Caller-owned live execution fence covering this close (skips claiming a nested fence). */
   activeFence?: ExecutionFence;
-  /** Called with the fence claim generation when a storage fence is acquired for this close. */
+  /** Called with the fence claim generation ONLY after under-fence snapshot identity is verified. */
   onClaimGeneration?: (generation: number) => void;
+  /** Called when storage establishes that `runId` no longer matches the target execution (replaced/deleted). */
+  onIdentityMismatch?: () => void;
 };
 
 function matchesParkedSnapshotIdentity(
@@ -1860,6 +1862,7 @@ export async function closeParkedStoredSignalRun(
     .catch(() => null);
   // The id was reused: these are the signals of a later run.
   if (!matchesParkedSnapshotIdentity(snapshot, runId, runtimeBindingId, strictIdentity)) {
+    options?.onIdentityMismatch?.();
     return false;
   }
   const initialContext = snapshot.context as Record<string, any> | undefined;
@@ -1886,9 +1889,6 @@ export async function closeParkedStoredSignalRun(
           mode: 'acquire',
         });
         fence = claimedFence;
-        if (claimedFence.generation !== undefined) {
-          options?.onClaimGeneration?.(claimedFence.generation);
-        }
       } catch (error) {
         if (error instanceof MastraError && error.id === EXECUTION_CONFLICT_ERROR_ID) return false;
         if (strictIdentity !== undefined) return false;
@@ -1904,7 +1904,11 @@ export async function closeParkedStoredSignalRun(
           .catch(() => null)
       : snapshot;
     if (!matchesParkedSnapshotIdentity(currentSnapshot, runId, runtimeBindingId, strictIdentity)) {
+      options?.onIdentityMismatch?.();
       return false;
+    }
+    if (claimedFence?.generation !== undefined) {
+      options?.onClaimGeneration?.(claimedFence.generation);
     }
     const context = currentSnapshot.context as Record<string, any> | undefined;
     if (!context?.input?.signalsStored) return true;
@@ -1916,10 +1920,11 @@ export async function closeParkedStoredSignalRun(
             const current = await workflowsStore
               ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
               .catch(() => null);
-            return (
-              matchesParkedSnapshotIdentity(current, runId, runtimeBindingId, strictIdentity) &&
-              (current.status === 'suspended' || current.status === 'canceled')
-            );
+            if (!matchesParkedSnapshotIdentity(current, runId, runtimeBindingId, strictIdentity)) {
+              options?.onIdentityMismatch?.();
+              return false;
+            }
+            return current.status === 'suspended' || current.status === 'canceled';
           }
         : undefined;
     // `undefined`: the run's deadline closes it, or its store can't be named; either way it is still open.
