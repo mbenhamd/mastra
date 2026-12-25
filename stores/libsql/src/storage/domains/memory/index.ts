@@ -1842,32 +1842,31 @@ export class MemoryLibSQL extends MemoryStorage {
     };
   }
 
-  async deleteThread({ threadId }: { threadId: string }): Promise<void> {
+  async deleteThread({ threadId, fence }: { threadId: string; fence?: RunFence }): Promise<void> {
     // No thread has a reserved id; deleting by it would remove another thread's queued signals.
     if (isQueueThreadId(threadId)) return;
+    const fenceCheck = this.#runFenceCheck(fence, 'deleteThread');
     try {
       // Delete messages and pending signals first (child records), then thread, in one write batch: a
       // single request and transaction, not an interactive one held across awaits. A run-scoped
       // pending signal checks the thread row in its own write transaction, so it cannot land between
       // the two deletes and be left behind for a deleted thread.
-      await this.#write('deleteThread', () =>
-        this.#client.batch(
-          [
-            {
-              sql: `DELETE FROM ${TABLE_MESSAGES} WHERE thread_id IN (?, ?, ?, ?)`,
-              args: [
-                threadId,
-                pendingQueueThreadId(threadId),
-                takenQueueThreadId(threadId),
-                queuedQueueThreadId(threadId),
-              ],
-            },
-            { sql: `DELETE FROM ${TABLE_THREADS} WHERE id = ?`, args: [threadId] },
-          ],
-          'write',
-        ),
+      await this.#fencedWrite('deleteThread', fenceCheck, writer =>
+        writer.batch([
+          {
+            sql: `DELETE FROM ${TABLE_MESSAGES} WHERE thread_id IN (?, ?, ?, ?)`,
+            args: [
+              threadId,
+              pendingQueueThreadId(threadId),
+              takenQueueThreadId(threadId),
+              queuedQueueThreadId(threadId),
+            ],
+          },
+          { sql: `DELETE FROM ${TABLE_THREADS} WHERE id = ?`, args: [threadId] },
+        ]),
       );
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw new MastraError(
         {
           id: createStorageErrorId('LIBSQL', 'DELETE_THREAD', 'FAILED'),

@@ -3150,8 +3150,11 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           async serverA => {
             // Transient snapshot read failures during lost-resume cancellation check:
             // (a) 1 failure -> immediate retry confirms cancellation and detaches reader immediately;
-            // (b) 3 failures -> sustained outage reconciles in the background once storage recovers.
-            for (const outageFailures of [1, 3] as const) {
+            // (b) 3 failures -> sustained outage reconciles in the background once storage recovers;
+            // (c) 10 failures -> exceeds any fixed retry count; capped backoff + thread-access nudge
+            //     still reconciles once storage recovers, AND a user `onError` callback awaiting the
+            //     original stream's completion does not deadlock cancellation teardown.
+            for (const outageFailures of [1, 3, 10] as const) {
               const retryLostRunId = `${lostResumeRunId}-snap-outage-${outageFailures}`;
               const retryLostThread = { resource: 'customer', thread: `lost-outage-${outageFailures}-${runId}` };
               const run1 = await serverA.agent.stream('Transfer 25', {
@@ -3206,11 +3209,22 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                   }
                   return origLoadSnap(args);
                 });
+                let onErrorSawRun1Settled = false;
                 try {
                   const resumed = await serverA.agent.approveToolCall({
                     runId: retryLostRunId,
                     toolCallId: TOOL_CALL_ID,
                     memory: retryLostThread,
+                    // For outageFailures === 1, await `run1Consumed` directly inside user `onError`
+                    // to verify teardown runs before user `onError` (no circular deadlock!).
+                    ...(outageFailures === 1
+                      ? {
+                          onError: async () => {
+                            await run1Consumed;
+                            onErrorSawRun1Settled = true;
+                          },
+                        }
+                      : {}),
                   });
                   try {
                     for await (const _chunk of resumed.fullStream) {
@@ -3221,24 +3235,49 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                   }
                   expect(canceledInStorage).toBe(true);
 
-                  // Even WITHOUT calling `run1.cleanup()`, both immediate retry (outageFailures=1)
-                  // and background reconciliation (outageFailures=3) MUST detach `run1` and free the thread!
-                  await vi.waitFor(
-                    () => {
-                      expect(remainingLoadFailures).toBe(0);
-                      expect(run1Settled).toBe(true);
-                      expect(
-                        agentThreadStreamRuntime.getActiveThreadRunId(
+                  // For the 10-failure outage case, simulate subsequent thread access nudging
+                  // reconciliation across all 10 transient failures so storage recovery clears the
+                  // thread promptly even well past any fixed retry schedule.
+                  if (outageFailures === 10) {
+                    await vi.waitFor(
+                      () => {
+                        agentThreadStreamRuntime.getThreadState(
                           { resourceId: retryLostThread.resource, threadId: retryLostThread.thread },
                           serverA.agent.getPubSub(),
-                        ),
-                      ).toBeUndefined();
-                      expect(agentThreadStreamRuntime.hasThreadRun(retryLostRunId, serverA.agent.getPubSub())).toBe(
-                        false,
-                      );
-                    },
-                    { timeout: 5_000 },
-                  );
+                        );
+                        expect(remainingLoadFailures).toBe(0);
+                        expect(run1Settled).toBe(true);
+                        expect(
+                          agentThreadStreamRuntime.getActiveThreadRunId(
+                            { resourceId: retryLostThread.resource, threadId: retryLostThread.thread },
+                            serverA.agent.getPubSub(),
+                          ),
+                        ).toBeUndefined();
+                        expect(agentThreadStreamRuntime.hasThreadRun(retryLostRunId, serverA.agent.getPubSub())).toBe(
+                          false,
+                        );
+                      },
+                      { timeout: 5_000 },
+                    );
+                  } else {
+                    await vi.waitFor(
+                      () => {
+                        expect(remainingLoadFailures).toBe(0);
+                        expect(run1Settled).toBe(true);
+                        if (outageFailures === 1) expect(onErrorSawRun1Settled).toBe(true);
+                        expect(
+                          agentThreadStreamRuntime.getActiveThreadRunId(
+                            { resourceId: retryLostThread.resource, threadId: retryLostThread.thread },
+                            serverA.agent.getPubSub(),
+                          ),
+                        ).toBeUndefined();
+                        expect(agentThreadStreamRuntime.hasThreadRun(retryLostRunId, serverA.agent.getPubSub())).toBe(
+                          false,
+                        );
+                      },
+                      { timeout: 5_000 },
+                    );
+                  }
                   await run1Consumed;
                 } finally {
                   loadSnapSpy.mockRestore();
@@ -3506,6 +3545,184 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           }
           await partialMastra.shutdown();
           await partialBus.close();
+        }
+      },
+    );
+
+    it.runIf((engine === 'native-default' || engine === 'durable' || engine === 'evented') && storageVersion === 2)(
+      'carries earlier terminateReaders across parked re-registration and preserves rollback',
+      async () => {
+        const workflows = (await storage.getStore('workflows'))!;
+        const reregRunId = `${runId}-rereg-terminate-readers`;
+        const reregThread = { resource: 'customer', thread: `rereg-readers-${runId}` };
+        const reregBus = new EventEmitterPubSub();
+        const serverA = createServer(reregBus, { memory: true });
+        try {
+          if (engine === 'evented') {
+            await serverA.mastra.startWorkers();
+          }
+          const startRun = await serverA.agent.stream('Transfer 51', {
+            runId: reregRunId,
+            memory: reregThread,
+            closeOnSuspend: false,
+          });
+          let sawApproval!: () => void;
+          const approvalSeen = new Promise<void>(resolve => {
+            sawApproval = resolve;
+          });
+          let afterApproval = false;
+          const startPostChunks: any[] = [];
+          let startSettled = false;
+          const startConsumed = (async () => {
+            for await (const chunk of startRun.fullStream) {
+              if (afterApproval) {
+                startPostChunks.push(chunk);
+              } else if (chunk.type === 'tool-call-approval') {
+                afterApproval = true;
+                sawApproval();
+              }
+            }
+          })().finally(() => {
+            startSettled = true;
+          });
+          try {
+            await approvalSeen;
+            await vi.waitFor(async () => {
+              const snap = await workflows.loadWorkflowSnapshot({
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                runId: reregRunId,
+              });
+              expect(snap?.status).toBe('suspended');
+              expect(agentThreadStreamRuntime.isRunParked(reregRunId, serverA.agent.getPubSub())).toBe(true);
+            });
+
+            // Simulate a parked lease renewal loss clearing `continuation` so the subsequent
+            // resume cannot continue in place and must re-register a replacement record.
+            const continueSpy = vi.spyOn(agentThreadStreamRuntime, 'continueRun').mockReturnValue(false);
+            const registerSpy = vi.spyOn(agentThreadStreamRuntime, 'registerRun');
+            const origPublish = reregBus.publish.bind(reregBus);
+            let failFirstReregPublish = true;
+            const failPubSpy = vi.spyOn(reregBus, 'publish').mockImplementation(async (topic, event, opts) => {
+              if (failFirstReregPublish && (event as any)?.type === 'run-registered') {
+                failFirstReregPublish = false;
+                throw new Error('transient run-registered publish failure');
+              }
+              return origPublish(topic, event, opts);
+            });
+
+            try {
+              // 1. A failed re-registration must roll back to the parked record without detaching `startRun`.
+              let failedResume: any;
+              try {
+                failedResume = await serverA.agent.approveToolCall({
+                  runId: reregRunId,
+                  toolCallId: TOOL_CALL_ID,
+                  memory: reregThread,
+                });
+                for await (const _chunk of failedResume.fullStream) {
+                  // drain failed re-registration error
+                }
+              } catch {
+                // expected registration failure
+              } finally {
+                await failedResume?._waitUntilFinished?.().catch(() => {});
+                failedResume?.cleanup?.();
+              }
+              expect(failFirstReregPublish).toBe(false);
+              expect(registerSpy).toHaveBeenCalled();
+              expect(startSettled).toBe(false);
+              await vi.waitFor(async () => {
+                expect(agentThreadStreamRuntime.isRunParked(reregRunId, serverA.agent.getPubSub())).toBe(true);
+                const ownership = await workflows.getRunOwnership({ runId: reregRunId });
+                expect(!ownership || !ownership.live).toBe(true);
+              });
+            } finally {
+              failPubSpy.mockRestore();
+            }
+
+            // 2. Now allow re-registration to succeed, then cancel storage without delivering a
+            // terminal to `startRun`: the carried-over `terminateReader` MUST detach `startRun`
+            // BEFORE caller cleanup, free the thread, and deliver ZERO successor events!
+            const wf = (serverA.agent as any).getWorkflow();
+            const origCreate = wf.createRun.bind(wf);
+            let canceledAfterRereg = false;
+            const cancelSpy = vi.spyOn(wf, 'createRun').mockImplementation(async (args: any) => {
+              if (!canceledAfterRereg && args?.runId === reregRunId) {
+                canceledAfterRereg = true;
+                const updated = await workflows.updateWorkflowState({
+                  workflowName: DurableStepIds.AGENTIC_LOOP,
+                  runId: reregRunId,
+                  opts: { status: 'canceled', expectedStatus: 'suspended' },
+                });
+                expect(updated?.status).toBe('canceled');
+              }
+              return origCreate(args);
+            });
+            try {
+              const losingReregResume = await serverA.agent.approveToolCall({
+                runId: reregRunId,
+                toolCallId: TOOL_CALL_ID,
+                memory: reregThread,
+              });
+              try {
+                for await (const _chunk of losingReregResume.fullStream) {
+                  // drain losing resume error/abort
+                }
+              } catch {
+                // expected
+              }
+              expect(canceledAfterRereg).toBe(true);
+
+              await vi.waitFor(() => {
+                expect(startSettled).toBe(true);
+                expect(agentThreadStreamRuntime.hasThreadRun(reregRunId, serverA.agent.getPubSub())).toBe(false);
+              });
+              await startConsumed;
+
+              const chunksBeforeSuccessor = startPostChunks.length;
+              await workflows.deleteWorkflowRunClosure({
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                runId: reregRunId,
+                expectedResourceId: reregThread.resource,
+              });
+              await workflows.deleteWorkflowRunById({
+                workflowName: DurableStepIds.AGENTIC_EXECUTION,
+                runId: reregRunId,
+              });
+              await workflows.deleteWorkflowRunById({
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                runId: reregRunId,
+              });
+              const successor = await serverA.agent.stream('Transfer 52', {
+                runId: reregRunId,
+                memory: reregThread,
+              });
+              try {
+                const types: string[] = [];
+                for await (const chunk of successor.fullStream) {
+                  types.push(chunk.type);
+                  if (chunk.type === 'tool-call-approval') break;
+                }
+                expect(types).toContain('tool-call-approval');
+                expect(startPostChunks.length).toBe(chunksBeforeSuccessor);
+              } finally {
+                await serverA.agent.__abortRunAcknowledged(reregRunId).catch(() => {});
+                (successor as any).cleanup?.();
+              }
+            } finally {
+              cancelSpy.mockRestore();
+              continueSpy.mockRestore();
+              registerSpy.mockRestore();
+            }
+          } finally {
+            (startRun as any).cleanup?.();
+            if (engine === 'evented') {
+              await serverA.mastra.stopWorkers();
+            }
+          }
+        } finally {
+          await serverA.mastra.shutdown();
+          await reregBus.close();
         }
       },
     );
@@ -4825,6 +5042,115 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           staleSetSpy.mockRestore();
           await openMastraA.shutdown();
           await openBusA.close();
+        }
+
+        // Part H: Stale preparation rollback after creating a missing thread MUST NOT delete the
+        // thread or destroy a remote successor's saved messages when A loses its fence (whether
+        // A's `setSignalRun` rejects with `RunFenceConflictError` OR fails with a generic error).
+        for (const failureKind of ['fence-conflict', 'generic-error'] as const) {
+          const rollbackRunId = `${runId}-missing-thread-rollback-${failureKind}`;
+          const rollbackThread = `thread-missing-rollback-${failureKind}-${runId}`;
+          const rollbackBusA = new EventEmitterPubSub();
+          const rollbackEventedA = new EventedAgent({
+            agent: new Agent({
+              id: 'teller',
+              name: 'Teller',
+              instructions: 'Transfer money once approved.',
+              model: approvalModel(),
+              memory: new MockMemory({ storage, options: { lastMessages: false } }),
+            }),
+            pubsub: rollbackBusA,
+            storageVersion,
+          });
+          const rollbackMastraA = new Mastra({
+            storage,
+            pubsub: rollbackBusA,
+            agents: { teller: rollbackEventedA },
+            logger: false,
+          });
+          const origSetForH = memoryStore.setSignalRun.bind(memoryStore);
+          const deleteSpyH = vi.spyOn(memoryStore, 'deleteThread');
+          let atSetH!: () => void;
+          const setEnteredH = new Promise<void>(resolve => {
+            atSetH = resolve;
+          });
+          let releaseSetH!: () => void;
+          const setGateH = new Promise<void>(resolve => {
+            releaseSetH = resolve;
+          });
+          let holdFirstH = true;
+          const setSpyH = vi.spyOn(memoryStore, 'setSignalRun').mockImplementation(async args => {
+            if (holdFirstH && args.runId === rollbackRunId && args.threadId === rollbackThread) {
+              holdFirstH = false;
+              atSetH();
+              await setGateH;
+              if (failureKind === 'generic-error') {
+                throw new Error('simulated transient network error during setSignalRun');
+              }
+            }
+            return origSetForH(args);
+          });
+          let streamAH: Promise<any> | undefined;
+          let fenceBH: ExecutionFence | undefined;
+          try {
+            // Note: `rollbackThread` does NOT exist yet, so A sets `createdThreadDuringPreparation = true`!
+            expect(await memoryStore.getThreadById({ threadId: rollbackThread })).toBeNull();
+            streamAH = rollbackEventedA.stream('Transfer 77', {
+              runId: rollbackRunId,
+              memory: { resource: 'customer', thread: rollbackThread },
+            });
+            await setEnteredH;
+            expect(await memoryStore.getThreadById({ threadId: rollbackThread })).not.toBeNull();
+
+            // Remote B takes over the same runId, bumps the run fence, and saves a message to the thread.
+            const ownerAH = await workflows.getRunOwnership({ runId: rollbackRunId });
+            expect(ownerAH).toBeTruthy();
+            await workflows.releaseRunOwnership({
+              runId: rollbackRunId,
+              generation: ownerAH!.generation,
+              ownerId: ownerAH!.ownerId,
+            });
+            fenceBH = await ExecutionFence.claim({
+              leaseProvider: resolveLeaseProvider(rollbackBusA),
+              workflowsStore: workflows,
+              agentId: 'teller',
+              runId: rollbackRunId,
+              mode: 'acquire',
+            });
+            await fenceBH.coverMemory(memoryStore);
+            const successorMsgId = `msg-b-${failureKind}-${crypto.randomUUID()}`;
+            await fenceBH.run(async () => {
+              await memoryStore.saveMessages({
+                messages: [
+                  {
+                    id: successorMsgId,
+                    role: 'assistant',
+                    threadId: rollbackThread,
+                    resourceId: 'customer',
+                    createdAt: new Date(),
+                    content: { format: 2, parts: [{ type: 'text', text: 'SUCCESSOR_B_SAVED_DATA' }] },
+                  },
+                ],
+              });
+            });
+            await fenceBH.settle(async () => {});
+
+            // Release A: preparation fails and enters rollback, which MUST preserve B's thread & message!
+            releaseSetH();
+            await expect(streamAH).rejects.toThrow();
+            expect(deleteSpyH).not.toHaveBeenCalled();
+            expect(await memoryStore.getThreadById({ threadId: rollbackThread })).not.toBeNull();
+            const savedAfterRollback = await memoryStore.listMessages({ threadId: rollbackThread });
+            expect(savedAfterRollback.messages.map(m => m.id)).toContain(successorMsgId);
+          } finally {
+            releaseSetH();
+            await streamAH?.then(s => s?.cleanup?.()).catch(() => {});
+            await fenceBH?.settle(async () => {}).catch(() => {});
+            setSpyH.mockRestore();
+            deleteSpyH.mockRestore();
+            await rollbackMastraA.shutdown();
+            await rollbackBusA.close();
+          }
         }
       },
     );

@@ -346,6 +346,7 @@ async function runMemory(params: RunParams, run: RunIdentity): Promise<MastraMem
       if (
         rawEntry &&
         rawEntry.runtimeBindingId === undefined &&
+        !rawEntry.isPlaceholder &&
         (run.agentId === undefined || entryAgentId === run.agentId)
       ) {
         entry = rawEntry;

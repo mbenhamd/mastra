@@ -14,25 +14,30 @@ const runMessageRefs = new TTLCache<string, MemoryMessageRefs>({
   updateAgeOnGet: true,
 });
 
-function runMessageRefsKey(runId: string, runtimeBindingId: string | undefined): string {
-  return runtimeBindingId !== undefined ? `${runId}\u0000${runtimeBindingId}` : runId;
+function runMessageRefsKey(runId: string, runtimeBindingId: string): string {
+  return `${runId}\u0000${runtimeBindingId}`;
 }
 
 export function getRunMessageRefs(runId: string | undefined, runtimeBindingId?: string): MemoryMessageRefs {
-  const key = runId ? runMessageRefsKey(runId, runtimeBindingId) : undefined;
-  let refs = key ? runMessageRefs.get(key) : undefined;
+  if (!runId || runtimeBindingId === undefined) {
+    // Without an authoritative execution identity (`runtimeBindingId`), never share a
+    // process-wide cache entry across invocations that may target distinct memory stores.
+    return new MemoryMessageRefs();
+  }
+  const key = runMessageRefsKey(runId, runtimeBindingId);
+  let refs = runMessageRefs.get(key);
   if (!refs) {
     refs = new MemoryMessageRefs();
-    if (key) runMessageRefs.set(key, refs);
+    runMessageRefs.set(key, refs);
   }
   return refs;
 }
 
 /**
  * The run's refs if this process holds them, without creating an entry.
- * Passing a second argument performs an exact execution-scoped lookup (isolating
- * bound executions from each other and from legacy unbound executions); omitting
- * it checks whether any entry remains cached for `runId`.
+ * Passing a second argument performs an exact execution-scoped lookup (returning
+ * `undefined` for unbound executions); omitting it checks whether any bound entry
+ * remains cached for `runId`.
  */
 export function peekRunMessageRefs(
   runId: string | undefined,
@@ -40,10 +45,10 @@ export function peekRunMessageRefs(
 ): MemoryMessageRefs | undefined {
   if (!runId) return undefined;
   if (binding.length > 0) {
-    return runMessageRefs.get(runMessageRefsKey(runId, binding[0]));
+    const runtimeBindingId = binding[0];
+    if (runtimeBindingId === undefined) return undefined;
+    return runMessageRefs.get(runMessageRefsKey(runId, runtimeBindingId));
   }
-  const direct = runMessageRefs.get(runId);
-  if (direct) return direct;
   const prefix = `${runId}\u0000`;
   for (const key of runMessageRefs.keys()) {
     if (key.startsWith(prefix)) return runMessageRefs.get(key);
@@ -57,7 +62,6 @@ export function releaseRunMessageRefs(runId: string | undefined, runtimeBindingI
     runMessageRefs.delete(runMessageRefsKey(runId, runtimeBindingId));
     return;
   }
-  runMessageRefs.delete(runId);
   const prefix = `${runId}\u0000`;
   for (const key of [...runMessageRefs.keys()]) {
     if (key.startsWith(prefix)) runMessageRefs.delete(key);
@@ -67,11 +71,11 @@ export function releaseRunMessageRefs(runId: string | undefined, runtimeBindingI
 /**
  * A `SaveQueueManager` `onSaved` callback that records the rows a run saved,
  * so its persisted transcript references them instead of repeating them. Only
- * runs that store refs hold an entry (created before the run saves its input,
- * else by the transcript store), so saves for other runs, or landing after the
- * run released its entry, are not kept.
+ * runs with an authoritative `runtimeBindingId` hold a shared cache entry, so
+ * legacy unbound runs or saves landing after release never pollute another run.
  */
 export function recordRunSavedMessages(runId: string, runtimeBindingId?: string): (rows: MastraDBMessage[]) => void {
+  if (runtimeBindingId === undefined) return () => {};
   return rows => {
     const refs = peekRunMessageRefs(runId, runtimeBindingId);
     if (!refs) return;

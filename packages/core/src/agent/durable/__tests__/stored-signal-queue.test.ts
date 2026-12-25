@@ -2313,6 +2313,149 @@ describe('drains of a storage-backed run', () => {
         await stepBus.close();
       }
 
+      // 4b. Two legacy UNBOUND executions (both `runtimeBindingId: undefined`) sharing the exact
+      // same `runId`, `agentId`, and colliding `messageId` across distinct memory stores must NOT
+      // share any process-wide `runMessageRefs` cache entry: A's hydration must not poison B's!
+      const unboundRunId = `warm-unbound-hydrate-${crypto.randomUUID()}`;
+      const unboundThreadId = `thread-unbound-hydrate-${crypto.randomUUID()}`;
+      const unboundScope = { threadId: unboundThreadId, resourceId: scope.resourceId };
+      const unboundSharedId = `msg-unbound-shared-${crypto.randomUUID()}`;
+      const unboundMsgA = {
+        id: unboundSharedId,
+        role: 'user' as const,
+        threadId: unboundThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(3000),
+        content: { format: 2 as const, parts: [{ type: 'text' as const, text: 'STALE_UNBOUND_FROM_A' }] },
+      };
+      const unboundMsgB = {
+        id: unboundSharedId,
+        role: 'user' as const,
+        threadId: unboundThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(3001),
+        content: { format: 2 as const, parts: [{ type: 'text' as const, text: 'FRESH_UNBOUND_FROM_B' }] },
+      };
+      await storeA.saveThread({
+        thread: {
+          id: unboundThreadId,
+          resourceId: scope.resourceId,
+          title: 'unbound-A',
+          metadata: {},
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      await storeB.saveThread({
+        thread: {
+          id: unboundThreadId,
+          resourceId: scope.resourceId,
+          title: 'unbound-B',
+          metadata: {},
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      await storeA.saveMessages({ messages: [unboundMsgA] });
+      await storeB.saveMessages({ messages: [unboundMsgB] });
+
+      const unboundListA = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+      unboundListA.add([unboundMsgA], 'memory');
+      const tmpRefsA = getRunMessageRefs(undefined);
+      tmpRefsA.recordSaved([unboundMsgA], unboundScope);
+      const dehydratedUnboundA = tmpRefsA.dehydrate(unboundListA.serialize());
+
+      const unboundListB = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+      unboundListB.add([unboundMsgB], 'memory');
+      const tmpRefsB = getRunMessageRefs(undefined);
+      tmpRefsB.recordSaved([unboundMsgB], unboundScope);
+      const dehydratedUnboundB = tmpRefsB.dehydrate(unboundListB.serialize());
+
+      const dynamicAgent = new Agent({
+        id: 'warm-dynamic-unbound-agent',
+        name: 'Warm Dynamic Unbound Agent',
+        instructions: 'Test unbound transcript cache isolation.',
+        model,
+        memory: ({ requestContext: rc }) => (rc?.get('backend') === 'A' ? memoryA : memoryB),
+      });
+      const dynamicMastra = new Mastra({
+        storage: storageB,
+        agents: { [dynamicAgent.id]: dynamicAgent },
+        logger: false,
+      });
+      const { peekRunMessageRefs } = await import('../run-message-refs');
+      const unboundBus = new EventEmitterPubSub();
+      try {
+        capturedPrompts.length = 0;
+        const llmStep = createDurableLLMExecutionStep();
+        const runUnboundStep = async (backend: 'A' | 'B', dehydrated: unknown) => {
+          const rcEntries = { backend };
+          const initData = {
+            __workflowKind: 'durable-agent' as const,
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            requestContextEntries: rcEntries,
+            toolsMetadata: [],
+            state: unboundScope,
+            options: {},
+          };
+          return (llmStep as any).execute({
+            inputData: {
+              __workflowKind: 'durable-agent',
+              runId: unboundRunId,
+              messageId: `msg-${crypto.randomUUID()}`,
+              agentId: dynamicAgent.id,
+              requestContextEntries: rcEntries,
+              messageListState: dehydrated,
+              modelConfig: {
+                provider: model.provider,
+                modelId: model.modelId,
+                specificationVersion: model.specificationVersion,
+              },
+              toolsMetadata: [],
+              options: {},
+              previousSteps: [],
+              modelSettings: {},
+              maxSteps: 1,
+              stepIndex: 0,
+              methodType: 'stream',
+              state: unboundScope,
+            },
+            mastra: dynamicMastra,
+            runId: unboundRunId,
+            requestContext: new RequestContext(Object.entries(rcEntries)),
+            getInitData: () => initData,
+            getStepResult: () => undefined,
+            getState: async () => ({ messageListState: dehydrated }),
+            suspend: async () => undefined,
+            setState: async () => undefined,
+            state: { messageListState: dehydrated },
+            [PUBSUB_SYMBOL]: unboundBus,
+          });
+        };
+
+        // First hydrate unbound execution A against storeA.
+        const outA = await runUnboundStep('A', dehydratedUnboundA);
+        expect(outA?.error).toBeUndefined();
+        expect(capturedPrompts).toHaveLength(1);
+        expect(capturedPrompts[0]).toContain('STALE_UNBOUND_FROM_A');
+        // Unbound execution MUST NOT populate any shared process-wide cache entry.
+        expect(peekRunMessageRefs(unboundRunId)).toBeUndefined();
+        expect(peekRunMessageRefs(unboundRunId, undefined)).toBeUndefined();
+
+        // Next hydrate unbound execution B with the exact same runId + colliding messageId against storeB.
+        const outB = await runUnboundStep('B', dehydratedUnboundB);
+        expect(outB?.error).toBeUndefined();
+        expect(capturedPrompts).toHaveLength(2);
+        expect(capturedPrompts[1]).toContain('FRESH_UNBOUND_FROM_B');
+        expect(capturedPrompts[1]).not.toContain('STALE_UNBOUND_FROM_A');
+      } finally {
+        globalRunRegistry.delete(unboundRunId, dynamicMastra);
+        releaseRunMessageRefs(unboundRunId);
+        await dynamicMastra.shutdown();
+        await unboundBus.close();
+      }
+
       // 5. Legacy tool-first reconstruction (real ensureRemoteAbortListener seeding + unbound
       // rebuildRunToolsFromMastra) must preserve placeholder classification so a later bound
       // successor reusing `runId` cleanly supersedes it instead of tripping rebound rejection.

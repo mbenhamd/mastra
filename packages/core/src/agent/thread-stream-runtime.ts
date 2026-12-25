@@ -907,6 +907,8 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
    * execution was canceled elsewhere.
    */
   terminateReaders?: Set<() => void>;
+  /** Nudge a background lost-resume cancellation reconciler immediately on subsequent thread access. */
+  reconcileCanceled?: () => void;
   /** Reliable registration/fence/broadcast/final-terminal delivery for abort. */
   abortDelivery?: Promise<void>;
   /** Shutdown owns this stream's terminal and its lease until running steps settle. */
@@ -4855,6 +4857,7 @@ export class AgentThreadStreamRuntime {
     if (!activeRunId) return 'idle';
 
     const activeRecord = state.threadRunsById.get(activeRunId);
+    activeRecord?.reconcileCanceled?.();
     if (activeRecord && !this.#isThreadBlockingRun(state, activeRecord)) {
       state.activeThreadRunIds.delete(key);
       return 'idle';
@@ -5366,6 +5369,7 @@ export class AgentThreadStreamRuntime {
     } => {
       const activeRunId = state.activeThreadRunIds.get(key);
       const activeRecord = activeRunId ? state.threadRunsById.get(activeRunId) : undefined;
+      activeRecord?.reconcileCanceled?.();
       const activeRunIsBlocking = Boolean(
         activeRunId && (!activeRecord || this.#isThreadBlockingRun(state, activeRecord)),
       );
@@ -11563,6 +11567,61 @@ export class AgentThreadStreamRuntime {
     return true;
   }
 
+  #isSameExecutionRecord(a: AgentThreadRunRecord<any>, b: AgentThreadRunRecord<any>): boolean {
+    return (
+      a.agent === b.agent &&
+      (a.runtimeBindingId === undefined ? b.runtimeBindingId === undefined : a.runtimeBindingId === b.runtimeBindingId)
+    );
+  }
+
+  /**
+   * Whether `expectedOutput` is still the live current segment of `runId`'s thread record.
+   * Used by lost-resume cancellation reconciliation so retries continue across arbitrarily long
+   * storage outages while the exact canceled segment remains current, and stop as soon as it is
+   * released, replaced, or finalized.
+   */
+  isCurrentContinuation(runId: string, expectedOutput: MastraModelOutput<any>, pubsub?: PubSub): boolean {
+    const resolvedPubSub = this.#getPubSub(pubsub);
+    const state = this.#getState(resolvedPubSub);
+    const record = state.threadRunsById.get(runId);
+    return (
+      record !== undefined &&
+      (record.currentSegmentOutput ?? record.output) === expectedOutput &&
+      record.lifecycle !== 'completed' &&
+      record.lifecycle !== 'failed' &&
+      record.lifecycle !== 'aborted'
+    );
+  }
+
+  /**
+   * Register a nudge callback on the exact current continuation record so subsequent thread access
+   * (contending reservations, signals, or state checks) wakes a sleeping cancellation reconciler
+   * immediately once storage recovers.
+   */
+  registerCanceledReconciler(
+    runId: string,
+    expectedOutput: MastraModelOutput<any>,
+    nudge: () => void,
+    pubsub?: PubSub,
+  ): () => void {
+    const resolvedPubSub = this.#getPubSub(pubsub);
+    const state = this.#getState(resolvedPubSub);
+    const record = state.threadRunsById.get(runId);
+    if (
+      !record ||
+      (record.currentSegmentOutput ?? record.output) !== expectedOutput ||
+      record.lifecycle === 'completed' ||
+      record.lifecycle === 'failed' ||
+      record.lifecycle === 'aborted'
+    ) {
+      return () => {};
+    }
+    record.reconcileCanceled = nudge;
+    return () => {
+      if (record.reconcileCanceled === nudge) record.reconcileCanceled = undefined;
+    };
+  }
+
   /**
    * Finalize and release a local thread record whose continued resume segment (`continueRun`)
    * lost to a storage-confirmed cancellation, even when the record is owned by a stored/produced
@@ -11589,10 +11648,22 @@ export class AgentThreadStreamRuntime {
     if (this.hasForeignLocalRunOwner(runId, options.expectedAgentId, resolvedPubSub)) {
       return false;
     }
+    record.reconcileCanceled = undefined;
     const runtimeBindingId = record.runtimeBindingId ?? options.runtimeBindingId;
     const detachAllReaders = () => {
-      const callbacks = record.terminateReaders ? [...record.terminateReaders] : [];
-      record.terminateReaders?.clear();
+      const callbacks = new Set<() => void>();
+      if (record.terminateReaders) {
+        for (const detach of record.terminateReaders) callbacks.add(detach);
+        record.terminateReaders.clear();
+      }
+      if (
+        record.replacedParkedRecord &&
+        this.#isSameExecutionRecord(record.replacedParkedRecord, record) &&
+        record.replacedParkedRecord.terminateReaders
+      ) {
+        for (const detach of record.replacedParkedRecord.terminateReaders) callbacks.add(detach);
+        record.replacedParkedRecord.terminateReaders.clear();
+      }
       for (const detach of callbacks) {
         try {
           detach();
@@ -12844,6 +12915,18 @@ export class AgentThreadStreamRuntime {
       }
       // Registered: the resume answers the run's suspension now (see #attachInvocationOutput).
       if (registrationOptions?.discardIfUnregistered) this.#clearResumedSuspension(state, output.runId, runOptions);
+      // Carry forward earlier reader teardown callbacks from a replaced same-execution record
+      // only after registration succeeds, so a failed registration rollback leaves the parked record intact.
+      const previousRecord = record.replacedParkedRecord ?? (replaced && replaced !== record ? replaced : undefined);
+      if (
+        previousRecord &&
+        this.#isSameExecutionRecord(previousRecord, record) &&
+        previousRecord.terminateReaders?.size
+      ) {
+        for (const detach of previousRecord.terminateReaders) {
+          (record.terminateReaders ??= new Set()).add(detach);
+        }
+      }
       record.replacedParkedRecord = undefined;
       return { streamId, threadId, ...(resourceId ? { resourceId } : {}) };
     })().catch(error => {
@@ -13029,6 +13112,7 @@ export class AgentThreadStreamRuntime {
       });
     };
 
+    const replacedStrict = state.threadRunsById.get(output.runId);
     state.threadRunsById.set(output.runId, record);
     state.threadRunsByStreamId.set(streamId, record);
     state.registeredStreamIds.set(streamId, true);
@@ -13068,6 +13152,16 @@ export class AgentThreadStreamRuntime {
         if (!registrationPublished) await discardPublishedRegistration().catch(() => {});
       }
       throw error;
+    }
+    if (
+      replacedStrict &&
+      replacedStrict !== record &&
+      this.#isSameExecutionRecord(replacedStrict, record) &&
+      replacedStrict.terminateReaders?.size
+    ) {
+      for (const detach of replacedStrict.terminateReaders) {
+        (record.terminateReaders ??= new Set()).add(detach);
+      }
     }
     // Adopt only once registered: a rolled-back registration leaves them for the run's next execution.
     state.lostRunsByThread.delete(key);
@@ -16424,6 +16518,7 @@ export class AgentThreadStreamRuntime {
     while (true) {
       const activeRunId = state.activeThreadRunIds.get(key);
       const activeRecord = activeRunId ? state.threadRunsById.get(activeRunId) : undefined;
+      activeRecord?.reconcileCanceled?.();
       const reservedAgentId = activeRunId ? state.reservedAgentIdsByRunId.get(activeRunId) : undefined;
       if (
         activeRunId &&
@@ -17232,6 +17327,7 @@ export class AgentThreadStreamRuntime {
         if (options.runId && options.runId === activeRunId) return;
 
         const activeRecord = state.threadRunsById.get(activeRunId);
+        activeRecord?.reconcileCanceled?.();
         if (activeRecord && !this.#isThreadBlockingRun(state, activeRecord)) {
           // PF-4402: a finished run stays the active owner until its terminal
           // publishes settle, and `reserveRun()` refuses while it does. Yield a

@@ -46,6 +46,7 @@ import { getRequestContextInputValues } from '../../request-context/input-source
 import { jsonSchemaValidatorLoading, jsonSchemaValidatorReady } from '../../schema';
 import { assertObservationalMemorySourceWriteGuardSupported } from '../../storage';
 import type { MemoryStorage } from '../../storage';
+import { RunFenceConflictError } from '../../storage/run-fencing';
 import type { RunFence } from '../../storage/run-fencing';
 import { getToolDefinitionsForTracing } from '../../stream/aisdk/v5/compat/prepare-tools';
 import { sendsNativeResponseFormat, structuredOutputSourceDecision } from '../../stream/aisdk/v5/execute';
@@ -96,6 +97,7 @@ import {
   applyClientToolModelOutput,
   fireClientToolOutputHooks,
 } from '../workflows/prepare-stream/client-tool-output-hooks';
+import { DurableExecutionFenceError, supportsRunFencing } from './execution-fence';
 import type { ExecutionFence } from './execution-fence';
 import { authorizeDurableMemory } from './memory-fga';
 import { runInRunFenceScope } from './run-fence-scope';
@@ -1944,7 +1946,19 @@ async function prepareInScope<OUTPUT>(
     if (toolSurfaceFenceOwnerId) {
       clearToolSurfaceFence(requestContext, runId, toolSurfaceFenceOwnerId);
     }
-    if (openedSignalsStore) {
+    const isFenceLost = (): boolean => {
+      if (error instanceof RunFenceConflictError || error instanceof DurableExecutionFenceError) return true;
+      if (options.isAborted?.()) return true;
+      if (!options.executionFence) return false;
+      if (!options.executionFence.ownsRunTopics()) return true;
+      try {
+        options.executionFence.throwIfLost();
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    if (openedSignalsStore && !isFenceLost()) {
       // Only close while this attempt still owns the reservation; an aborted attempt that already
       // released its reservation must not close a successor reusing the same public run id.
       const finishSignalClose = options.beginPreparationWrite?.();
@@ -1956,13 +1970,46 @@ async function prepareInScope<OUTPUT>(
         }
       }
     }
-    if (createdThreadDuringPreparation && processorMemory && threadId) {
-      // A new run can already be using this thread if the failed start was aborted.
-      // Keep the reservation through the delete, or skip rollback if we lost it.
+    if (createdThreadDuringPreparation && processorMemory && threadId && !isFenceLost()) {
+      // A new run can already be using this thread if the failed start was aborted or lost its fence.
+      // Keep the reservation through the delete, skip rollback after fence loss, and require atomic
+      // run-fence validation on the memory store whenever an execution fence governs this run.
       const finishRollback = options.beginPreparationWrite?.();
       if (!options.beginPreparationWrite || finishRollback) {
         try {
-          await processorMemory.deleteThread(threadId);
+          if (options.executionFence) {
+            const rollbackStore = await processorMemory.storage?.getStore?.('memory');
+            const canFenceDelete =
+              options.executionFence.generation !== undefined &&
+              rollbackStore !== undefined &&
+              (await supportsRunFencing(rollbackStore));
+            if (canFenceDelete && rollbackStore) {
+              if (options.beforeSetSignalRun) {
+                await options.beforeSetSignalRun(rollbackStore);
+              } else {
+                await options.executionFence.coverMemory(rollbackStore);
+              }
+              if (!isFenceLost()) {
+                const currentSignalRun =
+                  typeof rollbackStore.getSignalRun === 'function'
+                    ? await rollbackStore.getSignalRun({ threadId })
+                    : null;
+                const existingMessages =
+                  typeof rollbackStore.listMessages === 'function'
+                    ? await rollbackStore.listMessages({ threadId, perPage: 1 })
+                    : undefined;
+                const threadClaimedByOtherRun = currentSignalRun !== null && currentSignalRun !== runId;
+                const threadHasMessages = Boolean(existingMessages && existingMessages.messages.length > 0);
+                if (!threadClaimedByOtherRun && !threadHasMessages && !isFenceLost()) {
+                  await runWithCapturedExecutionFence(rollbackStore, options.executionFence, () =>
+                    processorMemory!.deleteThread(threadId),
+                  );
+                }
+              }
+            }
+          } else {
+            await processorMemory.deleteThread(threadId);
+          }
         } catch (rollbackError) {
           logger?.warn?.(`[DurableAgent] Error rolling back preparation thread: ${rollbackError}`);
         } finally {

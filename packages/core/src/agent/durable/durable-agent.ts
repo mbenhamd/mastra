@@ -7102,10 +7102,11 @@ export class DurableAgent<
                   }
                   await executionFence.settle(async () => {});
                   for (const span of ownResumeSpans) span?.error({ error: lost, endSpan: true });
-                  await failResumeStream(lost);
                   // If storage confirmed THIS execution was canceled after `continueRun` unparked our
                   // local thread record, finalize/release that exact continued record so the thread
                   // does not remain wedged even when its original stored-watcher reader misses the terminal.
+                  // Run teardown (or start reconciliation) immediately after closing the losing reader and
+                  // BEFORE awaiting user `onError`, so an `onError` awaiting the original stream cannot deadlock.
                   const finalizeIfMatchesCanceled = (snap: WorkflowRunState | null | undefined) => {
                     const canceledInput = snap ? getDurableWorkflowInput(snap) : undefined;
                     const matches =
@@ -7133,26 +7134,70 @@ export class DurableAgent<
                     }
                     return true;
                   };
-                  if (canceledRead.ok) {
-                    finalizeIfMatchesCanceled(canceledSnap);
-                  } else if (workflowsStore && agentThreadStreamRuntime.hasThreadRun(runId, this.getPubSub())) {
+                  const runLostCancellationCleanup = () => {
+                    if (canceledRead.ok) {
+                      finalizeIfMatchesCanceled(canceledSnap);
+                      return;
+                    }
+                    if (
+                      !workflowsStore ||
+                      !agentThreadStreamRuntime.isCurrentContinuation(runId, output, this.getPubSub())
+                    ) {
+                      return;
+                    }
+                    let wakeSleep: (() => void) | undefined;
+                    let nudged = false;
+                    const nudge = () => {
+                      nudged = true;
+                      wakeSleep?.();
+                    };
+                    const unregisterReconciler = agentThreadStreamRuntime.registerCanceledReconciler(
+                      runId,
+                      output,
+                      nudge,
+                      this.getPubSub(),
+                    );
                     void (async () => {
-                      for (const waitMs of [50, 100, 200, 500, 1000, 2000, 4000]) {
-                        await new Promise<void>(resolve => {
-                          const t = setTimeout(resolve, waitMs);
-                          t.unref?.();
-                        });
-                        const lifecycle = this.#mastra?.getLifecycleStatus?.();
-                        if (lifecycle === 'stopped' || lifecycle === 'failed') return;
-                        if (!agentThreadStreamRuntime.hasThreadRun(runId, this.getPubSub())) return;
-                        if (isRunIdReboundFrom(runId, runtimeBindingId, this.#mastra)) return;
-                        const retryRead = await loadCanceledSnapshotStrict();
-                        if (!retryRead.ok) continue;
-                        finalizeIfMatchesCanceled(retryRead.snapshot);
-                        return;
+                      try {
+                        let waitMs = 50;
+                        let lastFailureAt = Date.now();
+                        while (true) {
+                          const minNudgeDelay = nudged ? Math.max(0, 25 - (Date.now() - lastFailureAt)) : waitMs;
+                          if (minNudgeDelay > 0) {
+                            await new Promise<void>(resolve => {
+                              let done = false;
+                              const finish = () => {
+                                if (done) return;
+                                done = true;
+                                clearTimeout(t);
+                                if (wakeSleep === finish) wakeSleep = undefined;
+                                resolve();
+                              };
+                              wakeSleep = finish;
+                              const t = setTimeout(finish, minNudgeDelay);
+                              t.unref?.();
+                            });
+                          }
+                          nudged = false;
+                          const lifecycle = this.#mastra?.getLifecycleStatus?.();
+                          if (lifecycle === 'stopped' || lifecycle === 'failed' || this.#mastra?.__shuttingDown) return;
+                          if (!agentThreadStreamRuntime.isCurrentContinuation(runId, output, this.getPubSub())) return;
+                          if (isRunIdReboundFrom(runId, runtimeBindingId, this.#mastra)) return;
+                          const retryRead = await loadCanceledSnapshotStrict();
+                          if (!retryRead.ok) {
+                            lastFailureAt = Date.now();
+                            waitMs = Math.min(waitMs * 2, 5000);
+                            continue;
+                          }
+                          finalizeIfMatchesCanceled(retryRead.snapshot);
+                          return;
+                        }
+                      } finally {
+                        unregisterReconciler();
                       }
                     })();
-                  }
+                  };
+                  await failResumeStream(lost, { afterTerminate: runLostCancellationCleanup });
                   return;
                 }
                 throw error;
