@@ -616,12 +616,14 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
         return false;
       }
       if (!concurrent) {
-        // Without atomic concurrent updates, canceling a bound execution via snapshot upsert is
-        // only safe when the store explicitly guarantees atomic BOTH status and execution-generation
-        // guards on `persistWorkflowSnapshot` and the snapshot carries an executionGeneration;
-        // otherwise a replacement suspended run reusing `runId` could be overwritten. Enforce this
-        // whenever EITHER the caller supplied a binding OR the stored snapshot itself is bound.
-        if (runtimeBindingId !== undefined || snapshotBindingId !== undefined) {
+        // Without atomic concurrent updates, canceling via snapshot upsert is only safe when the
+        // store explicitly guarantees atomic BOTH status and execution-generation guards on
+        // `persistWorkflowSnapshot` and the snapshot carries an executionGeneration; otherwise a
+        // replacement suspended run reusing `runId` could be overwritten. Enforce this whenever
+        // EITHER the caller supplied a binding, the stored snapshot itself is bound, OR strict
+        // agent-scoped cancellation (`expectedAgentId`) is requested (including legacy unbound
+        // snapshots, so a foreign replacement cannot be overwritten between read and persist).
+        if (runtimeBindingId !== undefined || snapshotBindingId !== undefined || expectedAgentId !== undefined) {
           if (
             !workflowsStore.supportsGuardedSnapshotWrites() ||
             !workflowsStore.supportsExecutionGenerationSnapshotWrites() ||
@@ -646,6 +648,11 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
           if (error instanceof WorkflowStaleSnapshotPersistError) return false;
           throw error;
         }
+      }
+      if (expectedAgentId !== undefined && !snapshot.executionGeneration) {
+        // Strict agent-scoped cancellation requires an atomic execution-generation identity so a
+        // foreign unbound replacement landing between read and update cannot be overwritten.
+        return false;
       }
       const updated = await workflowsStore.updateWorkflowState({
         workflowName,

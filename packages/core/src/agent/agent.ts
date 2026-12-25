@@ -14372,10 +14372,20 @@ export class Agent<
       return true;
     }
     const pubsub = this.__getStreamBus(true)!.forRun(this.__usesSharedRunLog()).pubsub;
-    // Capture the exact local execution entries and binding BEFORE any await so delayed cleanup
-    // never aborts a replacement execution that reuses `runId` while storage/transport calls settle.
+    const runPubSub = this.#runPubSub(runId);
+    // Capture the exact local execution entries and thread ownership BEFORE any await so delayed
+    // cleanup never aborts a replacement execution, and reject immediately if a shared local
+    // registry entry or thread record explicitly belongs to a different agent in this Mastra instance.
     const initialLocalEntry = this.executionRunRegistry.get(runId);
     const initialGlobalEntry = getRunRegistryEntry(runId, this.#mastra);
+    const threadRunAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, runPubSub);
+    if (
+      (initialLocalEntry?.agentId !== undefined && initialLocalEntry.agentId !== this.id) ||
+      (initialGlobalEntry?.agentId !== undefined && initialGlobalEntry.agentId !== this.id) ||
+      (threadRunAgentId !== undefined && threadRunAgentId !== this.id)
+    ) {
+      return false;
+    }
     const initialLocalController = initialLocalEntry?.abortController;
     const initialGlobalController = initialGlobalEntry?.abortController;
     const heldByCaller = initialLocalEntry !== undefined || initialGlobalEntry !== undefined;
@@ -14398,15 +14408,15 @@ export class Agent<
         initialGlobalController.abort(new Error('Aborted'));
       }
     };
-    const runPubSub = this.#runPubSub(runId);
     const wasParked = agentThreadStreamRuntime.isRunParked(runId, runPubSub);
     let parkedCancel: Promise<boolean> | undefined;
     const held = agentThreadStreamRuntime.abortRun(runId, runPubSub, {
       heldByCaller,
       runtimeBindingId: heldBindingId,
+      expectedAgentId: this.id,
       // A storage-backed parked run is closed once canceled, before its thread is checked for pending work.
       closeStoredRun: () =>
-        (parkedCancel = this.cancelParkedExecution(runId, heldBindingId)).then(
+        (parkedCancel = this.cancelParkedExecution(runId, heldBindingId, { expectedAgentId: this.id })).then(
           () => undefined,
           // Reported by the await of `parkedCancel` below.
           () => undefined,
@@ -14438,12 +14448,25 @@ export class Agent<
     };
     const verifyNotStillSuspended = async (
       bindingId: string | undefined,
-    ): Promise<'clear' | 'suspended' | 'indeterminate'> => {
+    ): Promise<'clear' | 'suspended' | 'foreign' | 'indeterminate'> => {
       try {
         const snapshot = await this.executionEngine.loadRunSnapshot(runId);
+        if (!snapshot) return 'clear';
+        const snapshotInput = getDurableWorkflowInput(snapshot);
+        if (
+          !snapshotInput ||
+          typeof snapshotInput.runId !== 'string' ||
+          snapshotInput.runId !== runId ||
+          typeof snapshotInput.agentId !== 'string' ||
+          snapshotInput.agentId !== this.id ||
+          (bindingId === undefined && snapshotInput.runtimeBindingId !== undefined)
+        ) {
+          // A replacement belonging to a different agent (or a newly bound execution replacing a
+          // legacy unbound snapshot) must never authorize an unbound remote abort.
+          return 'foreign';
+        }
         const stillSuspended =
-          snapshot?.status === 'suspended' &&
-          (bindingId === undefined || getDurableWorkflowInput(snapshot)?.runtimeBindingId === bindingId);
+          snapshot.status === 'suspended' && (bindingId === undefined || snapshotInput.runtimeBindingId === bindingId);
         return stillSuspended ? 'suspended' : 'clear';
       } catch {
         // Fail closed on read failure so an unreadable store never lets a parked listener
@@ -14455,7 +14478,8 @@ export class Agent<
       abortCapturedLocalExecution();
       if (!wasParked) notifyBestEffortBoundRemoteAbort();
       // The runtime closes only a storage-backed parked run, through `closeStoredRun`.
-      const canceled = await (parkedCancel ?? this.cancelParkedExecution(runId, heldBindingId));
+      const canceled = await (parkedCancel ??
+        this.cancelParkedExecution(runId, heldBindingId, { expectedAgentId: this.id }));
       if (!canceled) {
         const verification = await verifyNotStillSuspended(heldBindingId);
         if (verification !== 'clear') {

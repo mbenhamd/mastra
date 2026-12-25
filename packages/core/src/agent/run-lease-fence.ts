@@ -1,9 +1,29 @@
 /**
+ * Internal symbol carried on tool invocation options to pass the originating run/runtime
+ * scope into `verifyRunLease`, ensuring a tool checks its own runtime's lease fence even
+ * when another runtime in the same process reuses the same public `runId`.
+ */
+export const RUN_LEASE_FENCE_SCOPE = Symbol.for('mastra.runLeaseFenceScope');
+
+/**
  * Checks registered by the thread runtime for runs that hold a cross-process thread
  * lease. A tool awaits its run's check before it executes, so a run whose lease was
  * taken over stops before it acts beside its successor instead of at its next renewal.
  */
 const fences = new Map<string, () => Promise<void>>();
+const scopeResolvers = new WeakMap<object, (runId: string) => (() => Promise<void>) | undefined>();
+
+/**
+ * Bind a runtime or execution scope object (such as a `PubSub`, prepared `AbortSignal`,
+ * or durable `RunRegistryEntry`) to a fence resolver for that runtime's own state.
+ */
+export function registerRunLeaseFenceScope(
+  scope: object | undefined,
+  resolver: (runId: string) => (() => Promise<void>) | undefined,
+): void {
+  if (!scope) return;
+  scopeResolvers.set(scope, resolver);
+}
 
 export function setRunLeaseFence(runId: string, fence: () => Promise<void>): void {
   fences.set(runId, fence);
@@ -22,9 +42,34 @@ export function __resetRunLeaseFencesForTests(): void {
   fences.clear();
 }
 
-/** Throws when the run no longer holds its thread lease. */
-export async function verifyRunLease(runId: string | undefined): Promise<void> {
+/**
+ * Throws when the run no longer holds its thread lease.
+ * When `scope` is provided (either a single scope object or a prioritized list of candidate
+ * scopes), verification resolves strictly within the first registered runtime scope rather
+ * than falling back to the process-global map, preventing cross-runtime interference when
+ * two independent runtimes share the same public `runId`.
+ */
+export async function verifyRunLease(
+  runId: string | undefined,
+  scope?: object | readonly (object | undefined)[],
+): Promise<void> {
   if (!runId) return;
+  if (scope !== undefined) {
+    const candidates = Array.isArray(scope) ? scope : [scope];
+    let matchedScope = false;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const resolver = scopeResolvers.get(candidate);
+      if (!resolver) continue;
+      matchedScope = true;
+      const fence = resolver(runId);
+      if (fence) {
+        await fence();
+        return;
+      }
+    }
+    if (matchedScope) return;
+  }
   await fences.get(runId)?.();
 }
 

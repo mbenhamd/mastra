@@ -91,7 +91,7 @@ import { createStep } from '../../../../workflows/workflow';
 import { stopGoalActivity } from '../../../goal';
 import type { MessageList } from '../../../message-list';
 import type { MastraDBMessage } from '../../../message-list/state/types';
-import { startRunStep } from '../../../run-lease-fence';
+import { RUN_LEASE_FENCE_SCOPE, startRunStep } from '../../../run-lease-fence';
 import type { SaveQueueManager } from '../../../save-queue';
 import {
   CAPTURE_DURABLE_TOOL_REQUEST_CONTEXT,
@@ -2784,6 +2784,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         toolCallId,
         // A tool resolved from the Mastra-wide registry skips the tool builder, so it reads its run here.
         runId,
+        [RUN_LEASE_FENCE_SCOPE]: registryEntry,
         messages: isAgentTool ? (delegationMessages ?? []) : (contextMessageList?.get.input.aiV5.model() ?? []),
         getMessages: contextMessageList ? () => contextMessageList.get.all.db() : undefined,
         workspace,

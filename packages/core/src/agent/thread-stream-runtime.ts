@@ -58,6 +58,7 @@ import {
   clearRunLeaseFence,
   hasRunningRunStep,
   isRunStepActive,
+  registerRunLeaseFenceScope,
   setRunLeaseFence,
   whenRunStepsSettle,
 } from './run-lease-fence';
@@ -3051,6 +3052,7 @@ export class AgentThreadStreamRuntime {
       const fence = this.#leaseFence(pubsub, key, runId, timer, owner);
       state.leaseFences.set(runId, fence);
       setRunLeaseFence(runId, fence);
+      this.#bindRunLeaseFenceScopes(state, runId);
     }
   }
 
@@ -4360,12 +4362,34 @@ export class AgentThreadStreamRuntime {
     subscription.unsubscribe();
   }
 
+  #resolveScopedLeaseFence(state: AgentThreadRuntimeState, runId: string): (() => Promise<void>) | undefined {
+    const fence = state.leaseFences.get(runId);
+    if (fence) return fence;
+    if (state.leaseLostRunIds.has(runId)) {
+      return async () => {
+        throw new AgentThreadLeaseLostError(runId);
+      };
+    }
+    return undefined;
+  }
+
+  #bindRunLeaseFenceScope(state: AgentThreadRuntimeState, scope: object | undefined): void {
+    if (!scope) return;
+    registerRunLeaseFenceScope(scope, id => this.#resolveScopedLeaseFence(state, id));
+  }
+
+  #bindRunLeaseFenceScopes(state: AgentThreadRuntimeState, runId: string): void {
+    this.#bindRunLeaseFenceScope(state, state.preparedRunsById.get(runId)?.abortController.signal);
+    this.#bindRunLeaseFenceScope(state, state.threadRunsById.get(runId)?.stepOwner?.());
+  }
+
   #getState(pubsub?: PubSub): AgentThreadRuntimeState {
     const resolvedPubSub = this.#getPubSub(pubsub);
     let state = this.#statesByPubSub.get(resolvedPubSub);
     if (!state) {
       state = createRuntimeState();
       this.#statesByPubSub.set(resolvedPubSub, state);
+      this.#bindRunLeaseFenceScope(state, resolvedPubSub);
     }
     return state;
   }
@@ -7458,6 +7482,7 @@ export class AgentThreadStreamRuntime {
     };
     state.preparedRunsById.set(options.runId, preparedRun);
     this.#preparedRunsByAbortSignal.set(abortController.signal, preparedRun);
+    this.#bindRunLeaseFenceScope(state, abortController.signal);
     if (key) this.#ensureThreadControlSubscription(state, pubsub, key);
 
     if (state.abortedRunIds.has(options.runId)) {
@@ -7927,6 +7952,8 @@ export class AgentThreadStreamRuntime {
       closeStoredRun?: (runId: string) => Promise<unknown> | undefined;
       /** Also clear queued pending signals on a remote owner when forwarding an abort request. */
       clearPendingSignals?: boolean;
+      /** When provided, refuse to abort or fence a run owned locally by a different agent. */
+      expectedAgentId?: string;
       /**
        * Runs if a remote abort forward finds no live lease owner (e.g. the remote process
        * died and its lease lapsed) and this process falls back to releasing the run locally.
@@ -7939,6 +7966,15 @@ export class AgentThreadStreamRuntime {
     const state = this.#getState(resolvedPubSub);
     const preparedRun = state.preparedRunsById.get(runId);
     const registeredRecord = state.threadRunsById.get(runId);
+    if (options.expectedAgentId !== undefined) {
+      const ownerAgentId =
+        registeredRecord?.agent.id ??
+        state.reservedAgentIdsByRunId.get(runId) ??
+        state.inflightIdleAgentIdsByRunId.get(runId);
+      if (ownerAgentId !== undefined && ownerAgentId !== options.expectedAgentId) {
+        return false;
+      }
+    }
     // The record names the execution registered here, also after its registry entry is gone or another run reused it.
     const runtimeBindingId = registeredRecord?.runtimeBindingId ?? options.runtimeBindingId;
     if (!preparedRun && !registeredRecord) {
@@ -8947,6 +8983,16 @@ export class AgentThreadStreamRuntime {
   /** The durable execution registered on a thread as `runId`, also after its registry entry is gone. */
   getThreadRunBindingId(runId: string, pubsub?: PubSub): string | undefined {
     return this.#getState(pubsub).threadRunsById.get(runId)?.runtimeBindingId;
+  }
+
+  /** The agent id owning the registered, reserved, or in-flight idle thread run of `runId`, if known. */
+  getThreadRunAgentId(runId: string, pubsub?: PubSub): string | undefined {
+    const state = this.#getState(pubsub);
+    return (
+      state.threadRunsById.get(runId)?.agent.id ??
+      state.reservedAgentIdsByRunId.get(runId) ??
+      state.inflightIdleAgentIdsByRunId.get(runId)
+    );
   }
 
   hasThreadRun(runId: string, pubsub?: PubSub): boolean {
@@ -11360,7 +11406,10 @@ export class AgentThreadStreamRuntime {
     existing.currentSegmentOutput = output;
     if (claim?.generation !== undefined) existing.generation = claim.generation;
     if (claim?.ownershipLost) existing.ownershipLost = claim.ownershipLost;
-    if (claim?.stepOwner) existing.stepOwner = claim.stepOwner;
+    if (claim?.stepOwner) {
+      existing.stepOwner = claim.stepOwner;
+      this.#bindRunLeaseFenceScope(state, claim.stepOwner());
+    }
     // Resume callers may only send an approval and never read this segment.
     // Drain its native output so completion and subsequent approvals advance.
     void output.consumeStream().catch(() => {});
@@ -11933,6 +11982,7 @@ export class AgentThreadStreamRuntime {
       // A resume of the run keeps another process's queued work waiting behind it.
       queuedInputElsewhere: state.threadRunsById.get(output.runId)?.queuedInputElsewhere,
     };
+    this.#bindRunLeaseFenceScope(state, record.stepOwner?.());
     return { record, streamId, streamSeq, ...broadcast };
   }
 
@@ -16681,6 +16731,7 @@ export class AgentThreadStreamRuntime {
     };
     state.leaseFences.set(runId, tempFence);
     setRunLeaseFence(runId, tempFence);
+    this.#bindRunLeaseFenceScopes(state, runId);
     const clearIfMine = () => {
       if (state.leaseFences.get(runId) === tempFence) {
         state.leaseFences.delete(runId);

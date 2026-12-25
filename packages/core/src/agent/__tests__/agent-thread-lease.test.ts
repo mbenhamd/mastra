@@ -2607,7 +2607,7 @@ describe('registerRun thread lease', () => {
       ).toBe(true);
 
       let inflightSettled7 = false;
-      const inflightCheck7 = verifyRunLease('run-inflight-fence').then(
+      const inflightCheck7 = verifyRunLease('run-inflight-fence', pubsub).then(
         () => {
           inflightSettled7 = true;
         },
@@ -2658,18 +2658,34 @@ describe('registerRun thread lease', () => {
       await waitForCondition(
         () => otherPubsub7.owners.get([resourceId, 't-other-runtime-7'].join(AGENT_THREAD_KEY_SEPARATOR)) !== undefined,
       );
-      // Runtime B's healthy fence is now active in the global map and resolves cleanly.
-      await expect(verifyRunLease('run-inflight-fence')).resolves.toBeUndefined();
+      // Fresh scoped check from Runtime B succeeds immediately, while a FRESH scoped check from
+      // Runtime A stays blocked on A's temporary fence (does NOT select B's healthy fence).
+      await expect(verifyRunLease('run-inflight-fence', otherPubsub7)).resolves.toBeUndefined();
+      let freshASettled7 = false;
+      const freshCheckA7 = verifyRunLease('run-inflight-fence', pubsub).then(
+        () => {
+          freshASettled7 = true;
+        },
+        error => {
+          freshASettled7 = true;
+          throw error;
+        },
+      );
+      freshCheckA7.catch(() => {});
 
-      // Now release Runtime A's stale in-flight owner read returning `origOwner7`: Runtime A's check
-      // MUST follow Runtime A's own temporary fence (NOT Runtime B's healthy fence) and stay blocked.
+      // Release Runtime A's stale in-flight owner read returning `origOwner7`: BOTH A's in-flight
+      // check and A's fresh check MUST follow A's own temporary fence and stay blocked.
       releaseDelayedRead7(origOwner7);
       await new Promise(resolve => setTimeout(resolve, 35));
       expect(inflightSettled7).toBe(false);
+      expect(freshASettled7).toBe(false);
 
-      // Fail reverse handback -> Runtime A's in-flight check MUST reject with AgentThreadLeaseLostError.
+      // Fail reverse handback -> BOTH of Runtime A's checks MUST reject with AgentThreadLeaseLostError,
+      // while Runtime B's fresh check STILL resolves cleanly (unaffected by A's lost-lease fence).
       releaseRev7(false);
       await expect(inflightCheck7).rejects.toThrow(AgentThreadLeaseLostError);
+      await expect(freshCheckA7).rejects.toThrow(AgentThreadLeaseLostError);
+      await expect(verifyRunLease('run-inflight-fence', otherPubsub7)).resolves.toBeUndefined();
       abort7.abort(new Error('done-if'));
       await expect(contender7).rejects.toThrow('done-if');
       resumed7.status = 'aborted';
@@ -2872,6 +2888,7 @@ describe('registerRun thread lease', () => {
       });
       let holdTransfer9b = true;
       let holdAcquire9b = true;
+      let attemptOwner9b: string | undefined;
       const transferSpy9b = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
         if (holdTransfer9b && k === case9b.key) {
           holdTransfer9b = false;
@@ -2885,6 +2902,7 @@ describe('registerRun thread lease', () => {
       const acquireSpy9b = vi.spyOn(pubsub, 'acquireLease').mockImplementation(async (k, owner, ttl) => {
         if (holdAcquire9b && k === case9b.key) {
           holdAcquire9b = false;
+          attemptOwner9b = owner;
           atAcquire9b();
           await acquire9bGate;
           // Resolve `acquired: true` without clobbering the independent successor already owning `k`.
@@ -2905,12 +2923,16 @@ describe('registerRun thread lease', () => {
           case9b.agent,
         );
         await acquire9bEntered;
+        expect(attemptOwner9b).toBeDefined();
         // Abort after confirmation entered so `attachLateRelease` is armed, then install an independent successor.
         abort9b.abort(new Error('done-hcs'));
         await expect(contender9b).rejects.toThrow('done-hcs');
         pubsub.owners.set(case9b.key, 'independent-successor-owner');
         releaseAcquire9b();
-        await new Promise(resolve => setTimeout(resolve, 35));
+        await waitForCondition(() =>
+          pubsub.releaseCalls.some(call => call.key === case9b.key && call.owner === attemptOwner9b),
+        );
+        expect(pubsub.releaseCalls).toContainEqual({ key: case9b.key, owner: attemptOwner9b });
         expect(pubsub.owners.get(case9b.key)).toBe('independent-successor-owner');
         await case9b.cleanup();
       } finally {

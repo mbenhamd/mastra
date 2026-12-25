@@ -2,7 +2,7 @@ import type { ToolSet } from '@internal/ai-sdk-v5';
 import { z } from 'zod/v4';
 import { stopGoalActivity } from '../../../agent/goal/activity';
 import { MemoryMessageRefs } from '../../../agent/message-list/memory-message-refs';
-import { startRunStep } from '../../../agent/run-lease-fence';
+import { RUN_LEASE_FENCE_SCOPE, startRunStep } from '../../../agent/run-lease-fence';
 import { resolveDeclineReason } from '../../../agent/tool-approval';
 import {
   createToolCallIdentityDigest,
@@ -2381,6 +2381,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           abortSignal,
           runId,
           toolCallId: inputData.toolCallId,
+          [RUN_LEASE_FENCE_SCOPE]: options?.stepOwner ?? options?.abortSignal,
           // Agent tools receive the exact processor-adjusted prompt visible to the parent model.
           // Regular tools retain the input-only context expected by the AI SDK tool contract.
           messages: isAgentTool

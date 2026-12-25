@@ -15,7 +15,7 @@ import {
 import type { SchemaCompatLayer } from '@mastra/schema-compat';
 import type { JSONSchema7Definition } from 'json-schema';
 import { z } from 'zod/v4';
-import { verifyRunLease } from '../../agent/run-lease-fence';
+import { RUN_LEASE_FENCE_SCOPE, verifyRunLease } from '../../agent/run-lease-fence';
 import { CAPTURE_DURABLE_TOOL_REQUEST_CONTEXT } from '../../agent/scopes';
 import {
   getAgentToolFGAResourceId,
@@ -921,7 +921,11 @@ export class CoreToolBuilder extends MastraBase {
           return error;
         };
 
-        await verifyRunLease(options.runId);
+        await verifyRunLease(options.runId, [
+          execOptions?.[RUN_LEASE_FENCE_SCOPE],
+          execOptions?.abortSignal,
+          options.mastra && 'pubsub' in options.mastra ? options.mastra.pubsub : undefined,
+        ]);
 
         if (isVercelTool(tool)) {
           // Handle Vercel tools (AI SDK tools)
