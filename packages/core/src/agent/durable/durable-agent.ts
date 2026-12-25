@@ -129,6 +129,7 @@ import {
 } from './durable-stream-until-idle';
 import type { DurableStreamUntilIdleHandoff } from './durable-stream-until-idle';
 import { closeParkedStoredSignalRun } from './execution-engine';
+import type { StrictCancelIdentity } from './execution-engine';
 import {
   DurableExecutionFenceError,
   EXECUTION_ABANDONED_ERROR_ID,
@@ -1977,9 +1978,13 @@ export class DurableAgent<
   }
 
   /** @internal */
-  protected override closeParkedStoredSignals(runId: string, runtimeBindingId?: string): Promise<boolean> | undefined {
+  protected override closeParkedStoredSignals(
+    runId: string,
+    runtimeBindingId?: string,
+    strictIdentity?: StrictCancelIdentity,
+  ): Promise<boolean> | undefined {
     if (!this.__usesSharedRunLog()) return undefined;
-    return closeParkedStoredSignalRun(this.#mastra, runId, runtimeBindingId);
+    return closeParkedStoredSignalRun(this.#mastra, runId, runtimeBindingId, strictIdentity);
   }
 
   /** @internal */

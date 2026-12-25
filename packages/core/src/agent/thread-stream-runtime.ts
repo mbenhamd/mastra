@@ -984,6 +984,7 @@ type ThreadControlSubscription = {
 
 type PreparedThreadRun = {
   threadKey?: string;
+  agentId?: string;
   abortController: AbortController;
   cleanup: () => void;
   cleanupAbortedRun?: () => Promise<boolean>;
@@ -7454,6 +7455,7 @@ export class AgentThreadStreamRuntime {
     agent?: Agent<any, any, any, any>,
     // Upstream (#27791): drops an aborted suspended run's stored rows; see PreparedThreadRun.cleanupAbortedRun.
     cleanupAbortedRun?: () => Promise<boolean>,
+    ownerAgentId?: string,
   ): AgentExecutionOptions<OUTPUT> {
     if (hasReadOnlyMemory(options)) return options;
     // Upstream (#26188): threadless runs are prepared too, so they can be aborted by run id.
@@ -7471,8 +7473,10 @@ export class AgentThreadStreamRuntime {
       upstreamAbortSignal?.addEventListener('abort', abort, { once: true });
     }
 
+    const resolvedAgentId = ownerAgentId ?? agent?.id;
     const preparedRun: PreparedThreadRun = {
       ...(key ? { threadKey: key } : {}),
+      ...(resolvedAgentId !== undefined ? { agentId: resolvedAgentId } : {}),
       abortController,
       cleanup: () => upstreamAbortSignal?.removeEventListener('abort', abort),
       ...(agent
@@ -8982,11 +8986,12 @@ export class AgentThreadStreamRuntime {
     return this.#getState(pubsub).threadRunsById.get(runId)?.runtimeBindingId;
   }
 
-  /** Resolve the owning agent id for any locally tracked run (registered, prepared, reserved, inflight, or pending idle). */
+  /** Resolve the owning agent id for any locally tracked run (registered, prepared, reserved, inflight, draining, or pending idle). */
   #resolveLocalRunAgentId(state: AgentThreadRuntimeState, runId: string): string | undefined {
     const registeredAgentId = state.threadRunsById.get(runId)?.agent.id;
     if (registeredAgentId !== undefined) return registeredAgentId;
-    const preparedAgentId = state.preparedRunsById.get(runId)?.abortHandoff?.agent.id;
+    const preparedRun = state.preparedRunsById.get(runId);
+    const preparedAgentId = preparedRun?.agentId ?? preparedRun?.abortHandoff?.agent.id;
     if (preparedAgentId !== undefined) return preparedAgentId;
     const reservedAgentId = state.reservedAgentIdsByRunId.get(runId);
     if (reservedAgentId !== undefined) return reservedAgentId;
@@ -8996,6 +9001,11 @@ export class AgentThreadStreamRuntime {
     if (pendingIdleKey !== undefined) {
       const pendingItem = state.pendingIdleSignalsByThread.get(pendingIdleKey)?.find(item => item.runId === runId);
       if (pendingItem?.agent?.id !== undefined) return pendingItem.agent.id;
+    }
+    const drainingKey = state.threadKeysByRunId.get(runId) ?? state.inflightIdleThreadKeysByRunId.get(runId);
+    if (drainingKey !== undefined) {
+      const draining = state.drainingIdleSignalsByThread.get(drainingKey);
+      if (draining?.runId === runId && draining.agent?.id !== undefined) return draining.agent.id;
     }
     return undefined;
   }

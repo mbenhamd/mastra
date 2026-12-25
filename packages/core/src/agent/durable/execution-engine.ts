@@ -588,11 +588,7 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
   async cancelParkedRun(
     runId: string,
     runtimeBindingId?: string,
-    strictIdentity?: {
-      expectedAgentId?: string;
-      expectedExecutionGeneration?: string;
-      requireUnbound?: boolean;
-    },
+    strictIdentity?: StrictCancelIdentity,
   ): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
     if (!workflowsStore) return false;
@@ -604,11 +600,7 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     workflowName: string,
     runId: string,
     runtimeBindingId: string | undefined,
-    strictIdentity?: {
-      expectedAgentId?: string;
-      expectedExecutionGeneration?: string;
-      requireUnbound?: boolean;
-    },
+    strictIdentity?: StrictCancelIdentity,
   ): Promise<boolean> {
     const concurrent = workflowsStore.supportsConcurrentUpdates();
     for (let attempt = 0; attempt < MAX_CANCEL_PARKED_RUN_ATTEMPTS; attempt++) {
@@ -626,8 +618,11 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
         }
       }
       const snapshotBindingId = snapshotInput?.runtimeBindingId;
-      if (strictIdentity?.requireUnbound && snapshotBindingId !== undefined) {
-        return false;
+      if (strictIdentity?.requireUnbound) {
+        if (snapshotBindingId !== undefined) return false;
+        // Strict unbound cancellation must carry the original stored execution's generation;
+        // without one, a generation-bearing replacement could be adopted on reread.
+        if (!strictIdentity.expectedExecutionGeneration) return false;
       }
       if (runtimeBindingId !== undefined && snapshotBindingId !== runtimeBindingId) {
         return false;
@@ -699,7 +694,11 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
    * Resolves `false` when the run was left open: its committed state could not
    * be determined yet, or the close did not commit.
    */
-  closeParkedRunSignals(_runId: string, _runtimeBindingId?: string): Promise<boolean> | undefined {
+  closeParkedRunSignals(
+    _runId: string,
+    _runtimeBindingId?: string,
+    _strictIdentity?: StrictCancelIdentity,
+  ): Promise<boolean> | undefined {
     return undefined;
   }
 
@@ -1486,8 +1485,12 @@ export class EventedAgentExecutionEngine extends DefaultAgentExecutionEngine {
     return stored.status === 'terminal';
   }
 
-  override closeParkedRunSignals(runId: string, runtimeBindingId?: string): Promise<boolean> | undefined {
-    return this.#closeParkedRunSignals(runId, runtimeBindingId);
+  override closeParkedRunSignals(
+    runId: string,
+    runtimeBindingId?: string,
+    strictIdentity?: StrictCancelIdentity,
+  ): Promise<boolean> | undefined {
+    return this.#closeParkedRunSignals(runId, runtimeBindingId, strictIdentity);
   }
 
   /**
@@ -1497,8 +1500,12 @@ export class EventedAgentExecutionEngine extends DefaultAgentExecutionEngine {
    * give one it delivered to the next run again. Its taken rows then go to the
    * thread's next signal run, with the thread's pending rows.
    */
-  async #closeParkedRunSignals(runId: string, runtimeBindingId: string | undefined): Promise<boolean> {
-    return closeParkedStoredSignalRun(this.mastra, runId, runtimeBindingId);
+  async #closeParkedRunSignals(
+    runId: string,
+    runtimeBindingId: string | undefined,
+    strictIdentity?: StrictCancelIdentity,
+  ): Promise<boolean> {
+    return closeParkedStoredSignalRun(this.mastra, runId, runtimeBindingId, strictIdentity);
   }
 
   // Workers elsewhere run the steps when this instance runs none (e.g. `MASTRA_WORKERS=false`).
@@ -1758,25 +1765,79 @@ async function parkedRunState(
   return { state: nestedContext?.__state ?? nested.value };
 }
 
+/** Strict execution identity enforced during parked cancellation and stored-signal closure. */
+export type StrictCancelIdentity = {
+  expectedAgentId?: string;
+  expectedExecutionGeneration?: string;
+  requireUnbound?: boolean;
+};
+
+function matchesParkedSnapshotIdentity(
+  snapshot: WorkflowRunState | null | undefined,
+  runId: string,
+  runtimeBindingId: string | undefined,
+  strictIdentity: StrictCancelIdentity | undefined,
+): snapshot is WorkflowRunState {
+  if (!snapshot) return false;
+  const snapshotInput = getDurableWorkflowInput(snapshot);
+  if (runtimeBindingId !== undefined && snapshotInput?.runtimeBindingId !== runtimeBindingId) {
+    return false;
+  }
+  if (strictIdentity !== undefined) {
+    if (
+      !snapshotInput ||
+      snapshotInput.runId !== runId ||
+      (strictIdentity.expectedAgentId !== undefined && snapshotInput.agentId !== strictIdentity.expectedAgentId) ||
+      (strictIdentity.requireUnbound &&
+        (snapshotInput.runtimeBindingId !== undefined || !strictIdentity.expectedExecutionGeneration)) ||
+      (strictIdentity.expectedExecutionGeneration !== undefined &&
+        snapshot.executionGeneration !== strictIdentity.expectedExecutionGeneration)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Closes a parked run's stored signals with what its latest committed state consumed (see {@link parkedRunState}). */
 export async function closeParkedStoredSignalRun(
   mastra: Mastra | undefined,
   runId: string,
   runtimeBindingId?: string,
+  strictIdentity?: StrictCancelIdentity,
 ): Promise<boolean> {
   const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
   const snapshot = await workflowsStore
     ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
     .catch(() => null);
-  if (!snapshot) return false;
-  const context = snapshot.context as Record<string, any> | undefined;
   // The id was reused: these are the signals of a later run.
-  if (runtimeBindingId !== undefined && getDurableWorkflowInput(snapshot)?.runtimeBindingId !== runtimeBindingId) {
+  if (!matchesParkedSnapshotIdentity(snapshot, runId, runtimeBindingId, strictIdentity)) {
     return false;
   }
+  const context = snapshot.context as Record<string, any> | undefined;
   if (!context?.input?.signalsStored) return true;
   const committed = await parkedRunState(workflowsStore!, snapshot);
   if (!committed) return false;
+  const revalidateBeforeClose =
+    runtimeBindingId !== undefined || strictIdentity !== undefined
+      ? async () => {
+          const current = await workflowsStore
+            ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
+            .catch(() => null);
+          return (
+            matchesParkedSnapshotIdentity(current, runId, runtimeBindingId, strictIdentity) &&
+            (current.status === 'suspended' || current.status === 'canceled')
+          );
+        }
+      : undefined;
   // `undefined`: the run's deadline closes it, or its store can't be named; either way it is still open.
-  return (await closeStoredSignalRun({ mastra, runId, input: context.input, state: committed.state })) ?? false;
+  return (
+    (await closeStoredSignalRun({
+      mastra,
+      runId,
+      input: context.input,
+      state: committed.state,
+      beforeClose: revalidateBeforeClose,
+    })) ?? false
+  );
 }

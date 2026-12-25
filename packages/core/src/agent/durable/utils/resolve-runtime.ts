@@ -1116,6 +1116,7 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
       // runtime bindings existed stay marked as untrusted carriers.
       isPlaceholder: input.runtimeBindingId === undefined,
       ...(input.runtimeBindingId !== undefined ? { runtimeBindingId: input.runtimeBindingId } : {}),
+      ...(agentId ? { agentId } : {}),
       tools,
       // The tools write to the context they were built on (the delegation bail flag), so later steps read
       // the flag there.
@@ -1468,6 +1469,7 @@ async function buildRunTools(
     // The segment label goes with the tools, so a step of a later segment rebuilds them for its caller.
     const toolsSegment = getStepSegment(runId, requestContext);
     const patch: Partial<RunRegistryEntry> = {
+      ...(agentId ? { agentId } : {}),
       tools,
       toolsRequestContext: resolveRequestContext,
       toolsSegment,
@@ -1501,6 +1503,7 @@ async function buildRunTools(
       // have created the entry, unmarked. Readers of the mark must see the same. It is still not
       // hydrated: that needs a model, which only a model step adds.
       if (isAbortListenerSeed(existing)) existing.isPlaceholder = undefined;
+      if (agentId) existing.agentId ??= agentId;
       existing.workspace ??= workspace;
       existing.memory ??= memory;
       existing.saveQueueManager ??= saveQueueManager;

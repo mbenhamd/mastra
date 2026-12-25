@@ -80,8 +80,15 @@ export function durableRunSignalsStore({
   if (!input?.signalsStored) return undefined;
   const rawEntry = getRunRegistryEntry(runId, mastra);
   // A later execution reusing `runId` owns its own store and thread; never read or mutate it from a stale or unbound execution.
-  const entry = rawEntry && rawEntry.runtimeBindingId === input.runtimeBindingId ? rawEntry : undefined;
-  if (entry?.pendingSignalsStore) return Promise.resolve(entry.pendingSignalsStore);
+  const entry =
+    rawEntry &&
+    rawEntry.runtimeBindingId === input.runtimeBindingId &&
+    (input.runtimeBindingId !== undefined || rawEntry.agentId === undefined || rawEntry.agentId === input.agentId)
+      ? rawEntry
+      : undefined;
+  if (entry?.pendingSignalsStore && entry.pendingSignalsStore.threadId === input.state?.threadId) {
+    return Promise.resolve(entry.pendingSignalsStore);
+  }
   const logger = mastra?.getLogger?.();
   const { threadId, resourceId } = input.state ?? {};
   const { agentId } = input;
@@ -132,6 +139,7 @@ export function closeStoredSignalRun({
   requestContext,
   state,
   deadline,
+  beforeClose,
 }: {
   mastra: Mastra | undefined;
   runId: string;
@@ -141,6 +149,8 @@ export function closeStoredSignalRun({
   state: unknown | (() => unknown);
   /** Set by the close of the run's total deadline. */
   deadline?: boolean;
+  /** Optional final identity check immediately before mutating the signal store. */
+  beforeClose?: () => Promise<boolean>;
 }): Promise<boolean> | undefined {
   const resolving = durableRunSignalsStore({ mastra, runId, input, requestContext });
   if (!resolving) return undefined;
@@ -148,7 +158,12 @@ export function closeStoredSignalRun({
   // Only the deadline's close knows that set, so when this process's deadline is going to close the run, the run's
   // other endings leave the close to it.
   const rawEntry = getRunRegistryEntry(runId, mastra);
-  const boundEntry = rawEntry && rawEntry.runtimeBindingId === input?.runtimeBindingId ? rawEntry : undefined;
+  const boundEntry =
+    rawEntry &&
+    rawEntry.runtimeBindingId === input?.runtimeBindingId &&
+    (input?.runtimeBindingId !== undefined || rawEntry.agentId === undefined || rawEntry.agentId === input?.agentId)
+      ? rawEntry
+      : undefined;
   if (!deadline && boundEntry?.deadlineClosesStoredSignals) return undefined;
   return (async () => {
     try {
@@ -165,6 +180,7 @@ export function closeStoredSignalRun({
         return false;
       }
       const saved = typeof state === 'function' ? await state() : state;
+      if (beforeClose && !(await beforeClose())) return false;
       await queue.store.closeSignalRun({ threadId: queue.threadId, runId, consumedIds: readConsumedSignalIds(saved) });
       return true;
     } catch (error) {

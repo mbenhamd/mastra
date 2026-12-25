@@ -17,7 +17,7 @@ import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
 import { subscribeToAbortRequests } from '../../streams/abort-transport';
 import { agentThreadStreamRuntime } from '../../thread-stream-runtime';
-import { ensureRemoteAbortListener, requestAcknowledgedAbort } from '../abort-transport';
+import { ensureRemoteAbortListener, requestAcknowledgedAbort, requestBoundAcknowledgedAbort } from '../abort-transport';
 import { AGENT_CONTROL_TOPIC, AgentControlEventTypes, DurableStepIds } from '../constants';
 import { createDurableAgent } from '../create-durable-agent';
 import { createEventedAgent } from '../create-evented-agent';
@@ -104,6 +104,7 @@ describe.each(transports)('requestAcknowledgedAbort over $name', ({ setup }) => 
         return original(...args);
       });
       const unsubscribe = vi.spyOn(requester, 'unsubscribe');
+      const publishSpy = method === 'subscribe' ? vi.spyOn(requester, 'publish') : undefined;
 
       const result = await Promise.race([
         requestAcknowledgedAbort(requester, `stalled-run-${globalThis.crypto.randomUUID()}`, 200),
@@ -113,8 +114,40 @@ describe.each(transports)('requestAcknowledgedAbort over $name', ({ setup }) => 
 
       release();
       await vi.waitFor(() => expect(unsubscribe).toHaveBeenCalledTimes(1));
+      if (publishSpy) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        expect(publishSpy).not.toHaveBeenCalled();
+      }
     },
   );
+
+  it('does not publish a bound abort request after the deadline when subscribe stalls', async () => {
+    const { requester } = await setup();
+    const original = requester.subscribe.bind(requester);
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    vi.spyOn(requester, 'subscribe').mockImplementation(async (...args) => {
+      await stalled;
+      return original(...args);
+    });
+    const publishSpy = vi.spyOn(requester, 'publish');
+    const unsubscribe = vi.spyOn(requester, 'unsubscribe');
+
+    const result = await requestBoundAcknowledgedAbort(
+      requester,
+      `stalled-bound-run-${globalThis.crypto.randomUUID()}`,
+      'binding-stalled',
+      150,
+    );
+    expect(result).toBe(false);
+
+    release();
+    await vi.waitFor(() => expect(unsubscribe).toHaveBeenCalledTimes(1));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(publishSpy).not.toHaveBeenCalled();
+  });
 });
 
 /**

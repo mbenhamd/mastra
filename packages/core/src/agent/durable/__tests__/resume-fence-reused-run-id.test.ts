@@ -8,16 +8,19 @@ import { z } from 'zod/v4';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
 import { Mastra } from '../../../mastra';
 import { MockMemory } from '../../../memory/mock';
+import { RequestContext } from '../../../request-context';
 import { InMemoryStore } from '../../../storage';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
 import { subscribeToAbortRequests } from '../../streams/abort-transport';
+import { AGENT_STREAM_TOPIC } from '../../streams/constants';
 import { agentThreadStreamRuntime } from '../../thread-stream-runtime';
-import { ensureRemoteAbortListener } from '../abort-transport';
-import { DurableStepIds } from '../constants';
+import { ensureRemoteAbortListener, requestBoundAcknowledgedAbort } from '../abort-transport';
+import { AgentControlEventTypes, AgentStreamEventTypes, DurableStepIds } from '../constants';
 import { DurableAgent } from '../durable-agent';
 import { EventedAgent } from '../evented-agent';
-import { deleteRunRegistryEntry, getRunRegistryEntry } from '../run-registry';
+import { setExecutionClaim } from '../execution-fence';
+import { deleteRunRegistryEntry, getRunRegistryEntry, setRunRegistryEntry } from '../run-registry';
 
 const TOOL_CALL_ID = 'call-1';
 const MEMORY = { resource: 'customer', thread: 'transfers' };
@@ -1932,9 +1935,234 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           expect(stampedEntry?.abortController?.signal.aborted).toBe(false);
           deleteRunRegistryEntry(placeholderRunId, sharedMastra);
 
+          // Unattributed non-placeholder entry when configured storage returns no record: fails closed.
+          const unrecordedRunId = `${runId}-unrecorded`;
+          const unrecordedCtrl = new AbortController();
+          setRunRegistryEntry(
+            unrecordedRunId,
+            { abortController: unrecordedCtrl, abortSignal: unrecordedCtrl.signal } as any,
+            sharedMastra,
+          );
+          expect(await agentA.__abortRunAcknowledged(unrecordedRunId)).toBe(false);
+          expect(unrecordedCtrl.signal.aborted).toBe(false);
+          deleteRunRegistryEntry(unrecordedRunId, sharedMastra);
+
+          // Ownership prevalidation paused on storage read while replacement B (same agent or unattributed,
+          // different binding) takes over globalRunRegistry: must fail closed and never adopt/abort B's controller.
+          const prevalidateRunId = `${runId}-prevalidate-race`;
+          await workflows.persistWorkflowSnapshot({
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            runId: prevalidateRunId,
+            snapshot: {
+              runId: prevalidateRunId,
+              status: 'running',
+              executionGeneration: 'gen-preval-a',
+              value: {},
+              context: {
+                input: {
+                  __workflowKind: 'durable-agent',
+                  runId: prevalidateRunId,
+                  agentId: 'sibling-agent-a',
+                  runtimeBindingId: 'binding-preval-a',
+                },
+              },
+              serializedStepGraph: [],
+              activePaths: [],
+              activeStepsPath: {},
+              suspendedPaths: {},
+              resumeLabels: {},
+              waitingPaths: {},
+              timestamp: Date.now(),
+            } as any,
+          });
+          for (const replacementCase of [
+            { label: 'same-agent new binding', agentId: 'sibling-agent-a', runtimeBindingId: 'binding-preval-b' },
+            { label: 'unattributed new binding', agentId: undefined, runtimeBindingId: 'binding-preval-unattr' },
+          ] as const) {
+            const ctrlA = new AbortController();
+            const ctrlB = new AbortController();
+            setRunRegistryEntry(
+              prevalidateRunId,
+              {
+                isPlaceholder: true,
+                runtimeBindingId: 'binding-preval-a',
+                abortController: ctrlA,
+                abortSignal: ctrlA.signal,
+              } as any,
+              sharedMastra,
+            );
+            const origGetRun = workflows.getWorkflowRunById.bind(workflows);
+            let atRead!: () => void;
+            const readEntered = new Promise<void>(resolve => {
+              atRead = resolve;
+            });
+            let releaseRead!: () => void;
+            const readGate = new Promise<void>(resolve => {
+              releaseRead = resolve;
+            });
+            const readSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockImplementation(async args => {
+              if (args.runId === prevalidateRunId) {
+                atRead();
+                await readGate;
+              }
+              return origGetRun(args);
+            });
+            try {
+              const ackPromise = agentA.__abortRunAcknowledged(prevalidateRunId);
+              await readEntered;
+              // Replace A with B while storage validation is in flight.
+              deleteRunRegistryEntry(prevalidateRunId, sharedMastra);
+              setRunRegistryEntry(
+                prevalidateRunId,
+                {
+                  ...(replacementCase.agentId ? { agentId: replacementCase.agentId } : {}),
+                  runtimeBindingId: replacementCase.runtimeBindingId,
+                  abortController: ctrlB,
+                  abortSignal: ctrlB.signal,
+                } as any,
+                sharedMastra,
+              );
+              releaseRead();
+              expect(await ackPromise, replacementCase.label).toBe(false);
+              expect(ctrlB.signal.aborted, replacementCase.label).toBe(false);
+            } finally {
+              releaseRead();
+              readSpy.mockRestore();
+              deleteRunRegistryEntry(prevalidateRunId, sharedMastra);
+            }
+          }
+
+          // Production threadless resumes (both approveToolCall -> agent.ts:16834 and approveToolCallGenerate ->
+          // agent.ts:2161): a plain sibling agent sharing the same Mastra bus pauses inside #execute right after
+          // prepareRunOptions (which omits abortHandoff on resumes) with no memory/thread; sibling durable agentA
+          // sharing the bus must not abort its prepared signal.
+          let pausePlainInstructions = false;
+          let atResumePrep!: () => void;
+          let resumePrepEntered = new Promise<void>(resolve => {
+            atResumePrep = resolve;
+          });
+          let releaseResumePrep!: () => void;
+          let resumePrepGate = new Promise<void>(resolve => {
+            releaseResumePrep = resolve;
+          });
+          const plainTransfer = createTool({
+            id: 'transfer',
+            description: 'Transfer an approved amount',
+            inputSchema: z.object({ amount: z.number() }),
+            requireApproval: true,
+            execute: async ({ amount }) => {
+              transfers.push(amount);
+              return { transferred: amount };
+            },
+          });
+          const plainModel = new MockLanguageModelV2({
+            doStream: approvalModel().doStream,
+            doGenerate: async () => ({
+              rawCall: { rawPrompt: null, rawSettings: {} },
+              finishReason: 'stop',
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              content: [{ type: 'text', text: 'done' }],
+              warnings: [],
+            }),
+          });
+          const plainAgentB = new Agent({
+            id: 'sibling-plain-agent-b',
+            name: 'Sibling Plain Agent B',
+            instructions: async () => {
+              if (pausePlainInstructions) {
+                pausePlainInstructions = false;
+                atResumePrep();
+                await resumePrepGate;
+              }
+              return 'Transfer money once approved.';
+            },
+            model: plainModel,
+            tools: { transfer: plainTransfer },
+          });
+          sharedMastra.addAgent(plainAgentB, 'plainAgentB');
+          for (const [mode, amount] of [
+            ['stream', 13],
+            ['generate', 17],
+          ] as const) {
+            const threadlessRunId = `${runId}-threadless-resume-${mode}`;
+            resumePrepEntered = new Promise<void>(resolve => {
+              atResumePrep = resolve;
+            });
+            resumePrepGate = new Promise<void>(resolve => {
+              releaseResumePrep = resolve;
+            });
+            const threadlessStart = await plainAgentB.stream(`Transfer ${amount}`, { runId: threadlessRunId });
+            try {
+              let sawApproval = false;
+              for await (const chunk of threadlessStart.fullStream) {
+                if (chunk.type === 'tool-call-approval') sawApproval = true;
+              }
+              expect(sawApproval).toBe(true);
+              let resumePreparedSignal: AbortSignal | undefined;
+              const origPrepare = agentThreadStreamRuntime.prepareRunOptions.bind(agentThreadStreamRuntime);
+              const prepareSpy = vi
+                .spyOn(agentThreadStreamRuntime, 'prepareRunOptions')
+                .mockImplementation((opts, bus, handoffAgent, cleanupAbortedRun, ownerAgentId) => {
+                  const res = origPrepare(opts, bus, handoffAgent, cleanupAbortedRun, ownerAgentId);
+                  if (opts.runId === threadlessRunId) resumePreparedSignal = res.abortSignal;
+                  return res;
+                });
+              try {
+                pausePlainInstructions = true;
+                const resumePromise =
+                  mode === 'stream'
+                    ? plainAgentB.approveToolCall({ runId: threadlessRunId, toolCallId: TOOL_CALL_ID })
+                    : plainAgentB.approveToolCallGenerate({ runId: threadlessRunId, toolCallId: TOOL_CALL_ID });
+                await Promise.race([
+                  resumePrepEntered,
+                  resumePromise.then(
+                    () => {
+                      throw new Error(`plainAgentB threadless ${mode} resume settled before instructions gate`);
+                    },
+                    err => {
+                      throw err;
+                    },
+                  ),
+                ]);
+                const plainBus = plainAgentB.getPubSub()!;
+                expect(resumePreparedSignal, mode).toBeDefined();
+                expect(resumePreparedSignal?.aborted, mode).toBe(false);
+                expect(agentThreadStreamRuntime.getThreadRunAgentId(threadlessRunId, plainBus), mode).toBe(
+                  'sibling-plain-agent-b',
+                );
+                if (engine === 'native-default') {
+                  expect(agentA.getPubSub(), mode).toBe(plainBus);
+                }
+
+                // Sibling durable agentA sharing the exact same bus tries acknowledged abort while
+                // plainAgentB's threadless resume is prepared (also exercise direct runtime abortRun
+                // with expectedAgentId on plainBus so both durable & native-default cover the exact bus).
+                expect(await agentA.__abortRunAcknowledged(threadlessRunId), mode).toBe(false);
+                expect(
+                  agentThreadStreamRuntime.abortRun(threadlessRunId, plainBus, {
+                    expectedAgentId: 'sibling-agent-a',
+                  }),
+                  mode,
+                ).toBe(false);
+                expect(resumePreparedSignal?.aborted, mode).toBe(false);
+
+                releaseResumePrep();
+                const resumed = await resumePromise;
+                expect(await resumed.text, mode).toContain('done');
+                expect(transfers, mode).toContain(amount);
+              } finally {
+                pausePlainInstructions = false;
+                releaseResumePrep();
+                prepareSpy.mockRestore();
+              }
+            } finally {
+              (threadlessStart as any)?.cleanup?.();
+            }
+          }
+
           // Agent B's parked run remains completely live and approves cleanly.
           expect(await answerOf(approve(agentB, { memory: MEMORY }))).toContain('finish');
-          expect(transfers).toEqual([11]);
+          expect(transfers).toContain(11);
         } finally {
           publishSpy.mockRestore();
           cancelSpyA.mockRestore();
@@ -2096,6 +2324,38 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           }
         });
 
+        // 2c. Initial strict read sees generationless legacy unbound A, then same-agent generation-bearing
+        // unbound B replaces A before `#cancelParkedRow`: must fail closed and leave B suspended.
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId,
+          snapshot: legacySnapA('gen-unbound-b-2c') as any,
+        });
+        expect(
+          await (agent as any).executionEngine.cancelParkedRun(runId, undefined, {
+            expectedAgentId: 'teller',
+            requireUnbound: true,
+          }),
+        ).toBe(false);
+        await onOtherServer(async other => {
+          const getRunOnceSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce({
+            runId,
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            snapshot: legacySnapA(undefined),
+          } as any);
+          try {
+            expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+            const after = await workflows.loadWorkflowSnapshot({
+              workflowName: DurableStepIds.AGENTIC_LOOP,
+              runId,
+            });
+            expect(after?.status).toBe('suspended');
+            expect(after?.executionGeneration).toBe('gen-unbound-b-2c');
+          } finally {
+            getRunOnceSpy.mockRestore();
+          }
+        });
+
         // 3. Initial strict read sees legacy unbound A, then storage transitions to RUNNING foreign B
         // before cancellation/verification: __abortRunAcknowledged MUST NOT issue a bare-runId remote abort.
         await workflows.persistWorkflowSnapshot({
@@ -2122,6 +2382,35 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           } finally {
             getRunOnceSpy.mockRestore();
             await unsubForeign();
+          }
+        });
+
+        // 3b. Running stored legacy unbound A (same agent, valid generation, no runtimeBindingId):
+        // cancellation loses to running A, and exact remote targeting cannot be established over the bare
+        // runId topic, so __abortRunAcknowledged MUST fail closed without publishing an identity-free abort.
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId,
+          snapshot: {
+            ...legacySnapA('gen-legacy-running-3b'),
+            status: 'running',
+          } as any,
+        });
+        await onOtherServer(async other => {
+          let unboundListenerCalled = false;
+          const unsubUnbound = await subscribeToAbortRequests(other.agent.getPubSub()!, runId, () => {
+            unboundListenerCalled = true;
+          });
+          const publishSpy = vi.spyOn(other.agent.getPubSub()!, 'publish');
+          try {
+            expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+            expect(unboundListenerCalled).toBe(false);
+            expect(
+              publishSpy.mock.calls.filter(([, ev]) => ev?.type === AgentControlEventTypes.ABORT_REQUEST),
+            ).toHaveLength(0);
+          } finally {
+            publishSpy.mockRestore();
+            await unsubUnbound();
           }
         });
 
@@ -2158,6 +2447,339 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             await unsubForeign();
           }
         });
+
+        // 5. Replacement B installs a live registry remoteAbortListener WHILE A's announceCanceledRun
+        // terminal publication is blocked: A's cleanup must NOT detach B's listener (verified via
+        // requestBoundAcknowledgedAbort reaching B's listener after A settles).
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId,
+          snapshot: legacySnapA('gen-legacy-a-5') as any,
+        });
+        await onOtherServer(async other => {
+          const otherBus = other.agent.getPubSub()!;
+          const rawOtherBus = otherBus.__rawBus();
+          const origPublish = rawOtherBus.publish.bind(rawOtherBus);
+          let atAbortPublish!: () => void;
+          const abortPublishEntered = new Promise<void>(resolve => {
+            atAbortPublish = resolve;
+          });
+          let releaseAbortPublish!: () => void;
+          const abortPublishGate = new Promise<void>(resolve => {
+            releaseAbortPublish = resolve;
+          });
+          let holdOnce = true;
+          const publishSpy = vi.spyOn(rawOtherBus, 'publish').mockImplementation(async (topic, event, options) => {
+            if (holdOnce && topic === AGENT_STREAM_TOPIC(runId) && event?.type === AgentStreamEventTypes.ABORT) {
+              holdOnce = false;
+              atAbortPublish();
+              await abortPublishGate;
+            }
+            return origPublish(topic, event, options);
+          });
+          try {
+            const ackPromise = other.agent.__abortRunAcknowledged(runId);
+            await abortPublishEntered;
+
+            // While A's terminal publication is in flight, replacement B installs a registry listener.
+            await ensureRemoteAbortListener(
+              otherBus,
+              runId,
+              'binding-replacement-b-5',
+              other.mastra,
+              undefined,
+              'other-agent',
+            );
+            const entryB = getRunRegistryEntry(runId, other.mastra);
+            expect(entryB?.remoteAbortListener).toBeDefined();
+            expect(entryB?.abortController?.signal.aborted).toBe(false);
+
+            releaseAbortPublish();
+            expect(await ackPromise).toBe(true);
+
+            // Replacement B's listener must still be attached and responsive after A's cleanup finishes.
+            expect(getRunRegistryEntry(runId, other.mastra)).toBe(entryB);
+            expect(entryB?.remoteAbortListener).toBeDefined();
+            expect(entryB?.abortController?.signal.aborted).toBe(false);
+            expect(await requestBoundAcknowledgedAbort(otherBus, runId, 'binding-replacement-b-5')).toBe(true);
+            expect(entryB?.abortController?.signal.aborted).toBe(true);
+          } finally {
+            releaseAbortPublish();
+            publishSpy.mockRestore();
+            getRunRegistryEntry(runId, other.mastra)?.cleanup?.();
+            deleteRunRegistryEntry(runId, other.mastra);
+          }
+        });
+      },
+    );
+
+    it.runIf(engine === 'native-evented' && storageVersion === 2)(
+      'protects replacement stored signal queue and produced thread target on real evented legacy unbound cancellation',
+      async () => {
+        const workflows = (await storage.getStore('workflows'))!;
+        const memoryStore = (await storage.getStore('memory'))!;
+        const threadA = `thread-signal-a-${runId}`;
+        const threadB = `thread-signal-b-${runId}`;
+        await memoryStore.saveThread({
+          thread: {
+            id: threadA,
+            resourceId: 'customer',
+            title: 'A',
+            metadata: {},
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        });
+        await memoryStore.saveThread({
+          thread: {
+            id: threadB,
+            resourceId: 'customer',
+            title: 'B',
+            metadata: {},
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        });
+        await memoryStore.setSignalRun({ threadId: threadB, runId });
+        await memoryStore.enqueuePendingSignal({
+          toRunId: runId,
+          message: {
+            id: `sig-b-${runId}`,
+            role: 'signal',
+            threadId: threadB,
+            resourceId: 'customer',
+            createdAt: new Date(),
+            content: { format: 2, parts: [{ type: 'text', text: 'still active for B' }] },
+          } as any,
+        });
+
+        const legacySnapA = {
+          runId,
+          status: 'suspended' as const,
+          executionGeneration: 'gen-evented-legacy-a',
+          value: {},
+          context: {
+            input: {
+              __workflowKind: 'durable-agent',
+              runId,
+              agentId: 'teller',
+              signalsStored: true,
+              state: { threadId: threadA, resourceId: 'customer' },
+            },
+          },
+          serializedStepGraph: [],
+          activePaths: [],
+          activeStepsPath: {},
+          suspendedPaths: {},
+          resumeLabels: {},
+          waitingPaths: {},
+          timestamp: Date.now(),
+        };
+
+        const replacementClaimCtx = new RequestContext();
+        setExecutionClaim(replacementClaimCtx, runId, {
+          executionId: 'exec-b-produced',
+          generation: 9,
+          threadStream: {
+            streamId: 'stream-b-produced',
+            mode: 'produced',
+            resourceId: 'customer',
+            threadId: threadB,
+          },
+        });
+        const replacementSnapB = {
+          runId,
+          status: 'suspended' as const,
+          executionGeneration: 'gen-evented-replacement-b',
+          value: {},
+          requestContext: Object.fromEntries(replacementClaimCtx.entries()),
+          context: {
+            input: {
+              __workflowKind: 'durable-agent',
+              runId,
+              agentId: 'teller',
+              runtimeBindingId: 'binding-evented-b',
+              signalsStored: true,
+              state: { threadId: threadB, resourceId: 'customer' },
+            },
+          },
+          serializedStepGraph: [],
+          activePaths: [],
+          activeStepsPath: {},
+          suspendedPaths: {},
+          resumeLabels: {},
+          waitingPaths: {},
+          timestamp: Date.now(),
+        };
+
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId,
+          snapshot: legacySnapA as any,
+        });
+
+        await onOtherServer(
+          async other => {
+            // Do NOT mock closeParkedStoredSignals: exercise the REAL evented closeParkedStoredSignalRun!
+            // Swap in replacement B immediately after updateWorkflowState cancels A, before signal closure reads storage.
+            const origUpdate = workflows.updateWorkflowState.bind(workflows);
+            let swapped = false;
+            const updateSpy = vi.spyOn(workflows, 'updateWorkflowState').mockImplementation(async args => {
+              const res = await origUpdate(args);
+              if (!swapped && args.runId === runId && res?.status === 'canceled') {
+                swapped = true;
+                await workflows.persistWorkflowSnapshot({
+                  workflowName: DurableStepIds.AGENTIC_LOOP,
+                  runId,
+                  snapshot: replacementSnapB as any,
+                });
+              }
+              return res;
+            });
+            const closeSignalSpy = vi.spyOn(memoryStore, 'closeSignalRun');
+            const producedEndSpy = vi.spyOn(agentThreadStreamRuntime, 'publishProducedEnd');
+            try {
+              expect(await other.agent.__abortRunAcknowledged(runId)).toBe(true);
+              expect(swapped).toBe(true);
+              // B's active signal queue must NOT have been closed by A's canceled signal closure.
+              expect(closeSignalSpy).not.toHaveBeenCalled();
+              expect(await memoryStore.getSignalRun({ threadId: threadB })).toBe(runId);
+              expect((await memoryStore.listPendingSignals({ threadId: threadB })).map(m => m.id)).toContain(
+                `sig-b-${runId}`,
+              );
+              // B's produced thread stream must NOT receive A's canceled terminal.
+              expect(producedEndSpy).not.toHaveBeenCalled();
+            } finally {
+              producedEndSpy.mockRestore();
+              closeSignalSpy.mockRestore();
+              updateSpy.mockRestore();
+            }
+          },
+          { memory: true },
+        );
+
+        // Part B: With a cross-process bus (`#producesThreadStream(false) === true`), cancel legacy A
+        // carrying produced claim `stream-a-produced` (gen 1) and pause its produced thread write while
+        // replacement B installs a higher-generation produced claim `stream-b-produced` (gen 9) and a live
+        // registry listener. Assert A's terminal ends ONLY `stream-a-produced`, NEVER `stream-b-produced`,
+        // and leaves B's registry listener intact.
+        const producedRunId = `${runId}-produced-target`;
+        const crossProcessBus = new EventEmitterPubSub();
+        Object.defineProperty(crossProcessBus, 'deliversAcrossProcesses', { value: true });
+        const crossServer = createServer(crossProcessBus, { memory: true });
+        const claimCtxA = new RequestContext();
+        setExecutionClaim(claimCtxA, producedRunId, {
+          executionId: 'exec-a-produced',
+          generation: 1,
+          threadStream: {
+            streamId: 'stream-a-produced',
+            mode: 'produced',
+            resourceId: 'customer',
+            threadId: threadA,
+          },
+        });
+        const claimCtxB = new RequestContext();
+        setExecutionClaim(claimCtxB, producedRunId, {
+          executionId: 'exec-b-produced',
+          generation: 9,
+          threadStream: {
+            streamId: 'stream-b-produced',
+            mode: 'produced',
+            resourceId: 'customer',
+            threadId: threadB,
+          },
+        });
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId: producedRunId,
+          snapshot: {
+            ...legacySnapA,
+            runId: producedRunId,
+            executionGeneration: 'gen-evented-produced-a',
+            requestContext: Object.fromEntries(claimCtxA.entries()),
+            context: {
+              input: {
+                __workflowKind: 'durable-agent',
+                runId: producedRunId,
+                agentId: 'teller',
+              },
+            },
+          } as any,
+        });
+        const origCrossPublish = crossProcessBus.publish.bind(crossProcessBus);
+        const origPublishProducedEnd = agentThreadStreamRuntime.publishProducedEnd.bind(agentThreadStreamRuntime);
+        let atProducedWrite!: () => void;
+        const producedWriteEntered = new Promise<void>(resolve => {
+          atProducedWrite = resolve;
+        });
+        let releaseProducedWrite!: () => void;
+        const producedWriteGate = new Promise<void>(resolve => {
+          releaseProducedWrite = resolve;
+        });
+        let holdProducedPublish = true;
+        const endedStreamIds: string[] = [];
+        const publishSpy = vi.spyOn(crossProcessBus, 'publish').mockImplementation(async (topic, event, options) => {
+          if (
+            holdProducedPublish &&
+            topic === AGENT_STREAM_TOPIC(producedRunId) &&
+            event?.type === AgentStreamEventTypes.ABORT
+          ) {
+            holdProducedPublish = false;
+            atProducedWrite();
+            await producedWriteGate;
+          }
+          return origCrossPublish(topic, event, options);
+        });
+        const endSpy = vi
+          .spyOn(agentThreadStreamRuntime, 'publishProducedEnd')
+          .mockImplementation(async (bus, target, payload) => {
+            if (payload.runId === producedRunId) endedStreamIds.push(payload.streamId);
+            return origPublishProducedEnd(bus, target, payload);
+          });
+        try {
+          const ackPromise = crossServer.agent.__abortRunAcknowledged(producedRunId);
+          await producedWriteEntered;
+
+          // Replace storage with higher-generation produced B and install B's live listener while A's terminal is blocked.
+          await workflows.persistWorkflowSnapshot({
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            runId: producedRunId,
+            snapshot: {
+              ...replacementSnapB,
+              runId: producedRunId,
+              requestContext: Object.fromEntries(claimCtxB.entries()),
+              context: {
+                input: {
+                  __workflowKind: 'durable-agent',
+                  runId: producedRunId,
+                  agentId: 'teller',
+                  runtimeBindingId: 'binding-produced-b',
+                },
+              },
+            } as any,
+          });
+          await ensureRemoteAbortListener(
+            crossProcessBus,
+            producedRunId,
+            'binding-produced-b',
+            crossServer.mastra,
+            undefined,
+            'teller',
+          );
+
+          releaseProducedWrite();
+          expect(await ackPromise).toBe(true);
+          expect(endedStreamIds).toEqual(['stream-a-produced']);
+          expect(await requestBoundAcknowledgedAbort(crossProcessBus, producedRunId, 'binding-produced-b')).toBe(true);
+        } finally {
+          releaseProducedWrite();
+          endSpy.mockRestore();
+          publishSpy.mockRestore();
+          getRunRegistryEntry(producedRunId, crossServer.mastra)?.cleanup?.();
+          deleteRunRegistryEntry(producedRunId, crossServer.mastra);
+          await crossServer.mastra.shutdown();
+          await crossProcessBus.close();
+        }
       },
     );
   },

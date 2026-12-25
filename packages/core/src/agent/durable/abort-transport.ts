@@ -130,6 +130,7 @@ export async function requestBoundAcknowledgedAbort(
   });
   const exchange = (async () => {
     await subscribed;
+    if (timedOut) return false;
     await pubsub.publish(AGENT_CONTROL_TOPIC(runId, runtimeBindingId), {
       type: AgentControlEventTypes.ABORT_REQUEST,
       runId,
@@ -259,8 +260,12 @@ export async function ensureRemoteAbortListener(
  * and its run record stay until cleanupTimeoutMs. Must not be called for a
  * suspended run, which still needs to hear aborts once resumed. See #30479.
  */
-export async function releaseRemoteAbortListener(runId: string, mastra?: Mastra): Promise<void> {
-  const entry = getRunRegistryEntry(runId, mastra);
+export async function releaseRemoteAbortListener(
+  runId: string,
+  mastra?: Mastra,
+  expectedEntry?: RunRegistryEntry,
+): Promise<void> {
+  const entry = expectedEntry ?? getRunRegistryEntry(runId, mastra);
   const listener = entry?.remoteAbortListener;
   if (!entry || !listener) return;
   entry.remoteAbortListener = undefined;
