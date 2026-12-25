@@ -1332,12 +1332,14 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               saveQueueManager: rebuilt.saveQueueManager,
               inputProcessors: rebuilt.inputProcessors,
               llmRequestInputProcessors: rebuilt.llmRequestInputProcessors,
+              // Unbound worker executions must not share a mutable placeholder entry across runs;
+              // hold this step's freshly rebuilt dependencies and processor runner locally.
+              // Background task fields are intentionally omitted so unbound workers fall back to
+              // synchronous tool execution rather than dispatching unreconcilable background tasks.
               outputProcessors: rebuilt.outputProcessors,
               errorProcessors: rebuilt.errorProcessors,
               processorStates: rebuilt.processorStates,
               agent: rebuilt.agent,
-              backgroundTaskManager: rebuilt.backgroundTaskManager,
-              backgroundTasksConfig: rebuilt.backgroundTasksConfig,
               requestContext: rebuilt.requestContext,
               requestContextRebuilt: true,
             } as RunRegistryEntry;
@@ -1640,6 +1642,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         (msg.content?.parts ?? []).some(
           part => part?.type === 'tool-invocation' && part.toolInvocation?.toolCallId === toolCallId,
         );
+      let recoveredOmSourceWriteGuard = agentOptions.observationalMemorySourceWriteGuard;
+      const attachOmSourceWriteGuard = (list: MessageList) => {
+        if (recoveredOmSourceWriteGuard) {
+          list.setObservationalMemorySourceWriteGuard(recoveredOmSourceWriteGuard);
+        }
+        return list;
+      };
       // This process's copy of the conversation is current only if it holds this call. The model step that made
       // the call may have run on another worker, leaving here the copy of an earlier step or none.
       const holdsCall = !!messageList?.get.all.db().some(hasInvocation);
@@ -1653,11 +1662,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           const invocation = [...messages].reverse().find(hasInvocation);
           if (invocation) messageList.add(invocation, 'memory');
         } else if (messages.length) {
-          resumeMessageList = createRunMessageList({
-            mastra,
-            threadId: state.threadId,
-            resourceId: state.resourceId,
-          }).add(messages, 'memory');
+          resumeMessageList = attachOmSourceWriteGuard(
+            createRunMessageList({
+              mastra,
+              threadId: state.threadId,
+              resourceId: state.resourceId,
+            }),
+          ).add(messages, 'memory');
         }
       }
       // Replayed step transcripts supply context only, not messages to persist.
@@ -1665,6 +1676,12 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       if (!contextMessageList) {
         const llmOutput = await readLLMOutput();
         const messageListState = await readMessageListState(params, llmOutput ?? {});
+        if (messageListState?.memoryInfo?.observationalMemorySourceWriteGuard) {
+          recoveredOmSourceWriteGuard ??= messageListState.memoryInfo.observationalMemorySourceWriteGuard;
+          if (resumeMessageList && recoveredOmSourceWriteGuard) {
+            resumeMessageList.setObservationalMemorySourceWriteGuard(recoveredOmSourceWriteGuard);
+          }
+        }
         if (messageListState) {
           contextMessageList = createRunMessageList({
             mastra,
@@ -1715,11 +1732,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           if (invocation) {
             // Replayed context is not new output. Seed only the invocation that owns the
             // questions, so adding data parts marks that one message for persistence.
-            messagesToFlush = createRunMessageList({
-              mastra,
-              threadId: state?.threadId,
-              resourceId: state?.resourceId,
-            }).add(invocation, 'memory');
+            messagesToFlush = attachOmSourceWriteGuard(
+              createRunMessageList({
+                mastra,
+                threadId: state?.threadId,
+                resourceId: state?.resourceId,
+              }),
+            ).add(invocation, 'memory');
           }
         }
         if (
@@ -1940,15 +1959,21 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         approvalArgs?: unknown;
       }) => {
         let metadataMessageList = messageList ?? resumeMessageList;
-        if (!metadataMessageList && contextMessageList) {
+        if ((!metadataMessageList || !metadataMessageList.get.all.db().some(hasInvocation)) && contextMessageList) {
           const invocation = [...contextMessageList.get.all.db()].reverse().find(hasInvocation);
           if (invocation) {
-            resumeMessageList = createRunMessageList({
-              mastra,
-              threadId: state?.threadId,
-              resourceId: state?.resourceId,
-            }).add(invocation, 'memory');
-            metadataMessageList = resumeMessageList;
+            if (metadataMessageList) {
+              metadataMessageList.add(invocation, 'memory');
+            } else {
+              resumeMessageList = attachOmSourceWriteGuard(
+                createRunMessageList({
+                  mastra,
+                  threadId: state?.threadId,
+                  resourceId: state?.resourceId,
+                }),
+              ).add(invocation, 'memory');
+              metadataMessageList = resumeMessageList;
+            }
           }
         }
         if (!metadataMessageList) return;
@@ -2493,6 +2518,21 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           };
         }
 
+        // Recheck run abort after asynchronous approval evaluation (`toolApprovalRequirement` and
+        // `runBeforeApprovalChecks`) so a run cancelled or timed out in that window does not
+        // persist pending approval metadata, emit prompts, or suspend.
+        const postApprovalAbortSignal = getRunAbortSignal();
+        if (postApprovalAbortSignal?.aborted) {
+          return {
+            ...typedInput,
+            args,
+            ...resumeTarget,
+            result: TOOL_ABORT_NOTICE,
+            aborted: true,
+            ...runStopOf(postApprovalAbortSignal, postApprovalAbortSignal),
+          };
+        }
+
         // One approval schema for every engine (loop/shared/approval-schema).
         const resumeSchema = approvalResumeSchema;
 
@@ -2770,7 +2810,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             initData.agentId,
           );
           registryEntry =
-            getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined) ?? registryEntry;
+            getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined) ?? registryEntry;
         } catch (error) {
           logger?.warn?.('Failed to subscribe to cross-process abort requests', {
             runId,
@@ -3467,13 +3507,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                     } catch {
                       attemptDecision = 'deny';
                     }
-                    if (registryEntry?.abortSignal?.aborted || taskContext?.abortSignal?.aborted) {
+                    if (toolAbortSignal?.aborted || taskContext?.abortSignal?.aborted) {
+                      const abortedSignal = taskContext?.abortSignal?.aborted
+                        ? taskContext.abortSignal
+                        : toolAbortSignal;
                       throw (
-                        (
-                          (taskContext?.abortSignal ?? registryEntry?.abortSignal) as
-                            | (AbortSignal & { reason?: unknown })
-                            | undefined
-                        )?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+                        (abortedSignal as (AbortSignal & { reason?: unknown }) | undefined)?.reason ??
+                        new DOMException('The operation was aborted.', 'AbortError')
                       );
                     }
                     if (attemptDecision !== undefined && attemptDecision !== 'allow') {

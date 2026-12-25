@@ -537,7 +537,9 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       // For legacy unbound worker executions (`runtimeBindingId === undefined`), hold this
       // step's freshly resolved runtime dependencies locally so streaming/terminal/error
       // processors run with this execution's own state without reading or mutating any shared
-      // unbound placeholder in `globalRunRegistry`.
+      // unbound placeholder in `globalRunRegistry`. Background task fields are intentionally
+      // omitted so unbound workers fall back to synchronous tool execution when cross-step
+      // completion tracking is unavailable.
       const stepLocalUnboundEntry: RunRegistryEntry = {
         isPlaceholder: true,
         ...(agentId ? { agentId } : {}),
@@ -553,8 +555,6 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         errorProcessors: resolved.errorProcessors,
         processorStates: resolved.processorStates,
         agent: resolved.agent,
-        backgroundTaskManager: resolved.backgroundTaskManager,
-        backgroundTasksConfig: resolved.backgroundTasksConfig,
         requestContext: resolved.requestContext,
         requestContextRebuilt: true,
       } as RunRegistryEntry;
@@ -1013,7 +1013,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
           latestModelSpanData = capturedModelSpanData;
           hasSnapshottedModelSpanData = true;
         }
-        const registryEntry = getBoundRunRegistryEntry(
+        const registryEntry = getReusableRunRegistryEntry(
           runId,
           typedInput.runtimeBindingId,
           mastra as Mastra | undefined,
@@ -1046,9 +1046,14 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
 
       // Input queued while this step's model request has produced only reasoning cancels
       // the request (not the run), and the step returns so the loop asks again with that input.
-      // Bound read (fork): draining consumes queued input, so a reused caller
-      // runId must never drain or interrupt another execution's signals.
-      const signalRegistry = getBoundRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined);
+      // Reusable read (fork): draining consumes queued input, so a reused caller
+      // runId must never drain or interrupt another execution's signals through an unbound placeholder.
+      const signalRegistry = getReusableRunRegistryEntry(
+        runId,
+        typedInput.runtimeBindingId,
+        mastra as Mastra | undefined,
+      );
+      const hintRegistry = getBoundRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined);
       const interruption = new AbortController();
       let interruptionOutcome: SpanTermination = { outcome: 'interrupted', stopReason: 'signal_received' };
       let interruptible = false;
@@ -1075,9 +1080,9 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       // announcement, so a claim that missed one only ran too early.
       const hintedSignalIds = new Set<string>();
       // A worker has no queue listener, but hints and late processor signals still reach a storage-backed run's step.
-      const listensForSignals = !!stopListening || (!!signalRegistry && typedInput.signalsStored === true);
-      if (signalRegistry && typedInput.signalsStored) {
-        signalRegistry.interruptStepForSignals = interruptForSignals;
+      const listensForSignals = !!stopListening || (!!hintRegistry && typedInput.signalsStored === true);
+      if (hintRegistry && typedInput.signalsStored) {
+        hintRegistry.interruptStepForSignals = interruptForSignals;
         // The hint carries only the id: the next request's claim reads the row itself.
         const onSignalAvailable = (signalId: string) => {
           if (!interruptible) {
@@ -1089,7 +1094,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
           // taken at the next drain point instead of cutting the request.
           if (!isInTranscript(signalId)) interruptForSignals([{ id: signalId }]);
         };
-        signalRegistry.onSignalAvailable = onSignalAvailable;
+        hintRegistry.onSignalAvailable = onSignalAvailable;
         // A bound abort listener only consumes the execution-specific topic.
         // Stored signal hints use the shared run topic. Never accept a run-id-only
         // abort there on behalf of a bound execution.
@@ -1100,7 +1105,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
                 runId,
                 () => false,
                 signalId => {
-                  if (signalRegistry.onSignalAvailable === onSignalAvailable) onSignalAvailable(signalId);
+                  if (hintRegistry.onSignalAvailable === onSignalAvailable) onSignalAvailable(signalId);
                 },
               ).catch(error => {
                 logger?.warn?.('Failed to subscribe to stored signal notifications', { runId, error });
@@ -1108,11 +1113,19 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
               })
             : undefined;
         // A signal stored after this step ended must not interrupt a request it no longer makes.
+        // Clear matching callbacks on both the captured object and the live registry slot in case
+        // an unbound placeholder was replaced mid-step and inherited these closures.
         stepLifetime.onClose = () => {
-          if (signalRegistry.interruptStepForSignals === interruptForSignals) {
-            delete signalRegistry.interruptStepForSignals;
+          const currentEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined);
+          for (const target of [hintRegistry, currentEntry]) {
+            if (!target) continue;
+            if (target.interruptStepForSignals === interruptForSignals) {
+              delete target.interruptStepForSignals;
+            }
+            if (target.onSignalAvailable === onSignalAvailable) {
+              delete target.onSignalAvailable;
+            }
           }
-          if (signalRegistry.onSignalAvailable === onSignalAvailable) delete signalRegistry.onSignalAvailable;
           void stopHints?.().catch(error =>
             logger?.warn?.('Failed to release stored signal notifications', { runId, error }),
           );
@@ -1134,7 +1147,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         ownership?.throwIfLost();
         stopListening?.();
         endAttemptSpans?.();
-        for (const state of signalRegistry?.processorStates?.values() ?? []) {
+        for (const state of getStepRuntimeEntry()?.processorStates?.values() ?? []) {
           state.streamParts.splice(processorPartCounts.get(state) ?? 0);
         }
         if (pubsub) {
@@ -1273,7 +1286,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       const missedHint = [...hintedSignalIds].find(id => !soughtSignalIds.has(id) && !isInTranscript(id));
       if (missedHint) interruptForSignals([{ id: missedHint }]);
       const processorPartCounts = new Map<ProcessorState, number>(
-        [...(signalRegistry?.processorStates?.values() ?? [])].map(state => [state, state.streamParts.length]),
+        [...(getStepRuntimeEntry()?.processorStates?.values() ?? [])].map(state => [state, state.streamParts.length]),
       );
       if (pubsub) {
         for (const signal of [...initialEchoes, ...admittedSignals]) {
@@ -1442,7 +1455,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
 
             // The run's first pair comes from the run's constants and the iteration state (seeded in
             // preparation.ts); a resume or recovery carries its own pair on the request context.
-            const resumeRegistry = getBoundRunRegistryEntry(
+            const resumeRegistry = getReusableRunRegistryEntry(
               runId,
               typedInput.runtimeBindingId,
               mastra as Mastra | undefined,

@@ -41,6 +41,7 @@ import type {
   DurableAgenticExecutionOutput,
   SerializableDurableState,
 } from '../../types';
+import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
 import { rebuildRunToolsFromMastra, resolveRuntimeDependencies } from '../../utils/resolve-runtime';
 import { readMessageListState, storeMessageListState } from '../shared/message-list-state';
 import { loadRunConstants } from '../shared/run-constants';
@@ -583,6 +584,7 @@ export function createDurableLLMMappingStep() {
       // processor or payload transform could otherwise redact/block the tool
       // result. Those policies retain the ordinary model continuation path.
       const terminalDeliveryIsSafe =
+        !leavesOutputProcessorsToCaller(durableInitData.options, registryEntry, requestContext, _runId) &&
         outputProcessorsAllowTerminalToolResult(effectiveOutputProcessors) &&
         toolPayloadTransformAllowsTerminalToolResult(
           registryEntry?.toolPayloadTransform,
@@ -698,7 +700,7 @@ export function createDurableLLMMappingStep() {
       if (stepSpan) {
         try {
           const pendingPayload = llmOutput.stepFinishPayload as any;
-          const signal = getRunRegistryEntry(_runId, mastra as Mastra | undefined)?.abortSignal ?? params.abortSignal;
+          const signal = runAbortSignal ?? params.abortSignal;
           const abortReason = getAbortReason(signal);
           // A late run abort does not change completed tool work. Only calls
           // that actually observed cancellation interrupt this logical step.

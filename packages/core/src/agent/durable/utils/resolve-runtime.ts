@@ -364,7 +364,7 @@ export function buildFreshUnboundPlaceholderEntry(
   previous: RunRegistryEntry,
   patch: Partial<RunRegistryEntry>,
 ): RunRegistryEntry {
-  const next = {
+  return {
     isPlaceholder: true,
     ...(previous.abortController ? { abortController: previous.abortController } : {}),
     ...(previous.abortSignal ? { abortSignal: previous.abortSignal } : {}),
@@ -377,7 +377,24 @@ export function buildFreshUnboundPlaceholderEntry(
     ...(previous.mastra ? { mastra: previous.mastra } : {}),
     ...patch,
   } as RunRegistryEntry;
-  transferArmedRunDeadline(previous, next);
+}
+
+/**
+ * Publish a fresh unbound placeholder and, ONLY if installation succeeds, transfer armed deadline
+ * ownership and clear cleanup/listener pointers on `previous` so only the installed entry owns teardown.
+ */
+export function replaceUnboundPlaceholderEntry(
+  runId: string,
+  previous: RunRegistryEntry,
+  patch: Partial<RunRegistryEntry>,
+  mastra?: Mastra,
+): RunRegistryEntry {
+  const next = buildFreshUnboundPlaceholderEntry(previous, patch);
+  if (setRunRegistryEntry(runId, next, mastra)) {
+    transferArmedRunDeadline(previous, next);
+    previous.cleanup = undefined;
+    previous.remoteAbortListener = undefined;
+  }
   return next;
 }
 
@@ -1227,19 +1244,20 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
     }
     if (initialRawEntry) {
       if (rebindingUnboundPlaceholder) {
-        const previousListener = initialRawEntry.remoteAbortListener;
-        const previousCleanup = initialRawEntry.cleanup;
-        initialRawEntry.remoteAbortListener = undefined;
-        initialRawEntry.cleanup = undefined;
-        setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra);
-        try {
-          previousCleanup?.();
-        } catch {
-          // Best-effort teardown of superseded unbound placeholder wiring.
+        if (setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra)) {
+          const previousListener = initialRawEntry.remoteAbortListener;
+          const previousCleanup = initialRawEntry.cleanup;
+          initialRawEntry.remoteAbortListener = undefined;
+          initialRawEntry.cleanup = undefined;
+          try {
+            previousCleanup?.();
+          } catch {
+            // Best-effort teardown of superseded unbound placeholder wiring.
+          }
+          if (previousListener) void previousListener.detach().catch(() => {});
         }
-        if (previousListener) void previousListener.detach().catch(() => {});
       } else if (!canReuseEntry) {
-        setRunRegistryEntry(runId, buildFreshUnboundPlaceholderEntry(initialRawEntry, rebuilt), mastra);
+        replaceUnboundPlaceholderEntry(runId, initialRawEntry, rebuilt, mastra);
       } else {
         Object.assign(initialRawEntry, rebuilt);
       }
@@ -1600,22 +1618,23 @@ async function buildRunTools(
     const preserveReusableFields =
       existing !== undefined && (options.runtimeBindingId !== undefined || existing.isPlaceholder !== true);
     if (!existing && isLegacyUnboundPlaceholderForBoundRun(rawExisting, options.runtimeBindingId)) {
-      const previousListener = rawExisting!.remoteAbortListener;
-      const previousCleanup = rawExisting!.cleanup;
-      rawExisting!.remoteAbortListener = undefined;
-      rawExisting!.cleanup = undefined;
       existing = {
         isPlaceholder: true,
         runtimeBindingId: options.runtimeBindingId,
         ...patch,
       } as RunRegistryEntry;
-      setRunRegistryEntry(runId, existing, mastra);
-      try {
-        previousCleanup?.();
-      } catch {
-        // Best-effort teardown of superseded unbound placeholder wiring.
+      if (setRunRegistryEntry(runId, existing, mastra)) {
+        const previousListener = rawExisting!.remoteAbortListener;
+        const previousCleanup = rawExisting!.cleanup;
+        rawExisting!.remoteAbortListener = undefined;
+        rawExisting!.cleanup = undefined;
+        try {
+          previousCleanup?.();
+        } catch {
+          // Best-effort teardown of superseded unbound placeholder wiring.
+        }
+        if (previousListener) void previousListener.detach().catch(() => {});
       }
-      if (previousListener) void previousListener.detach().catch(() => {});
     } else if (existing) {
       if (options.runtimeBindingId !== undefined && existing.runtimeBindingId === undefined) {
         existing.runtimeBindingId = options.runtimeBindingId;
@@ -1624,8 +1643,7 @@ async function buildRunTools(
         // An unbound worker placeholder may hold state and derived caches (`outputProcessorRunner`,
         // `pendingSignalsStore`, etc.) from a prior unbound execution reusing `runId`: replace with
         // a fresh placeholder preserving only abort wiring.
-        existing = buildFreshUnboundPlaceholderEntry(existing, patch);
-        setRunRegistryEntry(runId, existing, mastra);
+        existing = replaceUnboundPlaceholderEntry(runId, existing, patch, mastra);
       } else {
         if (options.rehydrateProcessors && !existing.requestContext) {
           existing.requestContext = resolveRequestContext;

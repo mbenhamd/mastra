@@ -2762,18 +2762,21 @@ describe('drains of a storage-backed run', () => {
         expect(persistedMappingB).toContain('MAPPED_BY_B:RAW_TOOL_VAL');
         expect(persistedMappingB).not.toContain('MAPPED_BY_A:');
 
-        // Swapping an unbound placeholder via `buildFreshUnboundPlaceholderEntry` MUST preserve
-        // `cleanup` and transfer any armed deadline timer ownership across the replacement.
+        // Swapping an unbound placeholder via `replaceUnboundPlaceholderEntry` MUST preserve
+        // single-owner `cleanup` and transfer armed run-deadline timers so clearing/evicting the
+        // replacement actually cancels the timer (proven with fake timers before cleanup).
         const { ensureRemoteAbortListener } = await import('../abort-transport');
         const swapRunId = `unbound-swap-cleanup-${crypto.randomUUID()}`;
         const cleanupSpy = vi.fn();
+        vi.useFakeTimers();
         try {
+          const t0 = Date.now();
           await ensureRemoteAbortListener(
             unboundBus,
             swapRunId,
             undefined,
             dynamicMastra,
-            { at: Date.now() + 60_000, timeoutMs: 60_000 },
+            { at: t0 + 1_000, timeoutMs: 1_000 },
             dynamicAgent.id,
           );
           const seededPlaceholder = globalRunRegistry.get(swapRunId, dynamicMastra)!;
@@ -2795,13 +2798,89 @@ describe('drains of a storage-backed run', () => {
           });
           const swappedPlaceholder = globalRunRegistry.get(swapRunId, dynamicMastra)!;
           expect(swappedPlaceholder).not.toBe(seededPlaceholder);
+          // Single-owner teardown: previous placeholder must no longer own cleanup or listener.
+          expect(seededPlaceholder.cleanup).toBeUndefined();
+          expect(seededPlaceholder.remoteAbortListener).toBeUndefined();
           expect(typeof swappedPlaceholder.cleanup).toBe('function');
-          // Clearing deadline on the swapped entry must succeed without throwing and retain cleanup.
+
+          // Clear deadline on the replacement and advance past the original 1_000ms expiry
+          // BEFORE invoking cleanup: the controller must remain unaborted!
           await ensureRemoteAbortListener(unboundBus, swapRunId, undefined, dynamicMastra, undefined, dynamicAgent.id);
-          swappedPlaceholder.cleanup?.();
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(swappedPlaceholder.abortSignal?.aborted).toBe(false);
+
+          // Rearm a new 1_000ms deadline on the replacement, delete the entry (triggering cleanup),
+          // and advance past the new expiry: cleanup must run once and cancel the new timer!
+          await ensureRemoteAbortListener(
+            unboundBus,
+            swapRunId,
+            undefined,
+            dynamicMastra,
+            { at: Date.now() + 1_000, timeoutMs: 1_000 },
+            dynamicAgent.id,
+          );
+          globalRunRegistry.delete(swapRunId, dynamicMastra);
           expect(cleanupSpy).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(swappedPlaceholder.abortSignal?.aborted).toBe(false);
         } finally {
           globalRunRegistry.delete(swapRunId, dynamicMastra);
+          vi.useRealTimers();
+        }
+
+        // Delayed subscription failure spanning unbound placeholder replacement MUST clear the
+        // dead `remoteAbortListener` from the replacement slot so a subsequent retry re-subscribes.
+        const delayedSubRunId = `unbound-swap-sub-fail-${crypto.randomUUID()}`;
+        let rejectFirstSub!: (err: Error) => void;
+        let subAttempts = 0;
+        const origSub = unboundBus.subscribe.bind(unboundBus);
+        const subSpy = vi.spyOn(unboundBus, 'subscribe').mockImplementation((topic, cb, opts) => {
+          if (topic.includes(delayedSubRunId) && ++subAttempts === 1) {
+            return new Promise<any>((_, reject) => {
+              rejectFirstSub = reject;
+            });
+          }
+          return origSub(topic, cb, opts);
+        });
+        try {
+          const firstListen = ensureRemoteAbortListener(
+            unboundBus,
+            delayedSubRunId,
+            undefined,
+            dynamicMastra,
+            undefined,
+            dynamicAgent.id,
+          );
+          // Swap the unbound placeholder while the first subscribe is still pending.
+          await rebuildRunToolsFromMastra({
+            mastra: dynamicMastra,
+            runId: delayedSubRunId,
+            agentId: dynamicAgent.id,
+            runtimeBindingId: undefined,
+            state: { ...unboundScope, threadExists: true },
+            toolsMetadata: dynamicToolsMeta,
+            requestContext: new RequestContext([['backend', 'B']]),
+            rehydrateProcessors: false,
+          });
+          const replacementEntry = globalRunRegistry.get(delayedSubRunId, dynamicMastra)!;
+          expect(replacementEntry.remoteAbortListener).toBeDefined();
+          rejectFirstSub(new Error('transient subscribe failure'));
+          await expect(firstListen).rejects.toThrow('transient subscribe failure');
+          // Dead listener must be cleared on the replacement so retry succeeds.
+          expect(replacementEntry.remoteAbortListener).toBeUndefined();
+          await ensureRemoteAbortListener(
+            unboundBus,
+            delayedSubRunId,
+            undefined,
+            dynamicMastra,
+            undefined,
+            dynamicAgent.id,
+          );
+          expect(subAttempts).toBe(2);
+          expect(globalRunRegistry.get(delayedSubRunId, dynamicMastra)?.remoteAbortListener).toBeDefined();
+        } finally {
+          subSpy.mockRestore();
+          globalRunRegistry.delete(delayedSubRunId, dynamicMastra);
         }
 
         // Re-warm A's unbound placeholder, then run unbound B's production `runDurableFinishSideEffects`

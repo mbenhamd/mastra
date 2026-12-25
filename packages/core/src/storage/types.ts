@@ -1663,7 +1663,7 @@ export type StorageTransitionThreadToResourceWorkingMemoryInput = {
   /** @internal Insert-only semantics for `type: 'save'`: never overwrite an existing thread or mutate working memory on conflict. */
   ifNotExists?: boolean;
   /** @internal Populated when `ifNotExists` is set to report whether this call actually inserted the row. */
-  creationReceipt?: { created: boolean };
+  creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
 };
 
 /** @internal Result of a governed thread-to-resource Working Memory transition. */
@@ -1699,7 +1699,7 @@ export type StorageMutateThreadWithWorkingMemoryInput = {
   /** @internal Insert-only semantics for `type: 'save'`: never overwrite an existing thread or mutate working memory on conflict. */
   ifNotExists?: boolean;
   /** @internal Populated when `ifNotExists` is set to report whether this call actually inserted the row. */
-  creationReceipt?: { created: boolean };
+  creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
 };
 
 /** @internal Result of an atomic thread-row and Working Memory mutation. */

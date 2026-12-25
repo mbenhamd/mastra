@@ -1425,7 +1425,7 @@ export class MemoryPG extends MemoryStorage {
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
     ifNotExists?: boolean;
-    creationReceipt?: { created: boolean };
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     const tableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
@@ -1455,7 +1455,10 @@ export class MemoryPG extends MemoryStorage {
           StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }
         >(`SELECT * FROM ${tableName} WHERE id = $1 FOR UPDATE`, [thread.id]);
         if (ifNotExists && currentRow) {
-          if (creationReceipt) creationReceipt.created = false;
+          if (creationReceipt) {
+            creationReceipt.created = false;
+            creationReceipt.status = 'existing';
+          }
           return {
             id: currentRow.id,
             resourceId: currentRow.resourceId,
@@ -1531,7 +1534,10 @@ export class MemoryPG extends MemoryStorage {
             );
         if (!row) {
           if (ifNotExists) {
-            if (creationReceipt) creationReceipt.created = false;
+            if (creationReceipt) {
+              creationReceipt.created = false;
+              creationReceipt.status = 'existing';
+            }
             const existing = await t.oneOrNone<
               StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }
             >(`SELECT * FROM ${tableName} WHERE id = $1`, [thread.id]);
@@ -1554,7 +1560,10 @@ export class MemoryPG extends MemoryStorage {
             details: { threadId: thread.id, resourceId: thread.resourceId },
           });
         }
-        if (creationReceipt) creationReceipt.created = !currentRow;
+        if (creationReceipt) {
+          creationReceipt.created = !currentRow;
+          creationReceipt.status = !currentRow ? 'created' : 'existing';
+        }
         return {
           id: row.id,
           resourceId: row.resourceId,
@@ -5036,7 +5045,10 @@ export class MemoryPG extends MemoryStorage {
 
         const currentMetadata = currentThread ? parseMetadata(currentThread.metadata) : undefined;
         if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
-          if (input.creationReceipt) input.creationReceipt.created = false;
+          if (input.creationReceipt) {
+            input.creationReceipt.created = false;
+            input.creationReceipt.status = 'existing';
+          }
           return {
             thread: {
               id: currentThread.id,
@@ -5147,7 +5159,10 @@ export class MemoryPG extends MemoryStorage {
               row = inserted;
             } else {
               row = await t.one(`SELECT * FROM ${threadTableName} WHERE id = $1`, [threadId]);
-              if (input.creationReceipt) input.creationReceipt.created = false;
+              if (input.creationReceipt) {
+                input.creationReceipt.created = false;
+                input.creationReceipt.status = 'existing';
+              }
               return {
                 thread: {
                   id: row.id,
@@ -5186,7 +5201,10 @@ export class MemoryPG extends MemoryStorage {
               ],
             );
           }
-          if (input.creationReceipt) input.creationReceipt.created = insertedNewRow;
+          if (input.creationReceipt) {
+            input.creationReceipt.created = insertedNewRow;
+            input.creationReceipt.status = insertedNewRow ? 'created' : 'existing';
+          }
         } else {
           const now = toUtcISOString(new Date());
           row = await t.one(
@@ -5336,7 +5354,10 @@ export class MemoryPG extends MemoryStorage {
           });
         }
         if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
-          if (input.creationReceipt) input.creationReceipt.created = false;
+          if (input.creationReceipt) {
+            input.creationReceipt.created = false;
+            input.creationReceipt.status = 'existing';
+          }
           return {
             thread: {
               id: currentThread.id,
@@ -5408,7 +5429,10 @@ export class MemoryPG extends MemoryStorage {
             const existingRow = await t.one<
               StorageThreadType & { createdAtZ?: Date | string; updatedAtZ?: Date | string }
             >(`SELECT * FROM ${threadTableName} WHERE id = $1`, [threadId]);
-            if (input.creationReceipt) input.creationReceipt.created = false;
+            if (input.creationReceipt) {
+              input.creationReceipt.created = false;
+              input.creationReceipt.status = 'existing';
+            }
             return {
               thread: {
                 id: existingRow.id,
@@ -5456,7 +5480,10 @@ export class MemoryPG extends MemoryStorage {
         let thread: StorageThreadType & { createdAtZ?: Date | string; updatedAtZ?: Date | string };
         if (preInsertedThread) {
           thread = preInsertedThread;
-          if (input.creationReceipt) input.creationReceipt.created = true;
+          if (input.creationReceipt) {
+            input.creationReceipt.created = true;
+            input.creationReceipt.status = 'created';
+          }
         } else if (input.mutation.type === 'save') {
           const createdAt = toUtcISOString(input.mutation.thread.createdAt);
           const updatedAt = toUtcISOString(input.mutation.thread.updatedAt);
@@ -5484,7 +5511,10 @@ export class MemoryPG extends MemoryStorage {
               updatedAt,
             ],
           );
-          if (input.creationReceipt) input.creationReceipt.created = !currentThread;
+          if (input.creationReceipt) {
+            input.creationReceipt.created = !currentThread;
+            input.creationReceipt.status = !currentThread ? 'created' : 'existing';
+          }
         } else {
           const metadata =
             mergeThreadMetadataForWorkingMemoryTransition(

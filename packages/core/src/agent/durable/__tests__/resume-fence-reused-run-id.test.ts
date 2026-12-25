@@ -5450,6 +5450,101 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             await rollbackBusA.close();
           }
         }
+
+        // Part H2: Managed working-memory (`metadata: { workingMemory }`) insert-only `ifNotExists`
+        // + `creationReceipt` across both resource-scoped (`transitionThreadToResourceWorkingMemory`)
+        // and thread-scoped (`mutateThreadWithWorkingMemory`) production `Memory`, verifying conflict
+        // receipts and preservation of winning thread and resource working memory.
+        {
+          const resWmMemory = new ProdMemory({
+            storage,
+            options: { lastMessages: false, workingMemory: { enabled: true, scope: 'resource' } },
+          });
+          const resWmThread = `thread-managed-res-wm-${runId}`;
+          const resWmResource = `resource-managed-res-wm-${runId}`;
+          const rWin = { created: false };
+          await resWmMemory.createThread({
+            threadId: resWmThread,
+            resourceId: resWmResource,
+            title: 'winner-res-wm',
+            metadata: { workingMemory: '# WINNER_RES_WM' },
+            ifNotExists: true,
+            creationReceipt: rWin,
+          });
+          expect(rWin.created).toBe(true);
+          expect((await memoryStore.getResourceById({ resourceId: resWmResource }))?.workingMemory).toBe(
+            '# WINNER_RES_WM',
+          );
+          // Simulate cross-process conflict hitting `transitionThreadToResourceWorkingMemory` directly:
+          const prepConflict = await memoryStore.prepareThreadToResourceWorkingMemoryTransition({
+            threadId: resWmThread,
+            resourceId: resWmResource,
+          });
+          const rLose = { created: true };
+          const transConflict = await memoryStore.transitionThreadToResourceWorkingMemory({
+            mutation: {
+              type: 'save',
+              thread: {
+                id: resWmThread,
+                resourceId: resWmResource,
+                title: 'loser-overwrite',
+                metadata: {},
+                createdAt: new Date(),
+                updatedAt: new Date(),
+              },
+            },
+            value: '# LOSER_OVERWRITE_WM',
+            preparation: prepConflict,
+            ifNotExists: true,
+            creationReceipt: rLose,
+          });
+          expect(rLose.created).toBe(false);
+          expect(transConflict.thread.title).toBe('winner-res-wm');
+          expect((await memoryStore.getResourceById({ resourceId: resWmResource }))?.workingMemory).toBe(
+            '# WINNER_RES_WM',
+          );
+
+          const threadWmMemory = new ProdMemory({
+            storage,
+            options: { lastMessages: false, workingMemory: { enabled: true, scope: 'thread' } },
+          });
+          const threadWmId = `thread-managed-thread-wm-${runId}`;
+          const tWin = { created: false };
+          await threadWmMemory.createThread({
+            threadId: threadWmId,
+            resourceId: resWmResource,
+            title: 'winner-thread-wm',
+            metadata: { workingMemory: '# WINNER_THREAD_WM' },
+            ifNotExists: true,
+            creationReceipt: tWin,
+          });
+          expect(tWin.created).toBe(true);
+          const tLose = { created: true };
+          const mutConflict = await memoryStore.mutateThreadWithWorkingMemory({
+            mutation: {
+              type: 'save',
+              thread: {
+                id: threadWmId,
+                resourceId: resWmResource,
+                title: 'loser-thread-overwrite',
+                metadata: {},
+                createdAt: new Date(),
+                updatedAt: new Date(),
+              },
+            },
+            workingMemory: {
+              type: 'observer-update',
+              resourceId: resWmResource,
+              value: '# LOSER_THREAD_WM',
+              expectedRevision: 0,
+            },
+            ifNotExists: true,
+            creationReceipt: tLose,
+          });
+          expect(tLose.created).toBe(false);
+          expect(mutConflict.thread.title).toBe('winner-thread-wm');
+          expect(mutConflict.thread.metadata?.workingMemory).toBe('# WINNER_THREAD_WM');
+        }
       },
     );
   },

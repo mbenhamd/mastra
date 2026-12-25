@@ -1640,7 +1640,7 @@ export class MemoryLibSQL extends MemoryStorage {
     thread: StorageThreadType;
     fence?: RunFence;
     ifNotExists?: boolean;
-    creationReceipt?: { created: boolean };
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     try {
@@ -1652,7 +1652,10 @@ export class MemoryLibSQL extends MemoryStorage {
               if (check) await assertRunFence(tx, check);
               const existing = await this.#readThreadInTransaction(tx, thread.id);
               if (existing) {
-                if (creationReceipt) creationReceipt.created = false;
+                if (creationReceipt) {
+                  creationReceipt.created = false;
+                  creationReceipt.status = 'existing';
+                }
                 return existing;
               }
               const metadataJson = thread.metadata === undefined ? null : JSON.stringify(thread.metadata);
@@ -1665,7 +1668,10 @@ export class MemoryLibSQL extends MemoryStorage {
                 args: [thread.id, thread.resourceId, thread.title ?? '', metadataJson, createdAtIso, updatedAtIso],
               });
               if ((insertResult.rowsAffected ?? 0) > 0) {
-                if (creationReceipt) creationReceipt.created = true;
+                if (creationReceipt) {
+                  creationReceipt.created = true;
+                  creationReceipt.status = 'created';
+                }
                 return {
                   ...thread,
                   title: thread.title ?? '',
@@ -1674,7 +1680,10 @@ export class MemoryLibSQL extends MemoryStorage {
                   updatedAt: new Date(updatedAtIso),
                 };
               }
-              if (creationReceipt) creationReceipt.created = false;
+              if (creationReceipt) {
+                creationReceipt.created = false;
+                creationReceipt.status = 'existing';
+              }
               return (await this.#readThreadInTransaction(tx, thread.id)) ?? thread;
             }),
           'saveThread',

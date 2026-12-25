@@ -753,13 +753,16 @@ export class InMemoryMemory extends MemoryStorage {
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
     ifNotExists?: boolean;
-    creationReceipt?: { created: boolean };
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     this.assertFence(fence, 'saveThread');
     const current = this.db.threads.get(thread.id);
     if (ifNotExists && current) {
-      if (creationReceipt) creationReceipt.created = false;
+      if (creationReceipt) {
+        creationReceipt.created = false;
+        creationReceipt.status = 'existing';
+      }
       return cloneThreadBoundary(current);
     }
     if (observationalMemorySourceWriteGuard) {
@@ -782,7 +785,10 @@ export class InMemoryMemory extends MemoryStorage {
     const stored = cloneThreadBoundary({ ...thread, metadata }, true);
     this.db.threads.set(thread.id, stored);
     this.rotateThreadGeneration(thread.id);
-    if (creationReceipt) creationReceipt.created = !current;
+    if (creationReceipt) {
+      creationReceipt.created = !current;
+      creationReceipt.status = !current ? 'created' : 'existing';
+    }
     return cloneThreadBoundary(stored);
   }
 
@@ -2368,7 +2374,10 @@ export class InMemoryMemory extends MemoryStorage {
         throw new Error(`Thread with id ${threadId} not found`);
       }
       if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
-        if (input.creationReceipt) input.creationReceipt.created = false;
+        if (input.creationReceipt) {
+          input.creationReceipt.created = false;
+          input.creationReceipt.status = 'existing';
+        }
         return { thread: cloneThreadBoundary(currentThread) };
       }
 
@@ -2452,6 +2461,7 @@ export class InMemoryMemory extends MemoryStorage {
       this.rotateThreadGeneration(threadId);
       if (input.mutation.type === 'save' && input.creationReceipt) {
         input.creationReceipt.created = !currentThread;
+        input.creationReceipt.status = !currentThread ? 'created' : 'existing';
       }
       return {
         thread: cloneThreadBoundary(thread),
@@ -2479,7 +2489,10 @@ export class InMemoryMemory extends MemoryStorage {
         throw new Error(`Thread with id ${threadId} not found`);
       }
       if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
-        if (input.creationReceipt) input.creationReceipt.created = false;
+        if (input.creationReceipt) {
+          input.creationReceipt.created = false;
+          input.creationReceipt.status = 'existing';
+        }
         return {
           thread: cloneThreadBoundary(currentThread),
           workingMemory: structuredClone(input.preparation.destinationResource.snapshot),
@@ -2548,6 +2561,7 @@ export class InMemoryMemory extends MemoryStorage {
       this.rotateThreadGeneration(thread.id);
       if (input.mutation.type === 'save' && input.creationReceipt) {
         input.creationReceipt.created = !currentThread;
+        input.creationReceipt.status = !currentThread ? 'created' : 'existing';
       }
       return {
         thread: cloneThreadBoundary(thread),

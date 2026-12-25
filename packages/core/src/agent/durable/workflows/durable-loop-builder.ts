@@ -1808,9 +1808,12 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
             // the stream ends with an outcome for every call; its result, already saved, is then not
             // published. Publishes in another process are not seen here (COR-1710).
             if (
-              !(await awaitCompletionPublishes(getRunRegistryEntry(state.runId, mastra as Mastra | undefined), {
-                abandonAtLimit: true,
-              }))
+              !(await awaitCompletionPublishes(
+                getReusableRunRegistryEntry(state.runId, initData.runtimeBindingId, mastra as Mastra | undefined),
+                {
+                  abandonAtLimit: true,
+                },
+              ))
             ) {
               logger?.warn?.('[DurableAgent] Background task results are still being processed at the end of the run', {
                 runId: state.runId,

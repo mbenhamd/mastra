@@ -270,8 +270,11 @@ export async function ensureRemoteAbortListener(
   try {
     await listener.ready;
   } catch (error) {
-    // Clear it so the next step retries a transient subscription failure.
+    // Clear it on both the original object and any replacement placeholder that inherited it so
+    // the next step retries a transient subscription failure instead of seeing a dead listener.
     if (entry.remoteAbortListener === listener) entry.remoteAbortListener = undefined;
+    const current = getRunRegistryEntry(runId, mastra);
+    if (current && current.remoteAbortListener === listener) current.remoteAbortListener = undefined;
     await listener.detach();
     throw error;
   }

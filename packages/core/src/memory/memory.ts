@@ -617,7 +617,7 @@ https://mastra.ai/en/docs/memory/overview`,
     /** @internal When true, do not overwrite an existing thread row; return the stored row instead. */
     ifNotExists?: boolean;
     /** @internal Receives `{ created: true }` only when storage atomically inserted a new row. */
-    creationReceipt?: { created: boolean };
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType>;
 
   /**
@@ -766,7 +766,7 @@ https://mastra.ai/en/docs/memory/overview`,
     /** @internal When true, do not overwrite an existing thread row; return the stored row instead. */
     ifNotExists?: boolean;
     /** @internal Receives `{ created: true }` only when storage atomically inserted a new row. */
-    creationReceipt?: { created: boolean };
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     assertNoReservedThreadBranchMetadata(metadata);
 

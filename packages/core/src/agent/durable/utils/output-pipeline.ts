@@ -21,9 +21,9 @@ import {
 import type { DurableAgenticWorkflowInput, RunRegistryEntry } from '../types';
 import { leavesOutputProcessorsToCaller } from './call-output-processors';
 import {
-  buildFreshUnboundPlaceholderEntry,
   DurableAgentNotFoundError,
   DurableProcessorRebuildError,
+  replaceUnboundPlaceholderEntry,
   resolveRunAgent,
 } from './resolve-runtime';
 
@@ -106,14 +106,8 @@ export async function installOutputProcessors(options: {
   if (!entry) {
     const raw = getRunRegistryEntry(runId, mastra);
     const rebinding = isLegacyUnboundPlaceholderForBoundRun(raw, input.runtimeBindingId);
-    const previousListener = rebinding ? raw?.remoteAbortListener : undefined;
-    const previousCleanup = rebinding ? raw?.cleanup : undefined;
-    if (rebinding && raw) {
-      raw.remoteAbortListener = undefined;
-      raw.cleanup = undefined;
-    }
     // Not hydrated: the next step in this process that needs the run's tools or model still rebuilds them.
-    setRunRegistryEntry(
+    const installed = setRunRegistryEntry(
       runId,
       {
         isPlaceholder: true,
@@ -127,12 +121,18 @@ export async function installOutputProcessors(options: {
       } as unknown as RunRegistryEntry,
       mastra,
     );
-    try {
-      previousCleanup?.();
-    } catch {
-      // Best-effort teardown of superseded unbound placeholder wiring.
+    if (installed && rebinding && raw) {
+      const previousListener = raw.remoteAbortListener;
+      const previousCleanup = raw.cleanup;
+      raw.remoteAbortListener = undefined;
+      raw.cleanup = undefined;
+      try {
+        previousCleanup?.();
+      } catch {
+        // Best-effort teardown of superseded unbound placeholder wiring.
+      }
+      if (previousListener) void previousListener.detach().catch(() => {});
     }
-    if (previousListener) void previousListener.detach().catch(() => {});
     return getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
   }
   if (input.runtimeBindingId !== undefined && entry.runtimeBindingId === undefined) {
@@ -142,17 +142,20 @@ export async function installOutputProcessors(options: {
   if (!reuseEntry) {
     // An unbound worker placeholder may hold state and derived caches (`outputProcessorRunner`,
     // `pendingSignalsStore`, etc.) from a prior unbound execution reusing `runId`.
-    const fresh = buildFreshUnboundPlaceholderEntry(entry, {
-      ...(input.agentId ? { agentId: input.agentId } : {}),
-      tools: {},
-      outputProcessors,
-      processorStates: new Map<string, ProcessorState>(),
-      agent: processorAgent,
-      requestContext,
-      requestContextRebuilt: true,
-    });
-    setRunRegistryEntry(runId, fresh, mastra);
-    return fresh;
+    return replaceUnboundPlaceholderEntry(
+      runId,
+      entry,
+      {
+        ...(input.agentId ? { agentId: input.agentId } : {}),
+        tools: {},
+        outputProcessors,
+        processorStates: new Map<string, ProcessorState>(),
+        agent: processorAgent,
+        requestContext,
+        requestContextRebuilt: true,
+      },
+      mastra,
+    );
   }
   // Only fill what the entry lacks: a step of this run in this process may hold live processors.
   entry.outputProcessors ??= outputProcessors;
