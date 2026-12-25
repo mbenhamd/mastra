@@ -11342,7 +11342,7 @@ export class AgentThreadStreamRuntime {
       void Promise.resolve(output._waitUntilFinished())
         .catch(() => {})
         .finally(() => {
-          if (output.status !== 'running') {
+          if (output.status === 'suspended') {
             this.parkContinuedSegment(output.runId, output, pubsub);
           }
         });
@@ -11351,11 +11351,17 @@ export class AgentThreadStreamRuntime {
   }
 
   /**
-   * Transition an actively running continued segment back to `'suspended'` when the resumed
-   * segment finishes while sibling suspensions remain pending (which may not emit another
-   * `tool-call-approval`/`tool-call-suspended` event), waking contending reservation waiters.
+   * Transition an actively running continued or cold-resumed segment back to `'suspended'`
+   * when the resumed segment finishes while sibling suspensions remain pending (which may not
+   * emit another `tool-call-approval`/`tool-call-suspended` event), restoring authoritative
+   * sibling metadata if needed and waking contending reservation waiters.
    */
-  parkContinuedSegment(runId: string, expectedOutput: MastraModelOutput<any>, pubsub?: PubSub): boolean {
+  parkContinuedSegment(
+    runId: string,
+    expectedOutput: MastraModelOutput<any>,
+    pubsub?: PubSub,
+    restoredSuspensions?: readonly AgentThreadRunSuspension[],
+  ): boolean {
     const resolvedPubSub = this.#getPubSub(pubsub);
     const state = this.#getState(resolvedPubSub);
     const record = state.threadRunsById.get(runId);
@@ -11363,10 +11369,17 @@ export class AgentThreadStreamRuntime {
       !record ||
       record.currentSegmentOutput !== expectedOutput ||
       record.lifecycle !== 'running' ||
-      state.displacedRecords.get(record) === 'aborted' ||
-      !this.#isSuspendedRun(state, runId)
+      state.displacedRecords.get(record) === 'aborted'
     ) {
       return false;
+    }
+    if (!this.#isSuspendedRun(state, runId)) {
+      if (!restoredSuspensions || restoredSuspensions.length === 0) {
+        return false;
+      }
+      for (const suspension of restoredSuspensions) {
+        this.#markRunSuspending(state, runId, record.streamId, suspension);
+      }
     }
     const key = state.threadKeysByRunId.get(runId);
     if (key) {
@@ -16574,6 +16587,78 @@ export class AgentThreadStreamRuntime {
   }
 
   /**
+   * Synchronously install a blocking tool fence on `runId` immediately after stopping its
+   * renewal timer during a speculative takeover transfer, so a partially resumed execution
+   * cannot start tool calls without a verified lease while confirmation or reverse handback
+   * is pending.
+   */
+  #installTemporaryLeaseFence(
+    state: AgentThreadRuntimeState,
+    resolvedPubSub: PubSub,
+    runId: string,
+    expectedRecord: AgentThreadRunRecord<any>,
+  ): {
+    settleRestored: () => void;
+    settleLost: () => void;
+    settleDisplaced: () => void;
+  } {
+    if (
+      this.#resolveLeaseProvider(resolvedPubSub).isFallback ||
+      state.threadRunsById.get(runId) !== expectedRecord ||
+      state.leaseRenewalTimers.has(runId)
+    ) {
+      return { settleRestored: () => {}, settleLost: () => {}, settleDisplaced: () => {} };
+    }
+    let settled = false;
+    let resolveHold!: () => void;
+    let rejectHold!: (error: Error) => void;
+    const holdPromise = new Promise<void>((resolve, reject) => {
+      resolveHold = resolve;
+      rejectHold = reject;
+    });
+    void holdPromise.catch(() => {});
+    const tempFence = async () => {
+      await holdPromise;
+      const currentFence = state.leaseFences.get(runId);
+      if (currentFence && currentFence !== tempFence) {
+        await currentFence();
+      }
+    };
+    state.leaseFences.set(runId, tempFence);
+    setRunLeaseFence(runId, tempFence);
+    const clearIfMine = () => {
+      if (state.leaseFences.get(runId) === tempFence) {
+        state.leaseFences.delete(runId);
+        clearRunLeaseFence(runId, tempFence);
+      }
+    };
+    return {
+      settleRestored: () => {
+        if (settled) return;
+        settled = true;
+        clearIfMine();
+        resolveHold();
+      },
+      settleLost: () => {
+        if (settled) return;
+        settled = true;
+        clearIfMine();
+        rejectHold(new AgentThreadLeaseLostError(runId));
+      },
+      settleDisplaced: () => {
+        if (settled) return;
+        settled = true;
+        clearIfMine();
+        if (state.leaseRenewalTimers.has(runId)) {
+          resolveHold();
+        } else {
+          rejectHold(new AgentThreadLeaseLostError(runId));
+        }
+      },
+    };
+  }
+
+  /**
    * Reconcile a lease transferred away from a local predecessor when the takeover does not
    * commit (e.g. a partial resume won mid-transfer, a collision occurred, or the contender
    * aborted). If the exact predecessor is actively running without a renewal timer, attempt
@@ -16590,6 +16675,7 @@ export class AgentThreadStreamRuntime {
     fromOwner: string | undefined,
     attemptLeaseOwner: string,
     abortSignal?: AbortSignal,
+    tempFence?: { settleRestored: () => void; settleLost: () => void; settleDisplaced: () => void },
   ): Promise<void> {
     const isExactResumed = () =>
       state.activeThreadRunIds.get(key) === activeRunId &&
@@ -16606,6 +16692,7 @@ export class AgentThreadStreamRuntime {
       ) {
         this.#abortLeaseLostRun(state, activeRunId);
       }
+      tempFence?.settleLost();
     };
     const releaseFromIfUnadopted = () => {
       if (
@@ -16622,9 +16709,15 @@ export class AgentThreadStreamRuntime {
       if (state.threadRunsById.get(activeRunId) === activeRecord && !state.leaseRenewalTimers.has(activeRunId)) {
         if (this.#isActivelyRunning(activeRecord)) {
           this.#abortLeaseLostRun(state, activeRunId);
-        } else if (activeRecord.lifecycle === 'suspended') {
-          activeRecord.continuation = undefined;
+          tempFence?.settleLost();
+        } else {
+          if (activeRecord.lifecycle === 'suspended') {
+            activeRecord.continuation = undefined;
+          }
+          tempFence?.settleDisplaced();
         }
+      } else {
+        tempFence?.settleDisplaced();
       }
       return;
     }
@@ -16675,6 +16768,7 @@ export class AgentThreadStreamRuntime {
     ) {
       state.leaseOwnerTokensByRunId.set(activeRunId, fromOwner);
       this.#startLeaseRenewal(resolvedPubSub, key, activeRunId, fromOwner, false, restoreSentAt);
+      tempFence?.settleRestored();
       return;
     }
     if (outcome) {
@@ -16883,7 +16977,7 @@ export class AgentThreadStreamRuntime {
           this.#isSuspendedRun(state, activeRunId) &&
           (activeRecord.lifecycle === 'suspending' ||
             activeRecord.lifecycle === 'suspended' ||
-            activeRecord.output.status === 'suspended');
+            (activeRecord.currentSegmentOutput ?? activeRecord.output).status === 'suspended');
 
         if (canRotateSuspendedOwner) {
           const preCollision = requestedRunIdCollisionError(requestedRunId);
@@ -16901,6 +16995,9 @@ export class AgentThreadStreamRuntime {
           let newLeaseOwner: string | undefined;
           let fromOwner: string | undefined;
           let confirmedSentAt: number | undefined;
+          let tempFence:
+            | { settleRestored: () => void; settleLost: () => void; settleDisplaced: () => void }
+            | undefined;
           if (heldLease || !isFallback) {
             if (options.abortSignal?.aborted) throw this.#abortError(options.abortSignal);
             fromOwner = heldLease
@@ -16926,11 +17023,15 @@ export class AgentThreadStreamRuntime {
             } catch (error) {
               void leasePromise.then(won => {
                 if (won) {
+                  let lateTempFence:
+                    | { settleRestored: () => void; settleLost: () => void; settleDisplaced: () => void }
+                    | undefined;
                   if (heldLease) {
                     this.#stopLeaseRenewal(resolvedPubSub, activeRunId, fromTimer);
                     if (fromOwner !== undefined && state.leaseOwnerTokensByRunId.get(activeRunId) === fromOwner) {
                       state.leaseOwnerTokensByRunId.delete(activeRunId);
                     }
+                    lateTempFence = this.#installTemporaryLeaseFence(state, resolvedPubSub, activeRunId, activeRecord);
                   }
                   void this.#restoreOrFenceDisplacedPredecessor(
                     state,
@@ -16940,6 +17041,8 @@ export class AgentThreadStreamRuntime {
                     activeRecord,
                     fromOwner,
                     attemptLeaseOwner,
+                    undefined,
+                    lateTempFence,
                   ).catch(() => {});
                 }
               });
@@ -16950,6 +17053,9 @@ export class AgentThreadStreamRuntime {
               if (fromOwner !== undefined && state.leaseOwnerTokensByRunId.get(activeRunId) === fromOwner) {
                 state.leaseOwnerTokensByRunId.delete(activeRunId);
               }
+              // Synchronously block tool execution on the predecessor until reconciliation
+              // restores verified ownership, commits displacement, or installs the lost fence.
+              tempFence = this.#installTemporaryLeaseFence(state, resolvedPubSub, activeRunId, activeRecord);
             }
             if (options.abortSignal?.aborted) {
               if (acquiredLease) {
@@ -16961,6 +17067,8 @@ export class AgentThreadStreamRuntime {
                   activeRecord,
                   fromOwner,
                   attemptLeaseOwner,
+                  undefined,
+                  tempFence,
                 ).catch(() => {});
               }
               throw this.#abortError(options.abortSignal);
@@ -16988,6 +17096,7 @@ export class AgentThreadStreamRuntime {
               ) {
                 this.#abortLeaseLostRun(state, activeRunId);
               }
+              tempFence?.settleLost();
               throw error;
             }
             if (confirmedSentAt === undefined) {
@@ -16998,6 +17107,7 @@ export class AgentThreadStreamRuntime {
               ) {
                 this.#abortLeaseLostRun(state, activeRunId);
               }
+              tempFence?.settleLost();
               await this.#waitForDelay(retryDelayMs, options.abortSignal);
               continue;
             }
@@ -17010,6 +17120,8 @@ export class AgentThreadStreamRuntime {
                 activeRecord,
                 fromOwner,
                 attemptLeaseOwner,
+                undefined,
+                tempFence,
               ).catch(() => {});
               throw this.#abortError(options.abortSignal);
             }
@@ -17027,7 +17139,11 @@ export class AgentThreadStreamRuntime {
                 activeRecord,
                 fromOwner,
                 newLeaseOwner,
+                undefined,
+                tempFence,
               ).catch(() => {});
+            } else {
+              tempFence?.settleDisplaced();
             }
             throw this.#abortError(options.abortSignal);
           }
@@ -17043,7 +17159,10 @@ export class AgentThreadStreamRuntime {
                 fromOwner,
                 newLeaseOwner,
                 options.abortSignal,
+                tempFence,
               );
+            } else {
+              tempFence?.settleDisplaced();
             }
             throw postCollision;
           }
@@ -17067,12 +17186,16 @@ export class AgentThreadStreamRuntime {
                 fromOwner,
                 newLeaseOwner,
                 options.abortSignal,
+                tempFence,
               );
+            } else {
+              tempFence?.settleDisplaced();
             }
             if (options.abortSignal?.aborted) throw this.#abortError(options.abortSignal);
             continue;
           }
 
+          tempFence?.settleDisplaced();
           if (acquiredLease && newLeaseOwner) {
             state.leaseOwnerTokensByRunId.set(requestedRunId, newLeaseOwner);
             this.#startLeaseRenewal(resolvedPubSub, key, requestedRunId, newLeaseOwner, false, confirmedSentAt);

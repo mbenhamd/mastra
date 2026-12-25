@@ -7018,10 +7018,50 @@ export class DurableAgent<
               ...(closesStoredSignals ? { state: (result as { state?: unknown } | undefined)?.state } : {}),
             });
             if (result?.status === 'suspended') {
-              // A partial resume segment can park again with an already-suspended sibling without
-              // emitting another SUSPENDED event while the original continuation stays open.
-              // Re-park the thread record and wake contending same-agent reservation waiters.
-              agentThreadStreamRuntime.parkContinuedSegment(runId, output, this.getPubSub());
+              // A partial resume segment (including a cold resume on a host with no prior local
+              // suspension metadata) can park again with an already-suspended sibling without
+              // emitting another SUSPENDED event while the stream stays open (`closeOnSuspend: false`).
+              // Restore any remaining authoritative sibling metadata before re-parking the thread record.
+              let remainingSuspensions:
+                | Array<{ toolCallId?: string; toolName?: string; kind: 'approval' | 'generic-tool' }>
+                | undefined;
+              let snapshotConfirmedSuspended = true;
+              try {
+                let outerSnapshot = await workflowsStore?.loadWorkflowSnapshot({
+                  workflowName: DurableStepIds.AGENTIC_LOOP,
+                  runId,
+                });
+                if (outerSnapshot && outerSnapshot.status !== 'suspended') {
+                  snapshotConfirmedSuspended = false;
+                } else {
+                  let nestedSnapshot: unknown;
+                  if (outerSnapshot) {
+                    const nestedRunId = this.#resolveNestedExecutionRunId(runId, outerSnapshot) ?? runId;
+                    nestedSnapshot = await workflowsStore
+                      ?.loadWorkflowSnapshot({
+                        workflowName: DurableStepIds.AGENTIC_EXECUTION,
+                        runId: nestedRunId,
+                      })
+                      .catch(() => undefined);
+                  } else if (result && 'steps' in result) {
+                    const context = residentStepResults(result.steps) ?? (await loadStepResults(result.steps));
+                    outerSnapshot = { status: 'suspended', context, resumeLabels: (result as any).resumeLabels } as any;
+                  }
+                  if (outerSnapshot) {
+                    const { toolCalls } = this.#getDurableSuspendedToolCalls(outerSnapshot, nestedSnapshot);
+                    remainingSuspensions = toolCalls.map(tc => ({
+                      toolCallId: tc.toolCallId,
+                      toolName: tc.toolName,
+                      kind: tc.requiresApproval ? ('approval' as const) : ('generic-tool' as const),
+                    }));
+                  }
+                }
+              } catch {
+                // Fall back to already-tracked local suspension metadata if storage read fails.
+              }
+              if (snapshotConfirmedSuspended) {
+                agentThreadStreamRuntime.parkContinuedSegment(runId, output, this.getPubSub(), remainingSuspensions);
+              }
             }
             if (result?.status === 'suspended' && closeOnSuspend) {
               // The workflow result is the authoritative persisted suspension boundary.

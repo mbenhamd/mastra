@@ -1217,6 +1217,33 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                 getRunMalformedSpy.mockRestore();
               }
 
+              // Structurally malformed snapshot objects (missing durable workflow input or empty binding)
+              // must also fail closed without falling through to unbound cancellation.
+              const getRunMissingInputSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce({
+                runId,
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                snapshot: { status: 'suspended', context: {} },
+              } as any);
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunMissingInputSpy.mockRestore();
+              }
+
+              const getRunEmptyBindingSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce({
+                runId,
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                snapshot: {
+                  status: 'suspended',
+                  context: { input: { __workflowKind: 'durable-agent', runtimeBindingId: '' } },
+                },
+              } as any);
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunEmptyBindingSpy.mockRestore();
+              }
+
               expect(cancelParkedSpy).not.toHaveBeenCalled();
               expect(persistSpy).not.toHaveBeenCalled();
               expect(await storedStatus()).toBe('suspended');

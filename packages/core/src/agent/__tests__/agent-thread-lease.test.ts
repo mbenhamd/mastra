@@ -2157,13 +2157,25 @@ describe('registerRun thread lease', () => {
       spy2.mockRestore();
     }
 
-    // 3. Cancellation queued after late lease confirmation resolves (before caller resumes)
-    // must abort cleanly and release the unadopted token on BOTH local and remote takeover.
+    // 3. Cancellation triggered AFTER late lease confirmation finishes `#awaitWithAbort` and
+    // `#confirmLateTakeoverLease`'s own abort check (so `#confirmLateTakeoverLease` returns
+    // `reconfirmSentAt` and ONLY the caller's post-confirmation guard can catch it) must abort
+    // cleanly and release the unadopted token on BOTH local and remote takeover.
     const case3 = await startParkedWithTwoApprovals('t-cancel-after-confirm', 'run-cancel-confirm', 'agent-cc');
     let clockOffset3 = 0;
+    let renewReturned3 = false;
+    let firedPostConfirm3 = false;
     const realNow3 = Date.now;
-    const nowSpy3 = vi.spyOn(Date, 'now').mockImplementation(() => realNow3() + clockOffset3);
     const abort3 = new AbortController();
+    const nowSpy3 = vi.spyOn(Date, 'now').mockImplementation(() => {
+      if (renewReturned3 && !firedPostConfirm3) {
+        firedPostConfirm3 = true;
+        // Runs inside `#confirmLateTakeoverLease`'s final `Date.now() < reconfirmSentAt + TTL` check,
+        // AFTER `#awaitWithAbort` and `#confirmLateTakeoverLease`'s own abort check already passed.
+        abort3.abort(new Error('post-confirm-abort-local'));
+      }
+      return realNow3() + clockOffset3;
+    });
     const origRenew = pubsub.renewLease.bind(pubsub);
     const spy3Transfer = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
       if (k === case3.key) {
@@ -2177,8 +2189,7 @@ describe('registerRun thread lease', () => {
     const spy3Renew = vi.spyOn(pubsub, 'renewLease').mockImplementation(async (k, owner, ttl) => {
       if (k === case3.key) {
         const ok = await origRenew(k, owner, ttl);
-        // Queue abort right as confirmation resolves, before caller resumes adoption.
-        queueMicrotask(() => abort3.abort(new Error('post-confirm-abort-local')));
+        renewReturned3 = true;
         return ok;
       }
       return origRenew(k, owner, ttl);
@@ -2196,6 +2207,7 @@ describe('registerRun thread lease', () => {
           case3.agent,
         ),
       ).rejects.toThrow('post-confirm-abort-local');
+      expect(firedPostConfirm3).toBe(true);
       expect(runtime.getActiveThreadRunId({ resourceId, threadId: 't-cancel-after-confirm' }, pubsub)).toBe(
         'run-cancel-confirm',
       );
@@ -2207,7 +2219,7 @@ describe('registerRun thread lease', () => {
       nowSpy3.mockRestore();
     }
 
-    // 4. Same post-confirmation cancellation race on remote takeover (`tryRotateRemoteParked`).
+    // 4. Same exact post-confirmation cancellation window on remote takeover (`tryRotateRemoteParked`).
     const tRemoteCancel = 't-remote-cancel-confirm';
     const kRemoteCancel = [resourceId, tRemoteCancel].join(AGENT_THREAD_KEY_SEPARATOR);
     const topicRemoteCancel = `agent.thread-stream.${encodeURIComponent(resourceId)}%00${encodeURIComponent(tRemoteCancel)}`;
@@ -2241,9 +2253,17 @@ describe('registerRun thread lease', () => {
     } as unknown as Agent<any, any, any, any>;
     const subRC = await runtime.subscribeToThread(remoteCancelAgent, { resourceId, threadId: tRemoteCancel }, pubsub);
     let clockOffset4 = 0;
+    let renewReturned4 = false;
+    let firedPostConfirm4 = false;
     const realNow4 = Date.now;
-    const nowSpy4 = vi.spyOn(Date, 'now').mockImplementation(() => realNow4() + clockOffset4);
     const abort4 = new AbortController();
+    const nowSpy4 = vi.spyOn(Date, 'now').mockImplementation(() => {
+      if (renewReturned4 && !firedPostConfirm4) {
+        firedPostConfirm4 = true;
+        abort4.abort(new Error('post-confirm-abort-remote'));
+      }
+      return realNow4() + clockOffset4;
+    });
     const spy4Transfer = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
       if (k === kRemoteCancel) {
         const ok = await origTransfer(k, from, to, ttl);
@@ -2255,7 +2275,7 @@ describe('registerRun thread lease', () => {
     const spy4Renew = vi.spyOn(pubsub, 'renewLease').mockImplementation(async (k, owner, ttl) => {
       if (k === kRemoteCancel) {
         const ok = await origRenew(k, owner, ttl);
-        queueMicrotask(() => abort4.abort(new Error('post-confirm-abort-remote')));
+        renewReturned4 = true;
         return ok;
       }
       return origRenew(k, owner, ttl);
@@ -2297,6 +2317,7 @@ describe('registerRun thread lease', () => {
           remoteCancelAgent,
         ),
       ).rejects.toThrow('post-confirm-abort-remote');
+      expect(firedPostConfirm4).toBe(true);
       expect(runtime.getActiveThreadRunId({ resourceId, threadId: tRemoteCancel }, pubsub)).toBe(parkedRemoteId);
       await waitForCondition(() => pubsub.owners.get(kRemoteCancel) === undefined);
     } finally {
@@ -2375,10 +2396,27 @@ describe('registerRun thread lease', () => {
       releaseFwd5(true);
       await rev5Entered;
 
+      // While the reverse handback is stalled, tool execution on the resumed predecessor MUST
+      // remain synchronously blocked by the temporary fence (never succeeding without a lease).
+      let midTransferLeaseSettled = false;
+      const midTransferCheck = verifyRunLease('run-stalled-restore').then(
+        () => {
+          midTransferLeaseSettled = true;
+        },
+        error => {
+          midTransferLeaseSettled = true;
+          throw error;
+        },
+      );
+      midTransferCheck.catch(() => {});
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(midTransferLeaseSettled).toBe(false);
+
       // Abort contender while reverse transfer is stalled: contender must reject immediately
-      // and immediately lease-loss fence the resumed predecessor.
+      // and BOTH the in-flight `verifyRunLease` call and subsequent checks reject with AgentThreadLeaseLostError.
       abort5.abort(new Error('abort-during-stalled-restore'));
       await expect(contender5).rejects.toThrow('abort-during-stalled-restore');
+      await expect(midTransferCheck).rejects.toThrow(AgentThreadLeaseLostError);
       await expect(verifyRunLease('run-stalled-restore')).rejects.toThrow(AgentThreadLeaseLostError);
 
       // Late completion of the stalled reverse transfer releases the unadopted token cleanly.
@@ -2390,6 +2428,94 @@ describe('registerRun thread lease', () => {
       releaseFwd5(false);
       releaseRev5(false);
       spy5.mockRestore();
+    }
+
+    // 6. When reverse handback SUCCEEDS after pausing, a tool blocked on the temporary fence
+    // unblocks once verified ownership is restored.
+    const case6 = await startParkedWithTwoApprovals('t-restored-fence', 'run-restored-fence', 'agent-rf');
+    let atFwd6!: () => void;
+    const fwd6Entered = new Promise<void>(resolve => {
+      atFwd6 = resolve;
+    });
+    let releaseFwd6!: (won: boolean) => void;
+    const fwd6Gate = new Promise<boolean>(resolve => {
+      releaseFwd6 = resolve;
+    });
+    let atRev6!: () => void;
+    const rev6Entered = new Promise<void>(resolve => {
+      atRev6 = resolve;
+    });
+    let releaseRev6!: (won: boolean) => void;
+    const rev6Gate = new Promise<boolean>(resolve => {
+      releaseRev6 = resolve;
+    });
+    let step6 = 0;
+    const spy6 = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+      if (k === case6.key) {
+        step6 += 1;
+        if (step6 === 1) {
+          pubsub.owners.set(k, to);
+          atFwd6();
+          return await fwd6Gate;
+        }
+        if (step6 === 2) {
+          atRev6();
+          const won = await rev6Gate;
+          if (won) pubsub.owners.set(k, to);
+          return won;
+        }
+      }
+      return origTransfer(k, from, to, ttl);
+    });
+    try {
+      const abort6 = new AbortController();
+      const contender6 = runtime.waitForThreadRunReservation(
+        {
+          runId: 'contender-rf',
+          memory: { thread: 't-restored-fence', resource: resourceId },
+          abortSignal: abort6.signal,
+        },
+        pubsub,
+        case6.agent.id,
+        case6.agent,
+      );
+      await fwd6Entered;
+      const resumed6 = { runId: 'run-restored-fence', status: 'running', consumeStream: async () => {} } as any;
+      expect(
+        runtime.continueRun(
+          case6.agent,
+          resumed6,
+          {
+            runId: 'run-restored-fence',
+            memory: { thread: 't-restored-fence', resource: resourceId },
+            toolCallId: 'c1',
+          } as any,
+          pubsub,
+        ),
+      ).toBe(true);
+
+      releaseFwd6(true);
+      await rev6Entered;
+
+      let midRestoreResolved = false;
+      const midRestoreCheck = verifyRunLease('run-restored-fence').then(() => {
+        midRestoreResolved = true;
+      });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(midRestoreResolved).toBe(false);
+
+      releaseRev6(true);
+      await midRestoreCheck;
+      expect(midRestoreResolved).toBe(true);
+
+      abort6.abort(new Error('done-rf'));
+      await expect(contender6).rejects.toThrow('done-rf');
+      resumed6.status = 'success';
+      await case6.cleanup();
+    } finally {
+      releaseFwd6(false);
+      releaseRev6(false);
+      spy6.mockRestore();
     }
   });
 });
