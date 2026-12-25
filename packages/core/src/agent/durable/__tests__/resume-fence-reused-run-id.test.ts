@@ -1184,10 +1184,12 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           expect(await agent.__abortRunAcknowledged(runId)).toBe(false);
           expect(await storedStatus()).toBe('suspended');
 
-          // A transient failure or SyntaxError / malformed snapshot on the initial binding read on
-          // an unheld server must fail closed without ever invoking `cancelParkedRun`.
+          // A transient failure, SyntaxError, malformed snapshot, or foreign agent's snapshot on the
+          // initial binding read on an unheld server must fail closed without invoking `cancelParkedRun`
+          // or requesting remote abort.
           await onOtherServer(async other => {
             const cancelParkedSpy = vi.spyOn((other.agent as any).executionEngine, 'cancelParkedRun');
+            const otherPublishSpy = vi.spyOn(other.agent.getPubSub()!, 'publish');
             try {
               const getRunErrSpy = vi
                 .spyOn(workflows, 'getWorkflowRunById')
@@ -1277,10 +1279,49 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                 getRunWrongRunIdSpy.mockRestore();
               }
 
+              // Snapshots belonging to a different agent (both bound and legacy-unbound) must fail
+              // closed without requesting cancellation or remote abort.
+              const getRunForeignBoundSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce({
+                runId,
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                snapshot: {
+                  status: 'suspended',
+                  context: {
+                    input: {
+                      __workflowKind: 'durable-agent',
+                      runId,
+                      agentId: 'other-agent',
+                      runtimeBindingId: 'foreign-binding-id',
+                    },
+                  },
+                },
+              } as any);
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunForeignBoundSpy.mockRestore();
+              }
+
+              const getRunForeignUnboundSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce({
+                runId,
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                snapshot: {
+                  status: 'suspended',
+                  context: { input: { __workflowKind: 'durable-agent', runId, agentId: 'other-agent' } },
+                },
+              } as any);
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunForeignUnboundSpy.mockRestore();
+              }
+
               expect(cancelParkedSpy).not.toHaveBeenCalled();
+              expect(otherPublishSpy).not.toHaveBeenCalled();
               expect(persistSpy).not.toHaveBeenCalled();
               expect(await storedStatus()).toBe('suspended');
             } finally {
+              otherPublishSpy.mockRestore();
               cancelParkedSpy.mockRestore();
             }
           });
@@ -1571,11 +1612,14 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
       },
     );
 
-    it.runIf((engine === 'native-default' || engine === 'durable') && storageVersion === 2)(
-      'unblocks a same-agent contender after a cold partial resume parks with sibling suspended even when post-resume snapshot load throws',
-      async () => {
+    it.runIf(storageVersion === 2).each(['async-reject', 'sync-throw'] as const)(
+      'unblocks a same-agent contender after a cold partial resume parks with sibling suspended when post-resume snapshot load fails (%s)',
+      async failureMode => {
         const threadScope = {
-          memory: { thread: `t-cold-partial-${engine}-${crypto.randomUUID()}`, resource: 'r-cold-partial' },
+          memory: {
+            thread: `t-cold-partial-${engine}-${failureMode}-${crypto.randomUUID()}`,
+            resource: 'r-cold-partial',
+          },
         };
         const twoSuspendModel = () =>
           new MockLanguageModelV2({
@@ -1654,7 +1698,12 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           const served: Agent<any, any, any> =
             engine === 'durable'
               ? new DurableAgent({ agent: new Agent(config), pubsub: bus, storageVersion })
-              : new Agent({ ...config, durable: { executionEngine: 'default', storageVersion } });
+              : engine === 'evented'
+                ? new EventedAgent({ agent: new Agent(config), pubsub: bus, storageVersion })
+                : new Agent({
+                    ...config,
+                    durable: { executionEngine: engine === 'native-evented' ? 'evented' : 'default', storageVersion },
+                  });
           return {
             agent: served,
             mastra: new Mastra({ agents: { teller: served }, storage, pubsub: bus, logger: false }),
@@ -1665,11 +1714,15 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
         const busB = new EventEmitterPubSub();
         const serverA = makeTwoSuspendServer(busA);
         const serverB = makeTwoSuspendServer(busB);
+        const isEventedEngine = engine === 'native-evented' || engine === 'evented';
         const workflows = (await storage.getStore('workflows'))!;
         let serverAClosed = false;
         let coldResumed: any;
         let loadSpy: ReturnType<typeof vi.spyOn> | undefined;
         try {
+          if (isEventedEngine) {
+            await serverA.mastra.startWorkers();
+          }
           const gen = await serverA.agent.generate('Ask two questions', {
             runId,
             ...threadScope,
@@ -1683,17 +1736,24 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           expect(Object.keys(initialSnap?.resumeLabels ?? {}).sort()).toEqual(['call-q1', 'call-q2']);
 
           // Simulate host A shutting down so host B starts truly cold with no in-process registry or local suspension metadata.
+          if (isEventedEngine) {
+            await serverA.mastra.stopWorkers();
+          }
           await serverA.mastra.shutdown();
           await busA.close();
           serverAClosed = true;
           (serverA.agent as any).executionRunRegistry?.cleanup?.(runId);
 
-          // Force post-resume outer snapshot read to throw so BOTH `Agent.resume()` and
-          // `DurableAgent.resume()` must recover remaining sibling `call-q2` from `result`
-          // using `outputOptions: { includeResumeLabels: true }`.
+          if (isEventedEngine) {
+            await serverB.mastra.startWorkers();
+          }
+
+          // Force post-resume outer snapshot read to fail (either via synchronous throw or rejected
+          // promise) so BOTH `Agent.resume()` and `DurableAgent.resume()` (on BOTH default and evented
+          // engines) must recover remaining sibling `call-q2` from `result.resumeLabels`.
           const origLoadSnapshot = workflows.loadWorkflowSnapshot.bind(workflows);
           let failAfterFirstExec = false;
-          loadSpy = vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(async args => {
+          loadSpy = vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(args => {
             if (
               q1Resumed &&
               !failAfterFirstExec &&
@@ -1701,7 +1761,10 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               args.runId === runId
             ) {
               failAfterFirstExec = true;
-              throw new Error('transient post-resume snapshot outage');
+              if (failureMode === 'sync-throw') {
+                throw new Error('synchronous post-resume snapshot outage');
+              }
+              return Promise.reject(new Error('transient post-resume snapshot outage'));
             }
             return origLoadSnapshot(args);
           });
@@ -1720,7 +1783,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
 
           // A contending same-agent turn on cold host B must rotate immediately without waiting for `call-q2`.
           await agentThreadStreamRuntime.waitForThreadRunReservation(
-            { runId: `contender-cold-b-${engine}`, ...threadScope },
+            { runId: `contender-cold-b-${engine}-${failureMode}`, ...threadScope },
             serverB.agent.getPubSub(),
             serverB.agent.id,
             serverB.agent,
@@ -1730,14 +1793,23 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               { resourceId: threadScope.memory.resource, threadId: threadScope.memory.thread },
               serverB.agent.getPubSub(),
             ),
-          ).toBe(`contender-cold-b-${engine}`);
-          agentThreadStreamRuntime.releaseThreadRunReservation(`contender-cold-b-${engine}`, serverB.agent.getPubSub());
+          ).toBe(`contender-cold-b-${engine}-${failureMode}`);
+          agentThreadStreamRuntime.releaseThreadRunReservation(
+            `contender-cold-b-${engine}-${failureMode}`,
+            serverB.agent.getPubSub(),
+          );
         } finally {
           loadSpy?.mockRestore();
           coldResumed?.cleanup?.();
+          if (isEventedEngine) {
+            await serverB.mastra.stopWorkers().catch(() => {});
+          }
           await serverB.mastra.shutdown();
           await busB.close();
           if (!serverAClosed) {
+            if (isEventedEngine) {
+              await serverA.mastra.stopWorkers().catch(() => {});
+            }
             await serverA.mastra.shutdown();
             await busA.close();
           }

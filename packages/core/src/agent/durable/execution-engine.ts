@@ -585,10 +585,10 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
    * is left alone, also when it takes the id between the read and the write: the write is bound to the execution
    * generation it read. Without a binding the abort named only the id, so it cancels the run parked under it now.
    */
-  async cancelParkedRun(runId: string, runtimeBindingId?: string): Promise<boolean> {
+  async cancelParkedRun(runId: string, runtimeBindingId?: string, expectedAgentId?: string): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
     if (!workflowsStore) return false;
-    return this.#cancelParkedRow(workflowsStore, DurableStepIds.AGENTIC_LOOP, runId, runtimeBindingId);
+    return this.#cancelParkedRow(workflowsStore, DurableStepIds.AGENTIC_LOOP, runId, runtimeBindingId, expectedAgentId);
   }
 
   async #cancelParkedRow(
@@ -596,6 +596,7 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     workflowName: string,
     runId: string,
     runtimeBindingId: string | undefined,
+    expectedAgentId?: string,
   ): Promise<boolean> {
     const concurrent = workflowsStore.supportsConcurrentUpdates();
     for (let attempt = 0; attempt < MAX_CANCEL_PARKED_RUN_ATTEMPTS; attempt++) {
@@ -606,7 +607,11 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
       const run = await this.#loadRow(workflowsStore, workflowName, runId);
       const snapshot = run?.snapshot;
       if (snapshot?.status !== 'suspended') return false;
-      const snapshotBindingId = getDurableWorkflowInput(snapshot)?.runtimeBindingId;
+      const snapshotInput = getDurableWorkflowInput(snapshot);
+      if (expectedAgentId !== undefined && snapshotInput?.agentId !== expectedAgentId) {
+        return false;
+      }
+      const snapshotBindingId = snapshotInput?.runtimeBindingId;
       if (runtimeBindingId !== undefined && snapshotBindingId !== runtimeBindingId) {
         return false;
       }

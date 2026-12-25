@@ -24,6 +24,8 @@ import type {
   NestedWorkflowParent,
 } from '../types';
 import { cleanStepResult, hydrateSerializedStepErrors } from '../utils';
+import { mergeEventedResumeLabels, normalizeEventedResumeLabels } from './resume-label';
+import type { EventedResumeLabels } from './resume-label';
 import type { WorkflowEventProcessor } from './workflow-event-processor';
 import { endedPaused, getStepId } from './workflow-event-processor/utils';
 
@@ -701,11 +703,30 @@ export class EventedExecutionEngine extends ExecutionEngine {
           return null;
         })
         .filter(Boolean);
+      let resumeLabels: EventedResumeLabels | undefined;
+      if (params.outputOptions?.includeResumeLabels) {
+        try {
+          resumeLabels = normalizeEventedResumeLabels(
+            resultData.prevResult?.suspendPayload?.__workflow_meta?.resumeLabels ?? {},
+          );
+          if (Object.keys(resumeLabels).length === 0 && resultData.stepResults) {
+            for (const stepResult of Object.values(resultData.stepResults)) {
+              const stepMetaLabels = (stepResult as any)?.suspendPayload?.__workflow_meta?.resumeLabels;
+              if ((stepResult as any)?.status === 'suspended' && stepMetaLabels) {
+                resumeLabels = mergeEventedResumeLabels(resumeLabels, stepMetaLabels);
+              }
+            }
+          }
+        } catch {
+          resumeLabels = {};
+        }
+      }
       // Don't spread callbackArg directly to avoid including state
       result = {
         status: callbackArg.status,
         steps: callbackArg.steps,
         suspended: suspendedSteps,
+        ...(params.outputOptions?.includeResumeLabels ? { resumeLabels: resumeLabels ?? {} } : {}),
       } as TOutput;
     } else if (resultData.prevResult.status === 'failed') {
       // Check if this is actually a tripwire status (detected in callbackArg building)

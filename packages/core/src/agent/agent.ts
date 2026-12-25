@@ -2950,7 +2950,7 @@ export class Agent<
           typeof workflowInput.runId !== 'string' ||
           workflowInput.runId !== runId ||
           typeof workflowInput.agentId !== 'string' ||
-          workflowInput.agentId.length === 0
+          workflowInput.agentId !== this.id
         ) {
           throw new SyntaxError('Malformed stored durable workflow execution identity');
         }
@@ -14029,7 +14029,11 @@ export class Agent<
   protected async cancelParkedExecution(
     runId: string,
     runtimeBindingId: string | undefined,
-    { closing, announce = true }: { closing?: Promise<unknown>; announce?: boolean } = {},
+    {
+      closing,
+      announce = true,
+      expectedAgentId,
+    }: { closing?: Promise<unknown>; announce?: boolean; expectedAgentId?: string } = {},
   ): Promise<boolean> {
     // Read before the first await: the abort's own cleanup can drop the registry entry.
     const segment =
@@ -14047,7 +14051,7 @@ export class Agent<
     this.#inFlightParkedCancels.set(executionKey, barriers);
     try {
       if (segment) await this.#storedRunSettledBy(runId, segment);
-      if (!(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId))) return false;
+      if (!(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId, expectedAgentId))) return false;
       // Best effort: the canceled run's end must reach its followers even when its stored signals cannot be closed.
       try {
         await (closing ?? this.#closeParkedRunSignals(runId, runtimeBindingId));
@@ -14477,7 +14481,7 @@ export class Agent<
       const bindingResult = await readBindingStrictly();
       if (!bindingResult.ok) return false;
       const { runtimeBindingId } = bindingResult;
-      const canceled = await this.cancelParkedExecution(runId, runtimeBindingId);
+      const canceled = await this.cancelParkedExecution(runId, runtimeBindingId, { expectedAgentId: this.id });
       if (!canceled) {
         const verification = await verifyNotStillSuspended(runtimeBindingId);
         if (verification !== 'clear') {
@@ -21397,12 +21401,15 @@ export class Agent<
                 | Array<{ toolCallId?: string; toolName?: string; kind: 'approval' | 'generic-tool' }>
                 | undefined;
               let snapshotConfirmedSuspended = true;
-              const storedOuter = await workflowsStore
-                ?.loadWorkflowSnapshot({
+              let storedOuter: any;
+              try {
+                storedOuter = await workflowsStore?.loadWorkflowSnapshot({
                   workflowName: DurableStepIds.AGENTIC_LOOP,
                   runId,
-                })
-                .catch(() => undefined);
+                });
+              } catch {
+                storedOuter = undefined;
+              }
               if (storedOuter && storedOuter.status !== 'suspended') {
                 snapshotConfirmedSuspended = false;
               } else {
@@ -21411,17 +21418,28 @@ export class Agent<
                   let nestedSnapshot: unknown;
                   if (outerSnapshot) {
                     const nestedRunId = resolveNestedExecutionRunId(runId, outerSnapshot) ?? runId;
-                    nestedSnapshot = await workflowsStore
-                      ?.loadWorkflowSnapshot({
+                    try {
+                      nestedSnapshot = await workflowsStore?.loadWorkflowSnapshot({
                         workflowName: DurableStepIds.AGENTIC_EXECUTION,
                         runId: nestedRunId,
-                      })
-                      .catch(() => undefined);
+                      });
+                    } catch {
+                      nestedSnapshot = undefined;
+                    }
                   } else if (result && ('steps' in result || (result as any).resumeLabels)) {
-                    const context =
-                      'steps' in result && result.steps
-                        ? (residentStepResults(result.steps) ?? (await loadStepResults(result.steps).catch(() => ({}))))
-                        : {};
+                    let context: Record<string, any> = {};
+                    if ('steps' in result && result.steps) {
+                      const resident = residentStepResults(result.steps);
+                      if (resident) {
+                        context = resident;
+                      } else {
+                        try {
+                          context = await loadStepResults(result.steps);
+                        } catch {
+                          context = {};
+                        }
+                      }
+                    }
                     outerSnapshot = { status: 'suspended', context, resumeLabels: (result as any).resumeLabels };
                   }
                   if (outerSnapshot) {

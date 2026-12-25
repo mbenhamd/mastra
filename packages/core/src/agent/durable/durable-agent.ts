@@ -7029,12 +7029,15 @@ export class DurableAgent<
                 | Array<{ toolCallId?: string; toolName?: string; kind: 'approval' | 'generic-tool' }>
                 | undefined;
               let snapshotConfirmedSuspended = true;
-              const storedOuter = await workflowsStore
-                ?.loadWorkflowSnapshot({
+              let storedOuter: any;
+              try {
+                storedOuter = await workflowsStore?.loadWorkflowSnapshot({
                   workflowName: DurableStepIds.AGENTIC_LOOP,
                   runId,
-                })
-                .catch(() => undefined);
+                });
+              } catch {
+                storedOuter = undefined;
+              }
               if (storedOuter && storedOuter.status !== 'suspended') {
                 snapshotConfirmedSuspended = false;
               } else {
@@ -7043,17 +7046,28 @@ export class DurableAgent<
                   let nestedSnapshot: unknown;
                   if (outerSnapshot) {
                     const nestedRunId = this.#resolveNestedExecutionRunId(runId, outerSnapshot) ?? runId;
-                    nestedSnapshot = await workflowsStore
-                      ?.loadWorkflowSnapshot({
+                    try {
+                      nestedSnapshot = await workflowsStore?.loadWorkflowSnapshot({
                         workflowName: DurableStepIds.AGENTIC_EXECUTION,
                         runId: nestedRunId,
-                      })
-                      .catch(() => undefined);
+                      });
+                    } catch {
+                      nestedSnapshot = undefined;
+                    }
                   } else if (result && ('steps' in result || (result as any).resumeLabels)) {
-                    const context =
-                      'steps' in result && result.steps
-                        ? (residentStepResults(result.steps) ?? (await loadStepResults(result.steps).catch(() => ({}))))
-                        : {};
+                    let context: Record<string, any> = {};
+                    if ('steps' in result && result.steps) {
+                      const resident = residentStepResults(result.steps);
+                      if (resident) {
+                        context = resident;
+                      } else {
+                        try {
+                          context = await loadStepResults(result.steps);
+                        } catch {
+                          context = {};
+                        }
+                      }
+                    }
                     outerSnapshot = { status: 'suspended', context, resumeLabels: (result as any).resumeLabels };
                   }
                   if (outerSnapshot) {

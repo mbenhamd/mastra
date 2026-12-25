@@ -3060,6 +3060,28 @@ export class AgentThreadStreamRuntime {
    * its successor. A backend that can't answer leaves the decision to the deadline.
    * A lease with no owner, lapsed or lost by the backend, is taken back rather than stopping the run.
    */
+  /**
+   * Revalidate within the originating runtime's own `state.leaseFences` map after an async lease
+   * check settles. Checking `state.leaseFences` rather than the process-global fence map ensures
+   * that an in-flight check on runtime A follows A's own replacement fence (such as a temporary
+   * handback fence or lost-lease fence) and can never follow another runtime's healthy fence that
+   * happens to reuse the same public `runId`.
+   */
+  async #revalidateRuntimeFence(
+    state: AgentThreadRuntimeState,
+    runId: string,
+    checkedFence: () => Promise<void>,
+  ): Promise<void> {
+    const current = state.leaseFences.get(runId);
+    if (current && current !== checkedFence) {
+      await current();
+      return;
+    }
+    if (!current && state.leaseLostRunIds.has(runId)) {
+      throw new AgentThreadLeaseLostError(runId);
+    }
+  }
+
   #leaseFence(
     pubsub: PubSub,
     key: string,
@@ -3070,9 +3092,11 @@ export class AgentThreadStreamRuntime {
     const state = this.#getState(pubsub);
     const leaseProvider = this.#getLeaseProvider(pubsub);
 
-    return async () => {
+    const fence: () => Promise<void> = async () => {
       const deadline = state.leaseDeadlines.get(runId);
-      if (state.leaseRenewalTimers.get(runId) !== timer || !deadline) return;
+      if (state.leaseRenewalTimers.get(runId) !== timer || !deadline) {
+        return this.#revalidateRuntimeFence(state, runId, fence);
+      }
       let onExpired: (value: undefined) => void = () => {};
       const expiredAt = new Promise<undefined>(resolve => (onExpired = resolve));
       const expired = setTimeout(
@@ -3090,12 +3114,12 @@ export class AgentThreadStreamRuntime {
         (state.leaseRenewalTimers.get(runId) !== timer &&
           current !== undefined &&
           current === state.leaseOwners.get(runId));
-      if (heldByRun(owner)) return;
+      if (heldByRun(owner)) return this.#revalidateRuntimeFence(state, runId, fence);
       // This run's own retake holds the lease under a temporary token until it hands it to the run id, which a
       // queued tool call can still catch in flight. Nobody else took the thread, so the run keeps it.
       if (typeof owner === 'string' && threadLeaseRunId(owner) === runId && isRetakeLeaseOwner(owner)) {
         const retake = state.leaseRetakes.get(runId);
-        if (await (retake ?? Promise.resolve(false))) return;
+        if (await (retake ?? Promise.resolve(false))) return this.#revalidateRuntimeFence(state, runId, fence);
         // That check may have settled it, so read the owner once more. Bound that read by one renewal interval:
         // a backend that answered the token and then stalls must not leave this fence pending. A silent read is
         // reported as unreachable, and every answer falls through to the policy below exactly like the first read.
@@ -3106,16 +3130,20 @@ export class AgentThreadStreamRuntime {
             resolve => (giveUp = setTimeout(() => resolve(unreachable), AGENT_THREAD_LEASE_RENEW_INTERVAL_MS)),
           ),
         ]).finally(() => clearTimeout(giveUp));
-        if (owner === expectedOwner) return;
+        if (owner === expectedOwner) return this.#revalidateRuntimeFence(state, runId, fence);
       }
       // A backend error only passes while the last confirmed renewal still covers this call.
       if (owner === unreachable) {
         const covering = state.leaseDeadlines.get(runId);
-        if (covering && Date.now() < covering.confirmedSentAt + AGENT_THREAD_LEASE_TTL_MS) return;
+        if (covering && Date.now() < covering.confirmedSentAt + AGENT_THREAD_LEASE_TTL_MS) {
+          return this.#revalidateRuntimeFence(state, runId, fence);
+        }
       }
       // No owner, or no answer past the deadline: the lease lapsed while this process was late or the backend lost
       // it, and is this run's again if nobody took it.
-      if (typeof owner !== 'string' && (await this.#retakeLease(pubsub, key, runId, timer))) return;
+      if (typeof owner !== 'string' && (await this.#retakeLease(pubsub, key, runId, timer))) {
+        return this.#revalidateRuntimeFence(state, runId, fence);
+      }
       // Only the registration that owns this fence may stop the run.
       if (state.leaseRenewalTimers.get(runId) === timer) {
         this.#stopLeaseRenewal(pubsub, runId, timer);
@@ -3129,10 +3157,11 @@ export class AgentThreadStreamRuntime {
         typeof owner === 'string' &&
         threadLeaseRunId(owner) === runId
       ) {
-        return;
+        return this.#revalidateRuntimeFence(state, runId, fence);
       }
       throw new AgentThreadLeaseLostError(runId);
     };
+    return fence;
   }
 
   #armLeaseDeadline(pubsub: PubSub, key: string, runId: string, confirmedSentAt: number): void {
@@ -16648,6 +16677,7 @@ export class AgentThreadStreamRuntime {
     void holdPromise.catch(() => {});
     const tempFence = async () => {
       await holdPromise;
+      return this.#revalidateRuntimeFence(state, runId, tempFence);
     };
     state.leaseFences.set(runId, tempFence);
     setRunLeaseFence(runId, tempFence);

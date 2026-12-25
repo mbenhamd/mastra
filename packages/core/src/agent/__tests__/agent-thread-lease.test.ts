@@ -2519,10 +2519,14 @@ describe('registerRun thread lease', () => {
     }
 
     // 7. An in-flight `verifyRunLease` call that started BEFORE forward transfer (holding a delayed
-    // `getLeaseOwner` response matching the original owner) must revalidate against the replacement
-    // temporary fence instead of bypassing it while reverse handback is stalled.
+    // `getLeaseOwner` response matching the original owner) must revalidate against its OWN runtime's
+    // replacement temporary fence — even when a second independent runtime registers a healthy fence
+    // under the same public `runId` before the delayed read resolves.
     const case7 = await startParkedWithTwoApprovals('t-inflight-fence', 'run-inflight-fence', 'agent-if');
     const origOwner7 = pubsub.owners.get(case7.key)!;
+    const otherPubsub7 = new ControlledLeasePubSub();
+    const otherAgent7 = { id: 'agent-if-other', abortRunStream: () => true } as unknown as Agent<any, any, any, any>;
+    let otherOutput7: { status: string; finish: () => void; closeParts: () => void } | undefined;
     const origGetOwner = pubsub.getLeaseOwner.bind(pubsub);
     let atDelayedRead7!: () => void;
     const delayedRead7Entered = new Promise<void>(resolve => {
@@ -2615,27 +2619,79 @@ describe('registerRun thread lease', () => {
       inflightCheck7.catch(() => {});
       await delayedRead7Entered;
 
-      // Forward transfer succeeds, temporary fence replaces original fence, reverse handback stalls.
+      // Forward transfer succeeds, Runtime A's temporary fence replaces A's original fence, reverse handback stalls.
       releaseFwd7(true);
       await rev7Entered;
 
-      // Now release the stale in-flight owner read returning `origOwner7`: `verifyRunLease` MUST
-      // revalidate against the replacement temporary fence and stay blocked, NOT return early.
+      // Before Runtime A's delayed read resolves, an independent Runtime B registers a healthy lease
+      // under the SAME public `runId` (overwriting the process-global fence map with B's healthy fence).
+      let finishOther7!: () => void;
+      const otherDone7 = new Promise<void>(resolve => {
+        finishOther7 = resolve;
+      });
+      let otherParts7!: ReadableStreamDefaultController<unknown>;
+      otherOutput7 = { status: 'running', finish: finishOther7, closeParts: () => otherParts7.close() };
+      const otherTarget7 = { memory: { thread: 't-other-runtime-7', resource: resourceId } };
+      await runtime.waitForThreadRunReservation(
+        { runId: 'run-inflight-fence', ...otherTarget7 },
+        otherPubsub7,
+        otherAgent7.id,
+        otherAgent7,
+      );
+      const otherReg7 = runtime.registerRun(
+        otherAgent7,
+        {
+          runId: 'run-inflight-fence',
+          get status() {
+            return otherOutput7!.status;
+          },
+          fullStream: new ReadableStream({
+            start(controller) {
+              otherParts7 = controller;
+            },
+          }),
+          _waitUntilFinished: () => otherDone7,
+        } as any,
+        { runId: 'run-inflight-fence', ...otherTarget7 },
+        otherPubsub7,
+      );
+      await waitForCondition(
+        () => otherPubsub7.owners.get([resourceId, 't-other-runtime-7'].join(AGENT_THREAD_KEY_SEPARATOR)) !== undefined,
+      );
+      // Runtime B's healthy fence is now active in the global map and resolves cleanly.
+      await expect(verifyRunLease('run-inflight-fence')).resolves.toBeUndefined();
+
+      // Now release Runtime A's stale in-flight owner read returning `origOwner7`: Runtime A's check
+      // MUST follow Runtime A's own temporary fence (NOT Runtime B's healthy fence) and stay blocked.
       releaseDelayedRead7(origOwner7);
       await new Promise(resolve => setTimeout(resolve, 35));
       expect(inflightSettled7).toBe(false);
 
-      // Fail reverse handback -> in-flight check MUST reject with AgentThreadLeaseLostError.
+      // Fail reverse handback -> Runtime A's in-flight check MUST reject with AgentThreadLeaseLostError.
       releaseRev7(false);
       await expect(inflightCheck7).rejects.toThrow(AgentThreadLeaseLostError);
       abort7.abort(new Error('done-if'));
       await expect(contender7).rejects.toThrow('done-if');
       resumed7.status = 'aborted';
+      otherOutput7.status = 'success';
+      otherOutput7.closeParts();
+      finishOther7();
+      await otherReg7;
+      otherOutput7 = undefined;
       await case7.cleanup();
     } finally {
       releaseDelayedRead7(undefined);
       releaseFwd7(false);
       releaseRev7(false);
+      if (otherOutput7) {
+        otherOutput7.status = 'aborted';
+        try {
+          otherOutput7.closeParts();
+        } catch {
+          // already closed
+        }
+        otherOutput7.finish();
+      }
       getOwnerSpy7.mockRestore();
       transferSpy7.mockRestore();
     }
@@ -2711,39 +2767,54 @@ describe('registerRun thread lease', () => {
       transferSpy8.mockRestore();
     }
 
-    // 9. Hung late-confirmation `renewLease` (without contender abort) must time out cleanly,
-    // settle the temporary blocking fence with `AgentThreadLeaseLostError`, and clean up any
-    // late-resolving token without hanging indefinitely.
+    // 9. Hung late-confirmation `acquireLease` (without contender abort) must time out cleanly,
+    // settle the temporary blocking fence with `AgentThreadLeaseLostError`, remove a token installed
+    // by late-resolving reacquisition (`attachLateRelease`), AND preserve an independently adopted
+    // successor token on owner-checked release.
     const case9 = await startParkedWithTwoApprovals('t-hung-confirm', 'run-hung-confirm', 'agent-hc');
     let clockOffset9 = 0;
     const realNow9 = Date.now;
     const nowSpy9 = vi.spyOn(Date, 'now').mockImplementation(() => realNow9() + clockOffset9);
-    let atRenew9!: () => void;
-    const renew9Entered = new Promise<void>(resolve => {
-      atRenew9 = resolve;
+    const origAcquire9 = pubsub.acquireLease.bind(pubsub);
+    let atAcquire9!: () => void;
+    const acquire9Entered = new Promise<void>(resolve => {
+      atAcquire9 = resolve;
     });
-    let releaseRenew9!: (won: boolean) => void;
-    const renew9Gate = new Promise<boolean>(resolve => {
-      releaseRenew9 = resolve;
+    let releaseAcquire9!: (installLate: boolean) => void;
+    const acquire9Gate = new Promise<boolean>(resolve => {
+      releaseAcquire9 = resolve;
     });
     let holdTransfer9 = true;
-    let holdRenew9 = true;
+    let holdAcquire9 = true;
+    let lateAttemptOwner9: string | undefined;
+    let lateInstalled9 = false;
     const transferSpy9 = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
       if (holdTransfer9 && k === case9.key) {
         holdTransfer9 = false;
         const ok = await origTransfer(k, from, to, ttl);
+        // Simulate the transferred token expiring in storage before reconfirmation reads it,
+        // forcing `#confirmLateTakeoverLease` down the `acquireLease` reacquisition path.
+        pubsub.owners.delete(k);
         clockOffset9 = runtime.threadLeaseTtlMs + 1_000;
         return ok;
       }
       return origTransfer(k, from, to, ttl);
     });
-    const renewSpy9 = vi.spyOn(pubsub, 'renewLease').mockImplementation(async (k, owner, ttl) => {
-      if (holdRenew9 && k === case9.key) {
-        holdRenew9 = false;
-        atRenew9();
-        return await renew9Gate;
+    const acquireSpy9 = vi.spyOn(pubsub, 'acquireLease').mockImplementation(async (k, owner, ttl) => {
+      if (holdAcquire9 && k === case9.key) {
+        holdAcquire9 = false;
+        lateAttemptOwner9 = owner;
+        atAcquire9();
+        const installLate = await acquire9Gate;
+        if (installLate) {
+          // Simulate a delayed server-side grant committing AFTER the local timeout fired.
+          pubsub.owners.set(k, owner);
+          lateInstalled9 = true;
+          return { acquired: true, owner };
+        }
+        return { acquired: false, owner: pubsub.owners.get(k) };
       }
-      return origRenew(k, owner, ttl);
+      return origAcquire9(k, owner, ttl);
     });
     try {
       const abort9 = new AbortController();
@@ -2757,9 +2828,10 @@ describe('registerRun thread lease', () => {
         case9.agent.id,
         case9.agent,
       );
-      await renew9Entered;
+      await acquire9Entered;
+      expect(lateAttemptOwner9).toBeDefined();
 
-      // Tool verification starts while late confirmation `renewLease` is hung: blocked on temporary fence,
+      // Tool verification starts while late confirmation `acquireLease` is hung: blocked on temporary fence,
       // then rejects once confirmation times out (~2s) WITHOUT any contender abort.
       let settled9 = false;
       const check9 = verifyRunLease('run-hung-confirm').then(
@@ -2776,16 +2848,81 @@ describe('registerRun thread lease', () => {
       expect(settled9).toBe(false);
 
       await expect(check9).rejects.toThrow(AgentThreadLeaseLostError);
-      // Late resolution of the hung `renewLease` releases the unadopted token cleanly.
-      releaseRenew9(true);
-      await waitForCondition(() => pubsub.owners.get(case9.key) === undefined);
-
+      // Cancel contender so its retry loop doesn't race the late-acquisition assertion.
       abort9.abort(new Error('done-hc'));
       await expect(contender9).rejects.toThrow('done-hc');
+      expect(pubsub.owners.get(case9.key)).toBeUndefined();
+
+      // Late resolution installs `lateAttemptOwner9` AFTER timeout: `attachLateRelease` MUST remove it.
+      releaseAcquire9(true);
+      await waitForCondition(() => lateInstalled9 && pubsub.owners.get(case9.key) === undefined);
+      expect(lateInstalled9).toBe(true);
+      expect(pubsub.owners.get(case9.key)).toBeUndefined();
+
+      // Subcase 9b: when an independent successor holds the key before late confirmation resolves,
+      // owner-checked `attachLateRelease` must NOT release the successor's lease.
+      const case9b = await startParkedWithTwoApprovals('t-hung-confirm-succ', 'run-hung-confirm-succ', 'agent-hcs');
+      let atAcquire9b!: () => void;
+      const acquire9bEntered = new Promise<void>(resolve => {
+        atAcquire9b = resolve;
+      });
+      let releaseAcquire9b!: () => void;
+      const acquire9bGate = new Promise<void>(resolve => {
+        releaseAcquire9b = resolve;
+      });
+      let holdTransfer9b = true;
+      let holdAcquire9b = true;
+      const transferSpy9b = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+        if (holdTransfer9b && k === case9b.key) {
+          holdTransfer9b = false;
+          const ok = await origTransfer(k, from, to, ttl);
+          pubsub.owners.delete(k);
+          clockOffset9 += runtime.threadLeaseTtlMs + 1_000;
+          return ok;
+        }
+        return origTransfer(k, from, to, ttl);
+      });
+      const acquireSpy9b = vi.spyOn(pubsub, 'acquireLease').mockImplementation(async (k, owner, ttl) => {
+        if (holdAcquire9b && k === case9b.key) {
+          holdAcquire9b = false;
+          atAcquire9b();
+          await acquire9bGate;
+          // Resolve `acquired: true` without clobbering the independent successor already owning `k`.
+          return { acquired: true, owner };
+        }
+        return origAcquire9(k, owner, ttl);
+      });
+      try {
+        const abort9b = new AbortController();
+        const contender9b = runtime.waitForThreadRunReservation(
+          {
+            runId: 'contender-hcs',
+            memory: { thread: 't-hung-confirm-succ', resource: resourceId },
+            abortSignal: abort9b.signal,
+          },
+          pubsub,
+          case9b.agent.id,
+          case9b.agent,
+        );
+        await acquire9bEntered;
+        // Abort after confirmation entered so `attachLateRelease` is armed, then install an independent successor.
+        abort9b.abort(new Error('done-hcs'));
+        await expect(contender9b).rejects.toThrow('done-hcs');
+        pubsub.owners.set(case9b.key, 'independent-successor-owner');
+        releaseAcquire9b();
+        await new Promise(resolve => setTimeout(resolve, 35));
+        expect(pubsub.owners.get(case9b.key)).toBe('independent-successor-owner');
+        await case9b.cleanup();
+      } finally {
+        releaseAcquire9b();
+        acquireSpy9b.mockRestore();
+        transferSpy9b.mockRestore();
+      }
+
       await case9.cleanup();
     } finally {
-      releaseRenew9(false);
-      renewSpy9.mockRestore();
+      releaseAcquire9(false);
+      acquireSpy9.mockRestore();
       transferSpy9.mockRestore();
       nowSpy9.mockRestore();
     }
