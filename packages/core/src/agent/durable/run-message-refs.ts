@@ -56,9 +56,20 @@ export function peekRunMessageRefs(
   return undefined;
 }
 
-export function releaseRunMessageRefs(runId: string | undefined, runtimeBindingId?: string): void {
+/**
+ * Release cached message references for a run. Passing a second argument performs
+ * an exact execution-scoped release (a no-op when `runtimeBindingId` is explicitly
+ * `undefined`, so an unbound execution never evicts concurrent bound entries);
+ * omitting the second argument evicts all bound entries for `runId`.
+ */
+export function releaseRunMessageRefs(
+  runId: string | undefined,
+  ...binding: [] | [runtimeBindingId: string | undefined]
+): void {
   if (!runId) return;
-  if (runtimeBindingId !== undefined) {
+  if (binding.length > 0) {
+    const runtimeBindingId = binding[0];
+    if (runtimeBindingId === undefined) return;
     runMessageRefs.delete(runMessageRefsKey(runId, runtimeBindingId));
     return;
   }

@@ -259,6 +259,7 @@ import type {
   ConditionalThreadErasureInput,
   ConditionalThreadErasureResult,
   UpdateObservationalMemoryConfigInput,
+  EmptyThreadRollbackCondition,
   PendingSignalEnqueueResult,
   PruneOptions,
   PruneResult,
@@ -658,6 +659,7 @@ export class MemoryPG extends MemoryStorage {
   readonly supportsAtomicObservationalMemoryRetraction = true;
   readonly supportsConditionalThreadErasure = true;
   readonly supportsFencedThreadLifecycle = true;
+  override readonly supportsConditionalEmptyThreadDelete = true;
   readonly supportsSessionLeaseFencedMessageDeletion = true;
   readonly supportsRevisionedWorkingMemory = true;
   readonly supportsThreadUpdatedBeforeFilter = true;
@@ -1787,11 +1789,13 @@ export class MemoryPG extends MemoryStorage {
     managedWorkingMemoryScope,
     observationalMemoryRetractions,
     fence,
+    onlyIfEmptyForRun,
   }: {
     threadId: string;
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     fence?: RunFence;
+    onlyIfEmptyForRun?: EmptyThreadRollbackCondition;
   }): Promise<void> {
     // No thread has a reserved id; deleting by it would remove another thread's queued signals
     // without that thread's lock.
@@ -1805,6 +1809,38 @@ export class MemoryPG extends MemoryStorage {
       await this.#db.client.tx(async t => {
         if (resolvedFence) await assertRunFence(t, this.#runFencesTable(), resolvedFence, 'deleteThread');
         await this.lockThreadLifecycles(t, [threadId]);
+        if (onlyIfEmptyForRun) {
+          const row = await t.oneOrNone<{
+            resourceId: string;
+            signalRunId: string | null;
+            createdAt: Date | string;
+            createdAtZ: Date | string | null;
+            updatedAt: Date | string;
+            updatedAtZ: Date | string | null;
+          }>(
+            `SELECT "resourceId", "signalRunId", "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+             FROM ${threadTableName} WHERE id = $1 FOR UPDATE`,
+            [threadId],
+          );
+          if (!row) return;
+          if (row.resourceId !== onlyIfEmptyForRun.resourceId) return;
+          if (row.signalRunId !== null && row.signalRunId !== onlyIfEmptyForRun.runId) return;
+          const rowCreatedAt = new Date(row.createdAtZ || row.createdAt).getTime();
+          const rowUpdatedAt = new Date(row.updatedAtZ || row.updatedAt).getTime();
+          if (onlyIfEmptyForRun.createdAt !== undefined && rowCreatedAt !== onlyIfEmptyForRun.createdAt.getTime()) {
+            return;
+          }
+          if (onlyIfEmptyForRun.updatedAt !== undefined && rowUpdatedAt !== onlyIfEmptyForRun.updatedAt.getTime()) {
+            return;
+          }
+          const existingMessage = await t.oneOrNone<{ id: string }>(
+            `SELECT id FROM ${tableName} WHERE thread_id = ANY($1::text[]) LIMIT 1 FOR UPDATE`,
+            [[threadId, pendingQueueThreadId(threadId), takenQueueThreadId(threadId), queuedQueueThreadId(threadId)]],
+          );
+          if (existingMessage) return;
+          await t.none(`DELETE FROM ${threadTableName} WHERE id = $1`, [threadId]);
+          return;
+        }
         const threadSnapshot = await t.oneOrNone<{ resourceId: string }>(
           `SELECT "resourceId" FROM ${threadTableName} WHERE id = $1`,
           [threadId],

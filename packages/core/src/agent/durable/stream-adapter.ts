@@ -1778,8 +1778,16 @@ export function createDurableAgentStream<OUTPUT = undefined>(
     await waitForEventDelivery();
     const terminatedHere = terminateWithError(error, shouldRejectStream(error) ? 'reject' : undefined);
     cleanup();
-    options?.afterTerminate?.();
-    if (terminatedHere) await invokeOnError(error);
+    try {
+      options?.afterTerminate?.();
+    } catch (afterTerminateError) {
+      logError?.('afterTerminate hook failed during durable stream failure cleanup', {
+        runId,
+        error: afterTerminateError,
+      });
+    } finally {
+      if (terminatedHere) await invokeOnError(error);
+    }
   };
 
   return {

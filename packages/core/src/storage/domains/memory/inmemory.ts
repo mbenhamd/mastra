@@ -68,7 +68,7 @@ import {
   MemoryStorage,
   ObservationalMemorySourceWriteConflictError,
 } from './base';
-import type { PendingSignalEnqueueResult } from './base';
+import type { EmptyThreadRollbackCondition, PendingSignalEnqueueResult } from './base';
 import {
   assertActiveObservationsApplied,
   compareObservationalMemoryHeadOrder,
@@ -592,6 +592,7 @@ export class InMemoryMemory extends MemoryStorage {
   readonly supportsAtomicObservationalMemoryRetraction = true;
   readonly supportsConditionalThreadErasure = true;
   readonly supportsFencedThreadLifecycle = true;
+  override readonly supportsConditionalEmptyThreadDelete = true;
   readonly supportsSessionLeaseFencedMessageDeletion = true;
   readonly supportsRevisionedWorkingMemory = true;
   readonly supportsThreadUpdatedBeforeFilter = true;
@@ -835,15 +836,50 @@ export class InMemoryMemory extends MemoryStorage {
     managedWorkingMemoryScope,
     observationalMemoryRetractions,
     fence,
+    onlyIfEmptyForRun,
   }: {
     threadId: string;
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     fence?: RunFence;
+    onlyIfEmptyForRun?: EmptyThreadRollbackCondition;
   }): Promise<void> {
     this.assertFence(fence, 'deleteThread');
     if (isQueueThreadId(threadId)) return;
     const thread = this.db.threads.get(threadId);
+    if (onlyIfEmptyForRun) {
+      if (!thread) return;
+      if (thread.resourceId !== onlyIfEmptyForRun.resourceId) return;
+      if (
+        onlyIfEmptyForRun.createdAt !== undefined &&
+        new Date(thread.createdAt).getTime() !== onlyIfEmptyForRun.createdAt.getTime()
+      ) {
+        return;
+      }
+      if (
+        onlyIfEmptyForRun.updatedAt !== undefined &&
+        new Date(thread.updatedAt).getTime() !== onlyIfEmptyForRun.updatedAt.getTime()
+      ) {
+        return;
+      }
+      const currentSignalRun = this.db.signalRunIds.get(threadId) ?? null;
+      if (currentSignalRun !== null && currentSignalRun !== onlyIfEmptyForRun.runId) return;
+      const ownedThreadIds = new Set([
+        threadId,
+        pendingQueueThreadId(threadId),
+        takenQueueThreadId(threadId),
+        queuedQueueThreadId(threadId),
+      ]);
+      for (const msg of this.db.messages.values()) {
+        if (ownedThreadIds.has(msg.thread_id)) return;
+      }
+      this.withMemoryStateRollback(true, () => {
+        this.db.signalRunIds.delete(threadId);
+        this.db.threads.delete(threadId);
+        this.db.memoryThreadGenerations.delete(threadId);
+      });
+      return;
+    }
     let committedRetraction: ObservationalMemoryRetractionReceipt | undefined;
 
     this.withMemoryStateRollback(true, () => {

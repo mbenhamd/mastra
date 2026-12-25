@@ -2443,12 +2443,103 @@ describe('drains of a storage-backed run', () => {
         expect(peekRunMessageRefs(unboundRunId)).toBeUndefined();
         expect(peekRunMessageRefs(unboundRunId, undefined)).toBeUndefined();
 
+        // Populate distinct pending signals in storeA vs storeB for the same thread & unbound runId,
+        // and seed a concurrent bound execution's `runMessageRefs` entry on the same `runId` to
+        // verify unbound release does not evict bound entries.
+        await storeA.setSignalRun({ threadId: unboundThreadId, runId: unboundRunId });
+        await storeB.setSignalRun({ threadId: unboundThreadId, runId: unboundRunId });
+        const sigUnboundA = createSignal({ type: 'user', contents: 'SIGNAL_UNBOUND_A_ONLY' }).toDBMessage(unboundScope);
+        const sigUnboundB = createSignal({ type: 'user', contents: 'SIGNAL_UNBOUND_B_ONLY' }).toDBMessage(unboundScope);
+        await storeA.enqueuePendingSignal({ message: sigUnboundA, toRunId: unboundRunId });
+        await storeB.enqueuePendingSignal({ message: sigUnboundB, toRunId: unboundRunId });
+        const concurrentBoundRefs = getRunMessageRefs(unboundRunId, 'concurrent-bound-binding');
+        expect(peekRunMessageRefs(unboundRunId, 'concurrent-bound-binding')).toBe(concurrentBoundRefs);
+
         // Next hydrate unbound execution B with the exact same runId + colliding messageId against storeB.
         const outB = await runUnboundStep('B', dehydratedUnboundB);
         expect(outB?.error).toBeUndefined();
         expect(capturedPrompts).toHaveLength(2);
         expect(capturedPrompts[1]).toContain('FRESH_UNBOUND_FROM_B');
         expect(capturedPrompts[1]).not.toContain('STALE_UNBOUND_FROM_A');
+
+        // Unbound B's rebuilt SaveQueueManager MUST persist responses ONLY to storeB, NEVER storeA!
+        const resolvedForB = await resolveRuntimeDependencies({
+          mastra: dynamicMastra,
+          runId: unboundRunId,
+          agentId: dynamicAgent.id,
+          input: {
+            __workflowKind: 'durable-agent',
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            messageListState: dehydratedUnboundB,
+            modelConfig: {
+              provider: model.provider,
+              modelId: model.modelId,
+              specificationVersion: model.specificationVersion,
+            },
+            toolsMetadata: [],
+            options: {},
+            state: unboundScope,
+          },
+          requestContext: new RequestContext([['backend', 'B']]),
+        });
+        expect(resolvedForB.memory).toBe(memoryB);
+        const responseMsgId = `msg-unbound-b-response-${crypto.randomUUID()}`;
+        const responseList = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+        responseList.add(
+          [
+            {
+              id: responseMsgId,
+              role: 'assistant',
+              threadId: unboundThreadId,
+              resourceId: scope.resourceId,
+              createdAt: new Date(3005),
+              content: { format: 2, parts: [{ type: 'text', text: 'RESPONSE_SAVED_FOR_B_ONLY' }] },
+            },
+          ],
+          'response',
+        );
+        await resolvedForB.saveQueueManager.flushMessages(responseList, unboundThreadId);
+        const storeBMessages = (await storeB.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id);
+        const storeAMessages = (await storeA.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id);
+        expect(storeBMessages).toContain(responseMsgId);
+        expect(storeAMessages).not.toContain(responseMsgId);
+
+        // Unbound B's stored signal drain MUST resolve storeB and drain ONLY B's pending signal,
+        // leaving storeA's pending signal completely untouched!
+        const signalsForB = await durableRunSignalsStore({
+          mastra: dynamicMastra,
+          runId: unboundRunId,
+          input: {
+            signalsStored: true,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            state: unboundScope,
+          },
+          requestContext: new RequestContext([['backend', 'B']]),
+        });
+        expect(signalsForB?.store).toBe(storeB);
+        const drainedB = await storedSignalDrain({
+          mastra: dynamicMastra,
+          runId: unboundRunId,
+          input: {
+            signalsStored: true,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            state: unboundScope,
+          },
+          requestContext: new RequestContext([['backend', 'B']]),
+          getState: async () => ({}),
+        })!();
+        expect(drainedB?.signals.map(s => s.id)).toEqual([sigUnboundB.id]);
+        expect((await storeA.listPendingSignals({ threadId: unboundThreadId })).map(m => m.id)).toEqual([
+          sigUnboundA.id,
+        ]);
+
+        // Releasing an explicit unbound execution (`undefined`) MUST NOT evict concurrent bound entries!
+        releaseRunMessageRefs(unboundRunId, undefined);
+        expect(peekRunMessageRefs(unboundRunId, 'concurrent-bound-binding')).toBe(concurrentBoundRefs);
       } finally {
         globalRunRegistry.delete(unboundRunId, dynamicMastra);
         releaseRunMessageRefs(unboundRunId);

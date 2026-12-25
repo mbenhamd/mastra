@@ -3641,11 +3641,16 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             }
 
             // 2. Now allow re-registration to succeed, then cancel storage without delivering a
-            // terminal to `startRun`: the carried-over `terminateReader` MUST detach `startRun`
-            // BEFORE caller cleanup, free the thread, and deliver ZERO successor events!
+            // terminal to `startRun` AND inject a 3-failure snapshot outage while a user `onError`
+            // callback awaits `startConsumed`: the replacement record and its carried-over
+            // `terminateReaders` MUST stay pinned across the outage until storage recovers,
+            // detaching `startRun`, unblocking `onError` without deadlocking, freeing the thread,
+            // and delivering ZERO successor events!
             const wf = (serverA.agent as any).getWorkflow();
             const origCreate = wf.createRun.bind(wf);
+            const origLoadSnapRereg = workflows.loadWorkflowSnapshot.bind(workflows);
             let canceledAfterRereg = false;
+            let remainingReregOutages = 3;
             const cancelSpy = vi.spyOn(wf, 'createRun').mockImplementation(async (args: any) => {
               if (!canceledAfterRereg && args?.runId === reregRunId) {
                 canceledAfterRereg = true;
@@ -3658,11 +3663,23 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               }
               return origCreate(args);
             });
+            const loadReregOutageSpy = vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(async args => {
+              if (canceledAfterRereg && args.runId === reregRunId && remainingReregOutages > 0) {
+                remainingReregOutages -= 1;
+                throw new Error('transient snapshot outage after forced re-registration');
+              }
+              return origLoadSnapRereg(args);
+            });
+            let onErrorUnblockedAfterStartSettled = false;
             try {
               const losingReregResume = await serverA.agent.approveToolCall({
                 runId: reregRunId,
                 toolCallId: TOOL_CALL_ID,
                 memory: reregThread,
+                onError: async () => {
+                  await startConsumed;
+                  onErrorUnblockedAfterStartSettled = true;
+                },
               });
               try {
                 for await (const _chunk of losingReregResume.fullStream) {
@@ -3673,10 +3690,15 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               }
               expect(canceledAfterRereg).toBe(true);
 
-              await vi.waitFor(() => {
-                expect(startSettled).toBe(true);
-                expect(agentThreadStreamRuntime.hasThreadRun(reregRunId, serverA.agent.getPubSub())).toBe(false);
-              });
+              await vi.waitFor(
+                () => {
+                  expect(remainingReregOutages).toBe(0);
+                  expect(startSettled).toBe(true);
+                  expect(onErrorUnblockedAfterStartSettled).toBe(true);
+                  expect(agentThreadStreamRuntime.hasThreadRun(reregRunId, serverA.agent.getPubSub())).toBe(false);
+                },
+                { timeout: 5_000 },
+              );
               await startConsumed;
 
               const chunksBeforeSuccessor = startPostChunks.length;
@@ -3710,6 +3732,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                 (successor as any).cleanup?.();
               }
             } finally {
+              loadReregOutageSpy.mockRestore();
               cancelSpy.mockRestore();
               continueSpy.mockRestore();
               registerSpy.mockRestore();
@@ -5045,9 +5068,17 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
         }
 
         // Part H: Stale preparation rollback after creating a missing thread MUST NOT delete the
-        // thread or destroy a remote successor's saved messages when A loses its fence (whether
-        // A's `setSignalRun` rejects with `RunFenceConflictError` OR fails with a generic error).
-        for (const failureKind of ['fence-conflict', 'generic-error'] as const) {
+        // thread or destroy a remote successor's data or pending signals across:
+        // (1) fence-conflict after B raises memory fence,
+        // (2) generic-error after B raises memory fence & saves a message,
+        // (3) generic-error after B claims workflows gen-2 BEFORE B calls coverMemory (workflows verify),
+        // (4) concurrent other runIdB enqueuing a pending signal on the thread right before atomic delete.
+        for (const failureKind of [
+          'fence-conflict',
+          'generic-error',
+          'workflows-superseded-before-cover-memory',
+          'other-run-pending-signal',
+        ] as const) {
           const rollbackRunId = `${runId}-missing-thread-rollback-${failureKind}`;
           const rollbackThread = `thread-missing-rollback-${failureKind}-${runId}`;
           const rollbackBusA = new EventEmitterPubSub();
@@ -5084,8 +5115,8 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               holdFirstH = false;
               atSetH();
               await setGateH;
-              if (failureKind === 'generic-error') {
-                throw new Error('simulated transient network error during setSignalRun');
+              if (failureKind !== 'fence-conflict') {
+                throw new Error(`simulated transient failure during setSignalRun (${failureKind})`);
               }
             }
             return origSetForH(args);
@@ -5102,46 +5133,71 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             await setEnteredH;
             expect(await memoryStore.getThreadById({ threadId: rollbackThread })).not.toBeNull();
 
-            // Remote B takes over the same runId, bumps the run fence, and saves a message to the thread.
-            const ownerAH = await workflows.getRunOwnership({ runId: rollbackRunId });
-            expect(ownerAH).toBeTruthy();
-            await workflows.releaseRunOwnership({
-              runId: rollbackRunId,
-              generation: ownerAH!.generation,
-              ownerId: ownerAH!.ownerId,
-            });
-            fenceBH = await ExecutionFence.claim({
-              leaseProvider: resolveLeaseProvider(rollbackBusA),
-              workflowsStore: workflows,
-              agentId: 'teller',
-              runId: rollbackRunId,
-              mode: 'acquire',
-            });
-            await fenceBH.coverMemory(memoryStore);
             const successorMsgId = `msg-b-${failureKind}-${crypto.randomUUID()}`;
-            await fenceBH.run(async () => {
-              await memoryStore.saveMessages({
-                messages: [
-                  {
-                    id: successorMsgId,
-                    role: 'assistant',
-                    threadId: rollbackThread,
-                    resourceId: 'customer',
-                    createdAt: new Date(),
-                    content: { format: 2, parts: [{ type: 'text', text: 'SUCCESSOR_B_SAVED_DATA' }] },
-                  },
-                ],
+            const otherRunSignalId = `sig-other-${failureKind}-${crypto.randomUUID()}`;
+            if (failureKind === 'other-run-pending-signal') {
+              // Another writer (with a different runId, so A's workflows/memory fence stays valid!)
+              // enqueues a pending signal on the thread right before A's atomic rollback executes.
+              await memoryStore.enqueuePendingSignal({
+                message: {
+                  id: otherRunSignalId,
+                  role: 'signal',
+                  threadId: rollbackThread,
+                  resourceId: 'customer',
+                  createdAt: new Date(),
+                  content: { format: 2, parts: [{ type: 'text', text: 'OTHER_WRITER_PENDING_SIGNAL' }] },
+                } as any,
               });
-            });
-            await fenceBH.settle(async () => {});
+            } else {
+              // Remote B takes over the same runId in workflows.
+              const ownerAH = await workflows.getRunOwnership({ runId: rollbackRunId });
+              expect(ownerAH).toBeTruthy();
+              await workflows.releaseRunOwnership({
+                runId: rollbackRunId,
+                generation: ownerAH!.generation,
+                ownerId: ownerAH!.ownerId,
+              });
+              fenceBH = await ExecutionFence.claim({
+                leaseProvider: resolveLeaseProvider(rollbackBusA),
+                workflowsStore: workflows,
+                agentId: 'teller',
+                runId: rollbackRunId,
+                mode: 'acquire',
+              });
+              if (failureKind !== 'workflows-superseded-before-cover-memory') {
+                await fenceBH.coverMemory(memoryStore);
+                await fenceBH.run(async () => {
+                  await memoryStore.saveMessages({
+                    messages: [
+                      {
+                        id: successorMsgId,
+                        role: 'assistant',
+                        threadId: rollbackThread,
+                        resourceId: 'customer',
+                        createdAt: new Date(),
+                        content: { format: 2, parts: [{ type: 'text', text: 'SUCCESSOR_B_SAVED_DATA' }] },
+                      },
+                    ],
+                  });
+                });
+                await fenceBH.settle(async () => {});
+              }
+            }
 
-            // Release A: preparation fails and enters rollback, which MUST preserve B's thread & message!
+            // Release A: preparation fails and enters rollback, which MUST preserve B's thread & data/signals!
             releaseSetH();
             await expect(streamAH).rejects.toThrow();
-            expect(deleteSpyH).not.toHaveBeenCalled();
+            if (failureKind !== 'other-run-pending-signal') {
+              expect(deleteSpyH).not.toHaveBeenCalled();
+            }
             expect(await memoryStore.getThreadById({ threadId: rollbackThread })).not.toBeNull();
-            const savedAfterRollback = await memoryStore.listMessages({ threadId: rollbackThread });
-            expect(savedAfterRollback.messages.map(m => m.id)).toContain(successorMsgId);
+            if (failureKind === 'other-run-pending-signal') {
+              const pendingAfterRollback = await memoryStore.listPendingSignals({ threadId: rollbackThread });
+              expect(pendingAfterRollback.map(m => m.id)).toContain(otherRunSignalId);
+            } else if (failureKind !== 'workflows-superseded-before-cover-memory') {
+              const savedAfterRollback = await memoryStore.listMessages({ threadId: rollbackThread });
+              expect(savedAfterRollback.messages.map(m => m.id)).toContain(successorMsgId);
+            }
           } finally {
             releaseSetH();
             await streamAH?.then(s => s?.cleanup?.()).catch(() => {});

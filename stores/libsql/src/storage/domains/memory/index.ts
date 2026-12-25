@@ -40,6 +40,7 @@ import type {
   PruneOptions,
   PruneResult,
   RetentionTablesDescriptor,
+  EmptyThreadRollbackCondition,
   RunFence,
   StorageColumn,
   TableRetentionPolicy,
@@ -178,6 +179,7 @@ export class MemoryLibSQL extends MemoryStorage {
   readonly supportsObservationalMemory = true;
   readonly supportsObservationalMemoryHistorySearch = true;
   override readonly supportsPendingSignals: boolean = true;
+  override readonly supportsConditionalEmptyThreadDelete = true;
 
   override get pendingSignalsSharedAcrossProcesses(): boolean {
     return this.#sharedAcrossProcesses;
@@ -1842,11 +1844,53 @@ export class MemoryLibSQL extends MemoryStorage {
     };
   }
 
-  async deleteThread({ threadId, fence }: { threadId: string; fence?: RunFence }): Promise<void> {
+  async deleteThread({
+    threadId,
+    fence,
+    onlyIfEmptyForRun,
+  }: {
+    threadId: string;
+    fence?: RunFence;
+    onlyIfEmptyForRun?: EmptyThreadRollbackCondition;
+  }): Promise<void> {
     // No thread has a reserved id; deleting by it would remove another thread's queued signals.
     if (isQueueThreadId(threadId)) return;
     const fenceCheck = this.#runFenceCheck(fence, 'deleteThread');
     try {
+      if (onlyIfEmptyForRun) {
+        const createdAtIso = onlyIfEmptyForRun.createdAt?.toISOString() ?? null;
+        const updatedAtIso = onlyIfEmptyForRun.updatedAt?.toISOString() ?? null;
+        await this.#fencedWrite('deleteThread', fenceCheck, writer =>
+          writer.batch([
+            {
+              sql: `DELETE FROM "${TABLE_THREADS}"
+                    WHERE id = ?
+                      AND "resourceId" = ?
+                      AND ("signalRunId" IS NULL OR "signalRunId" = ?)
+                      AND (? IS NULL OR "createdAt" = ?)
+                      AND (? IS NULL OR "updatedAt" = ?)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM "${TABLE_MESSAGES}"
+                        WHERE thread_id IN (?, ?, ?, ?)
+                      )`,
+              args: [
+                threadId,
+                onlyIfEmptyForRun.resourceId,
+                onlyIfEmptyForRun.runId,
+                createdAtIso,
+                createdAtIso,
+                updatedAtIso,
+                updatedAtIso,
+                threadId,
+                pendingQueueThreadId(threadId),
+                takenQueueThreadId(threadId),
+                queuedQueueThreadId(threadId),
+              ],
+            },
+          ]),
+        );
+        return;
+      }
       // Delete messages and pending signals first (child records), then thread, in one write batch: a
       // single request and transaction, not an interactive one held across awaits. A run-scoped
       // pending signal checks the thread row in its own write transaction, so it cannot land between

@@ -131,6 +131,21 @@ function isPlainObj(value: unknown): value is Record<string, unknown> {
 
 export type PendingSignalEnqueueResult = 'accepted' | 'run-closed' | 'thread-not-found';
 
+/**
+ * Atomic condition for rolling back a freshly created preparation thread without
+ * disturbing any concurrent writer, message, queued signal, or newer run.
+ */
+export interface EmptyThreadRollbackCondition {
+  /** Run id that created the thread during preparation. */
+  runId: string;
+  /** Resource id of the created thread row. */
+  resourceId: string;
+  /** Exact `createdAt` timestamp returned when preparation created the thread. */
+  createdAt?: Date;
+  /** Exact `updatedAt` timestamp returned when preparation created the thread. */
+  updatedAt?: Date;
+}
+
 function pendingSignalsNotSupportedError(adapterName: string): Error {
   return new Error(`Pending agent signals are not supported by this storage adapter (${adapterName}).`);
 }
@@ -172,6 +187,14 @@ export abstract class MemoryStorage extends StorageDomain {
    * and `eraseThreadConditionally`.
    */
   readonly supportsFencedThreadLifecycle?: boolean = false;
+
+  /**
+   * Whether `deleteThread` atomically enforces `onlyIfEmptyForRun` — verifying
+   * thread identity, unmodified creation/update timestamps, signal-run ownership,
+   * absence of messages and pending/taken/queued signals, and any active
+   * `RunFence` within one transaction or write lock.
+   */
+  readonly supportsConditionalEmptyThreadDelete?: boolean = false;
 
   /**
    * Whether `deleteMessages` honors `sessionLeaseFence` (PF-5373). An adapter
@@ -427,6 +450,7 @@ export abstract class MemoryStorage extends StorageDomain {
     threadId,
     observationalMemoryRetractions,
     fence,
+    onlyIfEmptyForRun,
   }: {
     threadId: string;
     /** @internal See RetractObservationalMemoryInput.managedWorkingMemoryScope. */
@@ -434,6 +458,13 @@ export abstract class MemoryStorage extends StorageDomain {
     /** @internal Receives retractions only after the deletion commits. */
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     fence?: RunFence;
+    /**
+     * @internal Atomically delete only when the thread row still matches the
+     * exact creation state, has no messages or queued/pending/taken signals,
+     * and its signal-run marker is either empty or owned by `runId`.
+     * Supported only on adapters setting `supportsConditionalEmptyThreadDelete`.
+     */
+    onlyIfEmptyForRun?: EmptyThreadRollbackCondition;
   }): Promise<void>;
 
   /**

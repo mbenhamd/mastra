@@ -909,6 +909,13 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
   terminateReaders?: Set<() => void>;
   /** Nudge a background lost-resume cancellation reconciler immediately on subsequent thread access. */
   reconcileCanceled?: () => void;
+  /**
+   * Active cancellation-reconciliation holds that keep a re-registered losing segment's record
+   * (and its carried-over `terminateReaders`) pinned in `threadRunsById` until storage confirms
+   * whether this execution was canceled, preventing `#watchStoredRunCompletion` from retiring the
+   * record and freeing the thread prematurely while earlier readers remain subscribed.
+   */
+  pendingCancellationHolds?: Set<{ promise: Promise<void>; release: () => void }>;
   /** Reliable registration/fence/broadcast/final-terminal delivery for abort. */
   abortDelivery?: Promise<void>;
   /** Shutdown owns this stream's terminal and its lease until running steps settle. */
@@ -2559,6 +2566,7 @@ export class AgentThreadStreamRuntime {
 
     const handBack = async (record: AgentThreadRunRecord<any>) => {
       const { runId, streamId } = record;
+      this.#releaseCancellationHolds(record);
       // A run another process executes gets its end from that process; for a produced run a hand-back would put a
       // second, false end on its stream. A fenced produced run counts as executing elsewhere whether this process
       // started, resumed or recovered it. An unfenced one does not: shutdown abandons the claim only this process
@@ -5557,6 +5565,7 @@ export class AgentThreadStreamRuntime {
       for (;;) {
         activeRunId = state.activeThreadRunIds.get(key);
         activeRecord = activeRunId ? state.threadRunsById.get(activeRunId) : undefined;
+        activeRecord?.reconcileCanceled?.();
         // Queued input waits for the thread to go idle; only a send joins a run in flight.
         const pendingAdmission =
           activeRunId && !activeRecord && joins(activeRunId) ? state.pendingThreadAdmissions.get(key) : undefined;
@@ -5622,6 +5631,7 @@ export class AgentThreadStreamRuntime {
           }
           activeRunId = state.activeThreadRunIds.get(key);
           activeRecord = activeRunId ? state.threadRunsById.get(activeRunId) : undefined;
+          activeRecord?.reconcileCanceled?.();
         }
         if (
           !streamOptionsResolved &&
@@ -8292,6 +8302,7 @@ export class AgentThreadStreamRuntime {
     }
 
     // Captured before finalizeAbort rewrites the lifecycle to 'aborted'.
+    if (registeredRecord) this.#releaseCancellationHolds(registeredRecord);
     const abortedWhileParkedAcrossSuspension =
       registeredRecord?.continuation !== undefined && registeredRecord.lifecycle === 'suspended';
     const ownsAbortLifecycle = registeredRecord?.finalizeAbort?.() ?? false;
@@ -8444,6 +8455,7 @@ export class AgentThreadStreamRuntime {
     record.lifecycle = 'completed';
     // Upstream (#27632): a subscriber that queued this parked record ends it with an abort.
     state.displacedRecords.set(record, 'aborted');
+    this.#releaseCancellationHolds(record);
     const ownedActive = state.activeThreadRunIds.get(key) === runId;
     void this.#finalizeParkedRunRelease(state, pubsub, key, runId, record, ownedActive);
     return true;
@@ -8564,6 +8576,7 @@ export class AgentThreadStreamRuntime {
     this.#clearSuspendedRun(state, runId);
     record.lifecycle = 'completed';
     state.displacedRecords.set(record, 'aborted');
+    this.#releaseCancellationHolds(record);
     state.threadRunsByStreamId.delete(record.streamId);
     if (state.threadRunsById.get(runId) === record) state.threadRunsById.delete(runId);
     state.threadKeysByRunId.delete(runId);
@@ -8975,6 +8988,7 @@ export class AgentThreadStreamRuntime {
     if (!activeRunId) return undefined;
 
     const record = state.threadRunsById.get(activeRunId);
+    record?.reconcileCanceled?.();
     if (record && !this.#isThreadBlockingRun(state, record)) return undefined;
 
     return activeRunId;
@@ -11593,6 +11607,76 @@ export class AgentThreadStreamRuntime {
     );
   }
 
+  #collectSameExecutionReaders(
+    source: AgentThreadRunRecord<any> | undefined,
+    target: AgentThreadRunRecord<any>,
+    out: Set<() => void>,
+    clearSource = false,
+  ): void {
+    const visited = new Set<AgentThreadRunRecord<any>>([target]);
+    let current = source;
+    while (current && !visited.has(current)) {
+      visited.add(current);
+      if (this.#isSameExecutionRecord(current, target) && current.terminateReaders?.size) {
+        for (const detach of current.terminateReaders) out.add(detach);
+        if (clearSource) current.terminateReaders.clear();
+      }
+      current = current.replacedParkedRecord;
+    }
+  }
+
+  #releaseCancellationHolds(record: AgentThreadRunRecord<any> | undefined): void {
+    if (!record?.pendingCancellationHolds?.size) return;
+    for (const hold of [...record.pendingCancellationHolds]) {
+      hold.release();
+    }
+  }
+
+  /**
+   * Pin the exact matching continued/re-registered thread record in `threadRunsById` until
+   * lost-resume cancellation verification (and any background outage reconciliation) resolves,
+   * so `#watchStoredRunCompletion` cannot prematurely discard carried-over `terminateReaders` or
+   * release the thread when the losing segment's own `output` closes.
+   */
+  holdForCancellationReconciliation(
+    runId: string,
+    expectedOutput: MastraModelOutput<any>,
+    options: { runtimeBindingId?: string; expectedAgentId: string },
+    pubsub?: PubSub,
+  ): () => void {
+    const resolvedPubSub = this.#getPubSub(pubsub);
+    const state = this.#getState(resolvedPubSub);
+    const record = state.threadRunsById.get(runId);
+    if (
+      !record ||
+      (record.currentSegmentOutput ?? record.output) !== expectedOutput ||
+      record.agent.id !== options.expectedAgentId ||
+      (options.runtimeBindingId !== undefined && record.runtimeBindingId !== options.runtimeBindingId) ||
+      record.lifecycle === 'completed' ||
+      record.lifecycle === 'failed' ||
+      record.lifecycle === 'aborted'
+    ) {
+      return () => {};
+    }
+    const holds = (record.pendingCancellationHolds ??= new Set());
+    let released = false;
+    let resolveHold!: () => void;
+    const promise = new Promise<void>(resolve => {
+      resolveHold = resolve;
+    });
+    const entry = {
+      promise,
+      release: () => {
+        if (released) return;
+        released = true;
+        holds.delete(entry);
+        resolveHold();
+      },
+    };
+    holds.add(entry);
+    return entry.release;
+  }
+
   /**
    * Register a nudge callback on the exact current continuation record so subsequent thread access
    * (contending reservations, signals, or state checks) wakes a sleeping cancellation reconciler
@@ -11656,14 +11740,7 @@ export class AgentThreadStreamRuntime {
         for (const detach of record.terminateReaders) callbacks.add(detach);
         record.terminateReaders.clear();
       }
-      if (
-        record.replacedParkedRecord &&
-        this.#isSameExecutionRecord(record.replacedParkedRecord, record) &&
-        record.replacedParkedRecord.terminateReaders
-      ) {
-        for (const detach of record.replacedParkedRecord.terminateReaders) callbacks.add(detach);
-        record.replacedParkedRecord.terminateReaders.clear();
-      }
+      this.#collectSameExecutionReaders(record.replacedParkedRecord, record, callbacks, true);
       for (const detach of callbacks) {
         try {
           detach();
@@ -11677,7 +11754,10 @@ export class AgentThreadStreamRuntime {
         runtimeBindingId,
         expectedAgentId: options.expectedAgentId,
       });
-      if (aborted) detachAllReaders();
+      if (aborted) {
+        detachAllReaders();
+        this.#releaseCancellationHolds(record);
+      }
       return aborted;
     }
     this.#rememberParkedAbort(state, runId, runtimeBindingId);
@@ -11687,6 +11767,7 @@ export class AgentThreadStreamRuntime {
     record.lifecycle = 'completed';
     record.continuation = undefined;
     state.displacedRecords.set(record, 'aborted');
+    this.#releaseCancellationHolds(record);
     this.#stopReadingDisplacedRun(state, runId, record.streamId);
     // Synchronously detach the original owning reader and every continued segment reader
     // (closing each ReadableStream and unsubscribing from pubsub) and stop its broadcast pump
@@ -12160,6 +12241,7 @@ export class AgentThreadStreamRuntime {
     parked: AgentThreadRunRecord<any>,
     forgetUnregistered: () => void,
   ) {
+    this.#releaseCancellationHolds(record);
     state.watchedThreadStreamIds.delete(record.streamId);
     if (state.threadRunsByStreamId.get(record.streamId) === record) state.threadRunsByStreamId.delete(record.streamId);
     if (state.threadRunsById.get(record.runId) === record) {
@@ -12752,6 +12834,17 @@ export class AgentThreadStreamRuntime {
       if (registrationOptions?.discardIfUnregistered && replaced?.lifecycle === 'suspended') {
         record.replacedParkedRecord = replaced;
       }
+      // Copy earlier same-execution reader callbacks at install time without mutating replaced
+      // records, so rollback leaves parked records intact while in-flight cancellation or a
+      // chained replacement never loses earlier readers.
+      if (replaced && replaced !== record) {
+        const inherited = new Set<() => void>();
+        this.#collectSameExecutionReaders(replaced, record, inherited);
+        for (const detach of inherited) {
+          (record.terminateReaders ??= new Set()).add(detach);
+        }
+        this.#releaseCancellationHolds(replaced);
+      }
       state.threadRunsById.set(output.runId, record);
       state.threadRunsByStreamId.set(streamId, record);
       state.registeredStreamIds.set(streamId, true);
@@ -12915,15 +13008,13 @@ export class AgentThreadStreamRuntime {
       }
       // Registered: the resume answers the run's suspension now (see #attachInvocationOutput).
       if (registrationOptions?.discardIfUnregistered) this.#clearResumedSuspension(state, output.runId, runOptions);
-      // Carry forward earlier reader teardown callbacks from a replaced same-execution record
-      // only after registration succeeds, so a failed registration rollback leaves the parked record intact.
+      // Carry forward any reader teardown callbacks attached to replaced same-execution records
+      // during registration as well, then release the rollback pointer.
       const previousRecord = record.replacedParkedRecord ?? (replaced && replaced !== record ? replaced : undefined);
-      if (
-        previousRecord &&
-        this.#isSameExecutionRecord(previousRecord, record) &&
-        previousRecord.terminateReaders?.size
-      ) {
-        for (const detach of previousRecord.terminateReaders) {
+      if (previousRecord) {
+        const inherited = new Set<() => void>();
+        this.#collectSameExecutionReaders(previousRecord, record, inherited);
+        for (const detach of inherited) {
           (record.terminateReaders ??= new Set()).add(detach);
         }
       }
@@ -13062,6 +13153,7 @@ export class AgentThreadStreamRuntime {
       if (rolledBack) return;
       rolledBack = true;
       completionWatcherDisabled = true;
+      this.#releaseCancellationHolds(record);
       await cancelBroadcast();
 
       const ownsCurrentRecord = state.threadRunsById.get(record.runId) === record;
@@ -13113,6 +13205,14 @@ export class AgentThreadStreamRuntime {
     };
 
     const replacedStrict = state.threadRunsById.get(output.runId);
+    if (replacedStrict && replacedStrict !== record) {
+      const inherited = new Set<() => void>();
+      this.#collectSameExecutionReaders(replacedStrict, record, inherited);
+      for (const detach of inherited) {
+        (record.terminateReaders ??= new Set()).add(detach);
+      }
+      this.#releaseCancellationHolds(replacedStrict);
+    }
     state.threadRunsById.set(output.runId, record);
     state.threadRunsByStreamId.set(streamId, record);
     state.registeredStreamIds.set(streamId, true);
@@ -13153,13 +13253,10 @@ export class AgentThreadStreamRuntime {
       }
       throw error;
     }
-    if (
-      replacedStrict &&
-      replacedStrict !== record &&
-      this.#isSameExecutionRecord(replacedStrict, record) &&
-      replacedStrict.terminateReaders?.size
-    ) {
-      for (const detach of replacedStrict.terminateReaders) {
+    if (replacedStrict && replacedStrict !== record) {
+      const inherited = new Set<() => void>();
+      this.#collectSameExecutionReaders(replacedStrict, record, inherited);
+      for (const detach of inherited) {
         (record.terminateReaders ??= new Set()).add(detach);
       }
     }
@@ -13812,6 +13909,14 @@ export class AgentThreadStreamRuntime {
       }
       if (record.replacedParkedRecord && state.unregisteredStreamIds.has(record.streamId)) {
         this.#restoreParkedRecord(state, pubsub, key, record, record.replacedParkedRecord, forgetUnregistered);
+        return;
+      }
+      while (record.pendingCancellationHolds?.size) {
+        await Promise.all([...record.pendingCancellationHolds].map(hold => hold.promise));
+      }
+      if (isDisabled?.() || state.displacedRecords.get(record) === 'aborted') {
+        state.watchedThreadStreamIds.delete(record.streamId);
+        forgetUnregistered();
         return;
       }
       const ownsRunId = () => {
@@ -20738,6 +20843,7 @@ export class AgentThreadStreamRuntime {
       key = this.#threadKey(target.resourceId, target.threadId);
       let activeRunId = state.activeThreadRunIds.get(key);
       activeRecord = activeRunId ? state.threadRunsById.get(activeRunId) : undefined;
+      activeRecord?.reconcileCanceled?.();
       if (activeRecord && !this.#isThreadBlockingRun(state, activeRecord)) {
         state.activeThreadRunIds.delete(key);
         activeRecord = undefined;
@@ -20963,6 +21069,7 @@ export class AgentThreadStreamRuntime {
         }
       }
       activeRecord = activeRunId ? state.threadRunsById.get(activeRunId) : undefined;
+      activeRecord?.reconcileCanceled?.();
       // A stopped run takes no more input, but until it ends one that keeps its signals in storage has a send stored
       // for the thread's next run. A send whose caller said how an idle thread starts still waits to start its own run.
       const storedForNextRun =

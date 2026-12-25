@@ -82,11 +82,13 @@ export function durableRunSignalsStore({
   if (!input?.signalsStored) return undefined;
   const rawEntry = getRunRegistryEntry(runId, mastra);
   const entryAgentId = rawEntry?.agentId ?? rawEntry?.agent?.id;
-  // A later execution reusing `runId` owns its own store and thread; never read or mutate it from a stale or unbound execution.
+  // A later execution reusing `runId` owns its own store and thread; never read or mutate it from a
+  // stale or unbound execution, and never reuse an unbound worker placeholder across executions.
   const entry =
     rawEntry &&
     rawEntry.runtimeBindingId === input.runtimeBindingId &&
-    (input.runtimeBindingId !== undefined || (input.agentId !== undefined && entryAgentId === input.agentId))
+    (input.runtimeBindingId !== undefined ||
+      (rawEntry.isPlaceholder !== true && input.agentId !== undefined && entryAgentId === input.agentId))
       ? rawEntry
       : undefined;
   if (entry?.pendingSignalsStore && entry.pendingSignalsStore.threadId === input.state?.threadId) {
@@ -121,7 +123,7 @@ export function durableRunSignalsStore({
       if (
         currentEntry === entry &&
         entry.runtimeBindingId === input.runtimeBindingId &&
-        (input.runtimeBindingId !== undefined || currentAgentId === agentId)
+        (input.runtimeBindingId !== undefined || (entry.isPlaceholder !== true && currentAgentId === agentId))
       ) {
         entry.pendingSignalsStore = resolved;
       }

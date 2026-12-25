@@ -45,8 +45,7 @@ import type { VersionOverrides } from '../../request-context';
 import { getRequestContextInputValues } from '../../request-context/input-source';
 import { jsonSchemaValidatorLoading, jsonSchemaValidatorReady } from '../../schema';
 import { assertObservationalMemorySourceWriteGuardSupported } from '../../storage';
-import type { MemoryStorage } from '../../storage';
-import { RunFenceConflictError } from '../../storage/run-fencing';
+import type { EmptyThreadRollbackCondition, MemoryStorage } from '../../storage';
 import type { RunFence } from '../../storage/run-fencing';
 import { getToolDefinitionsForTracing } from '../../stream/aisdk/v5/compat/prepare-tools';
 import { sendsNativeResponseFormat, structuredOutputSourceDecision } from '../../stream/aisdk/v5/execute';
@@ -97,7 +96,7 @@ import {
   applyClientToolModelOutput,
   fireClientToolOutputHooks,
 } from '../workflows/prepare-stream/client-tool-output-hooks';
-import { DurableExecutionFenceError, supportsRunFencing } from './execution-fence';
+import { isExecutionFenceError, supportsRunFencing } from './execution-fence';
 import type { ExecutionFence } from './execution-fence';
 import { authorizeDurableMemory } from './memory-fga';
 import { runInRunFenceScope } from './run-fence-scope';
@@ -707,6 +706,7 @@ function runWithCapturedExecutionFence<T>(
   return runInRunFenceScope(
     {
       fenceFor: candidate => (candidate === store ? capturedFence : undefined),
+      onConflict: fence => executionFence.onConflict(fence),
     },
     fn,
   );
@@ -1947,7 +1947,7 @@ async function prepareInScope<OUTPUT>(
       clearToolSurfaceFence(requestContext, runId, toolSurfaceFenceOwnerId);
     }
     const isFenceLost = (): boolean => {
-      if (error instanceof RunFenceConflictError || error instanceof DurableExecutionFenceError) return true;
+      if (isExecutionFenceError(error)) return true;
       if (options.isAborted?.()) return true;
       if (!options.executionFence) return false;
       if (!options.executionFence.ownsRunTopics()) return true;
@@ -1970,43 +1970,50 @@ async function prepareInScope<OUTPUT>(
         }
       }
     }
-    if (createdThreadDuringPreparation && processorMemory && threadId && !isFenceLost()) {
+    if (createdThreadDuringPreparation && processorMemory && threadId && resourceId && threadObject && !isFenceLost()) {
       // A new run can already be using this thread if the failed start was aborted or lost its fence.
-      // Keep the reservation through the delete, skip rollback after fence loss, and require atomic
-      // run-fence validation on the memory store whenever an execution fence governs this run.
+      // Keep the reservation through the delete, skip rollback after fence loss, verify execution
+      // ownership before touching memory, and require atomic conditional empty-thread deletion so
+      // another writer's messages, queued signals, signal-run claim, or metadata can never be wiped.
       const finishRollback = options.beginPreparationWrite?.();
       if (!options.beginPreparationWrite || finishRollback) {
         try {
+          const rollbackStore = await processorMemory.storage?.getStore?.('memory');
+          const createdAt = threadObject.createdAt ? new Date(threadObject.createdAt) : undefined;
+          const updatedAt = threadObject.updatedAt ? new Date(threadObject.updatedAt) : undefined;
+          const onlyIfEmptyForRun: EmptyThreadRollbackCondition = {
+            runId,
+            resourceId,
+            ...(createdAt && Number.isFinite(createdAt.getTime()) ? { createdAt } : {}),
+            ...(updatedAt && Number.isFinite(updatedAt.getTime()) ? { updatedAt } : {}),
+          };
           if (options.executionFence) {
-            const rollbackStore = await processorMemory.storage?.getStore?.('memory');
-            const canFenceDelete =
-              options.executionFence.generation !== undefined &&
+            const needsMemoryFence = options.executionFence.generation !== undefined;
+            const canRollbackAtomically =
               rollbackStore !== undefined &&
-              (await supportsRunFencing(rollbackStore));
-            if (canFenceDelete && rollbackStore) {
-              if (options.beforeSetSignalRun) {
-                await options.beforeSetSignalRun(rollbackStore);
-              } else {
-                await options.executionFence.coverMemory(rollbackStore);
-              }
+              rollbackStore.supportsConditionalEmptyThreadDelete === true &&
+              (!needsMemoryFence || (await supportsRunFencing(rollbackStore)));
+            if (canRollbackAtomically && rollbackStore) {
+              // Prove this execution still holds its workflows/lease claim BEFORE raising or
+              // reaffirming `memory_run_fences` or touching the thread row.
+              await options.executionFence.verify();
               if (!isFenceLost()) {
-                const currentSignalRun =
-                  typeof rollbackStore.getSignalRun === 'function'
-                    ? await rollbackStore.getSignalRun({ threadId })
-                    : null;
-                const existingMessages =
-                  typeof rollbackStore.listMessages === 'function'
-                    ? await rollbackStore.listMessages({ threadId, perPage: 1 })
-                    : undefined;
-                const threadClaimedByOtherRun = currentSignalRun !== null && currentSignalRun !== runId;
-                const threadHasMessages = Boolean(existingMessages && existingMessages.messages.length > 0);
-                if (!threadClaimedByOtherRun && !threadHasMessages && !isFenceLost()) {
+                if (needsMemoryFence) {
+                  if (options.beforeSetSignalRun) {
+                    await options.beforeSetSignalRun(rollbackStore);
+                  } else {
+                    await options.executionFence.coverMemory(rollbackStore);
+                  }
+                }
+                if (!isFenceLost()) {
                   await runWithCapturedExecutionFence(rollbackStore, options.executionFence, () =>
-                    processorMemory!.deleteThread(threadId),
+                    rollbackStore.deleteThread({ threadId, onlyIfEmptyForRun }),
                   );
                 }
               }
             }
+          } else if (rollbackStore?.supportsConditionalEmptyThreadDelete === true) {
+            await rollbackStore.deleteThread({ threadId, onlyIfEmptyForRun });
           } else {
             await processorMemory.deleteThread(threadId);
           }

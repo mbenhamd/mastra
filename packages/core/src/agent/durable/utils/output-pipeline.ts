@@ -124,6 +124,16 @@ export async function installOutputProcessors(options: {
   if (input.runtimeBindingId !== undefined && entry.runtimeBindingId === undefined) {
     entry.runtimeBindingId = input.runtimeBindingId;
   }
+  const reuseEntry = input.runtimeBindingId !== undefined || entry.isPlaceholder !== true;
+  if (!reuseEntry) {
+    // An unbound worker placeholder may hold state from a prior unbound execution reusing `runId`.
+    entry.outputProcessors = outputProcessors;
+    entry.processorStates = new Map<string, ProcessorState>();
+    entry.agent = processorAgent;
+    entry.requestContext = requestContext;
+    entry.requestContextRebuilt = true;
+    return entry;
+  }
   // Only fill what the entry lacks: a step of this run in this process may hold live processors.
   entry.outputProcessors ??= outputProcessors;
   entry.processorStates ??= new Map<string, ProcessorState>();
@@ -156,14 +166,16 @@ export async function resolveOutputPipeline(options: {
   const { mastra, runId, input, requestContext, logger } = options;
   const agentName = input.agentName ?? input.agentId;
   let entry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
-  if (leavesOutputProcessorsToCaller(input.options, entry, requestContext, runId)) return { final: false };
-  if (!entry?.outputProcessors || !entry.processorStates) {
+  const reusableEntry =
+    entry && (input.runtimeBindingId !== undefined || entry.isPlaceholder !== true) ? entry : undefined;
+  if (leavesOutputProcessorsToCaller(input.options, reusableEntry, requestContext, runId)) return { final: false };
+  if (!reusableEntry?.outputProcessors || !reusableEntry.processorStates) {
     // No Mastra, or an agent this process cannot resolve: its processors are unknown here.
     if (!mastra) return { final: false };
     entry = await installOutputProcessors({ mastra, runId, input, requestContext });
     if (!entry) return { final: false };
   }
-  return outputPipelineFromEntry(entry, agentName, logger);
+  return outputPipelineFromEntry(entry!, agentName, logger);
 }
 
 /** Persisted statuses a durable agent run never leaves. */
