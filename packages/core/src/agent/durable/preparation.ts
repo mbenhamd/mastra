@@ -1135,6 +1135,16 @@ async function prepareInScope<OUTPUT>(
       execOptions.observationalMemorySourceWriteGuard = observationalMemorySourceWriteGuard;
     }
     if (memory && threadId && resourceId) {
+      // Raise the memory run fence BEFORE reading or creating the thread so a live successor
+      // cannot observe a thread created by an older generation before fencing out its rollback.
+      const prepMemoryStore = await memory.storage?.getStore?.('memory');
+      if (options.executionFence?.generation !== undefined && prepMemoryStore) {
+        if (options.beforeSetSignalRun) {
+          await options.beforeSetSignalRun(prepMemoryStore);
+        } else {
+          await options.executionFence.coverMemory(prepMemoryStore);
+        }
+      }
       // Another writer may have created the thread while the group resolved, so read it again
       // right before deciding to create it.
       existingThread ??= (await memory.getThreadById({ threadId })) ?? undefined;
@@ -1143,16 +1153,25 @@ async function prepareInScope<OUTPUT>(
         threadObject = existingThread;
       } else {
         await authorizeMemory(MastraFGAPermissions.MEMORY_WRITE);
-        threadObject = await memory.createThread({
-          threadId,
-          metadata: thread?.metadata,
-          title: thread?.title,
-          memoryConfig,
-          resourceId,
-          saveThread: true,
-          observationalMemorySourceWriteGuard,
-        });
-        createdThreadDuringPreparation = true;
+        const creationReceipt = { created: false };
+        const createThreadCall = () =>
+          memory.createThread({
+            threadId,
+            metadata: thread?.metadata,
+            title: thread?.title,
+            memoryConfig,
+            resourceId,
+            saveThread: true,
+            observationalMemorySourceWriteGuard,
+            ifNotExists: true,
+            creationReceipt,
+          });
+        threadObject =
+          prepMemoryStore && options.executionFence
+            ? await runWithCapturedExecutionFence(prepMemoryStore, options.executionFence, createThreadCall)
+            : await createThreadCall();
+        assertThreadOwnedByResource({ thread: threadObject, resourceId, agentName: publicAgentName });
+        createdThreadDuringPreparation = creationReceipt.created;
       }
       threadExists = true;
       requestContext.set('MastraMemory', {
@@ -1986,6 +2005,8 @@ async function prepareInScope<OUTPUT>(
             resourceId,
             ...(createdAt && Number.isFinite(createdAt.getTime()) ? { createdAt } : {}),
             ...(updatedAt && Number.isFinite(updatedAt.getTime()) ? { updatedAt } : {}),
+            title: threadObject.title ?? '',
+            metadata: threadObject.metadata ? structuredClone(threadObject.metadata) : {},
           };
           if (options.executionFence) {
             const needsMemoryFence = options.executionFence.generation !== undefined;
@@ -1995,7 +2016,8 @@ async function prepareInScope<OUTPUT>(
               (!needsMemoryFence || (await supportsRunFencing(rollbackStore)));
             if (canRollbackAtomically && rollbackStore) {
               // Prove this execution still holds its workflows/lease claim BEFORE raising or
-              // reaffirming `memory_run_fences` or touching the thread row.
+              // reaffirming `memory_run_fences`, and reverify immediately BEFORE the conditional
+              // delete so ownership loss during asynchronous coverage cannot delete a live thread.
               await options.executionFence.verify();
               if (!isFenceLost()) {
                 if (needsMemoryFence) {
@@ -2004,6 +2026,7 @@ async function prepareInScope<OUTPUT>(
                   } else {
                     await options.executionFence.coverMemory(rollbackStore);
                   }
+                  await options.executionFence.verify();
                 }
                 if (!isFenceLost()) {
                   await runWithCapturedExecutionFence(rollbackStore, options.executionFence, () =>
@@ -2014,8 +2037,6 @@ async function prepareInScope<OUTPUT>(
             }
           } else if (rollbackStore?.supportsConditionalEmptyThreadDelete === true) {
             await rollbackStore.deleteThread({ threadId, onlyIfEmptyForRun });
-          } else {
-            await processorMemory.deleteThread(threadId);
           }
         } catch (rollbackError) {
           logger?.warn?.(`[DurableAgent] Error rolling back preparation thread: ${rollbackError}`);

@@ -21863,8 +21863,11 @@ export class Agent<
                   };
                   const runLostCancellationCleanup = () => {
                     if (canceledRead.ok) {
-                      finalizeIfMatchesCanceled(canceledSnap);
-                      releaseCancellationHold();
+                      try {
+                        finalizeIfMatchesCanceled(canceledSnap);
+                      } finally {
+                        releaseCancellationHold();
+                      }
                       return;
                     }
                     if (
@@ -21874,7 +21877,6 @@ export class Agent<
                       releaseCancellationHold();
                       return;
                     }
-                    reconcilerOwnsHold = true;
                     let lastFailureAt = Date.now();
                     let wakeSleep: (() => void) | undefined;
                     let nudgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -21899,6 +21901,7 @@ export class Agent<
                       nudge,
                       this.getPubSub(),
                     );
+                    reconcilerOwnsHold = true;
                     void (async () => {
                       try {
                         let waitMs = 50;

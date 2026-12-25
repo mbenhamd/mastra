@@ -185,7 +185,8 @@ export function closeStoredSignalRun({
   const boundEntry =
     rawEntry &&
     rawEntry.runtimeBindingId === input?.runtimeBindingId &&
-    (input?.runtimeBindingId !== undefined || (input?.agentId !== undefined && entryAgentId === input.agentId))
+    (input?.runtimeBindingId !== undefined ||
+      (rawEntry.isPlaceholder !== true && input?.agentId !== undefined && entryAgentId === input.agentId))
       ? rawEntry
       : undefined;
   if (!deadline && boundEntry?.deadlineClosesStoredSignals) return undefined;

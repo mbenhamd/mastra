@@ -746,14 +746,22 @@ export class InMemoryMemory extends MemoryStorage {
     thread,
     observationalMemorySourceWriteGuard,
     fence,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean };
   }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     this.assertFence(fence, 'saveThread');
     const current = this.db.threads.get(thread.id);
+    if (ifNotExists && current) {
+      if (creationReceipt) creationReceipt.created = false;
+      return cloneThreadBoundary(current);
+    }
     if (observationalMemorySourceWriteGuard) {
       this.assertSourceWriteGuardForThread(observationalMemorySourceWriteGuard, thread.id, thread.resourceId);
       if (current && current.resourceId !== observationalMemorySourceWriteGuard.resourceId) {
@@ -774,6 +782,7 @@ export class InMemoryMemory extends MemoryStorage {
     const stored = cloneThreadBoundary({ ...thread, metadata }, true);
     this.db.threads.set(thread.id, stored);
     this.rotateThreadGeneration(thread.id);
+    if (creationReceipt) creationReceipt.created = !current;
     return cloneThreadBoundary(stored);
   }
 
@@ -859,6 +868,15 @@ export class InMemoryMemory extends MemoryStorage {
       if (
         onlyIfEmptyForRun.updatedAt !== undefined &&
         new Date(thread.updatedAt).getTime() !== onlyIfEmptyForRun.updatedAt.getTime()
+      ) {
+        return;
+      }
+      if (onlyIfEmptyForRun.title !== undefined && (thread.title ?? '') !== onlyIfEmptyForRun.title) {
+        return;
+      }
+      if (
+        onlyIfEmptyForRun.metadata !== undefined &&
+        !jsonValueEquals(thread.metadata ?? {}, onlyIfEmptyForRun.metadata)
       ) {
         return;
       }

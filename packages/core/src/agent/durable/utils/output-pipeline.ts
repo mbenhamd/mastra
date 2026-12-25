@@ -13,13 +13,19 @@ import { DurableStepIds } from '../constants';
 import {
   getBoundRunRegistryEntry,
   getLiveRunRequestContext,
+  getReusableRunRegistryEntry,
   getRunRegistryEntry,
   isLegacyUnboundPlaceholderForBoundRun,
   setRunRegistryEntry,
 } from '../run-registry';
 import type { DurableAgenticWorkflowInput, RunRegistryEntry } from '../types';
 import { leavesOutputProcessorsToCaller } from './call-output-processors';
-import { DurableAgentNotFoundError, DurableProcessorRebuildError, resolveRunAgent } from './resolve-runtime';
+import {
+  buildFreshUnboundPlaceholderEntry,
+  DurableAgentNotFoundError,
+  DurableProcessorRebuildError,
+  resolveRunAgent,
+} from './resolve-runtime';
 
 /**
  * The output processors a process runs for a run's chunks, and whether what it publishes is final.
@@ -126,13 +132,19 @@ export async function installOutputProcessors(options: {
   }
   const reuseEntry = input.runtimeBindingId !== undefined || entry.isPlaceholder !== true;
   if (!reuseEntry) {
-    // An unbound worker placeholder may hold state from a prior unbound execution reusing `runId`.
-    entry.outputProcessors = outputProcessors;
-    entry.processorStates = new Map<string, ProcessorState>();
-    entry.agent = processorAgent;
-    entry.requestContext = requestContext;
-    entry.requestContextRebuilt = true;
-    return entry;
+    // An unbound worker placeholder may hold state and derived caches (`outputProcessorRunner`,
+    // `pendingSignalsStore`, etc.) from a prior unbound execution reusing `runId`.
+    const fresh = buildFreshUnboundPlaceholderEntry(entry, {
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      tools: {},
+      outputProcessors,
+      processorStates: new Map<string, ProcessorState>(),
+      agent: processorAgent,
+      requestContext,
+      requestContextRebuilt: true,
+    });
+    setRunRegistryEntry(runId, fresh, mastra);
+    return fresh;
   }
   // Only fill what the entry lacks: a step of this run in this process may hold live processors.
   entry.outputProcessors ??= outputProcessors;
@@ -165,17 +177,15 @@ export async function resolveOutputPipeline(options: {
 }): Promise<DurableOutputPipeline> {
   const { mastra, runId, input, requestContext, logger } = options;
   const agentName = input.agentName ?? input.agentId;
-  let entry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
-  const reusableEntry =
-    entry && (input.runtimeBindingId !== undefined || entry.isPlaceholder !== true) ? entry : undefined;
-  if (leavesOutputProcessorsToCaller(input.options, reusableEntry, requestContext, runId)) return { final: false };
-  if (!reusableEntry?.outputProcessors || !reusableEntry.processorStates) {
+  let entry = getReusableRunRegistryEntry(runId, input.runtimeBindingId, mastra);
+  if (leavesOutputProcessorsToCaller(input.options, entry, requestContext, runId)) return { final: false };
+  if (!entry?.outputProcessors || !entry.processorStates) {
     // No Mastra, or an agent this process cannot resolve: its processors are unknown here.
     if (!mastra) return { final: false };
     entry = await installOutputProcessors({ mastra, runId, input, requestContext });
     if (!entry) return { final: false };
   }
-  return outputPipelineFromEntry(entry!, agentName, logger);
+  return outputPipelineFromEntry(entry, agentName, logger);
 }
 
 /** Persisted statuses a durable agent run never leaves. */

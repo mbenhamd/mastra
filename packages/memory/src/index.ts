@@ -2241,10 +2241,14 @@ export class Memory extends MastraMemory {
     thread,
     memoryConfig,
     observationalMemorySourceWriteGuard,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     memoryConfig?: MemoryConfigInternal;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean };
   }): Promise<StorageThreadType> {
     const config = this.getMergedThreadConfig(memoryConfig || {});
     const managedWorkingMemory = this.getManagedWorkingMemoryFromMetadata({
@@ -2258,6 +2262,10 @@ export class Memory extends MastraMemory {
         await this.getBranchMutationThreadLockKeys(memoryStore, [thread.id]),
         async () => {
           const existing = await memoryStore.getThreadById({ threadId: thread.id });
+          if (ifNotExists && existing) {
+            if (creationReceipt) creationReceipt.created = false;
+            return sanitizeThread(existing);
+          }
           assertNoReservedThreadBranchMetadata(thread.metadata, existing?.metadata);
           const existingBranch = existing ? parseThreadBranchMetadata(existing) : null;
           if (existingBranch?.state === 'pending') {
@@ -2265,7 +2273,10 @@ export class Memory extends MastraMemory {
           }
           const hasDescendants = existing ? await hasChildThread(memoryStore, existing, 'ready') : false;
           if ((existingBranch || hasDescendants) && existing?.resourceId !== thread.resourceId) {
-            throw createThreadBranchError('BRANCH_MUTATION_CONFLICT', 'A branch lineage member cannot change resources.');
+            throw createThreadBranchError(
+              'BRANCH_MUTATION_CONFLICT',
+              'A branch lineage member cannot change resources.',
+            );
           }
 
           const persistedThread = existingBranch
@@ -2282,6 +2293,8 @@ export class Memory extends MastraMemory {
             memoryConfig,
             observationalMemorySourceWriteGuard,
             holdsResourceMetadataMutex: requiresResourceMetadataMutex,
+            ifNotExists,
+            creationReceipt,
           });
           return sanitizeThread(saved);
         },
@@ -2295,11 +2308,15 @@ export class Memory extends MastraMemory {
     memoryConfig,
     observationalMemorySourceWriteGuard,
     holdsResourceMetadataMutex = false,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     memoryConfig?: MemoryConfigInternal;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     holdsResourceMetadataMutex?: boolean;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean };
   }): Promise<StorageThreadType> {
     const config = this.getMergedThreadConfig(memoryConfig || {});
     if (observationalMemorySourceWriteGuard) {
@@ -2440,7 +2457,12 @@ export class Memory extends MastraMemory {
         });
         return result.thread;
       }
-      return memoryStore.saveThread({ thread: threadForStorage, observationalMemorySourceWriteGuard });
+      return memoryStore.saveThread({
+        thread: threadForStorage,
+        observationalMemorySourceWriteGuard,
+        ...(ifNotExists ? { ifNotExists } : {}),
+        ...(creationReceipt ? { creationReceipt } : {}),
+      });
     });
   }
 
@@ -2512,7 +2534,9 @@ export class Memory extends MastraMemory {
       memoryConfig: config,
     });
     const requiresResourceMetadataMutex = Boolean(
-      config.workingMemory?.enabled && (config.workingMemory.scope || 'resource') === 'resource' && managedWorkingMemory,
+      config.workingMemory?.enabled &&
+      (config.workingMemory.scope || 'resource') === 'resource' &&
+      managedWorkingMemory,
     );
     const run = async () => {
       const memoryStore = await this.getMemoryStore();

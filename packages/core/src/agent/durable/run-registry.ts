@@ -765,6 +765,23 @@ export function getBoundRunRegistryEntry(
 }
 
 /**
+ * Like {@link getBoundRunRegistryEntry}, but excludes untrusted unbound worker placeholders
+ * (`runtimeBindingId === undefined && entry.isPlaceholder === true`), which carry no authoritative
+ * execution identity and may hold tools, memory, save queues, or processors from a prior unbound
+ * execution reusing `runId`.
+ */
+export function getReusableRunRegistryEntry(
+  runId: string,
+  runtimeBindingId?: string,
+  mastra?: Mastra,
+): RunRegistryEntry | undefined {
+  const entry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
+  if (!entry) return undefined;
+  if (runtimeBindingId === undefined && entry.isPlaceholder === true) return undefined;
+  return entry;
+}
+
+/**
  * Whether `runId` is currently registered to an execution other than
  * `runtimeBindingId`. A stale handle uses this to stand down quietly instead of
  * throwing (or acting) against a successor that legitimately reused the id.

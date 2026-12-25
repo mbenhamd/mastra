@@ -136,6 +136,7 @@ import { authorizeDurableMemory, getDurableMemoryAuthorizationChecks } from '../
 import {
   clearResumeInFlight,
   getBoundRunRegistryEntry,
+  getReusableRunRegistryEntry,
   DURABLE_CONTEXT_SEGMENT_KEY,
   getLiveRunRequestContext,
   getRunRegistryEntry,
@@ -882,7 +883,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       const metadataToolCallId = suspendedToolCallId ?? toolCallId;
       // Get context from init data (the parent workflow input)
       const logger = (mastra as any)?.getLogger?.();
-      let registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
+      let registryEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
       assertDurableToolHookPolicyAvailable({
         serialized: agentOptions.toolHookPolicy,
         registryEntry,
@@ -1095,7 +1096,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           });
         });
         await untilSettledOrAborted(listening, rebuildStopSignal(params.abortSignal, undefined, ownership));
-        registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
+        registryEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
       }
       const replacementToolNames =
         agentOptions.toolSurfaceFence !== undefined ? new Set(agentOptions.toolSurfaceFence) : undefined;
@@ -1314,7 +1315,28 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           throw error;
         }
         if (rebuilt) {
-          registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
+          registryEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
+          if (!registryEntry) {
+            // Unbound worker executions must not share a mutable placeholder entry across runs;
+            // hold this step's freshly rebuilt dependencies and processor runner locally.
+            registryEntry = {
+              isPlaceholder: true,
+              ...(initData.agentId ? { agentId: initData.agentId } : {}),
+              tools: rebuilt.tools,
+              toolsRequestContext: rebuilt.requestContext,
+              workspace: rebuilt.workspace,
+              memory: rebuilt.memory,
+              saveQueueManager: rebuilt.saveQueueManager,
+              inputProcessors: rebuilt.inputProcessors,
+              llmRequestInputProcessors: rebuilt.llmRequestInputProcessors,
+              outputProcessors: rebuilt.outputProcessors,
+              errorProcessors: rebuilt.errorProcessors,
+              processorStates: rebuilt.processorStates,
+              agent: rebuilt.agent,
+              requestContext: rebuilt.requestContext,
+              requestContextRebuilt: true,
+            } as RunRegistryEntry;
+          }
           rebuiltTools = rebuilt.tools;
           rebuiltWorkspace = rebuilt.workspace;
           rebuiltMemory = rebuilt.memory;
@@ -1506,18 +1528,20 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       const memory = registryEntry?.memory ?? rebuiltMemory;
       const workspace = registryEntry?.workspace ?? rebuiltWorkspace;
       const toolPayloadTransform =
-        getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined)?.toolPayloadTransform ??
+        getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined)?.toolPayloadTransform ??
         Object.values(mastra?.listAgents?.() ?? {})
           .find(agent => agent.id === initData.agentId)
           ?.getToolPayloadTransform?.() ??
         mastra?.getToolPayloadTransform?.();
       let threadExists = state?.threadExists ?? false;
 
-      const toolsForTransform = getRunRegistryEntry(runId, mastra as Mastra | undefined)?.tools ?? rebuiltTools;
-      const messageList: MessageList | undefined = getRunRegistryEntry(
+      const reusableRegistryForTransform = getReusableRunRegistryEntry(
         runId,
+        runtimeBindingId,
         mastra as Mastra | undefined,
-      )?.messageList;
+      );
+      const toolsForTransform = reusableRegistryForTransform?.tools ?? rebuiltTools;
+      const messageList: MessageList | undefined = reusableRegistryForTransform?.messageList;
       /**
        * Publishes an approval prompt through the output processors, as plain's outputWriter does:
        * a processor that drops it drops it, and one that blocks it publishes a tripwire while the run
@@ -2382,7 +2406,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           // A failed input check here is Mastra's own validation error. Map it now, in this
           // process: llm-mapping only sees the serialized copy, which lost the marker.
           const validationError = getModelFacingValidationError(rejection.output);
-          const mappingTool = getRunRegistryEntry(runId, mastra as Mastra | undefined)?.tools?.[toolName] ?? tool;
+          const mappingTool =
+            getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined)?.tools?.[toolName] ??
+            tool;
           const validationErrorOutput =
             validationError && mappingTool.toModelOutput
               ? {
@@ -2734,8 +2760,12 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       }
 
       // Forward abort signal from the run registry so tools can observe
-      // cancellation (mirrors the non-durable tool-call-step).
-      const toolAbortSignal = ownership?.composeSignal(registryEntry?.abortSignal) ?? registryEntry?.abortSignal;
+      // cancellation (mirrors the non-durable tool-call-step). Read from the raw
+      // registry entry as well so an unbound worker's abort-listener placeholder
+      // still propagates aborts while step-local rebuilt dependencies stay isolated.
+      const abortEntrySignal =
+        getRunRegistryEntry(runId, mastra as Mastra | undefined)?.abortSignal ?? registryEntry?.abortSignal;
+      const toolAbortSignal = ownership?.composeSignal(abortEntrySignal) ?? abortEntrySignal;
 
       // A queued step must not start tool side effects after its run has stopped.
       if (toolAbortSignal?.aborted) {
@@ -3244,7 +3274,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           return afterRun;
         };
         if (bgRunId === runId && !leavesOutputToCaller) {
-          const entry = getRunRegistryEntry(runId, mastra as Mastra | undefined);
+          const entry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
           afterRun = false;
           await isAfterRun();
           if (entry?.outputProcessors?.length === 0) {
@@ -3596,7 +3626,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               // Resolve the mapping tool at completion time: the registry entry
               // may have been rebuilt (or expired) if the task finished after a
               // process restart.
-              const liveEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
+              const liveEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
               const mappingTool = liveEntry?.tools?.[toolName] ?? tool;
               const baseProviderMetadata = withAgentWorkflowToolMarker(typedInput.providerMetadata, mappingTool);
               // Resolve the tool-level transform from the live registry at
@@ -3849,7 +3879,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             ...(reconciledValidationError
               ? {
                   providerMetadata: await computeModelOutputProviderMetadata({
-                    tool: getRunRegistryEntry(runId, mastra as Mastra | undefined)?.tools?.[toolName] ?? tool,
+                    tool:
+                      getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined)?.tools?.[
+                        toolName
+                      ] ?? tool,
                     toolName,
                     toolCallId,
                     result: completedTask.result,
@@ -4054,7 +4087,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               ) {
                 try {
                   lateProviderMetadata = await computeModelOutputProviderMetadata({
-                    tool: getRunRegistryEntry(runId, mastra as Mastra | undefined)?.tools?.[toolName] ?? tool,
+                    tool:
+                      getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined)?.tools?.[
+                        toolName
+                      ] ?? tool,
                     toolName,
                     toolCallId,
                     result: settled.rawResult,
@@ -4101,7 +4137,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         let providerMetadata = typedInput.providerMetadata as ProviderMetadata | undefined;
         let modelOutputComputed: boolean | undefined;
         const mappingTool =
-          getBoundRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined)?.tools?.[toolName] ?? tool;
+          getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined)?.tools?.[toolName] ?? tool;
         const toModelOutput = mappingTool.toModelOutput;
         // Read in the process that ran the tool, before the result is serialized.
         const validationError =

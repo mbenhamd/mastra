@@ -31,7 +31,7 @@ import { ensureRemoteAbortListener } from '../../abort-transport';
 import { DurableStepIds } from '../../constants';
 import { assertExecutionOwned, isExecutionFenceError } from '../../execution-fence';
 import { authorizeDurableMemory, getDurableMemoryAuthorizationChecks } from '../../memory-fga';
-import { getBoundRunRegistryEntry, getRunRegistryEntry } from '../../run-registry';
+import { getReusableRunRegistryEntry, getRunRegistryEntry } from '../../run-registry';
 import { liveSegmentSpan, segmentAgentSpan, segmentOwnsStep, segmentSpanData } from '../../segment-spans';
 import { emitChunkEvent } from '../../stream-adapter';
 import type {
@@ -132,7 +132,7 @@ export function createDurableLLMMappingStep() {
         state: SerializableDurableState;
       };
       const durableInitData = getInitData() as DurableAgenticWorkflowInput;
-      let registryEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+      let registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
 
       // 1. Deserialize message list.
       // Reuse the run's existing MessageList when the in-process registry has
@@ -156,7 +156,7 @@ export function createDurableLLMMappingStep() {
             error: error instanceof Error ? error.message : String(error),
           });
         }
-        registryEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+        registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
       }
       const terminalBackgroundParts = new Map<string, { restore: (list: MessageList) => void; taskId: string }>();
       const captureTerminalBackgroundParts = () => {
@@ -291,7 +291,7 @@ export function createDurableLLMMappingStep() {
           requestContext,
           logger: (mastra as Mastra).getLogger?.(),
         });
-        registryEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+        registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
       }
       const registryTools = registryEntry?.tools;
 
@@ -737,8 +737,9 @@ export function createDurableLLMMappingStep() {
         state.threadId &&
         state.resourceId
       ) {
-        // Bound read (fork): authorization must use this execution's own entry.
-        const authorizationEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+        // Reusable bound read (fork): authorization must use this execution's own entry, never an
+        // untrusted unbound worker placeholder.
+        const authorizationEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
         const authorizationRequestContext = authorizationEntry?.requestContext ?? requestContext;
         const authorizeMemory = (permission: Parameters<typeof authorizeDurableMemory>[1]['permission']) =>
           authorizeDurableMemory(getDurableMemoryAuthorizationChecks(authorizationEntry), {
@@ -757,7 +758,7 @@ export function createDurableLLMMappingStep() {
           // Re-read the entry: tool-call may have rebuilt the save queue into it. A connect()
           // worker in another process has none until something rebuilds it.
           // Bound read: a reused caller runId must not borrow another execution's queue.
-          const boundEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+          const boundEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
           let saveQueueManager = boundEntry?.saveQueueManager;
           let memory = boundEntry?.memory;
           if (!saveQueueManager && mastra) {

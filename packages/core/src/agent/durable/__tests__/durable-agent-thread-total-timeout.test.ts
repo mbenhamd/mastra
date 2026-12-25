@@ -22,8 +22,8 @@ import { getRunRegistryEntry } from '../run-registry';
 const THREAD = 'total-timeout-thread';
 const RESOURCE = 'total-timeout-resource';
 
-/** Hangs on the first call, answers every later one. */
-function hangThenAnswerModel(onFirstCall?: () => void) {
+/** Hangs on the first call (while `shouldHang()` is true), answers every later one. */
+function hangThenAnswerModel(onFirstCall?: () => void, shouldHang: () => boolean = () => true) {
   let calls = 0;
   const answer = async () => ({
     rawCall: { rawPrompt: null, rawSettings: {} },
@@ -39,7 +39,7 @@ function hangThenAnswerModel(onFirstCall?: () => void) {
   });
   return new MockLanguageModelV2({
     doStream: () => {
-      if (++calls === 1) {
+      if (++calls === 1 && shouldHang()) {
         onFirstCall?.();
         return new Promise(() => {});
       }
@@ -57,12 +57,13 @@ describe('DurableAgent thread run with an exhausted totalMs (#30632)', () => {
 
   it('publishes a failed run status and starts a new run for the next message', async () => {
     pubsub = new EventEmitterPubSub();
+    let hangFirstRun = true;
     const agent = createDurableAgent({
       agent: new Agent({
         id: 'thread-timeout-agent',
         name: 'Thread Timeout Agent',
         instructions: 'You are a helpful agent.',
-        model: hangThenAnswerModel() as LanguageModelV2,
+        model: hangThenAnswerModel(undefined, () => hangFirstRun) as LanguageModelV2,
         memory: new MockMemory(),
       }),
       pubsub,
@@ -85,10 +86,11 @@ describe('DurableAgent thread run with an exhausted totalMs (#30632)', () => {
     const timedOut = await agent.sendMessage('hello', {
       threadId: THREAD,
       resourceId: RESOURCE,
-      ifIdle: { streamOptions: { modelSettings: { timeout: { totalMs: 150 } } } },
+      ifIdle: { streamOptions: { modelSettings: { timeout: { totalMs: 400 } } } },
     }).accepted;
     if (timedOut.action !== 'wake') throw new Error(`Expected a wake, got ${timedOut.action}`);
     await timedOut.output.consumeStream();
+    hangFirstRun = false;
 
     await expect.poll(() => statuses, { timeout: 5_000 }).toContainEqual({ runId: timedOut.runId, status: 'failed' });
     await expect
@@ -144,7 +146,7 @@ describe('DurableAgent thread run with an exhausted totalMs (#30632)', () => {
         const stream = await agent.stream('hello', {
           runId,
           memory: { thread: threadId, resource: resourceId },
-          modelSettings: { timeout: { totalMs: 180 } },
+          modelSettings: { timeout: { totalMs: 500 } },
         });
         const memoryStore = (await storage.getStore('memory'))!;
         await expect.poll(() => memoryStore.getSignalRun({ threadId }), { timeout: 5_000 }).toBe(runId);

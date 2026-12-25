@@ -113,6 +113,7 @@ import {
   endRunSpansWithError,
   getBoundRunRegistryEntry,
   getLiveRunRequestContext,
+  getReusableRunRegistryEntry,
   getRunRegistryEntry,
   getStepSegment,
   markRunActive,
@@ -1539,12 +1540,17 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
                   }
                 : undefined;
 
-            const registryEntry = getBoundRunRegistryEntry(
+            const abortRegistryEntry = getBoundRunRegistryEntry(
               runId,
               typedInput.runtimeBindingId,
               mastra as Mastra | undefined,
             );
-            const selectedRunAbortSignal = registryEntry?.abortSignal ?? abortSignal;
+            const registryEntry = getReusableRunRegistryEntry(
+              runId,
+              typedInput.runtimeBindingId,
+              mastra as Mastra | undefined,
+            );
+            const selectedRunAbortSignal = abortRegistryEntry?.abortSignal ?? abortSignal;
             if (selectedRunAbortSignal) {
               const endAbortedAttempt = () => {
                 const reason = getAbortReason(selectedRunAbortSignal);
@@ -2020,8 +2026,9 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
             removeTrailingAssistantGuardContinuations(messageList);
             await persistUnavailableAttachments({
               messageList,
-              memory: getBoundRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined)
-                ?.memory,
+              memory:
+                getReusableRunRegistryEntry(runId, typedInput.runtimeBindingId, mastra as Mastra | undefined)?.memory ??
+                resolved.memory,
               readOnly: typedInput.state?.memoryConfig?.readOnly,
               logger,
             });

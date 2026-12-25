@@ -3641,16 +3641,26 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             }
 
             // 2. Now allow re-registration to succeed, then cancel storage without delivering a
-            // terminal to `startRun` AND inject a 3-failure snapshot outage while a user `onError`
-            // callback awaits `startConsumed`: the replacement record and its carried-over
-            // `terminateReaders` MUST stay pinned across the outage until storage recovers,
-            // detaching `startRun`, unblocking `onError` without deadlocking, freeing the thread,
-            // and delivering ZERO successor events!
+            // terminal to `startRun` AND inject a 3-failure gated snapshot outage while a user
+            // `onError` callback awaits `startConsumed`: the replacement record and its carried-over
+            // `terminateReaders` MUST stay pinned and thread-blocking (`getThreadState() === 'active'`)
+            // across the outage until storage recovers, detaching `startRun`, unblocking `onError`
+            // without deadlocking, freeing the thread, and delivering ZERO successor events!
             const wf = (serverA.agent as any).getWorkflow();
             const origCreate = wf.createRun.bind(wf);
             const origLoadSnapRereg = workflows.loadWorkflowSnapshot.bind(workflows);
             let canceledAfterRereg = false;
             let remainingReregOutages = 3;
+            let losingResumeReturned = false;
+            let reconcilerOutageCalls = 0;
+            let atReconcilerOutage!: () => void;
+            const reconcilerOutageEntered = new Promise<void>(resolve => {
+              atReconcilerOutage = resolve;
+            });
+            let releaseReconcilerOutage!: () => void;
+            const reconcilerOutageGate = new Promise<void>(resolve => {
+              releaseReconcilerOutage = resolve;
+            });
             const cancelSpy = vi.spyOn(wf, 'createRun').mockImplementation(async (args: any) => {
               if (!canceledAfterRereg && args?.runId === reregRunId) {
                 canceledAfterRereg = true;
@@ -3665,7 +3675,18 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             });
             const loadReregOutageSpy = vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(async args => {
               if (canceledAfterRereg && args.runId === reregRunId && remainingReregOutages > 0) {
+                const slot = remainingReregOutages;
                 remainingReregOutages -= 1;
+                if (slot === 1) {
+                  // Hold the 3rd outage read (fired by the background reconciler) so we can assert
+                  // deterministically that `getThreadState()` keeps the thread `'active'` while
+                  // the losing output is already failed/closed and reconciliation is still pending!
+                  reconcilerOutageCalls += 1;
+                  atReconcilerOutage();
+                  await reconcilerOutageGate;
+                } else if (losingResumeReturned) {
+                  reconcilerOutageCalls += 1;
+                }
                 throw new Error('transient snapshot outage after forced re-registration');
               }
               return origLoadSnapRereg(args);
@@ -3688,13 +3709,43 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               } catch {
                 // expected
               }
+              losingResumeReturned = true;
               expect(canceledAfterRereg).toBe(true);
+
+              // Wait until the background reconciler enters its gated outage read, then prove
+              // `getThreadState()` does NOT drop the active thread slot while reconciliation holds
+              // the re-registered record.
+              await reconcilerOutageEntered;
+              expect(reconcilerOutageCalls).toBeGreaterThanOrEqual(1);
+              expect(startSettled).toBe(false);
+              expect(onErrorUnblockedAfterStartSettled).toBe(false);
+              expect(
+                agentThreadStreamRuntime.getThreadState(
+                  { resourceId: reregThread.resource, threadId: reregThread.thread },
+                  serverA.agent.getPubSub(),
+                ),
+              ).toBe('active');
+              expect(
+                agentThreadStreamRuntime.getActiveThreadRunId(
+                  { resourceId: reregThread.resource, threadId: reregThread.thread },
+                  serverA.agent.getPubSub(),
+                ),
+              ).toBe(reregRunId);
+
+              // Release the gated outage read so storage recovers on the next reconciler tick.
+              releaseReconcilerOutage();
 
               await vi.waitFor(
                 () => {
                   expect(remainingReregOutages).toBe(0);
                   expect(startSettled).toBe(true);
                   expect(onErrorUnblockedAfterStartSettled).toBe(true);
+                  expect(
+                    agentThreadStreamRuntime.getThreadState(
+                      { resourceId: reregThread.resource, threadId: reregThread.thread },
+                      serverA.agent.getPubSub(),
+                    ),
+                  ).toBe('idle');
                   expect(agentThreadStreamRuntime.hasThreadRun(reregRunId, serverA.agent.getPubSub())).toBe(false);
                 },
                 { timeout: 5_000 },
@@ -3732,6 +3783,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                 (successor as any).cleanup?.();
               }
             } finally {
+              releaseReconcilerOutage();
               loadReregOutageSpy.mockRestore();
               cancelSpy.mockRestore();
               continueSpy.mockRestore();
@@ -5072,12 +5124,16 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
         // (1) fence-conflict after B raises memory fence,
         // (2) generic-error after B raises memory fence & saves a message,
         // (3) generic-error after B claims workflows gen-2 BEFORE B calls coverMemory (workflows verify),
-        // (4) concurrent other runIdB enqueuing a pending signal on the thread right before atomic delete.
+        // (4) concurrent other runIdB enqueuing a pending signal on the thread right before atomic delete,
+        // (5) concurrent same-timestamp metadata change on the thread right before atomic delete,
+        // (6) concurrent thread creation race before A's `ifNotExists` insert-only receipt.
         for (const failureKind of [
           'fence-conflict',
           'generic-error',
           'workflows-superseded-before-cover-memory',
           'other-run-pending-signal',
+          'same-timestamp-metadata-change',
+          'concurrent-creation-receipt',
         ] as const) {
           const rollbackRunId = `${runId}-missing-thread-rollback-${failureKind}`;
           const rollbackThread = `thread-missing-rollback-${failureKind}-${runId}`;
@@ -5100,6 +5156,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             logger: false,
           });
           const origSetForH = memoryStore.setSignalRun.bind(memoryStore);
+          const origSaveForH = memoryStore.saveThread.bind(memoryStore);
           const deleteSpyH = vi.spyOn(memoryStore, 'deleteThread');
           let atSetH!: () => void;
           const setEnteredH = new Promise<void>(resolve => {
@@ -5110,6 +5167,30 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             releaseSetH = resolve;
           });
           let holdFirstH = true;
+          let injectedConcurrentCreate = false;
+          const saveSpyH = vi.spyOn(memoryStore, 'saveThread').mockImplementation(async args => {
+            if (
+              failureKind === 'concurrent-creation-receipt' &&
+              !injectedConcurrentCreate &&
+              args.thread.id === rollbackThread &&
+              args.ifNotExists
+            ) {
+              injectedConcurrentCreate = true;
+              // Simulate B creating the thread after A's `getThreadById` returned `null` and right
+              // before A's atomic `ifNotExists` insert runs!
+              await origSaveForH({
+                thread: {
+                  id: rollbackThread,
+                  resourceId: 'customer',
+                  title: 'created-by-concurrent-B',
+                  metadata: { creator: 'B' },
+                  createdAt: new Date(args.thread.createdAt),
+                  updatedAt: new Date(args.thread.updatedAt),
+                },
+              });
+            }
+            return origSaveForH(args);
+          });
           const setSpyH = vi.spyOn(memoryStore, 'setSignalRun').mockImplementation(async args => {
             if (holdFirstH && args.runId === rollbackRunId && args.threadId === rollbackThread) {
               holdFirstH = false;
@@ -5124,14 +5205,15 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           let streamAH: Promise<any> | undefined;
           let fenceBH: ExecutionFence | undefined;
           try {
-            // Note: `rollbackThread` does NOT exist yet, so A sets `createdThreadDuringPreparation = true`!
+            // Note: `rollbackThread` does NOT exist yet, so A enters creation!
             expect(await memoryStore.getThreadById({ threadId: rollbackThread })).toBeNull();
             streamAH = rollbackEventedA.stream('Transfer 77', {
               runId: rollbackRunId,
               memory: { resource: 'customer', thread: rollbackThread },
             });
             await setEnteredH;
-            expect(await memoryStore.getThreadById({ threadId: rollbackThread })).not.toBeNull();
+            const createdRow = await memoryStore.getThreadById({ threadId: rollbackThread });
+            expect(createdRow).not.toBeNull();
 
             const successorMsgId = `msg-b-${failureKind}-${crypto.randomUUID()}`;
             const otherRunSignalId = `sig-other-${failureKind}-${crypto.randomUUID()}`;
@@ -5148,6 +5230,17 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                   content: { format: 2, parts: [{ type: 'text', text: 'OTHER_WRITER_PENDING_SIGNAL' }] },
                 } as any,
               });
+            } else if (failureKind === 'same-timestamp-metadata-change') {
+              // Another writer updates metadata while keeping the EXACT same `createdAt` & `updatedAt`.
+              await origSaveForH({
+                thread: {
+                  ...createdRow!,
+                  metadata: { ...(createdRow!.metadata ?? {}), writtenByOther: true },
+                },
+              });
+            } else if (failureKind === 'concurrent-creation-receipt') {
+              // B already created the thread before A's `ifNotExists` insert; verify B's title survived.
+              expect(createdRow?.title).toBe('created-by-concurrent-B');
             } else {
               // Remote B takes over the same runId in workflows.
               const ownerAH = await workflows.getRunOwnership({ runId: rollbackRunId });
@@ -5187,13 +5280,30 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             // Release A: preparation fails and enters rollback, which MUST preserve B's thread & data/signals!
             releaseSetH();
             await expect(streamAH).rejects.toThrow();
-            if (failureKind !== 'other-run-pending-signal') {
+            if (failureKind === 'other-run-pending-signal' || failureKind === 'same-timestamp-metadata-change') {
+              // Prove atomic storage rejection ran (rather than rollback being skipped).
+              expect(deleteSpyH).toHaveBeenCalledWith(
+                expect.objectContaining({
+                  threadId: rollbackThread,
+                  onlyIfEmptyForRun: expect.objectContaining({
+                    runId: rollbackRunId,
+                    resourceId: 'customer',
+                  }),
+                }),
+              );
+            } else {
               expect(deleteSpyH).not.toHaveBeenCalled();
             }
-            expect(await memoryStore.getThreadById({ threadId: rollbackThread })).not.toBeNull();
+            const afterRollbackThread = await memoryStore.getThreadById({ threadId: rollbackThread });
+            expect(afterRollbackThread).not.toBeNull();
             if (failureKind === 'other-run-pending-signal') {
               const pendingAfterRollback = await memoryStore.listPendingSignals({ threadId: rollbackThread });
               expect(pendingAfterRollback.map(m => m.id)).toContain(otherRunSignalId);
+            } else if (failureKind === 'same-timestamp-metadata-change') {
+              expect(afterRollbackThread?.metadata).toMatchObject({ writtenByOther: true });
+            } else if (failureKind === 'concurrent-creation-receipt') {
+              expect(afterRollbackThread?.title).toBe('created-by-concurrent-B');
+              expect(afterRollbackThread?.metadata).toMatchObject({ creator: 'B' });
             } else if (failureKind !== 'workflows-superseded-before-cover-memory') {
               const savedAfterRollback = await memoryStore.listMessages({ threadId: rollbackThread });
               expect(savedAfterRollback.messages.map(m => m.id)).toContain(successorMsgId);
@@ -5202,6 +5312,7 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             releaseSetH();
             await streamAH?.then(s => s?.cleanup?.()).catch(() => {});
             await fenceBH?.settle(async () => {}).catch(() => {});
+            saveSpyH.mockRestore();
             setSpyH.mockRestore();
             deleteSpyH.mockRestore();
             await rollbackMastraA.shutdown();

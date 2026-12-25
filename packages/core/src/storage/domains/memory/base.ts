@@ -144,6 +144,10 @@ export interface EmptyThreadRollbackCondition {
   createdAt?: Date;
   /** Exact `updatedAt` timestamp returned when preparation created the thread. */
   updatedAt?: Date;
+  /** Exact `title` returned when preparation created the thread. */
+  title?: string;
+  /** Exact `metadata` snapshot returned when preparation created the thread. */
+  metadata?: Record<string, unknown>;
 }
 
 function pendingSignalsNotSupportedError(adapterName: string): Error {
@@ -337,11 +341,17 @@ export abstract class MemoryStorage extends StorageDomain {
     thread,
     observationalMemorySourceWriteGuard,
     fence,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     /** @internal Captured OM fence for preparation-time thread upserts. */
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
+    /** @internal When true, do not overwrite an existing row; return the stored row instead. */
+    ifNotExists?: boolean;
+    /** @internal Receives `{ created: true }` only when this call atomically inserted a new row. */
+    creationReceipt?: { created: boolean };
   }): Promise<StorageThreadType>;
 
   /**

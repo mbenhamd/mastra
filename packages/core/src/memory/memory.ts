@@ -608,10 +608,16 @@ https://mastra.ai/en/docs/memory/overview`,
     thread,
     memoryConfig,
     observationalMemorySourceWriteGuard,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     memoryConfig?: MemoryConfigInternal;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /** @internal When true, do not overwrite an existing thread row; return the stored row instead. */
+    ifNotExists?: boolean;
+    /** @internal Receives `{ created: true }` only when storage atomically inserted a new row. */
+    creationReceipt?: { created: boolean };
   }): Promise<StorageThreadType>;
 
   /**
@@ -747,6 +753,8 @@ https://mastra.ai/en/docs/memory/overview`,
     memoryConfig,
     saveThread = true,
     observationalMemorySourceWriteGuard,
+    ifNotExists,
+    creationReceipt,
   }: {
     resourceId: string;
     threadId?: string;
@@ -755,6 +763,10 @@ https://mastra.ai/en/docs/memory/overview`,
     memoryConfig?: MemoryConfigInternal;
     saveThread?: boolean;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    /** @internal When true, do not overwrite an existing thread row; return the stored row instead. */
+    ifNotExists?: boolean;
+    /** @internal Receives `{ created: true }` only when storage atomically inserted a new row. */
+    creationReceipt?: { created: boolean };
   }): Promise<StorageThreadType> {
     assertNoReservedThreadBranchMetadata(metadata);
 
@@ -773,7 +785,15 @@ https://mastra.ai/en/docs/memory/overview`,
       metadata,
     };
 
-    return saveThread ? this.saveThread({ thread, memoryConfig, observationalMemorySourceWriteGuard }) : thread;
+    return saveThread
+      ? this.saveThread({
+          thread,
+          memoryConfig,
+          observationalMemorySourceWriteGuard,
+          ...(ifNotExists ? { ifNotExists } : {}),
+          ...(creationReceipt ? { creationReceipt } : {}),
+        })
+      : thread;
   }
 
   /**
@@ -1091,7 +1111,8 @@ https://mastra.ai/en/docs/memory/overview`,
   }
 
   protected getMessageHistoryReader():
-    ((input: StorageListMessagesInput) => Promise<StorageListMessagesOutput>) | undefined {
+    | ((input: StorageListMessagesInput) => Promise<StorageListMessagesOutput>)
+    | undefined {
     return undefined;
   }
 

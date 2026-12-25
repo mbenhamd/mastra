@@ -46,6 +46,7 @@ import { isAbortListenerSeed } from '../abort-transport';
 import { recordRunSavedMessages } from '../run-message-refs';
 import {
   getBoundRunRegistryEntry,
+  getReusableRunRegistryEntry,
   getRunRegistryEntry,
   getStepSegment,
   isLegacyUnboundPlaceholderForBoundRun,
@@ -342,6 +343,29 @@ export interface ResolvedRuntimeDependencies {
   errorProcessors?: ErrorProcessorOrWorkflow[];
   /** Processor state map */
   processorStates?: Map<string, ProcessorState>;
+  /** Resolved inner agent instance */
+  agent?: Agent<any, any, any, any>;
+}
+
+/**
+ * Replace an untrusted unbound worker placeholder with a fresh object that preserves ONLY abort
+ * wiring and run-scope bookkeeping, discarding every execution-specific cache (`outputProcessorRunner`,
+ * `outputProcessorWriter`, `pendingSignalsStore`, `baseTools`, `requestTools`, `messageList`,
+ * `memoryAuthorizationChecks`, tools, memory, saveQueueManager, processors, requestContext).
+ */
+export function buildFreshUnboundPlaceholderEntry(
+  previous: RunRegistryEntry,
+  patch: Partial<RunRegistryEntry>,
+): RunRegistryEntry {
+  return {
+    isPlaceholder: true,
+    ...(previous.abortController ? { abortController: previous.abortController } : {}),
+    ...(previous.abortSignal ? { abortSignal: previous.abortSignal } : {}),
+    ...(previous.remoteAbortListener ? { remoteAbortListener: previous.remoteAbortListener } : {}),
+    ...(previous.runScope ? { runScope: previous.runScope } : {}),
+    ...(previous.mastra ? { mastra: previous.mastra } : {}),
+    ...patch,
+  } as RunRegistryEntry;
 }
 
 /**
@@ -841,6 +865,9 @@ function toolsBuildKey(options: RebuildRunToolsOptions): string {
   return JSON.stringify([
     {
       binding: options.runtimeBindingId,
+      // Without an authoritative runtimeBindingId, never coalesce concurrent cold builds across
+      // potentially distinct unbound executions sharing `runId` with different request contexts.
+      ...(options.runtimeBindingId === undefined ? { unbound: crypto.randomUUID() } : {}),
       segment: getStepSegment(options.runId, options.requestContext),
       scopes: readDurableRunScopeGrant(options.state?.scopeGrant),
     },
@@ -1191,6 +1218,8 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
         initialRawEntry.remoteAbortListener = undefined;
         setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra);
         if (previousListener) void previousListener.detach().catch(() => {});
+      } else if (!canReuseEntry) {
+        setRunRegistryEntry(runId, buildFreshUnboundPlaceholderEntry(initialRawEntry, rebuilt), mastra);
       } else {
         Object.assign(initialRawEntry, rebuilt);
       }
@@ -1221,6 +1250,7 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
     outputProcessors,
     errorProcessors,
     processorStates,
+    agent: rebuiltAgent ?? (canReuseEntry ? globalEntry.agent : undefined),
   };
 }
 
@@ -1237,6 +1267,7 @@ export interface RebuiltRunTools {
   outputProcessors?: OutputProcessorOrWorkflow[];
   errorProcessors?: ErrorProcessorOrWorkflow[];
   processorStates?: Map<string, ProcessorState>;
+  agent?: Agent<any, any, any, any>;
   /**
    * The restored RequestContext the rebuilt tools were BUILT with (their
    * closures capture this instance, not the step's own). Exposed so the
@@ -1348,7 +1379,7 @@ function decideOnToolsBuildFailure(
 ): ToolsBuildFailureDecision {
   if (isRuntimeToolBindingMismatch(error)) return { action: 'throw', error };
   if (error instanceof DurableProcessorRebuildError) return { action: 'throw', error };
-  const entry = getBoundRunRegistryEntry(options.runId, options.runtimeBindingId, options.mastra);
+  const entry = getReusableRunRegistryEntry(options.runId, options.runtimeBindingId, options.mastra);
   // Falling back would silently drop call-time toolsets, so surface the failure.
   if ((options.options?.toolsetToolNames?.length ?? 0) > 0 && !isHydratedRegistryEntry(entry)) {
     return { action: 'throw', error };
@@ -1556,9 +1587,11 @@ async function buildRunTools(
         existing.runtimeBindingId = options.runtimeBindingId;
       }
       if (!preserveReusableFields) {
-        // An unbound worker placeholder may hold state from a prior unbound execution reusing
-        // `runId`: overwrite with this rebuild's resolved state instead of carrying forward stale fields.
-        Object.assign(existing, patch);
+        // An unbound worker placeholder may hold state and derived caches (`outputProcessorRunner`,
+        // `pendingSignalsStore`, etc.) from a prior unbound execution reusing `runId`: replace with
+        // a fresh placeholder preserving only abort wiring.
+        existing = buildFreshUnboundPlaceholderEntry(existing, patch);
+        setRunRegistryEntry(runId, existing, mastra);
       } else {
         if (options.rehydrateProcessors && !existing.requestContext) {
           existing.requestContext = resolveRequestContext;
@@ -1614,11 +1647,14 @@ async function buildRunTools(
       workspace,
       memory,
       saveQueueManager,
-      inputProcessors: existing.inputProcessors,
-      llmRequestInputProcessors: existing.llmRequestInputProcessors,
-      outputProcessors: existing.outputProcessors,
-      errorProcessors: existing.errorProcessors,
-      processorStates: existing.processorStates,
+      inputProcessors: preserveReusableFields ? existing.inputProcessors : rebuiltProcessors.inputProcessors,
+      llmRequestInputProcessors: preserveReusableFields
+        ? existing.llmRequestInputProcessors
+        : rebuiltProcessors.llmRequestInputProcessors,
+      outputProcessors: preserveReusableFields ? existing.outputProcessors : rebuiltProcessors.outputProcessors,
+      errorProcessors: preserveReusableFields ? existing.errorProcessors : rebuiltProcessors.errorProcessors,
+      processorStates: preserveReusableFields ? existing.processorStates : rebuiltProcessors.processorStates,
+      agent: preserveReusableFields ? existing.agent : processorAgent,
       requestContext: resolveRequestContext,
     };
     return { restore, result };

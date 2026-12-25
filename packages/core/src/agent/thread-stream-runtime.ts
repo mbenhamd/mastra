@@ -4769,6 +4769,7 @@ export class AgentThreadStreamRuntime {
       record.lifecycle === 'suspending' ||
       record.lifecycle === 'suspended' ||
       !!record.suspensions?.size ||
+      !!record.pendingCancellationHolds?.size ||
       this.#isSuspendedRun(state, record.runId)
     );
   }
@@ -4777,7 +4778,10 @@ export class AgentThreadStreamRuntime {
     // Activity is derived from the current execution segment and the record lifecycle only.
     // Pending sibling suspensions legitimately coexist with an actively running resumed
     // segment (partial resume), so suspension bookkeeping must not make the run look idle.
-    return (record.currentSegmentOutput ?? record.output).status === 'running' && record.lifecycle === 'running';
+    return (
+      ((record.currentSegmentOutput ?? record.output).status === 'running' && record.lifecycle === 'running') ||
+      !!record.pendingCancellationHolds?.size
+    );
   }
 
   #serializeSignal(signal: CreatedAgentSignal): SerializableAgentSignal {
@@ -8638,6 +8642,7 @@ export class AgentThreadStreamRuntime {
     if (options?.terminalSeen) record.remoteTerminalSeen = true;
     record.lifecycle = 'completed';
     this.#clearSuspendedRun(state, runId);
+    this.#releaseCancellationHolds(record);
     this.#stopLeaseRenewal(pubsub, runId);
     state.threadRunsByStreamId.delete(record.streamId);
     state.threadRunsById.delete(runId);

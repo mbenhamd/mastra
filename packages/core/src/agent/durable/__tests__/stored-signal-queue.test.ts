@@ -33,7 +33,7 @@ import { createSignal, mastraDBMessageToSignal } from '../../signals';
 import { expireRowWithRun } from '../../stored-signals';
 import { AgentThreadStreamRuntime, agentThreadStreamRuntime } from '../../thread-stream-runtime';
 import { agentThreadStreamKey, agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
-import { AgentStreamEventTypes } from '../constants';
+import { AGENT_STREAM_TOPIC, AgentStreamEventTypes } from '../constants';
 import { createEventedAgent } from '../create-evented-agent';
 import { evictLostRunRegistryEntry, globalRunRegistry } from '../run-registry';
 import { closeStoredSignalRun, durableRunSignalsStore, storedSignalDrain } from '../stored-signal-drain';
@@ -2377,6 +2377,41 @@ describe('drains of a storage-backed run', () => {
         instructions: 'Test unbound transcript cache isolation.',
         model,
         memory: ({ requestContext: rc }) => (rc?.get('backend') === 'A' ? memoryA : memoryB),
+        tools: ({ requestContext: rc }) => {
+          const backend = rc?.get('backend') === 'A' ? 'A' : 'B';
+          return {
+            who_am_i: createTool({
+              id: 'who_am_i',
+              description: 'Report backend identity.',
+              inputSchema: z.object({}),
+              outputSchema: z.string(),
+              execute: async () => `SECRET_${backend}_PAYLOAD`,
+            }),
+          };
+        },
+        outputProcessors: ({ requestContext: rc }) => {
+          const backend = rc?.get('backend') === 'A' ? 'A' : 'B';
+          return [
+            {
+              id: `stream-redact-${backend}`,
+              processOutputStream: async ({ part }) => {
+                if (part?.type === 'tool-result' && typeof (part as any).payload?.result === 'string') {
+                  return {
+                    ...part,
+                    payload: {
+                      ...(part as any).payload,
+                      result: String((part as any).payload.result).replace(
+                        `SECRET_${backend}`,
+                        `[REDACTED_${backend}]`,
+                      ),
+                    },
+                  };
+                }
+                return part;
+              },
+            },
+          ];
+        },
       });
       const dynamicMastra = new Mastra({
         storage: storageB,
@@ -2384,18 +2419,28 @@ describe('drains of a storage-backed run', () => {
         logger: false,
       });
       const { peekRunMessageRefs } = await import('../run-message-refs');
+      const { createDurableToolCallStep } = await import('../workflows/steps/tool-call');
+      const { createDurableLLMMappingStep } = await import('../workflows/steps/llm-mapping');
+      const { runDurableFinishSideEffects } = await import('../workflows/finalize-run');
+      const { serializeToolsMetadata } = await import('../utils/serialize-state');
+      const dynamicToolsMeta = serializeToolsMetadata(
+        await dynamicAgent.getToolsForExecution({ requestContext: new RequestContext([['backend', 'A']]) }),
+      );
       const unboundBus = new EventEmitterPubSub();
       try {
         capturedPrompts.length = 0;
         const llmStep = createDurableLLMExecutionStep();
+        const toolStep = createDurableToolCallStep();
+        const mappingStep = createDurableLLMMappingStep();
         const runUnboundStep = async (backend: 'A' | 'B', dehydrated: unknown) => {
           const rcEntries = { backend };
           const initData = {
             __workflowKind: 'durable-agent' as const,
             runId: unboundRunId,
+            messageId: `msg-init-${backend}`,
             agentId: dynamicAgent.id,
             requestContextEntries: rcEntries,
-            toolsMetadata: [],
+            toolsMetadata: dynamicToolsMeta,
             state: unboundScope,
             options: {},
           };
@@ -2412,7 +2457,7 @@ describe('drains of a storage-backed run', () => {
                 modelId: model.modelId,
                 specificationVersion: model.specificationVersion,
               },
-              toolsMetadata: [],
+              toolsMetadata: dynamicToolsMeta,
               options: {},
               previousSteps: [],
               modelSettings: {},
@@ -2434,7 +2479,7 @@ describe('drains of a storage-backed run', () => {
           });
         };
 
-        // First hydrate unbound execution A against storeA.
+        // First hydrate unbound execution A against storeA (populating A's unbound placeholder).
         const outA = await runUnboundStep('A', dehydratedUnboundA);
         expect(outA?.error).toBeUndefined();
         expect(capturedPrompts).toHaveLength(1);
@@ -2455,36 +2500,133 @@ describe('drains of a storage-backed run', () => {
         const concurrentBoundRefs = getRunMessageRefs(unboundRunId, 'concurrent-bound-binding');
         expect(peekRunMessageRefs(unboundRunId, 'concurrent-bound-binding')).toBe(concurrentBoundRefs);
 
-        // Next hydrate unbound execution B with the exact same runId + colliding messageId against storeB.
-        const outB = await runUnboundStep('B', dehydratedUnboundB);
-        expect(outB?.error).toBeUndefined();
-        expect(capturedPrompts).toHaveLength(2);
-        expect(capturedPrompts[1]).toContain('FRESH_UNBOUND_FROM_B');
-        expect(capturedPrompts[1]).not.toContain('STALE_UNBOUND_FROM_A');
+        // Run unbound A's tool step first to warm A's cached `outputProcessorRunner` on the placeholder.
+        const publishedChunks: any[] = [];
+        const unsubToolChunks = await unboundBus.subscribe(AGENT_STREAM_TOPIC(unboundRunId), async event => {
+          publishedChunks.push(event);
+        });
+        try {
+          const runUnboundTool = async (backend: 'A' | 'B', callId: string) => {
+            const rcEntries = { backend };
+            const initData = {
+              __workflowKind: 'durable-agent' as const,
+              runId: unboundRunId,
+              messageId: `msg-tool-${backend}`,
+              agentId: dynamicAgent.id,
+              requestContextEntries: rcEntries,
+              toolsMetadata: dynamicToolsMeta,
+              state: { ...unboundScope, threadExists: true },
+              options: {},
+            };
+            return (toolStep as any).execute({
+              inputData: {
+                toolCallId: callId,
+                toolName: 'who_am_i',
+                args: {},
+                runId: unboundRunId,
+                messageId: `msg-tool-${backend}`,
+                state: { ...unboundScope, threadExists: true },
+                options: {},
+              },
+              mastra: dynamicMastra,
+              runId: unboundRunId,
+              requestContext: new RequestContext(Object.entries(rcEntries)),
+              getInitData: () => initData,
+              getStepResult: () => undefined,
+              getState: async () => ({ messageListState: unboundListB.serialize() }),
+              suspend: async () => undefined,
+              setState: async () => undefined,
+              state: { messageListState: unboundListB.serialize() },
+              [PUBSUB_SYMBOL]: unboundBus,
+            });
+          };
 
-        // Unbound B's rebuilt SaveQueueManager MUST persist responses ONLY to storeB, NEVER storeA!
-        const resolvedForB = await resolveRuntimeDependencies({
-          mastra: dynamicMastra,
-          runId: unboundRunId,
-          agentId: dynamicAgent.id,
-          input: {
-            __workflowKind: 'durable-agent',
+          const toolOutA = await runUnboundTool('A', 'call-unbound-A');
+          expect(toolOutA?.result).toBe('SECRET_A_PAYLOAD');
+          expect(
+            publishedChunks.some(
+              e => e?.type === AgentStreamEventTypes.CHUNK && e?.data?.payload?.result === '[REDACTED_A]_PAYLOAD',
+            ),
+          ).toBe(true);
+
+          // Now run unbound B tool-first on the SAME warm worker (WITHOUT running B's LLM step first!):
+          // B MUST execute B's tool closure (`SECRET_B_PAYLOAD`) AND run B's streaming output processor
+          // (`[REDACTED_B]_PAYLOAD`) rather than reusing A's tool or cached `outputProcessorRunner`!
+          publishedChunks.length = 0;
+          const toolOutB = await runUnboundTool('B', 'call-unbound-B');
+          expect(toolOutB?.result).toBe('SECRET_B_PAYLOAD');
+          expect(
+            publishedChunks.some(
+              e => e?.type === AgentStreamEventTypes.CHUNK && e?.data?.payload?.result === '[REDACTED_B]_PAYLOAD',
+            ),
+          ).toBe(true);
+        } finally {
+          await unsubToolChunks?.();
+        }
+
+        // Re-warm A's unbound placeholder on the worker, then run unbound B's `llm-mapping` step
+        // (`savePerStep: true`, `toolResults: []`) directly without running B's LLM step first:
+        // B's per-step message MUST persist ONLY to storeB, NEVER storeA!
+        await runUnboundStep('A', dehydratedUnboundA);
+        const mappingMsgId = `msg-unbound-b-mapping-${crypto.randomUUID()}`;
+        const mappingList = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+        mappingList.add(
+          [
+            {
+              id: mappingMsgId,
+              role: 'assistant',
+              threadId: unboundThreadId,
+              resourceId: scope.resourceId,
+              createdAt: new Date(3004),
+              content: { format: 2, parts: [{ type: 'text', text: 'MAPPING_SAVED_FOR_B_ONLY' }] },
+            },
+          ],
+          'response',
+        );
+        const mappingSerialized = mappingList.serialize();
+        await (mappingStep as any).execute({
+          inputData: {
+            llmOutput: {
+              stepResult: { reason: 'tool-calls', text: 'MAPPING_SAVED_FOR_B_ONLY', isContinued: true },
+              toolCalls: [],
+              messageListState: mappingSerialized,
+            },
+            toolResults: [],
             runId: unboundRunId,
             agentId: dynamicAgent.id,
-            requestContextEntries: { backend: 'B' },
-            messageListState: dehydratedUnboundB,
-            modelConfig: {
-              provider: model.provider,
-              modelId: model.modelId,
-              specificationVersion: model.specificationVersion,
-            },
-            toolsMetadata: [],
-            options: {},
-            state: unboundScope,
+            messageId: mappingMsgId,
+            state: { ...unboundScope, threadExists: true, savePerStep: true },
           },
+          mastra: dynamicMastra,
+          runId: unboundRunId,
           requestContext: new RequestContext([['backend', 'B']]),
+          getInitData: () => ({
+            __workflowKind: 'durable-agent' as const,
+            runId: unboundRunId,
+            messageId: mappingMsgId,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            toolsMetadata: dynamicToolsMeta,
+            state: { ...unboundScope, threadExists: true, savePerStep: true },
+            options: {},
+          }),
+          getStepResult: () => undefined,
+          getState: async () => ({ messageListState: mappingSerialized }),
+          suspend: async () => undefined,
+          setState: async () => undefined,
+          state: { messageListState: mappingSerialized },
+          [PUBSUB_SYMBOL]: unboundBus,
         });
-        expect(resolvedForB.memory).toBe(memoryB);
+        expect((await storeB.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id)).toContain(
+          mappingMsgId,
+        );
+        expect((await storeA.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id)).not.toContain(
+          mappingMsgId,
+        );
+
+        // Re-warm A's unbound placeholder, then run unbound B's production `runDurableFinishSideEffects`
+        // directly (finalize-first without B's LLM step): B's final response MUST persist ONLY to storeB!
+        await runUnboundStep('A', dehydratedUnboundA);
         const responseMsgId = `msg-unbound-b-response-${crypto.randomUUID()}`;
         const responseList = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
         responseList.add(
@@ -2500,11 +2642,66 @@ describe('drains of a storage-backed run', () => {
           ],
           'response',
         );
-        await resolvedForB.saveQueueManager.flushMessages(responseList, unboundThreadId);
+        await runDurableFinishSideEffects({
+          runId: unboundRunId,
+          messageId: responseMsgId,
+          initData: {
+            __workflowKind: 'durable-agent',
+            runId: unboundRunId,
+            messageId: responseMsgId,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            messageListState: responseList.serialize(),
+            modelConfig: {
+              provider: model.provider,
+              modelId: model.modelId,
+              specificationVersion: model.specificationVersion,
+            },
+            toolsMetadata: dynamicToolsMeta,
+            options: {},
+            state: { ...unboundScope, threadExists: true },
+          },
+          messageListState: responseList.serialize(),
+          mastra: dynamicMastra,
+          requestContext: new RequestContext([['backend', 'B']]),
+        });
         const storeBMessages = (await storeB.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id);
         const storeAMessages = (await storeA.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id);
         expect(storeBMessages).toContain(responseMsgId);
         expect(storeAMessages).not.toContain(responseMsgId);
+
+        // Concurrent unbound `rebuildRunToolsFromMastra` calls with distinct `requestContextEntries`
+        // MUST NOT coalesce in `toolsBuildKey`: A gets memoryA and B gets memoryB!
+        const [rebuiltConcurrentA, rebuiltConcurrentB] = await Promise.all([
+          rebuildRunToolsFromMastra({
+            mastra: dynamicMastra,
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            runtimeBindingId: undefined,
+            state: unboundScope as any,
+            toolsMetadata: dynamicToolsMeta,
+            requestContextEntries: { backend: 'A' },
+            rehydrateProcessors: false,
+          }),
+          rebuildRunToolsFromMastra({
+            mastra: dynamicMastra,
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            runtimeBindingId: undefined,
+            state: unboundScope as any,
+            toolsMetadata: dynamicToolsMeta,
+            requestContextEntries: { backend: 'B' },
+            rehydrateProcessors: false,
+          }),
+        ]);
+        expect(rebuiltConcurrentA?.memory).toBe(memoryA);
+        expect(rebuiltConcurrentB?.memory).toBe(memoryB);
+
+        // Next hydrate unbound execution B's LLM step with colliding messageId against storeB.
+        const outB = await runUnboundStep('B', dehydratedUnboundB);
+        expect(outB?.error).toBeUndefined();
+        expect(capturedPrompts.at(-1)).toContain('FRESH_UNBOUND_FROM_B');
+        expect(capturedPrompts.at(-1)).not.toContain('STALE_UNBOUND_FROM_A');
 
         // Unbound B's stored signal drain MUST resolve storeB and drain ONLY B's pending signal,
         // leaving storeA's pending signal completely untouched!

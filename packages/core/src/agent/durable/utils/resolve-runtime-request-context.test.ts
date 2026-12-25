@@ -51,16 +51,18 @@ describe('rebuildRunToolsFromMastra request context', () => {
         }),
       };
       const snapshot = {};
+      const runtimeBindingId = `binding-${registryState}`;
       if (registryState === 'placeholder') {
         globalRunRegistry.set(runId, { isPlaceholder: true, tools: {} } as any);
       }
-      // Sibling steps of one run share the same Mastra instance. Steps of one segment share one build,
-      // so these come from two segments, which build separately.
+      // Sibling steps of one bound run share the same Mastra instance and runtimeBindingId.
+      // Steps of one segment share one build, so these come from two segments, which build separately.
       const mastra = makeMastra(agent);
       const rebuild = (segment: string) =>
         rebuildRunToolsFromMastra({
           mastra,
           runId,
+          runtimeBindingId,
           agentId: 'agent-1',
           state: {} as any,
           toolsMetadata: serializeToolsMetadata({ rebuilt: {} } as any),
@@ -78,7 +80,7 @@ describe('rebuildRunToolsFromMastra request context', () => {
           ),
         ]);
         if (registryState === 'authoritative') {
-          globalRunRegistry.set(runId, { model: {}, tools: snapshot } as any);
+          globalRunRegistry.set(runId, { model: {}, tools: snapshot, runtimeBindingId } as any);
         }
         gates[0]!.resolve();
         const first = await firstCall;

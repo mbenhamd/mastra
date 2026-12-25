@@ -31,6 +31,7 @@ import {
   TABLE_SCHEMAS,
   createStorageErrorId,
   isRunFenceConflictError,
+  jsonValueEquals,
   resolveRunFence,
   RunFenceConflictError,
   storageMessageMatchesMetadataFilter,
@@ -1417,10 +1418,14 @@ export class MemoryPG extends MemoryStorage {
     thread,
     observationalMemorySourceWriteGuard,
     fence,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean };
   }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     const tableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
@@ -1446,10 +1451,20 @@ export class MemoryPG extends MemoryStorage {
           await this.assertObservationalMemorySourceRecordExists(t, observationalMemorySourceWriteGuard);
         }
         await this.lockWorkingMemoryTarget(t, 'thread', thread.id);
-        const currentRow = await t.oneOrNone<{ resourceId: string; metadata: unknown }>(
-          `SELECT "resourceId", metadata FROM ${tableName} WHERE id = $1 FOR UPDATE`,
-          [thread.id],
-        );
+        const currentRow = await t.oneOrNone<
+          StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }
+        >(`SELECT * FROM ${tableName} WHERE id = $1 FOR UPDATE`, [thread.id]);
+        if (ifNotExists && currentRow) {
+          if (creationReceipt) creationReceipt.created = false;
+          return {
+            id: currentRow.id,
+            resourceId: currentRow.resourceId,
+            title: currentRow.title,
+            metadata: currentRow.metadata == null ? undefined : parseMetadata(currentRow.metadata),
+            createdAt: new Date(currentRow.createdAtZ || currentRow.createdAt),
+            updatedAt: new Date(currentRow.updatedAtZ || currentRow.updatedAt),
+          };
+        }
         if (
           observationalMemorySourceWriteGuard &&
           currentRow &&
@@ -1474,29 +1489,63 @@ export class MemoryPG extends MemoryStorage {
           currentMetadata && hasWorkingMemorySnapshotControls(currentMetadata)
             ? proposedMetadata
             : (reincarnateWorkingMemorySnapshotMetadata(proposedMetadata) ?? {});
-        const row = await t.oneOrNone<StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }>(
-          `INSERT INTO ${tableName} AS t (
-            id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-          ON CONFLICT (id) DO UPDATE SET
-            title = EXCLUDED.title,
-            metadata = EXCLUDED.metadata,
-            "updatedAt" = EXCLUDED."updatedAt",
-            "updatedAtZ" = EXCLUDED."updatedAtZ"
-          WHERE t."resourceId" = EXCLUDED."resourceId"
-          RETURNING *`,
-          [
-            thread.id,
-            thread.resourceId,
-            thread.title,
-            thread.metadata === undefined && !Object.keys(metadata).length ? null : toPgJson(metadata),
-            createdAt,
-            createdAt,
-            updatedAt,
-            updatedAt,
-          ],
-        );
+        const row = ifNotExists
+          ? await t.oneOrNone<StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }>(
+              `INSERT INTO ${tableName} (
+                id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              ON CONFLICT (id) DO NOTHING
+              RETURNING *`,
+              [
+                thread.id,
+                thread.resourceId,
+                thread.title,
+                thread.metadata === undefined && !Object.keys(metadata).length ? null : toPgJson(metadata),
+                createdAt,
+                createdAt,
+                updatedAt,
+                updatedAt,
+              ],
+            )
+          : await t.oneOrNone<StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }>(
+              `INSERT INTO ${tableName} AS t (
+                id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              ON CONFLICT (id) DO UPDATE SET
+                title = EXCLUDED.title,
+                metadata = EXCLUDED.metadata,
+                "updatedAt" = EXCLUDED."updatedAt",
+                "updatedAtZ" = EXCLUDED."updatedAtZ"
+              WHERE t."resourceId" = EXCLUDED."resourceId"
+              RETURNING *`,
+              [
+                thread.id,
+                thread.resourceId,
+                thread.title,
+                thread.metadata === undefined && !Object.keys(metadata).length ? null : toPgJson(metadata),
+                createdAt,
+                createdAt,
+                updatedAt,
+                updatedAt,
+              ],
+            );
         if (!row) {
+          if (ifNotExists) {
+            if (creationReceipt) creationReceipt.created = false;
+            const existing = await t.oneOrNone<
+              StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }
+            >(`SELECT * FROM ${tableName} WHERE id = $1`, [thread.id]);
+            if (existing) {
+              return {
+                id: existing.id,
+                resourceId: existing.resourceId,
+                title: existing.title,
+                metadata: existing.metadata == null ? undefined : parseMetadata(existing.metadata),
+                createdAt: new Date(existing.createdAtZ || existing.createdAt),
+                updatedAt: new Date(existing.updatedAtZ || existing.updatedAt),
+              };
+            }
+          }
           throw new MastraError({
             id: createStorageErrorId('PG', 'SAVE_THREAD', 'RESOURCE_ID_MISMATCH'),
             domain: ErrorDomain.STORAGE,
@@ -1505,6 +1554,7 @@ export class MemoryPG extends MemoryStorage {
             details: { threadId: thread.id, resourceId: thread.resourceId },
           });
         }
+        if (creationReceipt) creationReceipt.created = !currentRow;
         return {
           id: row.id,
           resourceId: row.resourceId,
@@ -1813,12 +1863,14 @@ export class MemoryPG extends MemoryStorage {
           const row = await t.oneOrNone<{
             resourceId: string;
             signalRunId: string | null;
+            title: string | null;
+            metadata: unknown;
             createdAt: Date | string;
             createdAtZ: Date | string | null;
             updatedAt: Date | string;
             updatedAtZ: Date | string | null;
           }>(
-            `SELECT "resourceId", "signalRunId", "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+            `SELECT "resourceId", "signalRunId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
              FROM ${threadTableName} WHERE id = $1 FOR UPDATE`,
             [threadId],
           );
@@ -1832,6 +1884,13 @@ export class MemoryPG extends MemoryStorage {
           }
           if (onlyIfEmptyForRun.updatedAt !== undefined && rowUpdatedAt !== onlyIfEmptyForRun.updatedAt.getTime()) {
             return;
+          }
+          if (onlyIfEmptyForRun.title !== undefined && (row.title ?? '') !== onlyIfEmptyForRun.title) {
+            return;
+          }
+          if (onlyIfEmptyForRun.metadata !== undefined) {
+            const rowMetadata = row.metadata == null ? {} : (parseMetadata(row.metadata) ?? {});
+            if (!jsonValueEquals(rowMetadata, onlyIfEmptyForRun.metadata)) return;
           }
           const existingMessage = await t.oneOrNone<{ id: string }>(
             `SELECT id FROM ${tableName} WHERE thread_id = ANY($1::text[]) LIMIT 1 FOR UPDATE`,
@@ -4135,7 +4194,13 @@ export class MemoryPG extends MemoryStorage {
 
     try {
       if (toRunId === undefined && !queued) {
-        await insert(this.#db.client);
+        // Share-lock the thread row when it exists so an unscoped enqueue serializes cleanly
+        // with `deleteThread({ onlyIfEmptyForRun })`'s `FOR UPDATE` check while still permitting
+        // enqueues targeting an absent thread.
+        await this.#db.client.tx(async t => {
+          await t.oneOrNone(`SELECT 1 FROM ${threadsTable} WHERE id = $1 FOR SHARE`, [threadId]);
+          await insert(t);
+        }, READ_COMMITTED);
         return 'accepted';
       }
       return await this.#db.client.tx(async t => {

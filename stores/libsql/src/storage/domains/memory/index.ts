@@ -50,6 +50,7 @@ import {
   assertNotQueueThreadId,
   createStorageErrorId,
   isRunFenceConflictError,
+  jsonValueEquals,
   MemoryStorage,
   normalizePerPage,
   calculatePagination,
@@ -1630,9 +1631,50 @@ export class MemoryLibSQL extends MemoryStorage {
     }
   }
 
-  async saveThread({ thread, fence }: { thread: StorageThreadType; fence?: RunFence }): Promise<StorageThreadType> {
+  async saveThread({
+    thread,
+    fence,
+    ifNotExists,
+    creationReceipt,
+  }: {
+    thread: StorageThreadType;
+    fence?: RunFence;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean };
+  }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     try {
+      if (ifNotExists) {
+        const check = this.#runFenceCheck(fence, 'saveThread');
+        const createdThread = await this.#db.executeWriteOperationWithRetry(
+          () =>
+            inWriteTransaction(this.#client, async tx => {
+              if (check) await assertRunFence(tx, check);
+              const existing = await this.#readThreadInTransaction(tx, thread.id);
+              if (existing) {
+                if (creationReceipt) creationReceipt.created = false;
+                return existing;
+              }
+              const metadataJson = thread.metadata === undefined ? null : JSON.stringify(thread.metadata);
+              const createdAtIso = new Date(thread.createdAt).toISOString();
+              const updatedAtIso = new Date(thread.updatedAt).toISOString();
+              const insertResult = await tx.execute({
+                sql: `INSERT INTO "${TABLE_THREADS}" (id, "resourceId", title, metadata, "createdAt", "updatedAt")
+                      VALUES (?, ?, ?, jsonb(?), ?, ?)
+                      ON CONFLICT(id) DO NOTHING`,
+                args: [thread.id, thread.resourceId, thread.title ?? '', metadataJson, createdAtIso, updatedAtIso],
+              });
+              if ((insertResult.rowsAffected ?? 0) > 0) {
+                if (creationReceipt) creationReceipt.created = true;
+                return thread;
+              }
+              if (creationReceipt) creationReceipt.created = false;
+              return (await this.#readThreadInTransaction(tx, thread.id)) ?? thread;
+            }),
+          'saveThread',
+        );
+        return createdThread;
+      }
       // The thread's signal run is not part of the thread, so saving the thread keeps it.
       await this.#db.insertPreserving({
         tableName: TABLE_THREADS,
@@ -1860,34 +1902,46 @@ export class MemoryLibSQL extends MemoryStorage {
       if (onlyIfEmptyForRun) {
         const createdAtIso = onlyIfEmptyForRun.createdAt?.toISOString() ?? null;
         const updatedAtIso = onlyIfEmptyForRun.updatedAt?.toISOString() ?? null;
-        await this.#fencedWrite('deleteThread', fenceCheck, writer =>
-          writer.batch([
-            {
-              sql: `DELETE FROM "${TABLE_THREADS}"
-                    WHERE id = ?
-                      AND "resourceId" = ?
-                      AND ("signalRunId" IS NULL OR "signalRunId" = ?)
-                      AND (? IS NULL OR "createdAt" = ?)
-                      AND (? IS NULL OR "updatedAt" = ?)
-                      AND NOT EXISTS (
-                        SELECT 1 FROM "${TABLE_MESSAGES}"
-                        WHERE thread_id IN (?, ?, ?, ?)
-                      )`,
-              args: [
-                threadId,
-                onlyIfEmptyForRun.resourceId,
-                onlyIfEmptyForRun.runId,
-                createdAtIso,
-                createdAtIso,
-                updatedAtIso,
-                updatedAtIso,
-                threadId,
-                pendingQueueThreadId(threadId),
-                takenQueueThreadId(threadId),
-                queuedQueueThreadId(threadId),
-              ],
-            },
-          ]),
+        await this.#db.executeWriteOperationWithRetry(
+          () =>
+            inWriteTransaction(this.#client, async tx => {
+              if (fenceCheck) await assertRunFence(tx, fenceCheck);
+              const rowResult = await tx.execute({
+                sql: `SELECT "resourceId", "signalRunId", title, json(metadata) AS metadata, "createdAt", "updatedAt"
+                      FROM "${TABLE_THREADS}" WHERE id = ?`,
+                args: [threadId],
+              });
+              const row = rowResult.rows[0];
+              if (!row) return;
+              if (String(row.resourceId) !== onlyIfEmptyForRun.resourceId) return;
+              const signalRunId = typeof row.signalRunId === 'string' ? row.signalRunId : null;
+              if (signalRunId !== null && signalRunId !== onlyIfEmptyForRun.runId) return;
+              if (createdAtIso !== null && String(row.createdAt) !== createdAtIso) return;
+              if (updatedAtIso !== null && String(row.updatedAt) !== updatedAtIso) return;
+              if (onlyIfEmptyForRun.title !== undefined && String(row.title ?? '') !== onlyIfEmptyForRun.title) {
+                return;
+              }
+              if (onlyIfEmptyForRun.metadata !== undefined) {
+                const rowMeta =
+                  typeof row.metadata === 'string' ? JSON.parse(row.metadata) : (row.metadata ?? undefined);
+                if (!jsonValueEquals(rowMeta ?? {}, onlyIfEmptyForRun.metadata)) return;
+              }
+              const msgResult = await tx.execute({
+                sql: `SELECT 1 FROM "${TABLE_MESSAGES}" WHERE thread_id IN (?, ?, ?, ?) LIMIT 1`,
+                args: [
+                  threadId,
+                  pendingQueueThreadId(threadId),
+                  takenQueueThreadId(threadId),
+                  queuedQueueThreadId(threadId),
+                ],
+              });
+              if (msgResult.rows.length > 0) return;
+              await tx.execute({
+                sql: `DELETE FROM "${TABLE_THREADS}" WHERE id = ?`,
+                args: [threadId],
+              });
+            }),
+          'deleteThread',
         );
         return;
       }
