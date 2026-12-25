@@ -21,9 +21,12 @@ import { MASTRA_RESOURCE_ID_KEY, MASTRA_THREAD_ID_KEY, RequestContext } from '..
 import { InMemoryStore } from '../../../storage';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
+import { createSignal } from '../../signals';
+import { expireRowWithRun } from '../../stored-signals';
 import { AgentThreadSignalAdmissionError, agentThreadStreamRuntime } from '../../thread-stream-runtime';
 import { agentThreadStreamKey } from '../../thread-stream-topic';
 import type { AgentConfig } from '../../types';
+import { DurableStepIds } from '../constants';
 import { DurableAgent } from '../durable-agent';
 import { EventedAgent } from '../evented-agent';
 
@@ -1014,6 +1017,352 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
         expect((await successor).text).toBe('answered');
       },
       20_000,
+    );
+
+    it('keeps an abort when an input processor outlasts the abort tombstone after setSignalRun', async () => {
+      const processorReached = gate();
+      const processorHeld = gate();
+      let firstRun = true;
+      const { agent, prompts } = createServer({
+        inputProcessors: [
+          {
+            id: 'slow-after-signal-run',
+            processInput: async ({ messages }) => {
+              if (!firstRun) return messages;
+              firstRun = false;
+              processorReached.release();
+              await processorHeld.promise;
+              return messages;
+            },
+          },
+        ],
+      });
+
+      const aborted = agent.stream('Aborted slow processor', { runId: RUN_ID, memory: MEMORY }).then(
+        async run => {
+          for await (const chunk of run.fullStream) if (chunk.type === 'text-delta') return 'answered';
+          return 'ended';
+        },
+        () => 'refused',
+      );
+      await processorReached.promise;
+      try {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        expect(agent.abortRunStream(RUN_ID)).toBe(true);
+        // Advance past the 5-minute abort tombstone TTL while preparation is still mid-processor.
+        vi.advanceTimersByTime(6 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(agentThreadStreamRuntime.isRunAborted(RUN_ID, agent.getPubSub())).toBe(false);
+
+      processorHeld.release();
+      expect(await aborted).not.toBe('answered');
+      expect(prompts).toEqual([]);
+      expect((await agent.generate('After slow abort', { memory: MEMORY })).text).toBe('answered');
+    }, 15_000);
+
+    it.runIf(storesSignals)(
+      'serializes two concurrent starts over a parked predecessor without overwriting setSignalRun',
+      async () => {
+        const { agent } = createServer();
+        const parked = await parkOnApproval(agent, { runId: RUN_ID, memory: MEMORY });
+
+        const store = await memoryStore();
+        const origSetSignalRun = store.setSignalRun.bind(store);
+        const setOrder: string[] = [];
+        const firstSetReached = gate();
+        const firstSetHeld = gate();
+        const secondSetReached = gate();
+        vi.spyOn(store, 'setSignalRun').mockImplementation(async args => {
+          setOrder.push(args.runId);
+          if (args.runId === 'contender-1') {
+            firstSetReached.release();
+            await firstSetHeld.promise;
+          } else if (args.runId === 'contender-2') {
+            secondSetReached.release();
+          }
+          return origSetSignalRun(args);
+        });
+
+        const first = agent.generate('Contender 1', { runId: 'contender-1', memory: MEMORY });
+        await firstSetReached.promise;
+        const second = agent.generate('Contender 2', { runId: 'contender-2', memory: MEMORY });
+
+        // Contender 2 must stay queued behind contender 1's reservation rather than writing setSignalRun concurrently.
+        expect(await isQuiet(secondSetReached.promise)).toBe(true);
+        expect(setOrder).toEqual(['contender-1']);
+
+        firstSetHeld.release();
+        expect((await first).text).toBe('answered');
+        expect((await second).text).toBe('answered');
+        expect(setOrder).toEqual(['contender-1', 'contender-2']);
+        (parked as { cleanup?: () => void }).cleanup?.();
+      },
+      15_000,
+    );
+
+    it('honors abortSignal while waiting behind an active run on the same thread', async () => {
+      const modelReached = gate();
+      const modelHeld = gate();
+      const { agent } = createServer({
+        onModel: prompt => {
+          if (!prompt.includes('First active')) return;
+          modelReached.release();
+          return modelHeld.promise;
+        },
+      });
+      const first = agent.generate('First active', { runId: RUN_ID, memory: MEMORY });
+      await modelReached.promise;
+
+      const controller = new AbortController();
+      const waiting = agent.generate('Waiting canceled', {
+        runId: 'waiter-run',
+        memory: MEMORY,
+        abortSignal: controller.signal,
+      });
+      expect(await isQuiet(waiting)).toBe(true);
+
+      controller.abort(new Error('caller cancelled wait'));
+      await expect(waiting).rejects.toThrow(/caller cancelled wait|abort/i);
+
+      modelHeld.release();
+      expect((await first).text).toBe('answered');
+    }, 15_000);
+
+    it('wakes a reservation waiter when releaseThreadRunReservation releases a failed start', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const options = { runId: 'failed-native-start', memory: MEMORY };
+      const release = agentThreadStreamRuntime.reserveRun(options, pubsub, 'clerk');
+      expect(release).toBeDefined();
+
+      const waiter = agentThreadStreamRuntime.waitForThreadRunReservation(
+        { runId: 'waiting-wrapper-start', memory: MEMORY },
+        pubsub,
+        'clerk',
+      );
+      expect(await isQuiet(waiter)).toBe(true);
+
+      agentThreadStreamRuntime.releaseThreadRunReservation('failed-native-start', pubsub);
+      await expect(waiter).resolves.toBeUndefined();
+      await pubsub.close();
+    });
+
+    it.runIf(storesSignals)(
+      'does not let Execution 1 async signal expiry cancel Execution 2 expireWithRun signal on reused runId',
+      async () => {
+        const store = await memoryStore();
+        const workflows = (await storage.getStore('workflows'))!;
+        const model2Reached = gate();
+        const model2Held = gate();
+        const { agent, prompts } = createServer({
+          onModel: prompt => {
+            if (prompt.includes('Exec 2') && !prompt.includes('EXEC2_SCOPED')) {
+              model2Reached.release();
+              return model2Held.promise;
+            }
+            return undefined;
+          },
+        });
+
+        const exec1 = await parkOnApproval(agent, { runId: RUN_ID, memory: MEMORY });
+        await expect
+          .poll(async () => {
+            const row = await workflows.getWorkflowRunById({
+              workflowName: DurableStepIds.AGENTIC_LOOP,
+              runId: RUN_ID,
+            });
+            const snap = typeof row?.snapshot === 'string' ? JSON.parse(row.snapshot) : row?.snapshot;
+            const ownership = await workflows.getRunOwnership({ runId: RUN_ID });
+            return snap?.status === 'suspended' && !ownership?.holder;
+          })
+          .toBe(true);
+        const sig1 = agent.sendSignal(
+          { type: 'user', contents: 'EXEC1_SCOPED' },
+          { ...SCOPE, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+        );
+        await expect(sig1.accepted).resolves.toEqual({ action: 'deliver', runId: RUN_ID });
+
+        // Hold Execution 1's parked closeSignalRun so #expireStoredSignals waits until after
+        // Execution 2 has reused RUN_ID and written its own expireWithRun signal.
+        const closeReached = gate();
+        const closeHeld = gate();
+        const origClose = store.closeSignalRun.bind(store);
+        let heldFirstClose = false;
+        vi.spyOn(store, 'closeSignalRun').mockImplementation(async args => {
+          const res = await origClose(args);
+          if (!heldFirstClose) {
+            heldFirstClose = true;
+            closeReached.release();
+            await closeHeld.promise;
+          }
+          return res;
+        });
+
+        const cancelReached = gate();
+        const origCancel = store.cancelPendingSignals.bind(store);
+        const cancelCalls: string[][] = [];
+        vi.spyOn(store, 'cancelPendingSignals').mockImplementation(async args => {
+          cancelCalls.push([...args.ids]);
+          const res = await origCancel(args);
+          if (args.ids.length > 0) cancelReached.release();
+          return res;
+        });
+
+        try {
+          expect(agent.abortRunStream(RUN_ID)).toBe(true);
+          await closeReached.promise;
+          // Let exec1's claim-release check observe the idle run before exec2 claims RUN_ID;
+          // exec1's end-of-run check still stays parked on `closeHeld`.
+          await new Promise(resolve => setTimeout(resolve, 20));
+          expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+          (exec1 as { cleanup?: () => void }).cleanup?.();
+
+          for (const workflowName of [DurableStepIds.AGENTIC_LOOP, DurableStepIds.AGENTIC_EXECUTION]) {
+            const { runs } = await workflows.listWorkflowRuns({ workflowName });
+            for (const row of runs) {
+              await workflows.deleteWorkflowRunById({ workflowName, runId: row.runId });
+            }
+          }
+
+          const exec2 = agent.generate('Exec 2', { runId: RUN_ID, memory: MEMORY, maxSteps: 4 });
+          await model2Reached.promise;
+          const sig2 = agent.sendSignal(
+            { type: 'user', contents: 'EXEC2_SCOPED' },
+            { ...SCOPE, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+          );
+          await expect(sig2.accepted).resolves.toEqual({ action: 'deliver', runId: RUN_ID });
+
+          // Release Execution 1's close so its end-of-run #expireStoredSignals runs while Execution 2 is active.
+          closeHeld.release();
+          await cancelReached.promise;
+          expect(cancelCalls.flat()).toContain(sig1.signal.id);
+          expect(cancelCalls.flat()).not.toContain(sig2.signal.id);
+
+          model2Held.release();
+          expect((await exec2).text).toBe('answered');
+          expect(prompts.some(p => p.includes('EXEC2_SCOPED'))).toBe(true);
+        } finally {
+          closeHeld.release();
+          model2Held.release();
+          (exec1 as { cleanup?: () => void }).cleanup?.();
+        }
+      },
+      20_000,
+    );
+
+    it.each(['stream', 'generate'] as const)(
+      'rolls back cleanly when async thread registration refuses without lease [%s]',
+      async method => {
+        const { agent } = createServer();
+        const origRegister = agentThreadStreamRuntime.registerRun.bind(agentThreadStreamRuntime);
+        vi.spyOn(agentThreadStreamRuntime, 'registerRun').mockImplementationOnce((...args) => {
+          void origRegister;
+          return Promise.reject(new Error('refused without thread lease')) as any;
+        });
+
+        const call =
+          method === 'stream'
+            ? agent.stream('Refused start', { runId: RUN_ID, memory: MEMORY })
+            : agent.generate('Refused start', { runId: RUN_ID, memory: MEMORY });
+        await expect(call).rejects.toThrow('refused without thread lease');
+
+        expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+        if (storesSignals) expect(await signalRun()).toBeFalsy();
+        // A clean retry with the exact same RUN_ID must succeed immediately.
+        expect((await agent.generate('Retry after refusal', { runId: RUN_ID, memory: MEMORY })).text).toBe('answered');
+      },
+      15_000,
+    );
+
+    it.runIf(storesSignals)(
+      'skips closeUnstartedSignalRun in preparation catch after losing reservation to successor',
+      async () => {
+        const processorReached = gate();
+        const processorHeld = gate();
+        let failFirst = true;
+        const successorReached = gate();
+        const successorHeld = gate();
+        const { agent } = createServer({
+          inputProcessors: [
+            {
+              id: 'fail-after-abort',
+              processInput: async ({ messages }) => {
+                if (!failFirst) return messages;
+                failFirst = false;
+                processorReached.release();
+                await processorHeld.promise;
+                throw new Error('aborted preparation failed late');
+              },
+            },
+          ],
+          onModel: prompt => {
+            if (!prompt.includes('Successor after abort')) return;
+            successorReached.release();
+            return successorHeld.promise;
+          },
+        });
+
+        const store = await memoryStore();
+        const closeCalls: string[] = [];
+        const origClose = store.closeSignalRun.bind(store);
+        vi.spyOn(store, 'closeSignalRun').mockImplementation(async args => {
+          closeCalls.push(args.runId);
+          return origClose(args);
+        });
+
+        const first = agent.stream('Aborted first', { runId: RUN_ID, memory: MEMORY });
+        await processorReached.promise;
+        expect(agent.abortRunStream(RUN_ID)).toBe(true);
+
+        const successor = agent.generate('Successor after abort', { runId: 'successor-after-abort', memory: MEMORY });
+        await successorReached.promise;
+        expect(await signalRun()).toBe('successor-after-abort');
+        const closeCallsBeforeThrow = closeCalls.length;
+
+        // First attempt's processor now throws after losing its reservation; its catch must NOT call closeSignalRun.
+        processorHeld.release();
+        await expect(first).rejects.toThrow(/aborted preparation failed late|Input processor error/i);
+        expect(closeCalls.slice(closeCallsBeforeThrow)).toEqual([]);
+        expect(await signalRun()).toBe('successor-after-abort');
+
+        successorHeld.release();
+        expect((await successor).text).toBe('answered');
+      },
+      15_000,
+    );
+
+    it.runIf(storesSignals)(
+      'does not prematurely release a parked auto-resume run when storage holds only expired run-scoped rows',
+      async () => {
+        const { agent } = createServer();
+        const store = await memoryStore();
+        await store.saveThread({
+          thread: {
+            id: SCOPE.threadId,
+            resourceId: SCOPE.resourceId,
+            title: '',
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        });
+        // Seed an expired run-scoped row from an older execution before the new run parks with autoResumeSuspendedTools.
+        const stale = createSignal({ type: 'user', contents: 'STALE_SCOPED_ONLY' }).toDBMessage(SCOPE);
+        expireRowWithRun(stale, 'prior-run', 'prior-binding');
+        await store.enqueuePendingSignal({ message: stale });
+
+        const parked = await parkOnApproval(agent, {
+          runId: RUN_ID,
+          memory: MEMORY,
+          autoResumeSuspendedTools: true,
+        });
+        await new Promise(resolve => setTimeout(resolve, 100));
+
+        // The parked run must remain active on the thread; the expired run-scoped row is not deliverable follow-up input.
+        expect(agent.getActiveThreadRunId(SCOPE)).toBe(RUN_ID);
+        (parked as { cleanup?: () => void }).cleanup?.();
+      },
+      15_000,
     );
   });
 

@@ -1202,11 +1202,13 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         const second = await storedRead();
         const taken = new Set(first.state[CONSUMED_SIGNAL_IDS_KEY]);
         const added = (second?.signals ?? []).filter(signal => !taken.has(signal.id));
+        const mergedIds = [...new Set([...taken, ...(second?.state[CONSUMED_SIGNAL_IDS_KEY] ?? [])])];
         storedSignals = {
           signals: [...first.signals, ...added],
           state: {
-            [CONSUMED_SIGNAL_IDS_KEY]: [...new Set([...taken, ...(second?.state[CONSUMED_SIGNAL_IDS_KEY] ?? [])])],
+            [CONSUMED_SIGNAL_IDS_KEY]: mergedIds,
           },
+          changed: first.changed || Boolean(second?.changed),
         };
       }
       if (storedSignals) consumedSignalsState = storedSignals.state;
@@ -1241,7 +1243,12 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       // boundary, so sequential tool steps aren't replayed as parallel calls (#26332).
       // What a total deadline that cuts this step off saves: the list as it enters the step. That is the
       // completed steps plus what was added between steps (completion-check feedback, signals).
-      const deadlineEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined);
+      const rawDeadlineEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined);
+      const deadlineEntry =
+        rawDeadlineEntry &&
+        (typedInput.runtimeBindingId === undefined || rawDeadlineEntry.runtimeBindingId === typedInput.runtimeBindingId)
+          ? rawDeadlineEntry
+          : undefined;
       if (deadlineEntry?.timeoutTotalMs) {
         deadlineEntry.completedStepsState = JSON.parse(JSON.stringify(messageList.serialize()));
       }

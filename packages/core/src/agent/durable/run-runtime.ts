@@ -816,6 +816,17 @@ export class DurableRunRuntime {
           : saving;
         // Saved before the caller sees the run end, unless the store hangs: the deadline must still surface.
         await settledOrElapsed(deadlineSave, DEADLINE_SAVE_WAIT_MS);
+      } else if (runInput?.signalsStored && runInputEntry?.tripwire) {
+        this.#runInputs.delete(fence!);
+        runInputEntry.deadlineClosesStoredSignals = true;
+        deadlineSave = closeStoredSignalRun({
+          mastra: this.#mastra,
+          runId,
+          input: runInput,
+          deadline: true,
+          state: { [CONSUMED_SIGNAL_IDS_KEY]: [] },
+        });
+        if (deadlineSave) await settledOrElapsed(deadlineSave, DEADLINE_SAVE_WAIT_MS);
       }
       // A run that failed or was canceled here never reaches the finish step's close; its workers' settle would
       // close it with the state it ended with, and so does this one. A run whose start or resume threw, a

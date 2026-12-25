@@ -78,7 +78,12 @@ export function durableRunSignalsStore({
   requestContext?: RequestContext;
 }): Promise<ThreadSignalsStore | undefined> | undefined {
   if (!input?.signalsStored) return undefined;
-  const entry = getRunRegistryEntry(runId, mastra);
+  const rawEntry = getRunRegistryEntry(runId, mastra);
+  // A later execution reusing `runId` owns its own store and thread; never read or mutate it from a stale binding.
+  const entry =
+    rawEntry && (input.runtimeBindingId === undefined || rawEntry.runtimeBindingId === input.runtimeBindingId)
+      ? rawEntry
+      : undefined;
   if (entry?.pendingSignalsStore) return Promise.resolve(entry.pendingSignalsStore);
   const logger = mastra?.getLogger?.();
   const { threadId, resourceId } = input.state ?? {};
@@ -145,7 +150,12 @@ export function closeStoredSignalRun({
   // A step the deadline cut off took signals its saved state doesn't list, and the deadline saves them to memory.
   // Only the deadline's close knows that set, so when this process's deadline is going to close the run, the run's
   // other endings leave the close to it.
-  if (!deadline && getRunRegistryEntry(runId, mastra)?.deadlineClosesStoredSignals) return undefined;
+  const rawEntry = getRunRegistryEntry(runId, mastra);
+  const boundEntry =
+    rawEntry && (input?.runtimeBindingId === undefined || rawEntry.runtimeBindingId === input.runtimeBindingId)
+      ? rawEntry
+      : undefined;
+  if (!deadline && boundEntry?.deadlineClosesStoredSignals) return undefined;
   return (async () => {
     try {
       const queue = await resolving;
@@ -174,6 +184,8 @@ export type StoredSignalDrain = {
   signals: CreatedAgentSignal[];
   /** Workflow state to save together with the transcript that holds `signals`. */
   state: { [CONSUMED_SIGNAL_IDS_KEY]: string[] };
+  /** True when the consumed set grew (including expired run-scoped rows retired without delivering a signal). */
+  changed: boolean;
 };
 
 /**
@@ -200,6 +212,7 @@ export async function claimStoredSignals({
 }): Promise<StoredSignalDrain> {
   const rows = await store.claimPendingSignals({ threadId, runId, consumedIds: [...consumed] });
   const ids = new Set(consumed);
+  const initialSize = ids.size;
   const signals = storedRowsToSignals(
     rows,
     (id, error) =>
@@ -207,7 +220,7 @@ export async function claimStoredSignals({
     { runId, runtimeBindingId, onExpired: id => ids.add(id) },
   );
   for (const signal of signals) ids.add(signal.id);
-  return { signals, state: { [CONSUMED_SIGNAL_IDS_KEY]: [...ids] } };
+  return { signals, state: { [CONSUMED_SIGNAL_IDS_KEY]: [...ids] }, changed: ids.size > initialSize };
 }
 
 /**

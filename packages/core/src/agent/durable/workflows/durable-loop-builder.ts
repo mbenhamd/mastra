@@ -472,6 +472,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       getState: keys => params.getState(keys),
     });
     if (!claim) return undefined;
+    const initBindingId = (params.getInitData() as { runtimeBindingId?: string } | undefined)?.runtimeBindingId;
     let drained: StoredSignalDrain | undefined;
     return {
       drain: async (): Promise<CreatedAgentSignal[]> => {
@@ -480,13 +481,16 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         return drained?.signals ?? [];
       },
       state: () => drained?.state,
+      changed: () => Boolean(drained?.changed),
       /**
        * Call with the transcript holding what the drain took, before its state is saved, so a total deadline this
        * process runs from then on saves those signals with the transcript.
        */
       captureForDeadline: (messageListState: SerializedMessageListState) => {
         const entry = getRunRegistryEntry(rt.runId, rt.mastra);
-        if (entry?.timeoutTotalMs) entry.completedStepsState = JSON.parse(JSON.stringify(messageListState));
+        if (entry?.timeoutTotalMs && (initBindingId === undefined || entry.runtimeBindingId === initBindingId)) {
+          entry.completedStepsState = JSON.parse(JSON.stringify(messageListState));
+        }
       },
     };
   }
@@ -588,7 +592,14 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
             errorPolicy: 'best-effort',
             logger: rt.logger,
           });
-          if (!outcome.drained || !drainList) return execOutput;
+          if (!outcome.drained || !drainList) {
+            // Expired run-scoped rows retired during the claim must still land in consumedSignalIds
+            // so closing the run deletes them instead of returning them to pending.
+            if (stored?.changed() && stored.state()) {
+              await stepParams.setState(stored.state()!);
+            }
+            return execOutput;
+          }
           const drainedState = drainList.serialize();
           stored?.captureForDeadline(drainedState);
           return {
@@ -1115,6 +1126,9 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
               state.lastStepResult.isContinued = true;
             }
             drainForcedContinue = true;
+          } else if (stored?.changed() && consumed) {
+            // Persist retired expired run-scoped signal IDs so closeSignalRun deletes them.
+            transcript.writeState(consumed);
           }
         } catch {
           // serialize() is best-effort too; state keeps the pre-drain

@@ -188,4 +188,91 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
     expect(await workflows.loadWorkflowRunStatus({ workflowName: 'wf', runId: 'run-new' })).toBe('running');
     expect(await workflows.loadWorkflowRunStatus({ workflowName: 'wf', runId: 'missing' })).toBeNull();
   });
+
+  it('aborts deleteWorkflowRunById when a guard getter mutates a v2 header in place', async () => {
+    const workflows = (await new InMemoryStore().getStore('workflows'))!;
+    const workflowName = 'wf-v2-in-place';
+    const runId = 'run-v2-in-place';
+    const { context: _c, value: _v, ...header } = makeSnapshot(runId, 'canceled');
+    await workflows.writeWorkflowRunCheckpoint({
+      workflowName,
+      runId,
+      header: { ...header, executionGeneration: 'wfeg:gen-1' },
+      steps: {},
+    });
+
+    const args = {
+      workflowName,
+      runId,
+      expectedStatus: 'canceled' as const,
+      get expectedExecutionGeneration() {
+        // Synchronously mutate the v2 record header in place while the guard getter runs.
+        void workflows.updateWorkflowRunHeader({
+          workflowName,
+          runId,
+          opts: { status: 'running', executionGeneration: 'wfeg:gen-2' },
+        });
+        return 'wfeg:gen-1';
+      },
+    };
+
+    await workflows.deleteWorkflowRunById(args);
+    expect(await workflows.loadWorkflowRunStatus({ workflowName, runId })).toBe('running');
+  });
+
+  it('re-asserts the run fence after caller getters on v2 updateWorkflowState and updateWorkflowRunHeader', async () => {
+    const workflows = (await new InMemoryStore().getStore('workflows'))!;
+    const workflowName = 'wf-v2-fence-getter';
+    const runId = 'run-v2-fence-getter';
+    const claim1 = await workflows.claimRunOwnership({ runId, ownerId: 'worker-1', leaseMs: 60_000 });
+    expect(claim1.acquired).toBe(true);
+    const { context: _c, value: _v, ...header } = makeSnapshot(runId, 'running');
+    await workflows.writeWorkflowRunCheckpoint({
+      workflowName,
+      runId,
+      header: { ...header, executionGeneration: 'wfeg:gen-1' },
+      steps: {},
+    });
+    const fence = { runId, generation: claim1.record!.generation, ownerId: 'worker-1' };
+
+    const stealOwnership = () => {
+      void workflows.claimRunOwnership({ runId, ownerId: 'worker-2', leaseMs: 60_000, force: true });
+    };
+
+    await expect(
+      workflows.updateWorkflowState({
+        workflowName,
+        runId,
+        fence,
+        opts: {
+          status: 'canceled',
+          get expectedExecutionGeneration() {
+            stealOwnership();
+            return 'wfeg:gen-1';
+          },
+        },
+      }),
+    ).rejects.toThrow(/fence|ownership|generation|superseded/i);
+    expect(await workflows.loadWorkflowRunStatus({ workflowName, runId })).toBe('running');
+
+    // Read worker-2's active ownership and test updateWorkflowRunHeader getter fence invalidation.
+    const ownership2 = await workflows.getRunOwnership({ runId });
+    expect(ownership2?.ownerId).toBe('worker-2');
+    const fence2 = { runId, generation: ownership2!.generation, ownerId: 'worker-2' };
+    await expect(
+      workflows.updateWorkflowRunHeader({
+        workflowName,
+        runId,
+        fence: fence2,
+        opts: {
+          status: 'canceled',
+          get expectedExecutionGeneration() {
+            void workflows.claimRunOwnership({ runId, ownerId: 'worker-3', leaseMs: 60_000, force: true });
+            return 'wfeg:gen-1';
+          },
+        },
+      }),
+    ).rejects.toThrow(/fence|ownership|generation|superseded/i);
+    expect(await workflows.loadWorkflowRunStatus({ workflowName, runId })).toBe('running');
+  });
 });

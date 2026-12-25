@@ -795,5 +795,115 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
         }
       },
     );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'does not delete a parked run from deleteStoppedRun after another worker resumes it to running',
+      async () => {
+        const parked = await streamToApproval();
+        await suspensionStored();
+        const workflows = (await storage.getStore('workflows'))!;
+        const stored = await workflows.getWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_LOOP, runId });
+        const snap = typeof stored?.snapshot === 'string' ? JSON.parse(stored.snapshot) : stored?.snapshot;
+        const runtimeBindingId = snap?.context?.input?.runtimeBindingId as string;
+        expect(runtimeBindingId).toBeTruthy();
+
+        // Simulate another worker claiming and resuming the parked run to `running`.
+        await workflows.updateWorkflowState({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId,
+          opts: { status: 'running' },
+        });
+
+        const deleted = await (agent as any).executionEngine.deleteStoppedRun(runId, runtimeBindingId, {
+          guardedOnly: false,
+        });
+        expect(deleted).toBe(false);
+        expect(await workflows.loadWorkflowRunStatus({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })).toBe(
+          'running',
+        );
+        parked.cleanup?.();
+      },
+    );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'waits for a winning abort publication even when concurrent refusal read suspended before cancel',
+      async () => {
+        const stopped = await streamToApproval();
+        await suspensionStored();
+        const runPubSub = pubsub;
+        const publish = runPubSub.publish.bind(runPubSub);
+        let releaseTerminal!: () => void;
+        const terminalGate = new Promise<void>(resolve => {
+          releaseTerminal = resolve;
+        });
+        let terminalStarted = false;
+        const publishSpy = vi.spyOn(runPubSub, 'publish').mockImplementation(async (topic, event: any, options) => {
+          if (event?.type === 'abort' && !terminalStarted) {
+            terminalStarted = true;
+            await terminalGate;
+          }
+          return publish(topic, event, options);
+        });
+
+        // Hold the refusal's cancelParkedRun until the winning abort has already transitioned the row
+        // to canceled and is mid-way through publishing its abort terminal.
+        const engineRef = (agent as any).executionEngine;
+        const origCancel = engineRef.cancelParkedRun.bind(engineRef);
+        let cancelCalls = 0;
+        let refusalEnteredCancel!: () => void;
+        const refusalAtCancel = new Promise<void>(resolve => {
+          refusalEnteredCancel = resolve;
+        });
+        let releaseRefusalCancel!: () => void;
+        const refusalCancelGate = new Promise<void>(resolve => {
+          releaseRefusalCancel = resolve;
+        });
+        const cancelSpy = vi.spyOn(engineRef, 'cancelParkedRun').mockImplementation(async (...args: any[]) => {
+          cancelCalls++;
+          if (cancelCalls === 2) {
+            refusalEnteredCancel();
+            await refusalCancelGate;
+          }
+          return origCancel(...args);
+        });
+
+        let refusalSettled = false;
+        try {
+          // Winning abort cancels the row and blocks inside terminal publish.
+          const stopping = stopped.abort();
+          await vi.waitFor(() => expect(terminalStarted).toBe(true));
+
+          // Simulate a concurrent refusal whose initial loadRunSnapshot read 'suspended' right before cancel.
+          const origLoad = engineRef.loadRunSnapshot.bind(engineRef);
+          const loadSpy = vi.spyOn(engineRef, 'loadRunSnapshot').mockImplementationOnce(async (id: string) => {
+            const snap = await origLoad(id);
+            return snap ? { ...snap, status: 'suspended' } : snap;
+          });
+
+          const refusal = answerOf(approve()).then(answer => {
+            refusalSettled = true;
+            return answer;
+          });
+          await refusalAtCancel;
+          releaseRefusalCancel();
+          await new Promise(resolve => setTimeout(resolve, 30));
+          // Refusal must NOT delete the canceled row or return before the winning abort finishes publishing.
+          expect(refusalSettled).toBe(false);
+          expect(await storedStatus()).toBe('canceled');
+
+          releaseTerminal();
+          await stopping;
+          expect(await refusal).toBe('AGENT_RESUME_ABORTED_RUN');
+          expect(await storedRun()).toBeFalsy();
+          loadSpy.mockRestore();
+        } finally {
+          releaseRefusalCancel();
+          releaseTerminal();
+          cancelSpy.mockRestore();
+          publishSpy.mockRestore();
+          stopped.cleanup?.();
+        }
+      },
+    );
   },
 );

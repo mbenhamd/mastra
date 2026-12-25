@@ -35,7 +35,7 @@ import { AgentThreadStreamRuntime, agentThreadStreamRuntime } from '../../thread
 import { agentThreadStreamKey, agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
 import { createEventedAgent } from '../create-evented-agent';
 import { evictLostRunRegistryEntry, globalRunRegistry } from '../run-registry';
-import { closeStoredSignalRun, storedSignalDrain } from '../stored-signal-drain';
+import { closeStoredSignalRun, durableRunSignalsStore, storedSignalDrain } from '../stored-signal-drain';
 import type { RunRegistryEntry } from '../types';
 
 function gate() {
@@ -1567,6 +1567,73 @@ describe('drains of a storage-backed run', () => {
     expect(drained?.signals.map(signal => signal.id)).toEqual([current.id, ordinary.id]);
     await closeStoredSignalRun({ mastra, runId, input, state: drained!.state });
     expect(await memoryStore.listPendingSignals({ threadId })).toEqual([]);
+  });
+
+  it('retires an expired run-scoped row even when a drain delivers zero signals', async () => {
+    const { memoryStore, agent, mastra, scope, toolGate, start, prompts } = setup({});
+    const { stream, done } = await start();
+    const stale = createSignal({ type: 'user', contents: 'stale-other-binding' }).toDBMessage(scope);
+    expireRowWithRun(stale, stream.runId, 'different-binding');
+    await memoryStore.enqueuePendingSignal({ message: stale, toRunId: stream.runId });
+
+    toolGate.release();
+    await done;
+
+    // Even though 0 deliverable signals were drained, the retired row ID landed in consumedSignalIds
+    // and closeSignalRun deleted it instead of returning it to pending.
+    expect(prompts.some(p => occurrences(p, 'stale-other-binding') > 0)).toBe(false);
+    expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+    void agent;
+    void mastra;
+  });
+
+  it('ignores a newer binding reusing the same runId in durableRunSignalsStore and closeStoredSignalRun', async () => {
+    const { memoryStore, agent, mastra, scope } = setup({});
+    const runId = `reused-binding-${crypto.randomUUID()}`;
+    const otherThreadId = `other-thread-${crypto.randomUUID()}`;
+    await memoryStore.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await memoryStore.saveThread({
+      thread: {
+        id: otherThreadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await memoryStore.setSignalRun({ threadId: scope.threadId, runId });
+    await memoryStore.setSignalRun({ threadId: otherThreadId, runId });
+
+    // Newer execution occupies globalRunRegistry for `runId` with a different thread and deadlineClosesStoredSignals=true.
+    globalRunRegistry.set(runId, {
+      runtimeBindingId: 'binding-new',
+      deadlineClosesStoredSignals: true,
+      pendingSignalsStore: { store: memoryStore, threadId: otherThreadId },
+    } as unknown as RunRegistryEntry);
+
+    try {
+      const staleInput = { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-old' };
+      const resolved = await durableRunSignalsStore({ mastra, runId, input: staleInput });
+      // Must resolve the stale execution's own thread, NOT the newer binding's pendingSignalsStore thread.
+      expect(resolved?.threadId).toBe(scope.threadId);
+
+      // Must NOT inherit deadlineClosesStoredSignals from binding-new when closing binding-old.
+      const closing = closeStoredSignalRun({ mastra, runId, input: staleInput, state: {} });
+      expect(closing).toBeDefined();
+      await closing;
+      expect(await memoryStore.getSignalRun({ threadId: scope.threadId })).toBeNull();
+      expect(await memoryStore.getSignalRun({ threadId: otherThreadId })).toBe(runId);
+    } finally {
+      globalRunRegistry.delete(runId);
+    }
   });
 
   it('claims and closes on a worker whose first resolution of the memory storage failed', async () => {

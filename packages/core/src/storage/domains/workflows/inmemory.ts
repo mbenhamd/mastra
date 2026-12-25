@@ -3427,6 +3427,10 @@ export class WorkflowsInMemory extends WorkflowsStorage {
         })
       )
         return;
+      // Re-assert fencing after caller getters on `opts` have run so a synchronous fence
+      // invalidation during getter evaluation cannot mutate the v2 header.
+      this.assertFence(fence, runId, 'updateWorkflowState');
+      if (this.db.workflowRunHeaders.get(key) !== record) return;
       record.header = { ...record.header, ...cloneRunData(stateOptions) };
       record.updatedAt = new Date();
       return cloneRunData(this.materializedRow(key)!.snapshot);
@@ -3626,7 +3630,8 @@ export class WorkflowsInMemory extends WorkflowsStorage {
     fence?: RunFence;
   }): Promise<StoredWorkflowRunHeader | undefined> {
     this.assertFence(fence, runId, 'updateWorkflowRunHeader');
-    const record = this.db.workflowRunHeaders.get(this.getWorkflowKey(workflowName, runId));
+    const key = this.getWorkflowKey(workflowName, runId);
+    const record = this.db.workflowRunHeaders.get(key);
     if (!record) return;
     const {
       expectedStatus,
@@ -3644,6 +3649,8 @@ export class WorkflowsInMemory extends WorkflowsStorage {
       })
     )
       return;
+    this.assertFence(fence, runId, 'updateWorkflowRunHeader');
+    if (this.db.workflowRunHeaders.get(key) !== record) return;
     record.header = { ...record.header, ...cloneRunData(patch) };
     record.updatedAt = new Date();
     return storedHeader(record);
@@ -4359,11 +4366,12 @@ export class WorkflowsInMemory extends WorkflowsStorage {
           return;
         }
       }
-      // A guard may read an inherited accessor that synchronously replaces a row or changes ownership.
+      // A guard may read an inherited accessor that synchronously replaces a row,
+      // mutates the header/snapshot in place, or changes ownership.
       this.assertFence(fence, runId, 'deleteWorkflowRunById');
       if (
-        (storageVersion !== 2 && this.db.workflows.get(key) !== storedV1) ||
-        (storageVersion !== 1 && this.db.workflowRunHeaders.get(key) !== storedV2)
+        (storageVersion !== 2 && (this.db.workflows.get(key) !== storedV1 || storedV1?.snapshot !== stored)) ||
+        (storageVersion !== 1 && (this.db.workflowRunHeaders.get(key) !== storedV2 || storedV2?.header !== header))
       ) {
         return;
       }

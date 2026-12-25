@@ -463,4 +463,96 @@ describe('registerRun thread lease', () => {
       subscription.unsubscribe();
     }
   });
+
+  it.each(['durable', 'plain'] as const)(
+    'allows remote parked-run lease takeover only for the same agent id (%s snapshot)',
+    async kind => {
+      const runtime = new AgentThreadStreamRuntime();
+      const pubsub = new ControlledLeasePubSub();
+      const threadId = `remote-parked-agent-id-${kind}`;
+      const resourceId = 'remote-parked-user';
+      const key = [resourceId, threadId].join(AGENT_THREAD_KEY_SEPARATOR);
+      const parkedRunId = `parked-${kind}-run`;
+      pubsub.owners.set(key, `mastra-thread-owner:${JSON.stringify([parkedRunId, 'remote-nonce'])}`);
+
+      const snapshot =
+        kind === 'durable'
+          ? {
+              status: 'suspended',
+              context: {
+                input: {
+                  __workflowKind: 'durable-agent',
+                  agentId: 'agent-a',
+                },
+              },
+            }
+          : {
+              status: 'suspended',
+              context: {
+                'tool-step': {
+                  status: 'suspended',
+                  suspendPayload: {
+                    __agentId: 'agent-a',
+                    requireToolApproval: { toolCallId: 'tc-1', toolName: 'pay', args: {} },
+                  },
+                },
+              },
+            };
+
+      const makeAgent = (id: string) =>
+        ({
+          id,
+          getMastraInstance: () => ({
+            getStorage: () => ({
+              getStore: async (name: string) =>
+                name === 'workflows'
+                  ? {
+                      loadWorkflowRunStatus: async ({ workflowName, runId }: any) => {
+                        const expected = kind === 'durable' ? 'durable-agentic-loop' : 'agentic-loop';
+                        return workflowName === expected && runId === parkedRunId ? 'suspended' : null;
+                      },
+                      getWorkflowRunById: async ({ workflowName, runId }: any) => {
+                        const expected = kind === 'durable' ? 'durable-agentic-loop' : 'agentic-loop';
+                        return workflowName === expected && runId === parkedRunId ? { runId, snapshot } : null;
+                      },
+                      supportsRunFencing: async () => true,
+                      getRunOwnership: async () => null,
+                    }
+                  : undefined,
+            }),
+          }),
+        }) as unknown as Agent<any, any, any, any>;
+
+      // A different agent must wait rather than take over agent-a's remote parked run.
+      const otherAbort = new AbortController();
+      const otherWait = runtime.waitForThreadLease(
+        makeAgent('agent-b'),
+        {
+          runId: `other-${kind}-run`,
+          memory: { thread: threadId, resource: resourceId },
+          abortSignal: otherAbort.signal,
+        },
+        pubsub,
+      );
+      await new Promise(resolve => setTimeout(resolve, 60));
+      otherAbort.abort(new Error('blocked by different agent'));
+      await expect(otherWait).rejects.toThrow('blocked by different agent');
+      expect(pubsub.owners.get(key)).toContain(parkedRunId);
+
+      // The same agent id recognizes its own idle remote parked run and takes over the lease.
+      const sameOptions = {
+        runId: `same-${kind}-run`,
+        memory: { thread: threadId, resource: resourceId },
+      };
+      const sameAgent = makeAgent('agent-a');
+      await runtime.waitForThreadLease(sameAgent, sameOptions, pubsub);
+      const release = runtime.reserveRun(sameOptions, pubsub, 'agent-a');
+      try {
+        await runtime.claimThreadLease(sameAgent, sameOptions, pubsub);
+        expect(pubsub.owners.get(key)).toContain(`same-${kind}-run`);
+      } finally {
+        release?.();
+      }
+    },
+  );
 });

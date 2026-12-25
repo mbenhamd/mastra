@@ -653,41 +653,67 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     runId: string,
     runtimeBindingId: string,
     { guardedOnly = false }: { guardedOnly?: boolean } = {},
-  ): Promise<void> {
+  ): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
-    if (!workflowsStore) return;
+    if (!workflowsStore) return false;
     const guarded = workflowsStore.supportsGuardedRunDeletes();
-    await this.cancelParkedRun(runId, runtimeBindingId);
+    const canceledLoop = await this.cancelParkedRun(runId, runtimeBindingId);
     const loop = await this.#loadRow(workflowsStore, DurableStepIds.AGENTIC_LOOP, runId);
+    const loopBindingId = getDurableWorkflowInput(loop?.snapshot)?.runtimeBindingId;
+    // Only delete rows of an execution that was actually canceled. If another worker resumed
+    // the parked run first (`status === 'running'`), or a newer execution reused `runId`,
+    // leave all workflow rows intact.
+    if (loop?.snapshot) {
+      if (loopBindingId !== runtimeBindingId) return false;
+      if (!canceledLoop && loop.snapshot.status !== 'canceled') return false;
+    }
+    const nestedRunId = loop?.snapshot ? resolveNestedExecutionRunId(runId, loop.snapshot) : undefined;
     const rows = [
       // An evented iteration runs under an id of its own, which only the loop's row names. It is the same for every run
       // that reuses `runId`, so a row left behind here would answer for the iteration of the next one.
       {
         workflowName: DurableStepIds.AGENTIC_EXECUTION,
-        rowRunId: resolveNestedExecutionRunId(runId, loop?.snapshot) ?? runId,
+        rowRunId: nestedRunId ?? runId,
       },
       { workflowName: DurableStepIds.AGENTIC_LOOP, rowRunId: runId },
     ];
     for (const { workflowName, rowRunId } of rows) {
-      if (guarded && workflowName !== DurableStepIds.AGENTIC_LOOP) {
+      if (workflowName !== DurableStepIds.AGENTIC_LOOP) {
         await this.#cancelParkedRow(workflowsStore, workflowName, rowRunId, runtimeBindingId);
       }
       const snapshot = (await this.#loadRow(workflowsStore, workflowName, rowRunId))?.snapshot;
       if (!snapshot || getDurableWorkflowInput(snapshot)?.runtimeBindingId !== runtimeBindingId) continue;
+      // Never delete a live or still-parked workflow row: a concurrent resume may have moved it to running.
+      if (workflowName === DurableStepIds.AGENTIC_LOOP) {
+        if (snapshot.status !== 'canceled') return false;
+      } else if (
+        snapshot.status === 'running' ||
+        snapshot.status === 'suspended' ||
+        snapshot.status === 'waiting' ||
+        snapshot.status === 'pending' ||
+        snapshot.status === 'paused'
+      ) {
+        continue;
+      }
       // A replacement may itself be canceled between this read and the delete. Match the generation
       // under the store's write lock. A legacy row without a generation cannot be identified safely.
       const checksGeneration = workflowsStore.supportsExecutionGenerationDeletes();
       const generation = checksGeneration ? snapshot.executionGeneration : undefined;
-      const canceled = guarded && snapshot.status === 'canceled';
+      const expectedStatus = guarded
+        ? snapshot.status === 'canceled'
+          ? ('canceled' as const)
+          : snapshot.status
+        : undefined;
       if (checksGeneration && !generation) continue;
-      if (guardedOnly && (!canceled || !checksGeneration)) continue;
+      if (guardedOnly && (!guarded || !checksGeneration || snapshot.status !== 'canceled')) continue;
       await workflowsStore.deleteWorkflowRunById({
         runId: rowRunId,
         workflowName,
-        ...(canceled ? { expectedStatus: 'canceled' as const } : {}),
+        ...(expectedStatus ? { expectedStatus } : {}),
         ...(generation ? { expectedExecutionGeneration: generation } : {}),
       });
     }
+    return true;
   }
 
   /**

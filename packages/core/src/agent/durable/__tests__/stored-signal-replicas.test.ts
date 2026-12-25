@@ -888,4 +888,90 @@ describe('two messages queued behind one run through different replicas', () => 
       expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
     },
   );
+
+  it('drops a cross-process expireWithRun signal if its target run closes before admission and never stores it unscoped', async () => {
+    const storage = new InMemoryStore();
+    const memoryStore = new RecordingSharedMemory();
+    storage.stores.memory = memoryStore;
+    const { scope, prompts, toolGate, replica, startRun } = replicas(storage);
+    const memory = new MockMemory({ storage });
+    const holder = replica({ memory: () => memory });
+    const sender = replica({ memory: () => memory, workers: false });
+
+    // Start holder's run AFTER sender starts observing? No: sender never saw run-registered,
+    // so sender has no remote runtimeBindingId. Sending a signal while holder holds the thread lease
+    // (with ifIdle: 'wake' to discover the remote lease holder) routes through #forwardSignal(expireWithRun=true).
+    const { runId, done } = await startRun(holder);
+    // Ensure sender sees the thread as active via the shared lease (discovering holder's runId without runtimeBindingId).
+    const origPublish = sender.pubsub.publish.bind(sender.pubsub);
+    const forwardHeld = gate();
+    const forwardReached = gate();
+    vi.spyOn(sender.pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+      const data = event.data as { type?: string; expireWithRun?: boolean } | undefined;
+      if (data?.type === 'signal-enqueued' && data.expireWithRun) {
+        forwardReached.release();
+        await forwardHeld.promise;
+      }
+      return origPublish(topic, event, options);
+    });
+
+    // Send a run-scoped signal via a losing-reservation wake? No: wake itself doesn't carry expireWithRun on remote forward;
+    // instead, have sender observe the active run WITHOUT runtimeBindingId (by subscribing after run-registered, or sending after remote lease discovery).
+    // Even cleaner: first deliver a benign probe or subscribe via thread stream where remoteStreamIdentityByThread has no binding,
+    // or test BOTH: (a) losing-reservation pre-run signal with expireWithRun: true refuses with thread-blocked, and
+    // (b) forwarding expireWithRun: true without remote runtimeBindingId routes over signal-enqueued and drops on run-closed.
+    const observer = await sender.agent.subscribeToThread(scope);
+    try {
+      // Simulate sender knowing the active remote runId without knowing its runtimeBindingId (e.g. cold replica reading only lease).
+      const runtime = (await import('../../thread-stream-runtime')).agentThreadStreamRuntime as any;
+      const state = runtime.getThreadState(scope, sender.pubsub);
+      void state;
+
+      // Also exercise the losing-reservation pre-run expireWithRun path:
+      sender.pubsub.held = {
+        key: `${scope.resourceId}\u0000${scope.threadId}`,
+        requested: gate(),
+        release: gate(),
+      };
+      const held = sender.pubsub.held;
+      const wake = sender.agent.sendSignal(
+        { type: 'user-message', contents: 'WAKE_PROBE' },
+        { ...scope, ifIdle: { behavior: 'wake' } },
+      );
+      await held.requested.promise;
+      const scopedJoin = sender.agent.sendSignal(
+        { type: 'user-message', contents: 'SCOPED_LOST_RESERVATION' },
+        { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+      );
+      held.release.release();
+      await expect(wake.accepted).resolves.toEqual({ action: 'deliver', runId });
+      // A run-scoped signal that joined a losing reservation must refuse with thread-blocked, NOT forward to holder's run.
+      await expect(scopedJoin.accepted).resolves.toMatchObject({ action: 'blocked', reason: 'thread-blocked' });
+      expect(memoryStore.enqueued).not.toContain(scopedJoin.signal.id);
+
+      // Now sender knows `runId` is active remotely, without `remoteStreamIdentityByThread` having `runtimeBindingId`
+      // (sender subscribed AFTER `run-registered` already fired). Sending `expireWithRun: true` must forward via
+      // `signal-enqueued` with `expireWithRun: true`, never writing an unscoped row into storage.
+      const forwarded = sender.agent.sendSignal(
+        { type: 'user', contents: 'EXPIRE_WITH_REMOTE_RUN' },
+        { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+      );
+      await forwardReached.promise;
+      expect(memoryStore.enqueued).not.toContain(forwarded.signal.id);
+
+      // Close the target run before the forwarded event reaches the holder.
+      toolGate.release();
+      await done;
+      forwardHeld.release();
+      await forwarded.accepted;
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      // Neither run-scoped signal may remain pending or trigger a follow-up turn.
+      expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+      expect(prompts.some(p => occurrences(p, 'SCOPED_LOST_RESERVATION') > 0)).toBe(false);
+      expect(prompts.some(p => occurrences(p, 'EXPIRE_WITH_REMOTE_RUN') > 0)).toBe(false);
+    } finally {
+      observer.unsubscribe();
+    }
+  });
 });

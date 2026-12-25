@@ -1877,7 +1877,18 @@ async function prepareInScope<OUTPUT>(
     if (toolSurfaceFenceOwnerId) {
       clearToolSurfaceFence(requestContext, runId, toolSurfaceFenceOwnerId);
     }
-    await closeUnstartedSignalRun(openedSignalsStore, runId, logger);
+    if (openedSignalsStore) {
+      // Only close while this attempt still owns the reservation; an aborted attempt that already
+      // released its reservation must not close a successor reusing the same public run id.
+      const finishSignalClose = options.beginPreparationWrite?.();
+      if (!options.beginPreparationWrite || finishSignalClose) {
+        try {
+          await closeUnstartedSignalRun(openedSignalsStore, runId, logger);
+        } finally {
+          finishSignalClose?.();
+        }
+      }
+    }
     if (createdThreadDuringPreparation && processorMemory && threadId) {
       // A new run can already be using this thread if the failed start was aborted.
       // Keep the reservation through the delete, or skip rollback if we lost it.

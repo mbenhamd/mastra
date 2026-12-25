@@ -15,6 +15,8 @@ import { MockMemory } from '../../../memory/mock';
 import { InMemoryStore } from '../../../storage';
 import { Agent } from '../../agent';
 import { createDurableAgent } from '../create-durable-agent';
+import { createEventedAgent } from '../create-evented-agent';
+import { getRunRegistryEntry } from '../run-registry';
 
 const THREAD = 'total-timeout-thread';
 const RESOURCE = 'total-timeout-resource';
@@ -100,4 +102,60 @@ describe('DurableAgent thread run with an exhausted totalMs (#30632)', () => {
 
     subscription.unsubscribe();
   });
+
+  it.each(['evented', 'native-evented'] as const)(
+    'closes the stored signal run when totalTimeout settles a run with tripwire set [%s]',
+    async mode => {
+      pubsub = new EventEmitterPubSub();
+      const storage = new InMemoryStore();
+      const threadId = `${THREAD}-tripwire-${mode}`;
+      const resourceId = RESOURCE;
+      const runId = `tripwire-timeout-${mode}-${crypto.randomUUID()}`;
+      const baseConfig = {
+        id: `tripwire-timeout-agent-${mode}`,
+        name: 'Tripwire Timeout Agent',
+        instructions: 'You are a helpful agent.',
+        model: hangThenAnswerModel() as LanguageModelV2,
+        memory: new MockMemory({ storage }),
+      };
+      const agent: Agent<any, any, any> =
+        mode === 'evented'
+          ? (createEventedAgent({ agent: new Agent(baseConfig), pubsub }) as unknown as Agent<any, any, any>)
+          : new Agent({ ...baseConfig, durable: { executionEngine: 'evented' } });
+      const mastra = new Mastra({
+        agents: { [baseConfig.id]: agent },
+        storage,
+        pubsub,
+        logger: false,
+      });
+
+      try {
+        const stream = await agent.stream('hello', {
+          runId,
+          memory: { thread: threadId, resource: resourceId },
+          modelSettings: { timeout: { totalMs: 180 } },
+        });
+        const memoryStore = (await storage.getStore('memory'))!;
+        await expect.poll(() => memoryStore.getSignalRun({ threadId }), { timeout: 5_000 }).toBe(runId);
+
+        // Simulate a tripwire having fired on the active run right before totalTimeout fires.
+        const entry = getRunRegistryEntry(runId, mastra);
+        expect(entry).toBeDefined();
+        entry!.tripwire = { reason: 'guardrail tripwire' } as any;
+
+        try {
+          for await (const _chunk of stream.fullStream) {
+            // Drain stream until totalTimeout terminates it.
+          }
+        } catch {
+          // Expected MastraTimeoutError rejection on stream drain.
+        }
+        // Even with tripwire set, totalTimeout must still close the stored signal run marker.
+        await expect.poll(() => memoryStore.getSignalRun({ threadId }), { timeout: 5_000 }).toBeNull();
+      } finally {
+        await mastra.shutdown();
+      }
+    },
+    15_000,
+  );
 });

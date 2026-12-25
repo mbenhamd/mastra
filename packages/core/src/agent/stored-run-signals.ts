@@ -245,23 +245,23 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       followUpInputs.get(key)?.delete(signalId);
     },
 
-    /** Notes that the stored signal expires with the run `runId`. */
-    noteRunScoped(key: string, signalId: string, runId: string): void {
+    /** Notes that the stored signal expires with the execution `ownerKey`. */
+    noteRunScoped(key: string, signalId: string, ownerKey: string): void {
       const ids = runScoped.get(key) ?? new Map<string, string>();
-      ids.set(signalId, runId);
+      ids.set(signalId, ownerKey);
       runScoped.set(key, ids);
     },
 
     /** Forget expired rows only once storage has canceled them or confirmed they are no longer pending. */
     async cancelExpired(
       key: string,
-      endedRunId: string,
-      activeRunId: string | undefined,
+      endedOwnerKey: string,
+      activeOwnerKey: string | undefined,
       cancel: (ids: string[]) => Promise<string[]>,
     ): Promise<string[]> {
       const ids = runScoped.get(key);
       if (!ids) return [];
-      const expired = [...ids].filter(([, runId]) => runId === endedRunId || runId !== activeRunId);
+      const expired = [...ids].filter(([, ownerKey]) => ownerKey === endedOwnerKey || ownerKey !== activeOwnerKey);
       if (!expired.length) return [];
 
       const dropped = await cancel(expired.map(([id]) => id));
