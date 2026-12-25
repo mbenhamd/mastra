@@ -14338,16 +14338,39 @@ export class Agent<
    * A registry entry alone is not confirmation: evented steps may execute elsewhere.
    * Keep the local executor alive until its correlated abort request is answered.
    */
-  async #abortDurableRunAcknowledged(runId: string, engine: DefaultAgentExecutionEngine): Promise<boolean> {
+  async #abortDurableRunAcknowledged(runId: string, _engine: DefaultAgentExecutionEngine): Promise<boolean> {
     const wrapperClose = getRunStreamSlot(this.activeStreamUntilIdle, runId);
     if (wrapperClose) {
       wrapperClose();
       return true;
     }
     const pubsub = this.__getStreamBus(true)!.forRun(this.__usesSharedRunLog()).pubsub;
-    // Read before the abort, whose cleanup can drop the registry entry.
-    const heldByCaller = this.executionRunRegistry.has(runId) || getRunRegistryEntry(runId, this.#mastra) !== undefined;
+    // Capture the exact local execution entries and binding BEFORE any await so delayed cleanup
+    // never aborts a replacement execution that reuses `runId` while storage/transport calls settle.
+    const initialLocalEntry = this.executionRunRegistry.get(runId);
+    const initialGlobalEntry = getRunRegistryEntry(runId, this.#mastra);
+    const initialLocalController = initialLocalEntry?.abortController;
+    const initialGlobalController = initialGlobalEntry?.abortController;
+    const heldByCaller = initialLocalEntry !== undefined || initialGlobalEntry !== undefined;
     const heldBindingId = this.#heldRuntimeBindingId(runId);
+    const abortCapturedLocalExecution = () => {
+      if (
+        initialLocalEntry &&
+        initialLocalController &&
+        this.executionRunRegistry.get(runId) === initialLocalEntry &&
+        !initialLocalController.signal.aborted
+      ) {
+        initialLocalController.abort(new Error('Aborted'));
+      }
+      if (
+        initialGlobalEntry &&
+        initialGlobalController &&
+        getRunRegistryEntry(runId, this.#mastra) === initialGlobalEntry &&
+        !initialGlobalController.signal.aborted
+      ) {
+        initialGlobalController.abort(new Error('Aborted'));
+      }
+    };
     const runPubSub = this.#runPubSub(runId);
     const wasParked = agentThreadStreamRuntime.isRunParked(runId, runPubSub);
     let parkedCancel: Promise<boolean> | undefined;
@@ -14362,49 +14385,63 @@ export class Agent<
           () => undefined,
         ),
     });
-    const isStillSuspendedInStorage = async (bindingId: string | undefined): Promise<boolean> => {
-      const snapshot = await this.executionEngine.loadRunSnapshot(runId).catch(() => undefined);
-      return (
-        snapshot?.status === 'suspended' &&
-        (bindingId === undefined || getDurableWorkflowInput(snapshot)?.runtimeBindingId === bindingId)
-      );
+    const verifyNotStillSuspended = async (
+      bindingId: string | undefined,
+    ): Promise<'clear' | 'suspended' | 'indeterminate'> => {
+      try {
+        const snapshot = await this.executionEngine.loadRunSnapshot(runId);
+        const stillSuspended =
+          snapshot?.status === 'suspended' &&
+          (bindingId === undefined || getDurableWorkflowInput(snapshot)?.runtimeBindingId === bindingId);
+        return stillSuspended ? 'suspended' : 'clear';
+      } catch {
+        // Fail closed on read failure so an unreadable store never lets a parked listener
+        // falsely confirm cancellation while the stored run may remain `suspended`.
+        return 'indeterminate';
+      }
     };
     if (held) {
-      engine.abortLocalExecution(runId, this.executionRunRegistry, this.#mastra);
-      if (!wasParked) void this.requestRemoteAbort(runId);
+      abortCapturedLocalExecution();
+      if (!wasParked) void this.requestBoundRemoteAbort(runId, heldBindingId, undefined, heldBindingId === undefined);
       // The runtime closes only a storage-backed parked run, through `closeStoredRun`.
       const canceled = await (parkedCancel ?? this.cancelParkedExecution(runId, heldBindingId));
       if (!canceled) {
-        if (await isStillSuspendedInStorage(heldBindingId)) {
+        const verification = await verifyNotStillSuspended(heldBindingId);
+        if (verification !== 'clear') {
           // Storage still holds this execution `suspended` (for example, a non-concurrent adapter
-          // lacking atomic execution-generation snapshot guards). Never report abort success while
-          // the parked run remains un-canceled in storage.
+          // lacking atomic execution-generation snapshot guards) or verification failed.
+          // Never report abort success while cancellation of the parked row is unconfirmed.
           return false;
         }
         if (wasParked) {
           const runtimeBindingId = heldBindingId ?? (await this.#resolveStoredRuntimeBindingId(runId));
+          if (heldBindingId !== undefined && this.#isRunIdReboundFrom(runId, heldBindingId)) return false;
           return runtimeBindingId
             ? requestBoundAcknowledgedAbort(pubsub, runId, runtimeBindingId)
             : requestAcknowledgedAbort(pubsub, runId);
         }
       }
-      if (wasParked) void this.requestRemoteAbort(runId);
+      if (wasParked) void this.requestBoundRemoteAbort(runId, heldBindingId, undefined, heldBindingId === undefined);
       return true;
     }
     try {
       const runtimeBindingId = heldBindingId ?? (await this.#resolveStoredRuntimeBindingId(runId));
       const canceled = await this.cancelParkedExecution(runId, runtimeBindingId);
-      if (!canceled && (await isStillSuspendedInStorage(runtimeBindingId))) {
-        // Storage refused to cancel the parked execution (e.g. unsupported non-concurrent adapter).
-        // Do not ask the parked run's remote abort listener to falsely confirm cancellation.
-        return false;
+      if (!canceled) {
+        const verification = await verifyNotStillSuspended(runtimeBindingId);
+        if (verification !== 'clear') {
+          // Storage refused to cancel the parked execution (e.g. unsupported non-concurrent adapter)
+          // or verification failed. Do not ask the parked run's remote abort listener to falsely
+          // confirm cancellation while the stored row may still be `suspended`.
+          return false;
+        }
       }
       const acknowledged = runtimeBindingId
         ? await requestBoundAcknowledgedAbort(pubsub, runId, runtimeBindingId)
         : await requestAcknowledgedAbort(pubsub, runId);
       return acknowledged || canceled;
     } finally {
-      engine.abortLocalExecution(runId, this.executionRunRegistry, this.#mastra);
+      abortCapturedLocalExecution();
     }
   }
 

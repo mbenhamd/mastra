@@ -1890,7 +1890,11 @@ describe('two messages queued behind one run through different replicas', () => 
         await atCommitA;
 
         // Owner claims & consumes the committed row, closes the run, and broadcasts run-completed.
-        const claimed = await memoryStore.claimPendingSignals({ threadId: scope.threadId, runId: runA });
+        const claimed = await memoryStore.claimPendingSignals({
+          threadId: scope.threadId,
+          runId: runA,
+          consumedIds: [],
+        });
         expect(claimed.map(m => m.id)).toContain(sentConsumed.signal.id);
         await memoryStore.closeSignalRun({
           threadId: scope.threadId,
@@ -1985,6 +1989,75 @@ describe('two messages queued behind one run through different replicas', () => 
       } finally {
         releaseAckB();
         enqueueSpyB.mockRestore();
+      }
+
+      // Case C: row commits -> owner ends -> delayed ack lands -> cancelPendingSignals rejects ->
+      // must NOT falsely report delivery; propagates indeterminate storage failure.
+      const runC = `late-ack-cancel-err-${crypto.randomUUID()}`;
+      const bindingC = `binding-c-${crypto.randomUUID()}`;
+      const ownerC = `mastra-thread-owner:${JSON.stringify([runC, 'remote-host', 'c1'])}`;
+      await memoryStore.setSignalRun({ threadId: scope.threadId, runId: runC });
+      await provider.acquireLease(leaseKey, ownerC, 30_000);
+      await observer.pubsub.publish(topic, {
+        type: 'run-registered',
+        runId: runC,
+        data: {
+          type: 'run-registered',
+          runId: runC,
+          streamId: 'stream-c1',
+          streamSeq: 1,
+          sourceId: 'remote-host',
+          leaseOwner: ownerC,
+          agentId: observer.agent.id,
+          signalsStored: true,
+          runtimeBindingId: bindingC,
+        },
+      });
+      await vi.waitFor(() => expect(observer.agent.getActiveThreadRunId(scope)).toBe(runC));
+
+      let commitDoneC!: () => void;
+      const atCommitC = new Promise<void>(resolve => {
+        commitDoneC = resolve;
+      });
+      let releaseAckC!: () => void;
+      const ackGateC = new Promise<void>(resolve => {
+        releaseAckC = resolve;
+      });
+      let holdC = true;
+      const enqueueSpyC = vi.spyOn(memoryStore, 'enqueuePendingSignal').mockImplementation(async args => {
+        const res = await origEnqueue(args);
+        if (holdC) {
+          holdC = false;
+          commitDoneC();
+          await ackGateC;
+        }
+        return res;
+      });
+      const cancelSpyC = vi
+        .spyOn(memoryStore, 'cancelPendingSignals')
+        .mockRejectedValueOnce(new Error('transient cancelPendingSignals failure'));
+      try {
+        const sentCancelError = observer.agent.sendSignal(
+          { type: 'user', contents: 'LATE_ACK_CANCEL_ERROR' },
+          { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+        );
+        await atCommitC;
+
+        await memoryStore.closeSignalRun({ threadId: scope.threadId, runId: runC, consumedIds: [] });
+        await provider.releaseLease(leaseKey, ownerC);
+        await observer.pubsub.publish(topic, {
+          type: 'run-completed',
+          runId: runC,
+          data: { type: 'run-completed', runId: runC, streamId: 'stream-c1', leaseOwner: ownerC, status: 'success' },
+        });
+        await vi.waitFor(() => expect(observer.agent.getActiveThreadRunId(scope)).toBeUndefined());
+
+        releaseAckC();
+        await expect(sentCancelError.accepted).rejects.toThrow('transient cancelPendingSignals failure');
+      } finally {
+        releaseAckC();
+        enqueueSpyC.mockRestore();
+        cancelSpyC.mockRestore();
       }
     } finally {
       sub.unsubscribe();

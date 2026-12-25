@@ -1179,6 +1179,18 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           // Acknowledged abort must NOT report success while storage refuses cancellation and keeps the run suspended.
           expect(await agent.__abortRunAcknowledged(runId)).toBe(false);
           expect(await storedStatus()).toBe('suspended');
+
+          // Acknowledged abort must ALSO fail closed (not trust the parked abort listener) when the
+          // follow-up snapshot verification read throws a storage error while the row stays suspended.
+          const loadSpy = vi
+            .spyOn((agent as any).executionEngine, 'loadRunSnapshot')
+            .mockRejectedValueOnce(new Error('transient snapshot read failure'));
+          try {
+            expect(await agent.__abortRunAcknowledged(runId)).toBe(false);
+            expect(await storedStatus()).toBe('suspended');
+          } finally {
+            loadSpy.mockRestore();
+          }
         } finally {
           persistSpy.mockRestore();
           genWriteSpy.mockRestore();
@@ -1374,6 +1386,82 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           publishSpy.mockRestore();
           stopped.cleanup?.();
           successor?.cleanup?.();
+        }
+      },
+    );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'does not abort a replacement execution B when unheld __abortRunAcknowledged cleanup settles after A is replaced',
+      async () => {
+        const parkedA = await streamToApproval();
+        await suspensionStored();
+        const engineRef = (agent as any).executionEngine;
+        const origLoad = engineRef.loadRunSnapshot.bind(engineRef);
+        const origCancel = engineRef.cancelParkedRun.bind(engineRef);
+
+        // Hold unheld __abortRunAcknowledged inside its post-cancel verification loadRunSnapshot
+        // while A finishes (approved) and replacement execution B registers on the same public runId.
+        let atVerificationRead!: () => void;
+        const verificationEntered = new Promise<void>(resolve => {
+          atVerificationRead = resolve;
+        });
+        let releaseVerificationRead!: () => void;
+        const verificationGate = new Promise<void>(resolve => {
+          releaseVerificationRead = resolve;
+        });
+        let cancelOnce = true;
+        const cancelSpy = vi.spyOn(engineRef, 'cancelParkedRun').mockImplementation(async (...args: any[]) => {
+          if (cancelOnce) {
+            cancelOnce = false;
+            // Simulate cancelParkedRun losing to A's concurrent resume/completion.
+            return false;
+          }
+          return origCancel(...args);
+        });
+        let holdVerifyOnce = true;
+        const loadSpy = vi.spyOn(engineRef, 'loadRunSnapshot').mockImplementation(async (id: string) => {
+          if (holdVerifyOnce && !cancelOnce && id === runId) {
+            holdVerifyOnce = false;
+            atVerificationRead();
+            await verificationGate;
+          }
+          return origLoad(id);
+        });
+
+        let successorB: Awaited<ReturnType<typeof streamToApproval>> | undefined;
+        try {
+          const ackAbortA = agent.__abortRunAcknowledged(runId);
+          await verificationEntered;
+
+          // Complete A on another server (so A finishes and releases its workflow rows cleanly)
+          // and register replacement execution B's live controller on `agent` under the same `runId`
+          // while A's unheld verification read is still pending.
+          const bController = new AbortController();
+          await onOtherServer(async other => {
+            expect(await approve(other.agent)).toContain('tool-result');
+            (agent as any).executionRunRegistry.register(runId, {
+              abortController: bController,
+              runtimeBindingId: 'replacement-b-binding',
+            });
+            successorB = await streamToApproval(other.agent, {}, 9);
+            await suspensionStored();
+
+            // Release A's delayed verification read so A's unheld __abortRunAcknowledged runs its finally cleanup.
+            releaseVerificationRead();
+            await ackAbortA;
+
+            // B's controller must NOT have been aborted by A's delayed finally cleanup, and B resumes cleanly.
+            expect(bController.signal.aborted).toBe(false);
+            expect(await approve(other.agent)).toContain('tool-result');
+          });
+          expect(transfers).toEqual([5, 9]);
+        } finally {
+          releaseVerificationRead();
+          (agent as any).executionRunRegistry.cleanup(runId);
+          cancelSpy.mockRestore();
+          loadSpy.mockRestore();
+          parkedA.cleanup?.();
+          successorB?.cleanup?.();
         }
       },
     );
