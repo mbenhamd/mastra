@@ -1287,15 +1287,27 @@ describe('two messages queued behind one run through different replicas', () => 
     expect(cancelled).toEqual([['local-sig']]);
 
     // Clearing remote owner on remote terminal forgets its sender-side bookkeeping cleanly
-    // and prevents a delayed remote insert acknowledgement from resurrecting it (P2 #14 / #10).
+    // and prevents an in-flight remote insert acknowledgement from resurrecting it even after
+    // >1000 unrelated retirements (P2 #10), while still allowing fresh live resumes under the
+    // same execution binding (P1 #3).
+    const inFlightToken = tracker.beginRemoteRunScopedInsert('t1', 'remote-owner-B');
     tracker.forgetRunScopedOwner('t1', 'remote-owner-B');
-    expect(tracker.noteRunScoped('t1', 'delayed-remote-sig', 'remote-owner-B', true)).toBe(false);
+    for (let i = 0; i < 1005; i++) {
+      tracker.forgetRunScopedOwner('t1', `other-retired-owner-${i}`);
+    }
+    expect(tracker.noteRunScoped('t1', 'delayed-remote-sig', 'remote-owner-B', true, inFlightToken)).toBe(false);
+    tracker.endRemoteRunScopedInsert(inFlightToken);
     const cancelledAfterForget: string[][] = [];
     await tracker.cancelExpired('t1', 'remote-owner-B', undefined, async ids => {
       cancelledAfterForget.push([...ids]);
       return ids;
     });
     expect(cancelledAfterForget).toEqual([]);
+
+    // A fresh insert after a live resume of the same binding creates a new unretired token and succeeds.
+    const resumedToken = tracker.beginRemoteRunScopedInsert('t1', 'remote-owner-B');
+    expect(tracker.noteRunScoped('t1', 'resumed-remote-sig', 'remote-owner-B', true, resumedToken)).toBe(true);
+    tracker.endRemoteRunScopedInsert(resumedToken);
   });
 
   it('stamps target identity on locally stored scoped signal-enqueued events and ignores delayed stored notifications on unattached reservations', async () => {
@@ -1355,6 +1367,7 @@ describe('two messages queued behind one run through different replicas', () => 
       peerInMem.agent.id,
     );
     try {
+      const topic = agentThreadStreamTopic(scope.resourceId, scope.threadId);
       const replayedScopedSignal = {
         ...(storedEvent!.signal as Record<string, unknown>),
         id: `replayed-scoped-${crypto.randomUUID()}`,
@@ -1365,13 +1378,18 @@ describe('two messages queued behind one run through different replicas', () => 
         id: `replayed-legacy-${crypto.randomUUID()}`,
         contents: 'DELAYED_REPLAYED_LEGACY_STORED',
       };
-      await peerInMem.pubsub.publish(agentThreadStreamTopic(scope), {
+      const controlSignal = {
+        ...(storedEvent!.signal as Record<string, unknown>),
+        id: `positive-control-${crypto.randomUUID()}`,
+        contents: 'POSITIVE_CONTROL_NON_STORED',
+      };
+      await peerInMem.pubsub.publish(topic, {
         type: 'signal-enqueued',
         runId: sharedRunId,
         data: { ...storedEvent, signal: replayedScopedSignal, sourceId: 'other-replica' },
       });
       // Also test a legacy stored:true notification without expireWithRun against an unattached reservation.
-      await peerInMem.pubsub.publish(agentThreadStreamTopic(scope), {
+      await peerInMem.pubsub.publish(topic, {
         type: 'signal-enqueued',
         runId: sharedRunId,
         data: {
@@ -1382,9 +1400,20 @@ describe('two messages queued behind one run through different replicas', () => 
           stored: true,
         },
       });
+      // Positive control: an ordinary non-stored signal-enqueued on the same topic IS admitted into the peer's run.
+      await peerInMem.pubsub.publish(topic, {
+        type: 'signal-enqueued',
+        runId: sharedRunId,
+        data: {
+          type: 'signal-enqueued',
+          runId: sharedRunId,
+          signal: controlSignal,
+          sourceId: 'other-replica',
+        },
+      });
       await new Promise(resolve => setTimeout(resolve, 40));
       // Start Run B adopting the exact reservation that received the replayed stored:true events:
-      // neither replayed stored signal may appear in Run B's prompt.
+      // neither replayed stored signal may appear in Run B's prompt, while the non-stored positive control does.
       const beforeCount = prompts.length;
       const runB = await peerInMem.agent.stream('Run B on peer', {
         runId: sharedRunId,
@@ -1398,6 +1427,7 @@ describe('two messages queued behind one run through different replicas', () => 
       peerPrompts.push(...prompts.slice(beforeCount));
       expect(peerPrompts.length).toBeGreaterThan(0);
       expect(peerPrompts.some(p => occurrences(p, 'Run B on peer') > 0)).toBe(true);
+      expect(peerPrompts.some(p => occurrences(p, 'POSITIVE_CONTROL_NON_STORED') > 0)).toBe(true);
       expect(peerPrompts.some(p => occurrences(p, 'DELAYED_REPLAYED_SCOPED_STORED') > 0)).toBe(false);
       expect(peerPrompts.some(p => occurrences(p, 'DELAYED_REPLAYED_LEGACY_STORED') > 0)).toBe(false);
       expect(runB).toBeDefined();
@@ -1409,43 +1439,301 @@ describe('two messages queued behind one run through different replicas', () => 
   });
 
   it('preserves expireWithRun on remote claimed-owner reception without queueing as a future run', async () => {
-    const storage = new InMemoryStore();
-    const { scope, prompts, toolGate, replica } = replicas(storage);
-    const memory = new MockMemory({ storage });
-    const owner = replica({ memory, evented: false, workers: false });
-    const sender = replica({ memory, evented: false, workers: false });
+    const { AgentThreadStreamRuntime, agentThreadStreamRuntime } = await import('../../thread-stream-runtime');
+    const { ControlledLeasePubSub, createFakeThreadRun } = await import('../../__tests__/signals-test-utils');
+    const sharedPubSub = new ControlledLeasePubSub();
+    const ownerRuntime = agentThreadStreamRuntime;
+    const senderRuntime = new AgentThreadStreamRuntime();
+    const scope = { resourceId: `res-co-${crypto.randomUUID()}`, threadId: `thr-co-${crypto.randomUUID()}` };
+    const runHeld = gate();
+    const activeRunId = `active-co-${crypto.randomUUID()}`;
+    let startedNewRuns = 0;
 
-    const claim = await owner.agent.claimThreadOwnership(scope);
+    const ownerModel = new MockLanguageModelV2({
+      doStream: async () => {
+        startedNewRuns += 1;
+        return {
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream: convertArrayToReadableStream([
+            { type: 'text-start', id: 't1' },
+            { type: 'text-delta', id: 't1', delta: 'unexpected-new-run' },
+            { type: 'text-end', id: 't1' },
+            { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ]),
+        };
+      },
+    });
+    const ownerAgent = new Agent({
+      id: 'claimed-owner-agent',
+      name: 'Claimed Owner Agent',
+      instructions: 'Test',
+      model: ownerModel,
+      pubsub: sharedPubSub,
+    });
+    const senderAgent = new Agent({
+      id: 'claimed-owner-agent',
+      name: 'Claimed Sender Agent',
+      instructions: 'Test',
+      model: ownerModel,
+      pubsub: sharedPubSub,
+    });
+
+    let sawClaimedOwnerTransport = false;
+    const origPublish = sharedPubSub.publish.bind(sharedPubSub);
+    const pubSpy = vi.spyOn(sharedPubSub, 'publish').mockImplementation(async (topic, event, options) => {
+      const data = event.data as Record<string, unknown> | undefined;
+      if (data?.type === 'idle-signal-enqueued' && data.expireWithRun === true && data.joinActiveRun === true) {
+        sawClaimedOwnerTransport = true;
+      }
+      return origPublish(topic, event, options);
+    });
+
+    const claim = await ownerRuntime.claimThreadOwnership(
+      ownerAgent,
+      { ...scope, streamOptions: { memory: { resource: scope.resourceId, thread: scope.threadId } } },
+      sharedPubSub,
+    );
+    expect(claim.claimed).toBe(true);
     try {
-      // Start an active run on the claimed owner (holding toolGate).
-      const activeRun = await owner.agent.stream('Owner active turn', {
-        memory: { thread: scope.threadId, resource: scope.resourceId },
-        maxSteps: 4,
-      });
+      // Register an active run on the claimed owner runtime (holding runHeld).
+      // registerRun returns the completion watcher promise, so keep it unsettled until runHeld releases.
+      const activeOutput = createFakeThreadRun(activeRunId, runHeld.promise);
+      const runDone = ownerRuntime.registerRun(
+        ownerAgent,
+        activeOutput,
+        { runId: activeRunId, memory: { thread: scope.threadId, resource: scope.resourceId } },
+        sharedPubSub,
+      );
+      await vi.waitFor(() => expect(ownerRuntime.getActiveThreadRunId(scope, sharedPubSub)).toBe(activeRunId));
 
-      // Remote sender has NOT observed the active run and routes through claimed-owner discovery
-      // with expireWithRun: true. The claimed owner must join the active run (NOT queue as a separate future run).
-      const scoped = sender.agent.sendSignal(
-        { type: 'user', contents: 'CLAIMED_OWNER_SCOPED' },
+      // Remote senderRuntime has NOT observed activeRunId and routes through claimed-owner discovery
+      // with requireClaimedOwner: true and expireWithRun: true. The claimed owner must join activeRunId
+      // rather than queuing as a separate future run.
+      const scoped = senderRuntime.sendSignal(
+        senderAgent,
+        { type: 'user-message', contents: 'CLAIMED_OWNER_SCOPED' },
         {
           ...scope,
           ifActive: { behavior: 'deliver', expireWithRun: true },
-          ifIdle: { behavior: 'wake' },
+          ifIdle: { behavior: 'wake', requireClaimedOwner: true },
         },
+        sharedPubSub,
       );
       const accepted = await scoped.accepted;
-      expect(accepted.runId).toBe(activeRun.runId);
+      expect(sawClaimedOwnerTransport).toBe(true);
+      expect(accepted.runId).toBe(activeRunId);
 
-      toolGate.release();
-      for await (const _chunk of activeRun.fullStream) {
-        // drain active run
-      }
-      await new Promise(resolve => setTimeout(resolve, 50));
-      // Must have been delivered inside activeRun (only 1 run, never queued as a second run after activeRun ended).
-      expect(prompts.some(p => occurrences(p, 'CLAIMED_OWNER_SCOPED') > 0)).toBe(true);
-      expect(owner.agent.getActiveThreadRunId(scope)).toBeUndefined();
+      // Verify the signal was enqueued for the active run, not as a queued idle future run.
+      const drained = ownerRuntime.drainPendingSignals(activeRunId, sharedPubSub);
+      expect(drained.map(s => String(s.contents))).toContain('CLAIMED_OWNER_SCOPED');
+
+      runHeld.release();
+      await runDone;
+      await vi.waitFor(() => expect(ownerRuntime.getActiveThreadRunId(scope, sharedPubSub)).toBeUndefined(), {
+        timeout: 5_000,
+      });
+      await new Promise(resolve => setTimeout(resolve, 40));
+      // Zero separate future runs were started after activeRunId finished.
+      expect(startedNewRuns).toBe(0);
     } finally {
+      runHeld.release();
+      pubSpy.mockRestore();
       claim.unsubscribe();
+    }
+  });
+
+  it('does not reroute a claimed-owner scoped signal into a new execution when the pending admission loses its lease', async () => {
+    const { AgentThreadStreamRuntime, agentThreadStreamRuntime } = await import('../../thread-stream-runtime');
+    const { ControlledLeasePubSub } = await import('../../__tests__/signals-test-utils');
+    const sharedPubSub = new ControlledLeasePubSub();
+    const ownerRuntime = agentThreadStreamRuntime;
+    const senderRuntime = new AgentThreadStreamRuntime();
+    const scope = { resourceId: `res-p14-${crypto.randomUUID()}`, threadId: `thr-p14-${crypto.randomUUID()}` };
+    const startedPrompts: unknown[] = [];
+
+    const ownerModel = new MockLanguageModelV2({
+      doStream: async call => {
+        startedPrompts.push(call.prompt);
+        return {
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream: convertArrayToReadableStream([
+            { type: 'text-start', id: 't1' },
+            { type: 'text-delta', id: 't1', delta: 'done' },
+            { type: 'text-end', id: 't1' },
+            { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ]),
+        };
+      },
+    });
+    const ownerAgent = new Agent({
+      id: 'claimed-owner-p14-agent',
+      name: 'Claimed Owner P14',
+      instructions: 'Test',
+      model: ownerModel,
+      pubsub: sharedPubSub,
+    });
+    const senderAgent = new Agent({
+      id: 'claimed-owner-p14-agent',
+      name: 'Claimed Sender P14',
+      instructions: 'Test',
+      model: ownerModel,
+      pubsub: sharedPubSub,
+    });
+
+    const claim = await ownerRuntime.claimThreadOwnership(
+      ownerAgent,
+      { ...scope, streamOptions: { memory: { resource: scope.resourceId, thread: scope.threadId } } },
+      sharedPubSub,
+    );
+    expect(claim.claimed).toBe(true);
+
+    // Install acquireLease spy AFTER claimThreadOwnership acquired its claim lease so we intercept
+    // the wake's execution lease (not the ownership claim lease).
+    const origAcquire = sharedPubSub.acquireLease.bind(sharedPubSub);
+    let firstLeaseEntered!: () => void;
+    const atFirstLease = new Promise<void>(resolve => {
+      firstLeaseEntered = resolve;
+    });
+    let releaseFirstLease!: () => void;
+    const firstLeaseGate = new Promise<void>(resolve => {
+      releaseFirstLease = resolve;
+    });
+    let firstCall = true;
+    const acquireSpy = vi.spyOn(sharedPubSub, 'acquireLease').mockImplementation(async (...args) => {
+      if (firstCall) {
+        firstCall = false;
+        firstLeaseEntered();
+        await firstLeaseGate;
+        // Explicit lease refusal with undefined owner for the first wake.
+        return { acquired: false, owner: undefined };
+      }
+      return origAcquire(...args);
+    });
+    try {
+      // First wake holds the claimed owner's pending admission inside acquireLease.
+      const wakeA = senderRuntime.sendSignal(
+        senderAgent,
+        { type: 'user-message', contents: 'WAKE_A_LOSES_LEASE' },
+        { ...scope, ifIdle: { behavior: 'wake', requireClaimedOwner: true } },
+        sharedPubSub,
+      );
+      await atFirstLease;
+
+      // Second scoped delivery joins wakeA's pending admission via claimed-owner discovery.
+      const scopedB = senderRuntime.sendSignal(
+        senderAgent,
+        { type: 'user-message', contents: 'SCOPED_B_MUST_NOT_START_NEW_RUN' },
+        {
+          ...scope,
+          ifActive: { behavior: 'deliver', expireWithRun: true },
+          ifIdle: { behavior: 'wake', requireClaimedOwner: true },
+        },
+        sharedPubSub,
+      );
+      await new Promise(resolve => setTimeout(resolve, 40));
+
+      // Fail wakeA's lease acquisition; subsequent acquisitions are allowed to succeed.
+      releaseFirstLease();
+      await expect(wakeA.accepted).rejects.toThrow();
+      // Scoped B must NOT reroute and start a brand-new execution on the subsequent successful acquisition.
+      const outcomeB = await scopedB.accepted.catch(err => ({ error: err }));
+      expect('error' in outcomeB || (outcomeB as { action?: string }).action === 'blocked').toBe(true);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(startedPrompts.some(p => occurrences(p, 'SCOPED_B_MUST_NOT_START_NEW_RUN') > 0)).toBe(false);
+    } finally {
+      releaseFirstLease();
+      acquireSpy.mockRestore();
+      claim.unsubscribe();
+    }
+  });
+
+  it('keeps accepting run-scoped stored signals when a remote execution resumes with a new streamId under the same runtimeBindingId', async () => {
+    const storage = new InMemoryStore();
+    const memoryStore = new SharedMemory();
+    storage.stores.memory = memoryStore;
+    const { scope, leaseKey, replica } = replicas(storage);
+    const memory = new MockMemory({ storage });
+    const observer = replica({ memory });
+    const runId = `resumed-binding-${crypto.randomUUID()}`;
+    const bindingId = `binding-${crypto.randomUUID()}`;
+    await memoryStore.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await memoryStore.setSignalRun({ threadId: scope.threadId, runId });
+
+    const { agentThreadStreamTopic } = await import('../../thread-stream-topic');
+    const topic = agentThreadStreamTopic(scope.resourceId, scope.threadId);
+    const sub = await observer.agent.subscribeToThread(scope);
+    try {
+      const { resolveLeaseProvider } = await import('../../../events/pubsub');
+      const provider = resolveLeaseProvider(observer.pubsub);
+      const owner1 = `mastra-thread-owner:${JSON.stringify([runId, 'remote-host', 'seg-1'])}`;
+      await provider.acquireLease(leaseKey, owner1, 30_000);
+      await observer.pubsub.publish(topic, {
+        type: 'run-registered',
+        runId,
+        data: {
+          type: 'run-registered',
+          runId,
+          streamId: 'stream-1',
+          streamSeq: 1,
+          sourceId: 'remote-host',
+          leaseOwner: owner1,
+          agentId: observer.agent.id,
+          signalsStored: true,
+          runtimeBindingId: bindingId,
+        },
+      });
+      await vi.waitFor(() => expect(observer.agent.getActiveThreadRunId(scope)).toBe(runId));
+
+      // Suspend segment 1, then register resumed segment 2 with a NEW streamId under the SAME runtimeBindingId.
+      await observer.pubsub.publish(topic, {
+        type: 'run-suspended',
+        runId,
+        data: {
+          type: 'run-suspended',
+          runId,
+          streamId: 'stream-1',
+          leaseOwner: owner1,
+        },
+      });
+      const owner2 = `mastra-thread-owner:${JSON.stringify([runId, 'remote-host', 'seg-2'])}`;
+      await provider.transferLease(leaseKey, owner1, owner2, 30_000);
+      await observer.pubsub.publish(topic, {
+        type: 'run-registered',
+        runId,
+        data: {
+          type: 'run-registered',
+          runId,
+          streamId: 'stream-2',
+          streamSeq: 2,
+          sourceId: 'remote-host',
+          leaseOwner: owner2,
+          agentId: observer.agent.id,
+          signalsStored: true,
+          runtimeBindingId: bindingId,
+        },
+      });
+      await new Promise(resolve => setTimeout(resolve, 40));
+
+      // Sending a fresh expireWithRun signal to the resumed segment must store and keep the pending row intact.
+      const sent = observer.agent.sendSignal(
+        { type: 'user', contents: 'RESUMED_SEGMENT_SCOPED_SIGNAL' },
+        { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+      );
+      await expect(sent.accepted).resolves.toEqual({ action: 'deliver', runId });
+      const pending = await memoryStore.listPendingSignals({ threadId: scope.threadId });
+      expect(pending.some(row => row.id === sent.signal.id)).toBe(true);
+    } finally {
+      sub.unsubscribe();
     }
   });
 });

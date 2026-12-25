@@ -734,6 +734,7 @@ describe('registerRun thread lease', () => {
 
     // Simulate a live workflow ownership claim that releases after 100ms while the remote lease stays held.
     let claimLive = true;
+    let failStatusReadOnce = false;
     const agentA = {
       id: 'agent-a',
       getMastraInstance: () => ({
@@ -741,8 +742,13 @@ describe('registerRun thread lease', () => {
           getStore: async (name: string) =>
             name === 'workflows'
               ? {
-                  loadWorkflowRunStatus: async ({ workflowName, runId }: any) =>
-                    workflowName === 'durable-agentic-loop' && runId === parkedRunId ? 'suspended' : null,
+                  loadWorkflowRunStatus: async ({ workflowName, runId }: any) => {
+                    if (failStatusReadOnce) {
+                      failStatusReadOnce = false;
+                      throw new Error('transient storage read error');
+                    }
+                    return workflowName === 'durable-agentic-loop' && runId === parkedRunId ? 'suspended' : null;
+                  },
                   getWorkflowRunById: async ({ workflowName, runId }: any) =>
                     workflowName === 'durable-agentic-loop' && runId === parkedRunId
                       ? {
@@ -815,43 +821,108 @@ describe('registerRun thread lease', () => {
         if (stallTransferOnce) {
           stallTransferOnce = false;
           capturedLateOwner = to;
+          // Provider commits the transfer immediately, while its acknowledgement back to the caller is withheld.
+          pubsub.owners.set(k, to);
           transferStarted();
-          const won = await slowTransfer;
-          if (won) pubsub.owners.set(k, to);
-          return won;
+          return await slowTransfer;
         }
         return origTransfer(k, from, to, ttl);
       });
 
       try {
         claimLive = false;
-        const abortCtrl = new AbortController();
-        const abortedWait = observerRuntime.waitForThreadRunReservation(
-          {
-            runId: 'aborted-transfer-run',
-            memory: { thread: threadId, resource: resourceId },
-            abortSignal: abortCtrl.signal,
-          },
-          pubsub,
-          'agent-a',
-          agentA,
-        );
-        await atTransfer;
-        abortCtrl.abort(new Error('abort during lease transfer'));
-        await expect(abortedWait).rejects.toThrow('abort during lease transfer');
-        // Late transfer win must release under its exact owner token.
-        releaseSlowTransfer(true);
-        await vi.waitFor(() => expect(pubsub.owners.get(key)).not.toBe(capturedLateOwner));
+        const releasedCalls: Array<{ key: string; owner: string }> = [];
+        const origRelease = pubsub.releaseLease.bind(pubsub);
+        const releaseSpy = vi.spyOn(pubsub, 'releaseLease').mockImplementation(async (k, o) => {
+          releasedCalls.push({ key: k, owner: o });
+          return origRelease(k, o);
+        });
+        try {
+          const abortCtrl = new AbortController();
+          const abortedWait = observerRuntime.waitForThreadRunReservation(
+            {
+              runId: 'aborted-transfer-run',
+              memory: { thread: threadId, resource: resourceId },
+              abortSignal: abortCtrl.signal,
+            },
+            pubsub,
+            'agent-a',
+            agentA,
+          );
+          await atTransfer;
+          abortCtrl.abort(new Error('abort during lease transfer'));
+          await expect(abortedWait).rejects.toThrow('abort during lease transfer');
+          expect(capturedLateOwner).toBeTruthy();
+
+          // P2 #6: retry with the SAME runId before the first attempt's late acknowledgement lands.
+          // The retry must acquire under its own distinct attempt token, and the first attempt's
+          // late cleanup must release ONLY the first attempt's unadopted token without revoking the retry's lease.
+          pubsub.owners.set(key, remoteOwner);
+          await observerRuntime.waitForThreadRunReservation(
+            {
+              runId: 'aborted-transfer-run',
+              memory: { thread: threadId, resource: resourceId },
+            },
+            pubsub,
+            'agent-a',
+            agentA,
+          );
+          const retryOwner = pubsub.owners.get(key);
+          expect(retryOwner).toBeTruthy();
+          expect(retryOwner).not.toBe(capturedLateOwner);
+
+          // Now deliver the first attempt's late acknowledgement: it must invoke releaseLease with
+          // exact (key, capturedLateOwner) and leave retryOwner's lease intact!
+          releaseSlowTransfer(true);
+          await vi.waitFor(() =>
+            expect(releasedCalls.some(c => c.key === key && c.owner === capturedLateOwner)).toBe(true),
+          );
+          expect(pubsub.owners.get(key)).toBe(retryOwner);
+          observerRuntime.releaseThreadRunReservation('aborted-transfer-run', pubsub);
+          await vi.waitFor(() => expect(pubsub.owners.get(key)).toBeUndefined());
+        } finally {
+          releaseSpy.mockRestore();
+        }
       } finally {
         transferSpy.mockRestore();
       }
 
-      // 2. Transient live claim followed by claim release completes same-agent takeover without deadlock.
+      // 2. Transient storage error + live claim followed by claim release completes same-agent takeover without deadlock (P2 #7).
+      // Re-publish remote parked run so activeThreadRunIds points to parkedRunId again.
       pubsub.owners.set(key, remoteOwner);
+      await pubsub.publish(topic, {
+        type: 'run-registered',
+        runId: parkedRunId,
+        data: {
+          type: 'run-registered',
+          runId: parkedRunId,
+          streamId: 'remote-parked-retry-stream-2',
+          streamSeq: 2,
+          sourceId: 'remote-host',
+          leaseOwner: remoteOwner,
+          agentId: 'agent-a',
+        },
+      });
+      await vi.waitFor(() =>
+        expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe(parkedRunId),
+      );
+      failStatusReadOnce = true;
       claimLive = true;
       setTimeout(() => {
         claimLive = false;
       }, 100);
+      setTimeout(() => {
+        void pubsub.publish(topic, {
+          type: 'run-suspended',
+          runId: parkedRunId,
+          data: {
+            type: 'run-suspended',
+            runId: parkedRunId,
+            streamId: 'remote-parked-retry-stream-2',
+            leaseOwner: remoteOwner,
+          },
+        });
+      }, 20);
 
       const freshOptions = {
         runId: 'same-agent-after-claim-release',

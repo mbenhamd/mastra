@@ -1808,39 +1808,91 @@ describe('drains of a storage-backed run', () => {
       });
       expect(resolvedNew?.store).toBe(storeB);
 
-      // P2 #7: an unbound legacy llm-execution step MUST NOT write completedStepsState into
-      // a stamped successor's globalRunRegistry entry under the same public runId.
-      const stampedEntry = globalRunRegistry.get(runId)!;
-      stampedEntry.timeoutTotalMs = 5_000;
+      // P2 #7 & P3 #12: an unbound legacy llm-execution step MUST NOT write completedStepsState into
+      // a stamped successor's globalRunRegistry entry installed AFTER the step's initial binding checks
+      // (while emitting the signal chunk right before the deadline write boundary at llm-execution.ts:1255).
       const { createDurableLLMExecutionStep } = await import('../workflows/steps/llm-execution');
       const { MessageList } = await import('../../message-list');
-      const llmStep = createDurableLLMExecutionStep();
-      const legacyMessages = new MessageList().add('LEGACY_UNBOUND_TRANSCRIPT', 'user').serialize();
-      await (llmStep as any)
-        .execute({
-          inputData: {
+      const { createSignal } = await import('../../signals');
+      const { PUBSUB_SYMBOL } = await import('../../../workflows/constants');
+      const { EventEmitterPubSub } = await import('../../../events/event-emitter');
+      const stepPubSub = new EventEmitterPubSub();
+      const resolvedModel = await agent.getModel({ requestContext: new RequestContext() });
+      // Start with an unbound entry carrying an initial signal echo + live tools/model so llm-execution
+      // passes initial dependency resolution and reaches emitChunkEvent right before line 1255.
+      // Pass `mastra` explicitly because durableRunSignalsStore above claimed the prior entry under `mastra`.
+      globalRunRegistry.set(
+        runId,
+        {
+          model: resolvedModel,
+          tools: {},
+          initialSignalEchoes: [createSignal({ type: 'user-message', contents: 'ECHO_TRIGGER' })],
+        } as unknown as RunRegistryEntry,
+        mastra,
+      );
+      let bindingReadsAfterInstall = 0;
+      const stampedSuccessor = {
+        get runtimeBindingId() {
+          if (installedAtChunk) bindingReadsAfterInstall += 1;
+          return 'binding-B';
+        },
+        memory: memoryB,
+        timeoutTotalMs: 5_000,
+      } as unknown as RunRegistryEntry;
+      let installedAtChunk = false;
+      const origStepPublish = stepPubSub.publish.bind(stepPubSub);
+      vi.spyOn(stepPubSub, 'publish').mockImplementation(async (topic, event, options) => {
+        if (!installedAtChunk && event.type === AgentStreamEventTypes.CHUNK) {
+          installedAtChunk = true;
+          // Install the stamped successor right before llm-execution.ts reads rawDeadlineEntry.
+          globalRunRegistry.set(runId, stampedSuccessor, mastra);
+        }
+        return origStepPublish(topic, event, options);
+      });
+      const doStreamSpy = vi.spyOn(resolvedModel as any, 'doStream').mockImplementation(async () => {
+        throw new Error('stop-after-deadline-boundary');
+      });
+      try {
+        const llmStep = createDurableLLMExecutionStep();
+        const ml = new MessageList();
+        ml.add('LEGACY_UNBOUND_TRANSCRIPT', 'user');
+        const legacyMessages = ml.serialize();
+        await (llmStep as any)
+          .execute({
+            inputData: {
+              runId,
+              messageId: `msg-${crypto.randomUUID()}`,
+              agentId: agent.id,
+              messageListState: legacyMessages,
+              modelConfig: { provider: 'mock', modelId: 'mock' },
+              previousSteps: [],
+              modelSettings: {},
+              maxSteps: 1,
+              stepIndex: 0,
+              methodType: 'stream',
+              state: scope,
+              // Deliberately omit runtimeBindingId (unbound legacy step).
+            },
+            mastra,
             runId,
-            agentId: agent.id,
-            messages: legacyMessages,
-            previousSteps: [],
-            modelSettings: {},
-            maxSteps: 1,
-            stepNumber: 0,
-            methodType: 'stream',
-            state: scope,
-            // Deliberately omit runtimeBindingId (unbound legacy step).
-          },
-          mastra,
-          runId,
-          requestContext: new RequestContext(),
-          getInitData: () => ({}),
-          getStepResult: () => undefined,
-          suspend: async () => undefined,
-          setState: async () => undefined,
-          state: {},
-        })
-        .catch(() => undefined);
-      expect(stampedEntry.completedStepsState).toBeUndefined();
+            requestContext: new RequestContext(),
+            getInitData: () => ({}),
+            getStepResult: () => undefined,
+            getState: () => ({}),
+            suspend: async () => undefined,
+            setState: async () => undefined,
+            state: {},
+            [PUBSUB_SYMBOL]: stepPubSub,
+          })
+          .catch(() => undefined);
+        // Prove execution crossed the exact deadline write boundary at llm-execution.ts:1255 with
+        // stampedSuccessor installed (reading its runtimeBindingId) without contaminating completedStepsState.
+        expect(installedAtChunk).toBe(true);
+        expect(bindingReadsAfterInstall).toBeGreaterThanOrEqual(1);
+        expect(stampedSuccessor.completedStepsState).toBeUndefined();
+      } finally {
+        doStreamSpy.mockRestore();
+      }
     } finally {
       globalRunRegistry.delete(runId);
     }

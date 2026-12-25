@@ -67,7 +67,7 @@ import { createSignal, resolveDeliveryAttributes } from './signals';
 import type { PendingSignalListener, AgentMessageInput, AgentStateSignalInput, CreatedAgentSignal } from './signals';
 import { applyStateSignal } from './state-signals';
 import { createStoredRunSignals } from './stored-run-signals';
-import type { PreRunSignalDisposition, StoredRunSignals } from './stored-run-signals';
+import type { PendingRemoteRunScopedInsert, PreRunSignalDisposition, StoredRunSignals } from './stored-run-signals';
 import { expireRowWithRun, maySignalsBeStored, resolveThreadSignalsStore, storedRowsToSignals } from './stored-signals';
 import type { ThreadSignalsStore } from './stored-signals';
 import { publishSignalAvailable } from './streams/abort-transport';
@@ -4631,38 +4631,50 @@ export class AgentThreadStreamRuntime {
    * Verifies that every workflow row in `workflowNames` for `runId` is still suspended
    * and explicitly owned by `agent.id`. Binding verification to the exact workflow row(s)
    * that supplied the suspended status prevents mixing an unidentified plain row with an
-   * unrelated durable row under the same public id. Fails closed on missing or ambiguous identity.
+   * unrelated durable row under the same public id. Fails closed on missing or ambiguous identity,
+   * while distinguishing transient storage read errors/timeouts from affirmative mismatches.
    */
+  async #verifySuspendedWorkflowRowsOwnedByAgentOutcome(
+    agent: Agent<any, any, any, any>,
+    runId: string,
+    workflowNames: string[],
+    abortSignal?: AbortSignal,
+  ): Promise<'owned' | 'not-owned' | 'transient-error'> {
+    if (workflowNames.length === 0) return 'not-owned';
+    try {
+      const read = async (): Promise<'owned' | 'not-owned' | 'transient-error'> => {
+        const workflowsStore = await agent.getMastraInstance?.()?.getStorage?.()?.getStore('workflows');
+        if (!workflowsStore?.getWorkflowRunById) return 'not-owned';
+        for (const workflowName of workflowNames) {
+          const persisted = await workflowsStore.getWorkflowRunById({ runId, workflowName });
+          if (!persisted?.snapshot) return 'not-owned';
+          const snapshot = typeof persisted.snapshot === 'string' ? JSON.parse(persisted.snapshot) : persisted.snapshot;
+          if (snapshot && typeof snapshot === 'object' && 'status' in snapshot && snapshot.status !== 'suspended') {
+            return 'not-owned';
+          }
+          const durableInput = getDurableWorkflowInput(snapshot);
+          const rowAgentId =
+            typeof durableInput?.agentId === 'string' ? durableInput.agentId : getSnapshotAgentId(snapshot);
+          if (rowAgentId !== agent.id) return 'not-owned';
+        }
+        return 'owned';
+      };
+      return await this.#awaitLeaseRead(read, abortSignal, 'transient-error');
+    } catch {
+      if (abortSignal?.aborted) throw this.#abortError(abortSignal);
+      return 'transient-error';
+    }
+  }
+
   async #verifySuspendedWorkflowRowsOwnedByAgent(
     agent: Agent<any, any, any, any>,
     runId: string,
     workflowNames: string[],
     abortSignal?: AbortSignal,
   ): Promise<boolean> {
-    if (workflowNames.length === 0) return false;
-    try {
-      const read = async (): Promise<boolean> => {
-        const workflowsStore = await agent.getMastraInstance?.()?.getStorage?.()?.getStore('workflows');
-        if (!workflowsStore?.getWorkflowRunById) return false;
-        for (const workflowName of workflowNames) {
-          const persisted = await workflowsStore.getWorkflowRunById({ runId, workflowName });
-          if (!persisted?.snapshot) return false;
-          const snapshot = typeof persisted.snapshot === 'string' ? JSON.parse(persisted.snapshot) : persisted.snapshot;
-          if (snapshot && typeof snapshot === 'object' && 'status' in snapshot && snapshot.status !== 'suspended') {
-            return false;
-          }
-          const durableInput = getDurableWorkflowInput(snapshot);
-          const rowAgentId =
-            typeof durableInput?.agentId === 'string' ? durableInput.agentId : getSnapshotAgentId(snapshot);
-          if (rowAgentId !== agent.id) return false;
-        }
-        return true;
-      };
-      return (await this.#awaitLeaseRead(read, abortSignal, false)) === true;
-    } catch {
-      if (abortSignal?.aborted) throw this.#abortError(abortSignal);
-      return false;
-    }
+    return (
+      (await this.#verifySuspendedWorkflowRowsOwnedByAgentOutcome(agent, runId, workflowNames, abortSignal)) === 'owned'
+    );
   }
 
   #isThreadBlockingRun(state: AgentThreadRuntimeState, record: AgentThreadRunRecord<any>) {
@@ -5498,7 +5510,8 @@ export class AgentThreadStreamRuntime {
             ? this.#preRunInsertWaiter(state, pendingAdmission.runId, joinSignal ?? signal)
             : undefined;
           const admission = await pendingAdmission.outcome.catch(() => undefined);
-          if (admission?.action === 'local' && inserted) await inserted.catch(unclaimStored);
+          const disposition =
+            admission?.action === 'local' && inserted ? await inserted.catch(unclaimStored) : undefined;
           if (queued.cancelled) {
             // Cancelled while waiting. It was admitted like queued input on an idle owner, so
             // this attempt is accepted; the message is ended so a retry learns it was cancelled.
@@ -5506,14 +5519,23 @@ export class AgentThreadStreamRuntime {
             settleMessageIdentity?.({ runId: cancelledRunId, terminalReason: CANCELLED_BEFORE_RUN });
             return { runId: cancelledRunId };
           }
-          if (admission?.action === 'local') {
+          if (admission?.action === 'local' && disposition !== 'discard') {
             queued.runId = admission.runId;
             settleMessageIdentity?.({ runId: admission.runId });
             return { runId: admission.runId };
           }
-          // That run never started here, so it will not take the input; route it again.
+          // That run never started here (or discarded its scoped pre-run input before taking it).
           state.claimedQueuedMessages.delete(claimedQueuedMessageKey(key, signal.id));
           this.#discardQueuedPreRunSignal(state, key, signal.id);
+          if (expireWithRun) {
+            // Run-scoped (`expireWithRun: true`) input joined `pendingAdmission.runId` and must
+            // never reroute into a new execution when that admission loses or discards it.
+            this.#publishCancelledUserMessages(pubsub, key, [deliveredSignal.id]);
+            const blockedRunId = admission?.runId ?? pendingAdmission.runId;
+            const error = `Pending run ${blockedRunId} did not take run-scoped signal`;
+            releaseMessageIdentity(error);
+            return { runId: blockedRunId, error, blocked: true };
+          }
           if (!isOwnerActive()) {
             releaseMessageIdentity(`Claimed thread owner was released for ${describeThreadKey(key)}`);
             return { runId, error: `Claimed thread owner was released for ${describeThreadKey(key)}` };
@@ -10569,33 +10591,55 @@ export class AgentThreadStreamRuntime {
     // Never store an `expireWithRun` signal unscoped: without the target execution's runtimeBindingId
     // we must route through `signal-enqueued` so the owner holding the binding stores it scoped.
     const canStoreDirectly = !expireWithRun || remoteBindingId !== undefined;
-    const store = canStoreDirectly ? await this.#runSignalsStore(state, agent, target, key) : undefined;
-    if (store) {
-      if (
-        (await this.#enqueueStoredSignal(
-          state,
-          key,
-          store,
-          signal,
-          {
-            runId: target,
-            agent,
-            ...(remoteBindingId !== undefined ? { runtimeBindingId: remoteBindingId } : {}),
-            ...(scopedFields.targetStreamId !== undefined ? { streamId: scopedFields.targetStreamId } : {}),
-          },
-          queued,
-          false,
-          expireWithRun ? target : undefined,
-          true,
-        )) === 'run-closed'
-      ) {
+    // Track in-flight remote scoped inserts from BEFORE any async lookup/insert so remote owner
+    // retirement marks this operation retired even if 1,000+ other owners retire while it awaits.
+    const remoteInsertToken =
+      expireWithRun && remoteBindingId !== undefined
+        ? state.storedSignals.beginRemoteRunScopedInsert(
+            key,
+            this.#runScopedOwnerKey({
+              runId: target,
+              runtimeBindingId: remoteBindingId,
+              ...(scopedFields.targetStreamId !== undefined ? { streamId: scopedFields.targetStreamId } : {}),
+            }),
+          )
+        : undefined;
+    let store: ThreadSignalsStore | undefined;
+    try {
+      store = canStoreDirectly ? await this.#runSignalsStore(state, agent, target, key) : undefined;
+      if (store) {
+        if (
+          remoteInsertToken?.retired ||
+          (await this.#enqueueStoredSignal(
+            state,
+            key,
+            store,
+            signal,
+            {
+              runId: target,
+              agent,
+              ...(remoteBindingId !== undefined ? { runtimeBindingId: remoteBindingId } : {}),
+              ...(scopedFields.targetStreamId !== undefined ? { streamId: scopedFields.targetStreamId } : {}),
+            },
+            queued,
+            false,
+            expireWithRun ? target : undefined,
+            true,
+            remoteInsertToken,
+          )) === 'run-closed'
+        ) {
+          return false;
+        }
+        // The hint makes the run's model request step claim again, cutting a reasoning-only request short, and a
+        // queued row is one that claim never returns.
+        if (!queued) this.#publishSignalAvailable(agent, target, signal.id);
+        this.#recordLocallyQueuedSignal(state, key, signal.id);
+        state.locallyQueuedSignalIdsByThread.get(key)?.set(signal.id, target);
+      } else if (remoteInsertToken?.retired) {
         return false;
       }
-      // The hint makes the run's model request step claim again, cutting a reasoning-only request short, and a
-      // queued row is one that claim never returns.
-      if (!queued) this.#publishSignalAvailable(agent, target, signal.id);
-      this.#recordLocallyQueuedSignal(state, key, signal.id);
-      state.locallyQueuedSignalIdsByThread.get(key)?.set(signal.id, target);
+    } finally {
+      state.storedSignals.endRemoteRunScopedInsert(remoteInsertToken);
     }
     await this.#publishAndWait(pubsub, key, {
       type: 'signal-enqueued',
@@ -10747,6 +10791,7 @@ export class AgentThreadStreamRuntime {
     keepWhenClosed = false,
     onlyRunId?: string,
     remote = false,
+    remoteInsertToken?: PendingRemoteRunScopedInsert,
   ): Promise<'accepted' | 'run-closed'> {
     return state.storedSignals.runWrite(key, async () => {
       const store = storeRef instanceof Promise ? await storeRef : storeRef;
@@ -10755,7 +10800,17 @@ export class AgentThreadStreamRuntime {
           `The memory storage that keeps the signals of ${describeThreadKey(key)} could not be resolved, so the signal was not stored`,
         );
       }
-      const written = await this.#insertStoredSignal(state, key, store, signal, to, queued, onlyRunId, remote);
+      const written = await this.#insertStoredSignal(
+        state,
+        key,
+        store,
+        signal,
+        to,
+        queued,
+        onlyRunId,
+        remote,
+        remoteInsertToken,
+      );
       if (written === 'run-closed' && keepWhenClosed && onlyRunId === undefined) {
         await this.#insertStoredSignal(state, key, store, signal);
       }
@@ -10773,10 +10828,12 @@ export class AgentThreadStreamRuntime {
     queued = false,
     onlyRunId?: string,
     remote = false,
+    remoteInsertToken?: PendingRemoteRunScopedInsert,
   ): Promise<'accepted' | 'run-closed'> {
     const message = signal.toDBMessage({ threadId: store.threadId, resourceId: store.resourceId });
     if (onlyRunId !== undefined) {
       if (!to?.runtimeBindingId) return 'run-closed';
+      if (remote && remoteInsertToken?.retired) return 'run-closed';
       expireRowWithRun(message, onlyRunId, to.runtimeBindingId);
     }
     const recordAccepted = state.storedSignals.stampNewRow(key, message);
@@ -10794,11 +10851,13 @@ export class AgentThreadStreamRuntime {
       recordAccepted();
       if (onlyRunId !== undefined) {
         const ownerKey = to ? this.#runScopedOwnerKey(to) : onlyRunId;
-        const recorded = state.storedSignals.noteRunScoped(key, signal.id, ownerKey, remote);
+        const recorded = state.storedSignals.noteRunScoped(key, signal.id, ownerKey, remote, remoteInsertToken);
         if (!recorded && remote) {
           // The remote execution terminated on this runtime while the insert ack was in flight.
-          // Do not resurrect retired remote bookkeeping; best-effort cancel any still-pending row.
+          // Do not resurrect retired remote bookkeeping; best-effort cancel any still-pending row
+          // and report `run-closed` so the caller does not treat the cancelled signal as delivered.
           await store.store.cancelPendingSignals({ threadId: store.threadId, ids: [signal.id] }).catch(() => []);
+          return 'run-closed';
         }
       }
     }
@@ -16057,16 +16116,34 @@ export class AgentThreadStreamRuntime {
       }
       if (this.#isSuspendedRun(state, activeRunId)) {
         if (options.untilSuspended) return 'suspended';
-        const takeover = await this.#canTakeOverObservedRemoteParkedRun(
-          state,
-          pubsub,
-          key,
-          agent,
-          activeRunId,
-          options.abortSignal,
-        );
+        const tryTakeOver = (observedSuspendedEvent: boolean) =>
+          this.#canTakeOverObservedRemoteParkedRun(
+            state,
+            pubsub,
+            key,
+            agent,
+            activeRunId,
+            options.abortSignal,
+            observedSuspendedEvent,
+          );
+        const takeover = await tryTakeOver(false);
         if (takeover.ok) {
           return ownsReservation === undefined ? 'suspended' : undefined;
+        }
+        if (takeover.retryable) {
+          const waited = await this.#waitForRemoteRunOrTakeover(
+            state,
+            pubsub,
+            key,
+            activeRunId,
+            tryTakeOver,
+            options.abortSignal,
+            false,
+          );
+          if (waited === 'taken') {
+            return ownsReservation === undefined ? 'suspended' : undefined;
+          }
+          continue;
         }
       }
       const wakeOnSameAgentPark =
@@ -16082,7 +16159,8 @@ export class AgentThreadStreamRuntime {
       );
       if (outcome === 'suspended' || this.#isSuspendedRun(state, activeRunId)) {
         if (options.untilSuspended) return 'suspended';
-        const tryTakeOver = (observedSuspendedEvent: boolean) =>
+        const observedSuspendedEvent = outcome === 'suspended';
+        const tryTakeOver = (observed: boolean) =>
           this.#canTakeOverObservedRemoteParkedRun(
             state,
             pubsub,
@@ -16090,9 +16168,9 @@ export class AgentThreadStreamRuntime {
             agent,
             activeRunId,
             options.abortSignal,
-            observedSuspendedEvent,
+            observed,
           );
-        const takeover = await tryTakeOver(outcome === 'suspended');
+        const takeover = await tryTakeOver(observedSuspendedEvent);
         if (takeover.ok) {
           return ownsReservation === undefined ? 'suspended' : undefined;
         }
@@ -16104,6 +16182,7 @@ export class AgentThreadStreamRuntime {
             activeRunId,
             tryTakeOver,
             options.abortSignal,
+            observedSuspendedEvent,
           );
           if (waited === 'taken') {
             return ownsReservation === undefined ? 'suspended' : undefined;
@@ -16249,6 +16328,25 @@ export class AgentThreadStreamRuntime {
   }
 
   /**
+   * Releases an unadopted attempt-specific lease token directly at the lease provider without
+   * mutating `state.leaseOwners`, `state.leaseOwnerTokensByRunId`, or `state.leaseRenewalTimers`
+   * for `runId` (so a concurrent retry adopting `runId` can never have its renewal stopped or
+   * its lease released by an aborted attempt's late acknowledgement).
+   */
+  #releaseUnadoptedLeaseToken(pubsub: PubSub, key: string, leaseOwner: string): void {
+    const state = this.#getState(pubsub);
+    const releasing = state.releasingLeaseOwners.get(key) ?? new Set<string>();
+    state.releasingLeaseOwners.set(key, releasing.add(leaseOwner));
+    void this.#getLeaseProvider(pubsub)
+      .releaseLease(key, leaseOwner)
+      .catch(() => {})
+      .finally(() => {
+        releasing.delete(leaseOwner);
+        if (releasing.size === 0) state.releasingLeaseOwners.delete(key);
+      });
+  }
+
+  /**
    * Authenticated takeover decision for an observed remote parked run, mirroring
    * `#isIdleLeaseHolder` so subscribed observers neither deadlock same-agent starts
    * nor let cross-agent starts bypass serialization.
@@ -16265,24 +16363,44 @@ export class AgentThreadStreamRuntime {
     if (!observedSuspendedEvent && !this.#isSuspendedRun(state, activeRunId)) return { ok: false, retryable: false };
     const knownRemoteAgentId = state.remoteAgentIdsByRunId.get(activeRunId);
     if (knownRemoteAgentId !== undefined && knownRemoteAgentId !== agent.id) return { ok: false, retryable: false };
-    const { provider, isFallback } = this.#resolveLeaseProvider(pubsub);
-    if (isFallback) {
+    const checkSuspendedAndOwned = async (
+      owner: string | undefined,
+      allowMissingStorageFallback: boolean,
+    ): Promise<{ ok: boolean; owner?: string; retryable?: boolean }> => {
       const suspendedWorkflows = await this.#readSuspendedRunWorkflowNames(agent, activeRunId, abortSignal);
       if (suspendedWorkflows === undefined) {
-        return { ok: knownRemoteAgentId === agent.id, retryable: false };
+        if (allowMissingStorageFallback) {
+          const hasStorage = Boolean(await agent.getMastraInstance?.()?.getStorage?.()?.getStore('workflows'));
+          if (!hasStorage) return { ok: knownRemoteAgentId === agent.id, retryable: false };
+        }
+        // Transient storage read error/timeout: preserve retry eligibility.
+        return { ok: false, retryable: true };
       }
-      if (!Array.isArray(suspendedWorkflows)) return { ok: false, retryable: observedSuspendedEvent };
+      if (suspendedWorkflows === 'not-suspended') return { ok: false, retryable: false };
+      if (suspendedWorkflows === 'missing') {
+        return { ok: false, retryable: observedSuspendedEvent || this.#isSuspendedRun(state, activeRunId) };
+      }
       const claim = await this.#readRunClaimInTime({ agent, runId: activeRunId }, abortSignal);
       if (claim !== 'released' && claim !== 'unfenced') return { ok: false, retryable: true };
-      const owned = await this.#verifySuspendedWorkflowRowsOwnedByAgent(
+      const ownership = await this.#verifySuspendedWorkflowRowsOwnedByAgentOutcome(
         agent,
         activeRunId,
         suspendedWorkflows,
         abortSignal,
       );
-      return { ok: owned, retryable: false };
+      if (ownership === 'transient-error') return { ok: false, retryable: true };
+      return ownership === 'owned' ? { ok: true, owner } : { ok: false, retryable: false };
+    };
+    const { provider, isFallback } = this.#resolveLeaseProvider(pubsub);
+    if (isFallback) {
+      return checkSuspendedAndOwned(undefined, true);
     }
-    const owner = await this.#readLeaseOwnerInTime(provider, key).catch(() => undefined);
+    let ownerReadFailed = false;
+    const owner = await this.#readLeaseOwnerInTime(provider, key).catch(() => {
+      ownerReadFailed = true;
+      return undefined;
+    });
+    if (ownerReadFailed) return { ok: false, retryable: true };
     if (owner !== undefined) {
       if (forwardedSignalRunId(owner) !== activeRunId) return { ok: false, retryable: false };
       if (isHandoverLeaseOwner(owner)) return { ok: false, retryable: true };
@@ -16291,36 +16409,17 @@ export class AgentThreadStreamRuntime {
         const owned = sweptAgentId === undefined || sweptAgentId === agent.id;
         return owned ? { ok: true, owner } : { ok: false, retryable: false };
       }
-      const suspendedWorkflows = await this.#readSuspendedRunWorkflowNames(agent, activeRunId, abortSignal);
-      if (!Array.isArray(suspendedWorkflows)) return { ok: false, retryable: observedSuspendedEvent };
-      const claim = await this.#readRunClaimInTime({ agent, runId: activeRunId }, abortSignal);
-      if (claim !== 'released' && claim !== 'unfenced') return { ok: false, retryable: true };
-      const owned = await this.#verifySuspendedWorkflowRowsOwnedByAgent(
-        agent,
-        activeRunId,
-        suspendedWorkflows,
-        abortSignal,
-      );
-      return owned ? { ok: true, owner } : { ok: false, retryable: false };
+      return checkSuspendedAndOwned(owner, false);
     }
     // Lease already disappeared; still verify the parked run belongs to this agent before rotating.
-    const suspendedWorkflows = await this.#readSuspendedRunWorkflowNames(agent, activeRunId, abortSignal);
-    if (!Array.isArray(suspendedWorkflows)) return { ok: false, retryable: observedSuspendedEvent };
-    const claim = await this.#readRunClaimInTime({ agent, runId: activeRunId }, abortSignal);
-    if (claim !== 'released' && claim !== 'unfenced') return { ok: false, retryable: true };
-    const owned = await this.#verifySuspendedWorkflowRowsOwnedByAgent(
-      agent,
-      activeRunId,
-      suspendedWorkflows,
-      abortSignal,
-    );
-    return owned ? { ok: true, owner: undefined } : { ok: false, retryable: false };
+    return checkSuspendedAndOwned(undefined, false);
   }
 
   /**
    * Race terminal/lease-end observation against bounded re-checks of same-agent parked-run
-   * takeover eligibility so a transient live workflow claim on a parked remote run never
-   * deadlocks a same-agent waiter while its lease keeps renewing.
+   * takeover eligibility so a transient live workflow claim, delayed ordinary suspension
+   * subscriber, or transient storage read failure never permanently disables polling while
+   * the parked owner keeps renewing its lease.
    */
   async #waitForRemoteRunOrTakeover(
     state: AgentThreadRuntimeState,
@@ -16329,6 +16428,7 @@ export class AgentThreadStreamRuntime {
     activeRunId: string,
     tryTakeOver: (observedSuspendedEvent: boolean) => Promise<{ ok: boolean; retryable?: boolean }>,
     abortSignal?: AbortSignal,
+    observedSuspendedEvent = false,
   ): Promise<'taken' | 'ended'> {
     if (abortSignal?.aborted) throw this.#abortError(abortSignal);
     const waitController = new AbortController();
@@ -16356,7 +16456,7 @@ export class AgentThreadStreamRuntime {
           throw race.error;
         }
         if (settled || state.activeThreadRunIds.get(key) !== activeRunId) return 'ended';
-        if (!this.#isSuspendedRun(state, activeRunId)) {
+        if (!observedSuspendedEvent && !this.#isSuspendedRun(state, activeRunId)) {
           const end = await terminalWait;
           if (end.kind === 'error') {
             if (abortSignal?.aborted) throw this.#abortError(abortSignal);
@@ -16364,7 +16464,7 @@ export class AgentThreadStreamRuntime {
           }
           return 'ended';
         }
-        const attempt = await tryTakeOver(false);
+        const attempt = await tryTakeOver(observedSuspendedEvent);
         if (attempt.ok) {
           waitController.abort();
           return 'taken';
@@ -16525,9 +16625,11 @@ export class AgentThreadStreamRuntime {
             if (!takeover.ok) return { ok: false, retryable: takeover.retryable };
             const resolvedPubSub = this.#getPubSub(pubsub);
             const { provider, isFallback } = this.#resolveLeaseProvider(resolvedPubSub);
-            const newLeaseOwner = reachesOtherProcesses(resolvedPubSub)
-              ? this.#leaseOwnerForRun(state, requestedRunId)
-              : this.#threadLeaseOwner(resolvedPubSub, requestedRunId);
+            // Always mint a fresh attempt-specific lease owner token without caching it in
+            // `state.leaseOwnerTokensByRunId` until commit succeeds. If this attempt aborts or
+            // loses the reservation race, no retry of `requestedRunId` can ever adopt the same
+            // token, and late-win cleanup releases only this unadopted token at the provider.
+            const newLeaseOwner = `${AGENT_THREAD_LEASE_OWNER_PREFIX}${JSON.stringify([requestedRunId, this.#getSourceId(), globalThis.crypto.randomUUID()])}`;
             let acquiredLease = false;
             if (!isFallback) {
               if (options.abortSignal?.aborted) throw this.#abortError(options.abortSignal);
@@ -16544,26 +16646,29 @@ export class AgentThreadStreamRuntime {
                 acquiredLease = await this.#awaitWithAbort(leasePromise, options.abortSignal);
               } catch (error) {
                 void leasePromise.then(won => {
-                  if (won) this.#releaseThreadLease(pubsub, key, requestedRunId, newLeaseOwner);
+                  if (won) this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, newLeaseOwner);
                 });
                 throw error;
               }
               if (options.abortSignal?.aborted) {
-                if (acquiredLease) this.#releaseThreadLease(pubsub, key, requestedRunId, newLeaseOwner);
+                if (acquiredLease) this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, newLeaseOwner);
                 throw this.#abortError(options.abortSignal);
               }
               if (!acquiredLease) {
                 return { ok: false, retryable: true };
               }
-              this.#startLeaseRenewal(resolvedPubSub, key, requestedRunId, newLeaseOwner);
             }
             if (
               state.activeThreadRunIds.get(key) !== activeRunId ||
               state.threadRunsById.has(activeRunId) ||
               state.threadKeysByRunId.get(activeRunId) === key
             ) {
-              if (acquiredLease) this.#releaseThreadLease(pubsub, key, requestedRunId, newLeaseOwner);
+              if (acquiredLease) this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, newLeaseOwner);
               return { ok: false, retryable: false };
+            }
+            if (acquiredLease) {
+              state.leaseOwnerTokensByRunId.set(requestedRunId, newLeaseOwner);
+              this.#startLeaseRenewal(resolvedPubSub, key, requestedRunId, newLeaseOwner);
             }
             this.#forgetRejectedRunError(state, requestedRunId);
             state.activeThreadRunIds.set(key, requestedRunId);
@@ -16591,6 +16696,7 @@ export class AgentThreadStreamRuntime {
                 activeRunId,
                 tryRotateRemoteParked,
                 options.abortSignal,
+                false,
               );
               if (waited === 'taken') return;
               continue;
@@ -16608,7 +16714,8 @@ export class AgentThreadStreamRuntime {
             options.abortSignal,
           );
           if (remoteOutcome === 'suspended' || this.#isSuspendedRun(state, activeRunId)) {
-            const attempt = await tryRotateRemoteParked(remoteOutcome === 'suspended');
+            const observedSuspendedEvent = remoteOutcome === 'suspended';
+            const attempt = await tryRotateRemoteParked(observedSuspendedEvent);
             if (attempt.ok) return;
             if (attempt.retryable) {
               const waited = await this.#waitForRemoteRunOrTakeover(
@@ -16618,6 +16725,7 @@ export class AgentThreadStreamRuntime {
                 activeRunId,
                 tryRotateRemoteParked,
                 options.abortSignal,
+                observedSuspendedEvent,
               );
               if (waited === 'taken') return;
             } else {
@@ -18020,17 +18128,21 @@ export class AgentThreadStreamRuntime {
           if (data.leaseOwner !== undefined || isFallback) {
             if (data.leaseOwner !== undefined) acceptedLeaseOwnersByStreamId.set(data.streamId, data.leaseOwner);
             if (!endedHere(data.streamId)) {
-              const previousRemote = state.remoteStreamIdentityByThread.get(key);
-              if (previousRemote && previousRemote.streamId !== data.streamId) {
-                state.storedSignals.forgetRunScopedOwner(key, this.#runScopedOwnerKey(previousRemote));
-              }
-              state.remoteStreamIdentityByThread.set(key, {
+              const nextRemote = {
                 runId: data.runId,
                 streamId: data.streamId,
                 leaseOwner: data.leaseOwner ?? '',
                 streamSeq: data.streamSeq,
                 runtimeBindingId: data.runtimeBindingId,
-              });
+              };
+              const previousRemote = state.remoteStreamIdentityByThread.get(key);
+              // Only retire the previous remote owner when the execution identity itself changed.
+              // A resumed durable execution registers a new streamId under the SAME runtimeBindingId
+              // and must keep accepting run-scoped signals.
+              if (previousRemote && this.#runScopedOwnerKey(previousRemote) !== this.#runScopedOwnerKey(nextRemote)) {
+                state.storedSignals.forgetRunScopedOwner(key, this.#runScopedOwnerKey(previousRemote));
+              }
+              state.remoteStreamIdentityByThread.set(key, nextRemote);
             }
           }
           acceptedStreamSeqByStreamId.set(data.streamId, data.streamSeq);

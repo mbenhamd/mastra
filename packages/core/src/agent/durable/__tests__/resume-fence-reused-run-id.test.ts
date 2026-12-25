@@ -1156,5 +1156,120 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
         }
       },
     );
+
+    it.runIf(engine === 'native-default' && storageVersion === 1)(
+      'fails closed on a non-concurrent store that supports guarded writes and generation deletes but not generation-guarded snapshot writes (P1 #5)',
+      async () => {
+        const parkedA = await streamToApproval();
+        await suspensionStored();
+        const workflows = (await storage.getStore('workflows'))!;
+        const rawA = (await storedRun())?.snapshot;
+        const snapA = typeof rawA === 'string' ? JSON.parse(rawA) : rawA;
+        const bindingA = (snapA?.context?.input as { runtimeBindingId?: string } | undefined)?.runtimeBindingId!;
+
+        const concurrentSpy = vi.spyOn(workflows, 'supportsConcurrentUpdates').mockReturnValue(false);
+        const genWriteSpy = vi.spyOn(workflows, 'supportsExecutionGenerationSnapshotWrites').mockReturnValue(false);
+        const persistSpy = vi.spyOn(workflows, 'persistWorkflowSnapshot');
+        try {
+          expect(workflows.supportsGuardedSnapshotWrites()).toBe(true);
+          expect(workflows.supportsExecutionGenerationDeletes()).toBe(true);
+          expect(await (agent as any).executionEngine.cancelParkedRun(runId, bindingA)).toBe(false);
+          expect(persistSpy).not.toHaveBeenCalled();
+          expect(await storedStatus()).toBe('suspended');
+        } finally {
+          persistSpy.mockRestore();
+          genWriteSpy.mockRestore();
+          concurrentSpy.mockRestore();
+          parkedA.cleanup?.();
+        }
+      },
+    );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'coalesces concurrent fenced refusals without deadlocking (P1 #1)',
+      async () => {
+        const threadScope = { memory: { thread: `t-concurrent-refusal-${crypto.randomUUID()}`, resource: 'r-conc' } };
+        const stopped = await streamToApproval(agent, threadScope);
+        await suspensionStored();
+        const workflows = (await storage.getStore('workflows'))!;
+
+        // Abort the parked run and keep its canceled row + fence so both concurrent approvals enter cancelFencedSuspendedRun.
+        const guardedSpy = vi.spyOn(workflows, 'supportsGuardedRunDeletes').mockReturnValue(false);
+        await stopped.abort();
+        guardedSpy.mockRestore();
+        expect(await storedStatus()).toBe('canceled');
+
+        const [first, second] = await Promise.all([
+          answerOf(approve(agent, threadScope)),
+          answerOf(approve(agent, threadScope)),
+        ]);
+        expect(first).toBe('AGENT_RESUME_ABORTED_RUN');
+        expect(second).toBe('AGENT_RESUME_ABORTED_RUN');
+        expect(await storedRun()).toBeFalsy();
+        stopped.cleanup?.();
+      },
+    );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'prevents a late fenced refusal from publishing an abort terminal after direct deletion starts (P1 #2)',
+      async () => {
+        const threadScope = { memory: { thread: `t-late-pub-${crypto.randomUUID()}`, resource: 'r-late-pub' } };
+        const stopped = await streamToApproval(agent, threadScope);
+        await suspensionStored();
+        const workflows = (await storage.getStore('workflows'))!;
+
+        const origDelete = workflows.deleteWorkflowRunById.bind(workflows);
+        let atLoopDelete!: () => void;
+        const loopDeleteEntered = new Promise<void>(resolve => {
+          atLoopDelete = resolve;
+        });
+        let releaseLoopDelete!: () => void;
+        const loopDeleteGate = new Promise<void>(resolve => {
+          releaseLoopDelete = resolve;
+        });
+        let deleteCompleted = false;
+        const deleteSpy = vi.spyOn(workflows, 'deleteWorkflowRunById').mockImplementation(async args => {
+          if (args.workflowName === DurableStepIds.AGENTIC_LOOP && args.runId === runId && !deleteCompleted) {
+            atLoopDelete();
+            await loopDeleteGate;
+            await origDelete(args);
+            deleteCompleted = true;
+            return;
+          }
+          return origDelete(args);
+        });
+
+        let abortPublishedAfterDelete = false;
+        const origPublish = pubsub.publish.bind(pubsub);
+        const publishSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event: any, options) => {
+          if (event?.type === 'abort' && deleteCompleted) {
+            abortPublishedAfterDelete = true;
+          }
+          return origPublish(topic, event, options);
+        });
+
+        try {
+          // Direct abort cancels the loop row and pauses inside deleteWorkflowRunById (holding #inFlightStoppedDeletes).
+          const stopping = stopped.abort();
+          await loopDeleteEntered;
+
+          // Late fenced refusal arrives while direct delete is already executing.
+          const lateRefusal = answerOf(approve(agent, threadScope));
+          await new Promise(resolve => setTimeout(resolve, 40));
+
+          // Release deletion: the loop row disappears, and the late refusal must see it gone and NOT publish an abort.
+          releaseLoopDelete();
+          await stopping;
+          expect(await lateRefusal).toBe('AGENT_RESUME_ABORTED_RUN');
+          expect(abortPublishedAfterDelete).toBe(false);
+          expect(await storedRun()).toBeFalsy();
+        } finally {
+          releaseLoopDelete();
+          deleteSpy.mockRestore();
+          publishSpy.mockRestore();
+          stopped.cleanup?.();
+        }
+      },
+    );
   },
 );

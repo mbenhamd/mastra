@@ -2,6 +2,13 @@ import type { CreatedAgentSignal } from './signals';
 
 export type PreRunSignalDisposition = 'deliver' | 'discard';
 
+/** Tracks an in-flight remote run-scoped insert so retirement marks it without bounded LRU eviction. */
+export type PendingRemoteRunScopedInsert = {
+  readonly key: string;
+  readonly ownerKey: string;
+  retired: boolean;
+};
+
 /** A sender waiting for a reserved run to decide where the signal it queued for that run goes. */
 type PreRunSignalWaiter = {
   signal: CreatedAgentSignal;
@@ -45,17 +52,13 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
   const followUpInputs = new Map<string, Set<string>>();
   /** Per thread key, stored signals that belong to one run (`ifActive.expireWithRun`), with owner and locality. */
   const runScoped = new Map<string, Map<string, { ownerKey: string; remote: boolean }>>();
-  /** Bounded LRU of remotely terminated owners (`${key}\0${ownerKey}`) so delayed insert acks cannot resurrect them. */
-  const retiredRemoteOwners = new Set<string>();
-  const retiredOwnerKey = (key: string, ownerKey: string) => `${key}\0${ownerKey}`;
-  const rememberRetiredRemoteOwner = (key: string, ownerKey: string) => {
-    const entry = retiredOwnerKey(key, ownerKey);
-    retiredRemoteOwners.delete(entry);
-    retiredRemoteOwners.add(entry);
-    if (retiredRemoteOwners.size > maxEndedRuns) {
-      retiredRemoteOwners.delete(retiredRemoteOwners.values().next().value!);
-    }
-  };
+  /**
+   * Currently in-flight remote run-scoped inserts, tracked for their exact async lifetime rather than
+   * a bounded historical LRU. Retiring a remote execution marks every matching in-flight insert as
+   * retired regardless of how many other executions subsequently retire, and never poisons future
+   * live resumes of the same execution binding.
+   */
+  const pendingRemoteInserts = new Set<PendingRemoteRunScopedInsert>();
 
   const settlePreRunWaiters = (runId: string): void => {
     const waiters = preRunSignalWaiters.get(runId);
@@ -256,9 +259,27 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       followUpInputs.get(key)?.delete(signalId);
     },
 
-    /** Notes that the stored signal expires with the execution `ownerKey`. Returns `false` if a remote owner was already retired. */
-    noteRunScoped(key: string, signalId: string, ownerKey: string, remote = false): boolean {
-      if (remote && retiredRemoteOwners.has(retiredOwnerKey(key, ownerKey))) {
+    /** Registers an in-flight remote run-scoped insert so owner retirement marks it retired before its ack arrives. */
+    beginRemoteRunScopedInsert(key: string, ownerKey: string): PendingRemoteRunScopedInsert {
+      const token: PendingRemoteRunScopedInsert = { key, ownerKey, retired: false };
+      pendingRemoteInserts.add(token);
+      return token;
+    },
+
+    /** Completes tracking of an in-flight remote run-scoped insert. */
+    endRemoteRunScopedInsert(token: PendingRemoteRunScopedInsert | undefined): void {
+      if (token) pendingRemoteInserts.delete(token);
+    },
+
+    /** Notes that the stored signal expires with the execution `ownerKey`. Returns `false` if its remote insert was retired while in flight. */
+    noteRunScoped(
+      key: string,
+      signalId: string,
+      ownerKey: string,
+      remote = false,
+      insertToken?: PendingRemoteRunScopedInsert,
+    ): boolean {
+      if (remote && insertToken?.retired) {
         return false;
       }
       const ids = runScoped.get(key) ?? new Map<string, { ownerKey: string; remote: boolean }>();
@@ -267,9 +288,13 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       return true;
     },
 
-    /** Drops sender-side run-scoped tracking entries for an execution that terminated remotely. */
+    /** Drops sender-side run-scoped tracking entries for an execution that terminated remotely and retires any in-flight inserts for it. */
     forgetRunScopedOwner(key: string, ownerKey: string): void {
-      rememberRetiredRemoteOwner(key, ownerKey);
+      for (const token of pendingRemoteInserts) {
+        if (token.key === key && token.ownerKey === ownerKey) {
+          token.retired = true;
+        }
+      }
       const ids = runScoped.get(key);
       if (!ids) return;
       for (const [id, entry] of ids) {
@@ -317,7 +342,7 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       endOfRunChecks.clear();
       followUpInputs.clear();
       runScoped.clear();
-      retiredRemoteOwners.clear();
+      pendingRemoteInserts.clear();
     },
   };
 }

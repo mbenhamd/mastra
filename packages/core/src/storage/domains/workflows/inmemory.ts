@@ -2818,6 +2818,10 @@ export class WorkflowsInMemory extends WorkflowsStorage {
     return true;
   }
 
+  supportsExecutionGenerationSnapshotWrites(): boolean {
+    return true;
+  }
+
   async dangerouslyClearAll(): Promise<void> {
     this.db.workflows.clear();
     this.db.workflowTerminalizations.clear();
@@ -3416,13 +3420,13 @@ export class WorkflowsInMemory extends WorkflowsStorage {
         value: 'value' in descriptor ? descriptor.value : descriptor.get?.call(opts),
       });
     }
+    // Materialize nested patch values ONCE outside the storage-v1 retry loop so:
+    // 1) storage-v1 evaluates caller getters exactly once (even across reentrant retries), and
+    // 2) any synchronous ownership transfer triggered by a patch getter is caught before commit.
+    const clonedPatch = cloneRunData(stateOptions);
+    this.assertFence(fence, runId, 'updateWorkflowState');
     const record = storageVersion === 1 ? undefined : this.db.workflowRunHeaders.get(key);
     if (record) {
-      // Clone only for the storage-v2 branch so storage-v1 does not evaluate patch getters twice.
-      const clonedPatch = cloneRunData(stateOptions);
-      // Assert fence and guard predicates AFTER caller getters on `opts` and nested patch values
-      // have been materialized, so synchronous reentrancy during cloning cannot mutate a fenced header.
-      this.assertFence(fence, runId, 'updateWorkflowState');
       if (
         !matchesExpectedWorkflowState(record.header, {
           expectedStatus,
@@ -3479,7 +3483,7 @@ export class WorkflowsInMemory extends WorkflowsStorage {
       }
 
       const existingTimestamp = working.timestamp;
-      let nextSnapshot: WorkflowRunState = { ...working, ...stateOptions };
+      let nextSnapshot: WorkflowRunState = { ...working, ...clonedPatch };
       if (finalState !== undefined) {
         const storageTimestamp = Date.now();
         const finalTimestamp = validateWorkflowSnapshotTimestampForFinalState(existingTimestamp, storageTimestamp);
@@ -3496,6 +3500,9 @@ export class WorkflowsInMemory extends WorkflowsStorage {
         ? plainErasureSnapshot(nextSnapshot)
         : cloneRunData(nextSnapshot);
       const snapshotStatus = revision?.erasureCancelled ? storedSnapshot.status : undefined;
+      // Reassert run ownership right at the commit boundary in case any getter on `opts`,
+      // `finalState`, or the stored snapshot synchronously transferred ownership.
+      this.assertFence(fence, runId, 'updateWorkflowState');
       // Caller code above may reenter this map; restart if the source row
       // changed so the CAS merge never overwrites a newer record.
       if (this.db.workflows.get(key) !== run) {
@@ -4472,12 +4479,15 @@ export class WorkflowsInMemory extends WorkflowsStorage {
       ) {
         return;
       }
-      // Verify live map entries and fence once more AFTER the second guard read completed,
-      // in case an accessor replaced a row or revoked the fence during the second evaluation.
+      // Verify live map entries, their live nested snapshot/header references, and the fence once
+      // more AFTER the second guard read completed, in case an accessor replaced a row, swapped
+      // `storedV2.header` / `storedV1.snapshot` in place, or revoked ownership during evaluation.
       this.assertFence(fence, runId, 'deleteWorkflowRunById');
+      const liveV1 = storageVersion === 2 ? undefined : this.db.workflows.get(key);
+      const liveV2 = storageVersion === 1 ? undefined : this.db.workflowRunHeaders.get(key);
       if (
-        (storageVersion !== 2 && this.db.workflows.get(key) !== second.storedV1) ||
-        (storageVersion !== 1 && this.db.workflowRunHeaders.get(key) !== second.storedV2)
+        (storageVersion !== 2 && (liveV1 !== second.storedV1 || liveV1?.snapshot !== second.stored)) ||
+        (storageVersion !== 1 && (liveV2 !== second.storedV2 || liveV2?.header !== second.header))
       ) {
         return;
       }

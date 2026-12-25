@@ -610,13 +610,13 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
       }
       if (!concurrent) {
         // Without atomic concurrent updates, canceling a bound execution via snapshot upsert is
-        // only safe when the store atomically enforces BOTH status and execution-generation guards
-        // and the snapshot carries an executionGeneration; otherwise a replacement suspended run
-        // reusing `runId` could be overwritten with a canceled snapshot of the prior run.
+        // only safe when the store explicitly guarantees atomic BOTH status and execution-generation
+        // guards on `persistWorkflowSnapshot` and the snapshot carries an executionGeneration;
+        // otherwise a replacement suspended run reusing `runId` could be overwritten.
         if (runtimeBindingId !== undefined) {
           if (
             !workflowsStore.supportsGuardedSnapshotWrites() ||
-            !workflowsStore.supportsExecutionGenerationDeletes() ||
+            !workflowsStore.supportsExecutionGenerationSnapshotWrites() ||
             !snapshot.executionGeneration
           ) {
             return false;
@@ -674,7 +674,10 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
   async deleteStoppedRun(
     runId: string,
     runtimeBindingId: string,
-    { guardedOnly = false, beforeDelete }: { guardedOnly?: boolean; beforeDelete?: () => Promise<boolean> } = {},
+    {
+      guardedOnly = false,
+      aroundDelete,
+    }: { guardedOnly?: boolean; aroundDelete?: (performDelete: () => Promise<void>) => Promise<boolean> } = {},
   ): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
     if (!workflowsStore) return false;
@@ -731,15 +734,18 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
         continue;
       }
       if (guardedOnly && snapshot.status !== 'canceled') continue;
-      if (beforeDelete && !(await beforeDelete())) {
-        return false;
+      const performDelete = () =>
+        workflowsStore.deleteWorkflowRunById({
+          runId: rowRunId,
+          workflowName,
+          expectedStatus: snapshot.status,
+          expectedExecutionGeneration: generation,
+        });
+      if (aroundDelete) {
+        if (!(await aroundDelete(performDelete))) return false;
+      } else {
+        await performDelete();
       }
-      await workflowsStore.deleteWorkflowRunById({
-        runId: rowRunId,
-        workflowName,
-        expectedStatus: snapshot.status,
-        expectedExecutionGeneration: generation,
-      });
     }
     return true;
   }

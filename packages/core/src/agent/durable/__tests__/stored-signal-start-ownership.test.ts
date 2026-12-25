@@ -1699,7 +1699,10 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
         const threadSaves = await import('../../thread-saves');
         for (const refusal of [
           { acquired: false as const, owner: undefined },
-          { acquired: false as const, owner: `run:${RUN_ID}:attempt:other-attempt` },
+          {
+            acquired: false as const,
+            owner: `mastra-thread-owner:${JSON.stringify([RUN_ID, 'other-source', 'other-nonce'])}`,
+          },
         ]) {
           const { agent, prompts, pubsub } = createServer();
           const { resolveLeaseProvider } = await import('../../../events/pubsub');

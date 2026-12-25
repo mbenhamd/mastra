@@ -374,8 +374,9 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
     const workflows = (await storage.getStore('workflows'))!;
     const workflowName = 'wf-v2-cancel-getter';
     const runId = 'run-v2-cancel-getter';
-    const claimA = await workflows.claimRunOwnership({ runId, ownerId: 'owner-a', ttlMs: 30_000 });
+    const claimA = await workflows.claimRunOwnership({ runId, ownerId: 'owner-a', leaseMs: 30_000 });
     expect(claimA.acquired).toBe(true);
+    const genA = claimA.record!.generation;
     const { context: _c, value: _v, ...header } = makeSnapshot(runId, 'running');
     const cancelRequest = {
       version: 1,
@@ -391,6 +392,7 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
       steps: {},
     });
 
+    let transferred = false;
     const poisonedCancelRequest: any = {
       requestId: 'req-1',
       executionGeneration: 'wfeg:gen-1',
@@ -398,10 +400,11 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
       requestedAt: 1000,
       get version() {
         // Transfer ownership synchronously during nested guard materialization.
-        const ownerRecord = (workflows as any).db.workflowRunOwners.get(runId);
+        const ownerRecord = (workflows as any).db.runOwners.get(runId);
         if (ownerRecord) {
           ownerRecord.ownerId = 'owner-b';
-          ownerRecord.generation = claimA.generation + 1;
+          ownerRecord.generation = genA + 1;
+          transferred = true;
         }
         return 1;
       },
@@ -415,13 +418,14 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
           status: 'canceled',
           expectedCancelRequest: poisonedCancelRequest,
         },
-        fence: { runId, ownerId: 'owner-a', generation: claimA.generation },
+        fence: { runId, ownerId: 'owner-a', generation: genA },
       }),
     ).rejects.toThrow(/fence|ownership|generation|superseded/i);
+    expect(transferred).toBe(true);
     expect(await workflows.loadWorkflowRunStatus({ workflowName, runId })).toBe('running');
   });
 
-  it('evaluates storage-v1 updateWorkflowState patch getters only once and protects deleteWorkflowRunById against second-read row replacement', async () => {
+  it('evaluates storage-v1 updateWorkflowState patch getters once across retries, reasserts fence at commit, and protects deleteWorkflowRunById against second-read wrapper and nested header replacement', async () => {
     const storage = new InMemoryStore();
     const workflows = (await storage.getStore('workflows'))!;
     const workflowName = 'wf-v1-single-getter';
@@ -432,6 +436,9 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
       snapshot: makeSnapshot(runId, 'running'),
     });
 
+    // 1. Storage-v1 evaluates nested patch getter ONCE even if the getter triggers a reentrant row replacement.
+    const v1Map = (workflows as any).db.workflows as Map<string, any>;
+    const entryKey = [...v1Map.keys()].find(k => v1Map.get(k)?.run_id === runId)!;
     let reads = 0;
     const tracingContext = {};
     Object.defineProperty(tracingContext, 'traceId', {
@@ -439,6 +446,9 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
       get() {
         reads += 1;
         if (reads > 1) throw new Error('getter evaluated twice');
+        // Synchronously replace the v1 row once to exercise the retry path.
+        const existing = v1Map.get(entryKey);
+        if (existing) v1Map.set(entryKey, { ...existing });
         return 'trace-once';
       },
     });
@@ -451,9 +461,42 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
     expect(updated?.status).toBe('canceled');
     expect(reads).toBe(1);
 
-    // Second-read row replacement during deleteWorkflowRunById must NOT delete the replacement row.
-    const v1Map = (workflows as any).db.workflows as Map<string, any>;
-    const entryKey = [...v1Map.keys()].find(k => v1Map.get(k)?.run_id === runId)!;
+    // 2. Storage-v1 updateWorkflowState refuses commit when a nested patch getter transfers ownership synchronously.
+    const fencedRunId = 'run-v1-patch-fence';
+    await workflows.persistWorkflowSnapshot({
+      workflowName,
+      runId: fencedRunId,
+      snapshot: makeSnapshot(fencedRunId, 'running'),
+    });
+    const claimA = await workflows.claimRunOwnership({ runId: fencedRunId, ownerId: 'owner-a', leaseMs: 30_000 });
+    expect(claimA.acquired).toBe(true);
+    let ownershipStolen = false;
+    const stealingTracingContext = {};
+    Object.defineProperty(stealingTracingContext, 'traceId', {
+      enumerable: true,
+      get() {
+        const ownerRecord = (workflows as any).db.runOwners.get(fencedRunId);
+        if (ownerRecord) {
+          ownerRecord.ownerId = 'owner-b';
+          ownerRecord.generation = claimA.record!.generation + 1;
+          ownershipStolen = true;
+        }
+        return 'stolen';
+      },
+    });
+    await expect(
+      workflows.updateWorkflowState({
+        workflowName,
+        runId: fencedRunId,
+        storageVersion: 1,
+        opts: { status: 'canceled', tracingContext: stealingTracingContext } as any,
+        fence: { runId: fencedRunId, ownerId: 'owner-a', generation: claimA.record!.generation },
+      }),
+    ).rejects.toThrow(/fence|ownership|generation|superseded/i);
+    expect(ownershipStolen).toBe(true);
+    expect(await workflows.loadWorkflowRunStatus({ workflowName, runId: fencedRunId })).toBe('running');
+
+    // 3. Second-read row replacement during v1 deleteWorkflowRunById must NOT delete the replacement row.
     const originalRecord = v1Map.get(entryKey);
     const replacementRecord = {
       ...originalRecord,
@@ -481,5 +524,43 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
     });
     // Replacement installed during the second guard read must still exist in the map.
     expect(v1Map.get(entryKey)).toBe(replacementRecord);
+
+    // 4. Second-read in-place `storedV2.header` replacement inside the SAME map wrapper must NOT delete B.
+    const v2RunId = 'run-v2-inplace-header-swap';
+    const { context: _c2, value: _v2, ...baseHeader } = makeSnapshot(v2RunId, 'canceled');
+    await workflows.writeWorkflowRunCheckpoint({
+      workflowName,
+      runId: v2RunId,
+      header: { ...baseHeader, executionGeneration: 'wfeg:gen-a' } as any,
+      steps: {},
+    });
+    const v2Map = (workflows as any).db.workflowRunHeaders as Map<string, any>;
+    const v2Key = [...v2Map.keys()].find(k => k.includes(v2RunId))!;
+    const v2Wrapper = v2Map.get(v2Key);
+    const replacementHeader = { ...baseHeader, status: 'running', executionGeneration: 'wfeg:gen-b' };
+    let v2StatusReads = 0;
+    const poisonedHeader = { ...v2Wrapper.header };
+    Object.defineProperty(poisonedHeader, 'status', {
+      enumerable: true,
+      get() {
+        v2StatusReads += 1;
+        if (v2StatusReads === 2) {
+          // Mutate `.header` in place on the SAME wrapper object during second guard read.
+          v2Wrapper.header = replacementHeader;
+        }
+        return 'canceled';
+      },
+    });
+    v2Wrapper.header = poisonedHeader;
+
+    await workflows.deleteWorkflowRunById({
+      workflowName,
+      runId: v2RunId,
+      storageVersion: 2,
+      expectedStatus: 'canceled',
+      expectedExecutionGeneration: 'wfeg:gen-a',
+    });
+    expect(v2StatusReads).toBe(2);
+    expect(v2Map.get(v2Key)?.header).toBe(replacementHeader);
   });
 });

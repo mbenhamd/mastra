@@ -167,11 +167,15 @@ describe('DurableAgent thread run with an exhausted totalMs (#30632)', () => {
         } catch (error) {
           timeoutError = error;
         }
-        expect(
-          timeoutError instanceof MastraTimeoutError ||
-            (timeoutError instanceof Error &&
-              (timeoutError.name === 'MastraTimeoutError' || /timed out/i.test(timeoutError.message))),
-        ).toBe(true);
+        // Assert exact MastraTimeoutError name and total-timeout classification (emitErrorEvent
+        // serializes { name, message } across pubsub without custom error properties).
+        expect(timeoutError).toBeInstanceOf(Error);
+        const typedErr = timeoutError as Error & { timeoutType?: string };
+        expect(typedErr.name).toBe('MastraTimeoutError');
+        expect(typedErr.message).toContain('modelSettings.timeout.totalMs');
+        if (timeoutError instanceof MastraTimeoutError) {
+          expect(timeoutError.timeoutType).toBe('total');
+        }
         // Even with tripwire set, totalTimeout must still close the stored signal run marker.
         await expect.poll(() => memoryStore.getSignalRun({ threadId }), { timeout: 5_000 }).toBeNull();
       } finally {

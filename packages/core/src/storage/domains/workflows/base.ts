@@ -934,6 +934,17 @@ export abstract class WorkflowsStorage extends StorageDomain {
   }
 
   /**
+   * Whether `persistWorkflowSnapshot` atomically enforces `expectedExecutionGeneration`
+   * compare-and-set guards (throwing `WorkflowStaleSnapshotPersistError` when the row is
+   * missing or its execution generation differs). Adapters returning `false` may ignore
+   * `expectedExecutionGeneration` on snapshot upserts even when they support status-guarded
+   * writes or generation-guarded deletes.
+   */
+  supportsExecutionGenerationSnapshotWrites(): boolean {
+    return false;
+  }
+
+  /**
    * Upserts a run snapshot.
    *
    * `expectedStatus` is an optional compare-and-set guard, honored only by adapters
