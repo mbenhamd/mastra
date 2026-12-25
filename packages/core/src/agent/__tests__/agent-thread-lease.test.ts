@@ -2681,11 +2681,21 @@ describe('registerRun thread lease', () => {
       expect(freshASettled7).toBe(false);
 
       // Fail reverse handback -> BOTH of Runtime A's checks MUST reject with AgentThreadLeaseLostError,
-      // while Runtime B's fresh check STILL resolves cleanly (unaffected by A's lost-lease fence).
+      // a NEW fresh Runtime A check started AFTER lease loss MUST ALSO reject, while Runtime B's fresh
+      // check STILL resolves cleanly, AND a mixed candidate list whose first registered scope has NO
+      // fence (e.g. a fallback pubsub) is authoritative and does NOT fall through to A's lost fence.
       releaseRev7(false);
       await expect(inflightCheck7).rejects.toThrow(AgentThreadLeaseLostError);
       await expect(freshCheckA7).rejects.toThrow(AgentThreadLeaseLostError);
+      await expect(verifyRunLease('run-inflight-fence', pubsub)).rejects.toThrow(AgentThreadLeaseLostError);
       await expect(verifyRunLease('run-inflight-fence', otherPubsub7)).resolves.toBeUndefined();
+      const fallbackPubsub7 = new ControlledLeasePubSub();
+      // Touch runtime state so `fallbackPubsub7` is a registered scope with no fence for `run-inflight-fence`.
+      runtime.getThreadRunAgentId('run-inflight-fence', fallbackPubsub7);
+      const unregisteredScope7 = {};
+      await expect(
+        verifyRunLease('run-inflight-fence', [unregisteredScope7, fallbackPubsub7, pubsub]),
+      ).resolves.toBeUndefined();
       abort7.abort(new Error('done-if'));
       await expect(contender7).rejects.toThrow('done-if');
       resumed7.status = 'aborted';
@@ -2947,6 +2957,74 @@ describe('registerRun thread lease', () => {
       acquireSpy9.mockRestore();
       transferSpy9.mockRestore();
       nowSpy9.mockRestore();
+    }
+
+    // 10. Sibling-agent ownership guard in `getThreadRunAgentId` and `abortRun`:
+    // both threadless prepared runs AND queued pending idle runs must reject aborts from a sibling agent.
+    const siblingAgentB = { id: 'sibling-b', abortRunStream: () => true } as unknown as Agent<any, any, any, any>;
+    const threadlessPrep = runtime.prepareRunOptions({ runId: 'run-threadless-prep-b' }, pubsub, siblingAgentB);
+    expect(runtime.getThreadRunAgentId('run-threadless-prep-b', pubsub)).toBe('sibling-b');
+    expect(runtime.abortRun('run-threadless-prep-b', pubsub, { expectedAgentId: 'sibling-a' })).toBe(false);
+    expect(threadlessPrep.abortSignal?.aborted).toBe(false);
+    expect(runtime.abortRun('run-threadless-prep-b', pubsub, { expectedAgentId: 'sibling-b' })).toBe(true);
+    expect(threadlessPrep.abortSignal?.aborted).toBe(true);
+
+    // Queued pending idle run behind an active non-suspended thread run:
+    const holderKey = [resourceId, 't-pending-idle-own'].join(AGENT_THREAD_KEY_SEPARATOR);
+    const holderAgent = { id: 'holder-agent', abortRunStream: () => true } as unknown as Agent<any, any, any, any>;
+    let finishHolder!: () => void;
+    const holderDone = new Promise<void>(resolve => {
+      finishHolder = resolve;
+    });
+    let holderParts!: ReadableStreamDefaultController<unknown>;
+    const holderOutput = {
+      runId: 'run-holder-idle',
+      status: 'running',
+      fullStream: new ReadableStream({
+        start(controller) {
+          holderParts = controller;
+        },
+      }),
+      _waitUntilFinished: () => holderDone,
+    } as any;
+    const holderReg = runtime.registerRun(
+      holderAgent,
+      holderOutput,
+      { runId: 'run-holder-idle', memory: { thread: 't-pending-idle-own', resource: resourceId } },
+      pubsub,
+    );
+    await waitForCondition(() => pubsub.owners.get(holderKey) !== undefined);
+    const queuedIdle = runtime.sendSignal(
+      siblingAgentB,
+      { type: 'user', contents: 'queued-for-b' },
+      {
+        resourceId,
+        threadId: 't-pending-idle-own',
+        waitForIdle: true,
+        ifIdle: { streamOptions: { runId: 'run-pending-idle-b' } },
+      },
+      pubsub,
+    );
+    const queuedAccepted = await queuedIdle.accepted;
+    expect(queuedAccepted).toMatchObject({ action: 'deliver', runId: 'run-pending-idle-b' });
+    const pubSpyIdle = vi.spyOn(pubsub, 'publish');
+    try {
+      expect(runtime.getThreadRunAgentId('run-pending-idle-b', pubsub)).toBe('sibling-b');
+      expect(runtime.abortRun('run-pending-idle-b', pubsub, { expectedAgentId: 'sibling-a' })).toBe(false);
+      expect(pubSpyIdle).not.toHaveBeenCalled();
+      expect(runtime.abortRun('run-pending-idle-b', pubsub, { expectedAgentId: 'sibling-b' })).toBe(true);
+      expect(
+        pubSpyIdle.mock.calls.some(
+          ([, ev]) => (ev as any)?.data?.type === 'run-aborted' && (ev as any)?.data?.runId === 'run-pending-idle-b',
+        ),
+      ).toBe(true);
+      expect(pubsub.owners.get(holderKey)).toBeDefined();
+    } finally {
+      pubSpyIdle.mockRestore();
+      holderOutput.status = 'success';
+      holderParts.close();
+      finishHolder();
+      await holderReg;
     }
   });
 });

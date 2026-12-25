@@ -2935,7 +2935,7 @@ export class Agent<
   async #readStoredExecution(
     runId: string,
     options?: { strict?: boolean },
-  ): Promise<{ stored: boolean; runtimeBindingId?: string }> {
+  ): Promise<{ stored: boolean; runtimeBindingId?: string; executionGeneration?: string }> {
     const store = await this.#mastra?.getStorage()?.getStore('workflows');
     try {
       const record = await store?.getWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_LOOP, runId });
@@ -2961,7 +2961,12 @@ export class Agent<
           throw new SyntaxError('Malformed stored durable runtime binding');
         }
       }
-      return { stored: true, runtimeBindingId: workflowInput?.runtimeBindingId };
+      const rawGen =
+        snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)
+          ? (snapshot as { executionGeneration?: unknown }).executionGeneration
+          : undefined;
+      const executionGeneration = typeof rawGen === 'string' && rawGen.length > 0 ? rawGen : undefined;
+      return { stored: true, runtimeBindingId: workflowInput?.runtimeBindingId, executionGeneration };
     } catch (error) {
       if (error instanceof SyntaxError && !options?.strict) return { stored: true };
       throw error;
@@ -14032,8 +14037,16 @@ export class Agent<
     {
       closing,
       announce = true,
-      expectedAgentId,
-    }: { closing?: Promise<unknown>; announce?: boolean; expectedAgentId?: string } = {},
+      strictIdentity,
+    }: {
+      closing?: Promise<unknown>;
+      announce?: boolean;
+      strictIdentity?: {
+        expectedAgentId?: string;
+        expectedExecutionGeneration?: string;
+        requireUnbound?: boolean;
+      };
+    } = {},
   ): Promise<boolean> {
     // Read before the first await: the abort's own cleanup can drop the registry entry.
     const segment =
@@ -14051,7 +14064,7 @@ export class Agent<
     this.#inFlightParkedCancels.set(executionKey, barriers);
     try {
       if (segment) await this.#storedRunSettledBy(runId, segment);
-      if (!(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId, expectedAgentId))) return false;
+      if (!(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId, strictIdentity))) return false;
       // Best effort: the canceled run's end must reach its followers even when its stored signals cannot be closed.
       try {
         await (closing ?? this.#closeParkedRunSignals(runId, runtimeBindingId));
@@ -14060,6 +14073,32 @@ export class Agent<
       }
       // A later run that took the id meanwhile shares the run's topic, and this abort would end it.
       if (runtimeBindingId !== undefined && this.#isRunIdReboundFrom(runId, runtimeBindingId)) return true;
+      if (runtimeBindingId === undefined && strictIdentity !== undefined) {
+        // Revalidate that the stored row and local registries still name our canceled legacy
+        // unbound execution before run-ID-scoped terminal announcement or listener cleanup.
+        const after = await this.executionEngine.loadRunSnapshot(runId).catch(() => undefined);
+        const afterInput = after ? getDurableWorkflowInput(after) : undefined;
+        const localRegs = [this.executionRunRegistry.get(runId), getRunRegistryEntry(runId, this.#mastra)];
+        const localThreadAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, this.#runPubSub(runId));
+        const stillSameCanceledUnbound =
+          after?.status === 'canceled' &&
+          afterInput?.runId === runId &&
+          (strictIdentity.expectedAgentId === undefined || afterInput.agentId === strictIdentity.expectedAgentId) &&
+          afterInput.runtimeBindingId === undefined &&
+          (strictIdentity.expectedExecutionGeneration === undefined ||
+            after.executionGeneration === strictIdentity.expectedExecutionGeneration) &&
+          localRegs.every(
+            reg =>
+              reg?.runtimeBindingId === undefined &&
+              (reg?.agentId === undefined ||
+                strictIdentity.expectedAgentId === undefined ||
+                reg.agentId === strictIdentity.expectedAgentId),
+          ) &&
+          (localThreadAgentId === undefined ||
+            strictIdentity.expectedAgentId === undefined ||
+            localThreadAgentId === strictIdentity.expectedAgentId);
+        if (!stillSameCanceledUnbound) return true;
+      }
       this.forgetStoppedRun(runId);
       if (announce && !this.#inFlightStoppedDeletes.get(executionKey)?.size) {
         await this.#durableRuntime.announceCanceledRun(
@@ -14373,12 +14412,10 @@ export class Agent<
     }
     const pubsub = this.__getStreamBus(true)!.forRun(this.__usesSharedRunLog()).pubsub;
     const runPubSub = this.#runPubSub(runId);
-    // Capture the exact local execution entries and thread ownership BEFORE any await so delayed
-    // cleanup never aborts a replacement execution, and reject immediately if a shared local
-    // registry entry or thread record explicitly belongs to a different agent in this Mastra instance.
-    const initialLocalEntry = this.executionRunRegistry.get(runId);
-    const initialGlobalEntry = getRunRegistryEntry(runId, this.#mastra);
-    const threadRunAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, runPubSub);
+    // Validate ownership BEFORE capturing controllers, adopting `heldBindingId`, or fencing.
+    let initialLocalEntry = this.executionRunRegistry.get(runId);
+    let initialGlobalEntry = getRunRegistryEntry(runId, this.#mastra);
+    let threadRunAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, runPubSub);
     if (
       (initialLocalEntry?.agentId !== undefined && initialLocalEntry.agentId !== this.id) ||
       (initialGlobalEntry?.agentId !== undefined && initialGlobalEntry.agentId !== this.id) ||
@@ -14386,10 +14423,53 @@ export class Agent<
     ) {
       return false;
     }
+    // A worker-seeded placeholder (or unattributed shared global entry on a Mastra instance with
+    // storage) lacks a local `agentId`: verify ownership against storage BEFORE fencing or
+    // capturing its controller so a sibling agent cannot abort or fence a foreign worker entry.
+    let prevalidatedStored: { stored: boolean; runtimeBindingId?: string; executionGeneration?: string } | undefined;
+    if (
+      initialGlobalEntry &&
+      initialGlobalEntry.agentId === undefined &&
+      (initialGlobalEntry.isPlaceholder === true || (initialLocalEntry === undefined && this.#mastra?.getStorage()))
+    ) {
+      const checked = await this.#readStoredExecution(runId, { strict: true }).catch(() => undefined);
+      if (!checked) return false;
+      if (!checked.stored && initialGlobalEntry.isPlaceholder === true) return false;
+      if (checked.stored) {
+        if (
+          initialGlobalEntry.runtimeBindingId !== undefined &&
+          checked.runtimeBindingId !== initialGlobalEntry.runtimeBindingId
+        ) {
+          return false;
+        }
+        if (initialGlobalEntry.runtimeBindingId === undefined && checked.runtimeBindingId !== undefined) {
+          return false;
+        }
+      }
+      prevalidatedStored = checked;
+      // Re-read local state after awaiting storage and fail closed if a foreign owner appeared.
+      initialLocalEntry = this.executionRunRegistry.get(runId);
+      initialGlobalEntry = getRunRegistryEntry(runId, this.#mastra);
+      threadRunAgentId = agentThreadStreamRuntime.getThreadRunAgentId(runId, runPubSub);
+      if (
+        (initialLocalEntry?.agentId !== undefined && initialLocalEntry.agentId !== this.id) ||
+        (initialGlobalEntry?.agentId !== undefined && initialGlobalEntry.agentId !== this.id) ||
+        (threadRunAgentId !== undefined && threadRunAgentId !== this.id)
+      ) {
+        return false;
+      }
+    }
     const initialLocalController = initialLocalEntry?.abortController;
     const initialGlobalController = initialGlobalEntry?.abortController;
     const heldByCaller = initialLocalEntry !== undefined || initialGlobalEntry !== undefined;
     const heldBindingId = this.#heldRuntimeBindingId(runId);
+    const heldStrictIdentity = {
+      expectedAgentId: this.id,
+      ...(heldBindingId === undefined ? { requireUnbound: true } : {}),
+      ...(prevalidatedStored?.executionGeneration !== undefined
+        ? { expectedExecutionGeneration: prevalidatedStored.executionGeneration }
+        : {}),
+    };
     const abortCapturedLocalExecution = () => {
       if (
         initialLocalEntry &&
@@ -14416,7 +14496,7 @@ export class Agent<
       expectedAgentId: this.id,
       // A storage-backed parked run is closed once canceled, before its thread is checked for pending work.
       closeStoredRun: () =>
-        (parkedCancel = this.cancelParkedExecution(runId, heldBindingId, { expectedAgentId: this.id })).then(
+        (parkedCancel = this.cancelParkedExecution(runId, heldBindingId, { strictIdentity: heldStrictIdentity })).then(
           () => undefined,
           // Reported by the await of `parkedCancel` below.
           () => undefined,
@@ -14434,24 +14514,56 @@ export class Agent<
       }
     };
     const readBindingStrictly = async (): Promise<
-      { ok: true; runtimeBindingId: string | undefined } | { ok: false }
+      | {
+          ok: true;
+          stored: boolean;
+          runtimeBindingId: string | undefined;
+          executionGeneration: string | undefined;
+        }
+      | { ok: false }
     > => {
-      if (heldBindingId !== undefined) return { ok: true, runtimeBindingId: heldBindingId };
+      if (heldBindingId !== undefined) {
+        return {
+          ok: true,
+          stored: prevalidatedStored?.stored ?? false,
+          runtimeBindingId: heldBindingId,
+          executionGeneration: prevalidatedStored?.executionGeneration,
+        };
+      }
+      if (prevalidatedStored !== undefined) {
+        return {
+          ok: true,
+          stored: prevalidatedStored.stored,
+          runtimeBindingId: prevalidatedStored.runtimeBindingId,
+          executionGeneration: prevalidatedStored.executionGeneration,
+        };
+      }
       try {
         const stored = await this.#readStoredExecution(runId, { strict: true });
-        return { ok: true, runtimeBindingId: stored.runtimeBindingId };
+        return {
+          ok: true,
+          stored: stored.stored,
+          runtimeBindingId: stored.runtimeBindingId,
+          executionGeneration: stored.executionGeneration,
+        };
       } catch {
         // Fail closed when the stored binding cannot be read or parsed so we never issue an
-        // unbound cancellation or unbound remote abort against a bound execution.
+        // unbound cancellation or unbound remote abort against a bound or foreign execution.
         return { ok: false };
       }
     };
     const verifyNotStillSuspended = async (
       bindingId: string | undefined,
+      expectedGeneration?: string,
+      wasStored = false,
     ): Promise<'clear' | 'suspended' | 'foreign' | 'indeterminate'> => {
       try {
         const snapshot = await this.executionEngine.loadRunSnapshot(runId);
-        if (!snapshot) return 'clear';
+        if (!snapshot) {
+          // If a stored legacy unbound row vanished before verification, we cannot prove a
+          // bare-runId remote abort targets that execution rather than a replacement.
+          return bindingId === undefined && wasStored ? 'foreign' : 'clear';
+        }
         const snapshotInput = getDurableWorkflowInput(snapshot);
         if (
           !snapshotInput ||
@@ -14459,10 +14571,12 @@ export class Agent<
           snapshotInput.runId !== runId ||
           typeof snapshotInput.agentId !== 'string' ||
           snapshotInput.agentId !== this.id ||
-          (bindingId === undefined && snapshotInput.runtimeBindingId !== undefined)
+          (bindingId === undefined &&
+            (snapshotInput.runtimeBindingId !== undefined ||
+              (wasStored && (!expectedGeneration || snapshot.executionGeneration !== expectedGeneration))))
         ) {
-          // A replacement belonging to a different agent (or a newly bound execution replacing a
-          // legacy unbound snapshot) must never authorize an unbound remote abort.
+          // A replacement belonging to a different agent, a newly bound execution, or a different
+          // legacy generation must never authorize an unbound remote abort.
           return 'foreign';
         }
         const stillSuspended =
@@ -14479,9 +14593,13 @@ export class Agent<
       if (!wasParked) notifyBestEffortBoundRemoteAbort();
       // The runtime closes only a storage-backed parked run, through `closeStoredRun`.
       const canceled = await (parkedCancel ??
-        this.cancelParkedExecution(runId, heldBindingId, { expectedAgentId: this.id }));
+        this.cancelParkedExecution(runId, heldBindingId, { strictIdentity: heldStrictIdentity }));
       if (!canceled) {
-        const verification = await verifyNotStillSuspended(heldBindingId);
+        const verification = await verifyNotStillSuspended(
+          heldBindingId,
+          prevalidatedStored?.executionGeneration,
+          prevalidatedStored?.stored ?? false,
+        );
         if (verification !== 'clear') {
           // Storage still holds this execution `suspended` (for example, a non-concurrent adapter
           // lacking atomic execution-generation snapshot guards) or verification failed.
@@ -14504,14 +14622,25 @@ export class Agent<
     try {
       const bindingResult = await readBindingStrictly();
       if (!bindingResult.ok) return false;
-      const { runtimeBindingId } = bindingResult;
-      const canceled = await this.cancelParkedExecution(runId, runtimeBindingId, { expectedAgentId: this.id });
+      const { stored, runtimeBindingId, executionGeneration } = bindingResult;
+      const strictIdentity = {
+        expectedAgentId: this.id,
+        ...(runtimeBindingId === undefined ? { requireUnbound: true } : {}),
+        ...(executionGeneration !== undefined ? { expectedExecutionGeneration: executionGeneration } : {}),
+      };
+      const canceled = await this.cancelParkedExecution(runId, runtimeBindingId, { strictIdentity });
+      if (canceled && runtimeBindingId === undefined) {
+        // Confirmed storage cancellation already stopped the parked legacy unbound execution.
+        // Never follow up with a bare-runId remote abort that could target a subsequent
+        // replacement execution reusing `runId`.
+        return true;
+      }
       if (!canceled) {
-        const verification = await verifyNotStillSuspended(runtimeBindingId);
+        const verification = await verifyNotStillSuspended(runtimeBindingId, executionGeneration, stored);
         if (verification !== 'clear') {
           // Storage refused to cancel the parked execution (e.g. unsupported non-concurrent adapter)
-          // or verification failed. Do not ask the parked run's remote abort listener to falsely
-          // confirm cancellation while the stored row may still be `suspended`.
+          // or verification failed / observed a foreign replacement. Do not ask a remote abort
+          // listener to confirm cancellation.
           return false;
         }
       }

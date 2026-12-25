@@ -85,7 +85,7 @@ export function createDurableBackgroundTaskCheckStep() {
       // Fork: only a bound run hears bound aborts here; an unbound run listens from its model and tool steps.
       if (pubsub && runtimeBindingId) {
         try {
-          await ensureRemoteAbortListener(pubsub, runId, runtimeBindingId, params.mastra);
+          await ensureRemoteAbortListener(pubsub, runId, runtimeBindingId, params.mastra, undefined, agentId);
         } catch (error) {
           params.mastra?.getLogger?.()?.warn?.('Failed to subscribe to cross-process abort requests', {
             runId,

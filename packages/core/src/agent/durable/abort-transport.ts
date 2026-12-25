@@ -184,9 +184,13 @@ export async function ensureRemoteAbortListener(
   runtimeBindingId?: string,
   mastra?: Mastra,
   deadline?: RunDeadline,
+  agentId?: string,
 ): Promise<void> {
   let entry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
-  if (entry?.isPlaceholder && runtimeBindingId) entry.runtimeBindingId = runtimeBindingId;
+  if (entry?.isPlaceholder) {
+    if (runtimeBindingId) entry.runtimeBindingId = runtimeBindingId;
+    if (agentId && !entry.agentId) entry.agentId = agentId;
+  }
   if (!entry && runtimeBindingId && isRuntimeBindingRetired(runtimeBindingId)) return;
 
   if (!entry) {
@@ -195,7 +199,7 @@ export async function ensureRemoteAbortListener(
     // permanently deaf to remote aborts, so seed a minimal entry instead. It is
     // marked as a placeholder (and carries no model) so `resolveRuntimeDependencies`
     // still rebuilds the real runtime state into it rather than trusting it.
-    entry = { isPlaceholder: true, runtimeBindingId } as RunRegistryEntry;
+    entry = { isPlaceholder: true, runtimeBindingId, ...(agentId ? { agentId } : {}) } as RunRegistryEntry;
     abortListenerSeeds.add(entry);
     if (!setRunRegistryEntry(runId, entry, mastra)) return;
   }

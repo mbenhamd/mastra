@@ -635,6 +635,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
             typedInput.runtimeBindingId,
             mastra,
             readRunDeadline(params.requestContext),
+            typedInput.agentId,
           );
         } catch (error) {
           ownership?.throwIfLost();

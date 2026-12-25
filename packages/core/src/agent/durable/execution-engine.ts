@@ -585,10 +585,18 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
    * is left alone, also when it takes the id between the read and the write: the write is bound to the execution
    * generation it read. Without a binding the abort named only the id, so it cancels the run parked under it now.
    */
-  async cancelParkedRun(runId: string, runtimeBindingId?: string, expectedAgentId?: string): Promise<boolean> {
+  async cancelParkedRun(
+    runId: string,
+    runtimeBindingId?: string,
+    strictIdentity?: {
+      expectedAgentId?: string;
+      expectedExecutionGeneration?: string;
+      requireUnbound?: boolean;
+    },
+  ): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
     if (!workflowsStore) return false;
-    return this.#cancelParkedRow(workflowsStore, DurableStepIds.AGENTIC_LOOP, runId, runtimeBindingId, expectedAgentId);
+    return this.#cancelParkedRow(workflowsStore, DurableStepIds.AGENTIC_LOOP, runId, runtimeBindingId, strictIdentity);
   }
 
   async #cancelParkedRow(
@@ -596,7 +604,11 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     workflowName: string,
     runId: string,
     runtimeBindingId: string | undefined,
-    expectedAgentId?: string,
+    strictIdentity?: {
+      expectedAgentId?: string;
+      expectedExecutionGeneration?: string;
+      requireUnbound?: boolean;
+    },
   ): Promise<boolean> {
     const concurrent = workflowsStore.supportsConcurrentUpdates();
     for (let attempt = 0; attempt < MAX_CANCEL_PARKED_RUN_ATTEMPTS; attempt++) {
@@ -608,11 +620,22 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
       const snapshot = run?.snapshot;
       if (snapshot?.status !== 'suspended') return false;
       const snapshotInput = getDurableWorkflowInput(snapshot);
-      if (expectedAgentId !== undefined && snapshotInput?.agentId !== expectedAgentId) {
-        return false;
+      if (strictIdentity?.expectedAgentId !== undefined) {
+        if (snapshotInput?.runId !== runId || snapshotInput?.agentId !== strictIdentity.expectedAgentId) {
+          return false;
+        }
       }
       const snapshotBindingId = snapshotInput?.runtimeBindingId;
+      if (strictIdentity?.requireUnbound && snapshotBindingId !== undefined) {
+        return false;
+      }
       if (runtimeBindingId !== undefined && snapshotBindingId !== runtimeBindingId) {
+        return false;
+      }
+      if (
+        strictIdentity?.expectedExecutionGeneration !== undefined &&
+        snapshot.executionGeneration !== strictIdentity.expectedExecutionGeneration
+      ) {
         return false;
       }
       if (!concurrent) {
@@ -621,9 +644,9 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
         // `persistWorkflowSnapshot` and the snapshot carries an executionGeneration; otherwise a
         // replacement suspended run reusing `runId` could be overwritten. Enforce this whenever
         // EITHER the caller supplied a binding, the stored snapshot itself is bound, OR strict
-        // agent-scoped cancellation (`expectedAgentId`) is requested (including legacy unbound
-        // snapshots, so a foreign replacement cannot be overwritten between read and persist).
-        if (runtimeBindingId !== undefined || snapshotBindingId !== undefined || expectedAgentId !== undefined) {
+        // identity cancellation (`strictIdentity`) is requested (including legacy unbound
+        // snapshots, so a foreign or newly bound replacement cannot be overwritten).
+        if (runtimeBindingId !== undefined || snapshotBindingId !== undefined || strictIdentity !== undefined) {
           if (
             !workflowsStore.supportsGuardedSnapshotWrites() ||
             !workflowsStore.supportsExecutionGenerationSnapshotWrites() ||
@@ -649,8 +672,8 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
           throw error;
         }
       }
-      if (expectedAgentId !== undefined && !snapshot.executionGeneration) {
-        // Strict agent-scoped cancellation requires an atomic execution-generation identity so a
+      if (strictIdentity !== undefined && !snapshot.executionGeneration) {
+        // Strict identity cancellation requires an atomic execution-generation identity so a
         // foreign unbound replacement landing between read and update cannot be overwritten.
         return false;
       }

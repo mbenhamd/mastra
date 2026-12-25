@@ -7967,10 +7967,7 @@ export class AgentThreadStreamRuntime {
     const preparedRun = state.preparedRunsById.get(runId);
     const registeredRecord = state.threadRunsById.get(runId);
     if (options.expectedAgentId !== undefined) {
-      const ownerAgentId =
-        registeredRecord?.agent.id ??
-        state.reservedAgentIdsByRunId.get(runId) ??
-        state.inflightIdleAgentIdsByRunId.get(runId);
+      const ownerAgentId = this.#resolveLocalRunAgentId(state, runId);
       if (ownerAgentId !== undefined && ownerAgentId !== options.expectedAgentId) {
         return false;
       }
@@ -8985,14 +8982,27 @@ export class AgentThreadStreamRuntime {
     return this.#getState(pubsub).threadRunsById.get(runId)?.runtimeBindingId;
   }
 
-  /** The agent id owning the registered, reserved, or in-flight idle thread run of `runId`, if known. */
+  /** Resolve the owning agent id for any locally tracked run (registered, prepared, reserved, inflight, or pending idle). */
+  #resolveLocalRunAgentId(state: AgentThreadRuntimeState, runId: string): string | undefined {
+    const registeredAgentId = state.threadRunsById.get(runId)?.agent.id;
+    if (registeredAgentId !== undefined) return registeredAgentId;
+    const preparedAgentId = state.preparedRunsById.get(runId)?.abortHandoff?.agent.id;
+    if (preparedAgentId !== undefined) return preparedAgentId;
+    const reservedAgentId = state.reservedAgentIdsByRunId.get(runId);
+    if (reservedAgentId !== undefined) return reservedAgentId;
+    const inflightAgentId = state.inflightIdleAgentIdsByRunId.get(runId);
+    if (inflightAgentId !== undefined) return inflightAgentId;
+    const pendingIdleKey = state.pendingIdleThreadKeysByRunId.get(runId);
+    if (pendingIdleKey !== undefined) {
+      const pendingItem = state.pendingIdleSignalsByThread.get(pendingIdleKey)?.find(item => item.runId === runId);
+      if (pendingItem?.agent?.id !== undefined) return pendingItem.agent.id;
+    }
+    return undefined;
+  }
+
+  /** The agent id owning any locally tracked run (registered, prepared, reserved, inflight, or pending idle) of `runId`, if known. */
   getThreadRunAgentId(runId: string, pubsub?: PubSub): string | undefined {
-    const state = this.#getState(pubsub);
-    return (
-      state.threadRunsById.get(runId)?.agent.id ??
-      state.reservedAgentIdsByRunId.get(runId) ??
-      state.inflightIdleAgentIdsByRunId.get(runId)
-    );
+    return this.#resolveLocalRunAgentId(this.#getState(pubsub), runId);
   }
 
   hasThreadRun(runId: string, pubsub?: PubSub): boolean {

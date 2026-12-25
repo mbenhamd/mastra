@@ -392,12 +392,20 @@ async function listenForRunAbort(
   mastra: Mastra | undefined,
   requestContext: RequestContext,
   logger: { warn?: (...args: any[]) => void } | undefined,
+  agentId?: string,
 ): Promise<void> {
   const entry = getRunRegistryEntry(runId, mastra);
   // A signal with no controller behind it is wired to its owner; arming would replace it.
   if (entry?.abortSignal && !entry.abortController) return;
   try {
-    await ensureRemoteAbortListener(pubsub, runId, entry?.runtimeBindingId, mastra, readRunDeadline(requestContext));
+    await ensureRemoteAbortListener(
+      pubsub,
+      runId,
+      entry?.runtimeBindingId,
+      mastra,
+      readRunDeadline(requestContext),
+      agentId ?? entry?.agentId,
+    );
   } catch (error) {
     logger?.warn?.('Failed to subscribe to cross-process abort requests', {
       runId,
@@ -1079,6 +1087,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           runtimeBindingId,
           mastra as Mastra | undefined,
           readRunDeadline(requestContext),
+          initData.agentId,
         ).catch(error => {
           logger?.warn?.('Failed to subscribe to cross-process abort requests', {
             runId,
@@ -1148,7 +1157,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         // Subscribing arms the run's abort signal at once, but the subscription can take seconds to be
         // confirmed (a missing membership acknowledgement), so the step waits for it only until it stops.
         const listening = pubsub
-          ? listenForRunAbort(pubsub, runId, mastra as Mastra | undefined, requestContext, logger)
+          ? listenForRunAbort(pubsub, runId, mastra as Mastra | undefined, requestContext, logger, initData.agentId)
           : undefined;
         const runSignal = getRunRegistryEntry(runId, mastra as Mastra | undefined)?.abortSignal;
         const stopSignal = rebuildStopSignal(params.abortSignal, runSignal, ownership);
@@ -2713,6 +2722,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             runtimeBindingId,
             mastra as Mastra | undefined,
             readRunDeadline(requestContext),
+            initData.agentId,
           );
           registryEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined) ?? registryEntry;
         } catch (error) {

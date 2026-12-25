@@ -147,6 +147,8 @@ export function createDurableLLMMappingStep() {
             _runId,
             durableInitData.runtimeBindingId,
             mastra as Mastra | undefined,
+            undefined,
+            durableInitData.agentId,
           );
         } catch (error) {
           (mastra as Mastra | undefined)?.getLogger?.()?.warn?.('Failed to subscribe to cross-process abort requests', {

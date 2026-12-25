@@ -56,19 +56,17 @@ export async function verifyRunLease(
   if (!runId) return;
   if (scope !== undefined) {
     const candidates = Array.isArray(scope) ? scope : [scope];
-    let matchedScope = false;
     for (const candidate of candidates) {
       if (!candidate) continue;
       const resolver = scopeResolvers.get(candidate);
       if (!resolver) continue;
-      matchedScope = true;
+      // The first registered scope is authoritative for this execution/runtime:
+      // never continue to subsequent scopes (e.g. a Mastra-wide pubsub) or the
+      // process-global map when the originating runtime has no fence for `runId`.
       const fence = resolver(runId);
-      if (fence) {
-        await fence();
-        return;
-      }
+      if (fence) await fence();
+      return;
     }
-    if (matchedScope) return;
   }
   await fences.get(runId)?.();
 }
