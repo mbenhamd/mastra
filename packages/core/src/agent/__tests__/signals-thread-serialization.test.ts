@@ -168,9 +168,28 @@ describe('Agent signals: thread serialization', () => {
         'A same-agent contender must not wait in waitForCrossAgentThreadRun',
       );
 
+      // However, waitForThreadRunReservation MUST NOT rotate the thread away from the actively
+      // executing resumed segment even though sibling tool call `call-2` remains suspended.
+      let contenderRotated = false;
+      const contenderWait = runtime
+        .waitForThreadRunReservation(
+          { runId: 'contender-during-partial-resume', memory: options.memory },
+          pubsub,
+          agent.id,
+          agent,
+        )
+        .then(() => {
+          contenderRotated = true;
+        });
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(contenderRotated).toBe(false);
+      expect(runtime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe(runId);
+
       resumed.status = 'success';
       output.status = 'success';
       finishRun();
+      await withTimeout(contenderWait, 'Contender should unblock once the partially resumed run completes');
+      expect(contenderRotated).toBe(true);
     });
 
     it('still waits on a different-agent running record', async () => {

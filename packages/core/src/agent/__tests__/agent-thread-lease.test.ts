@@ -1511,4 +1511,427 @@ describe('registerRun thread lease', () => {
       sub3.unsubscribe();
     }
   });
+
+  it('reconciles a transferred lease when a partial resume wins mid-transfer, rejects expired takeover grants past lease TTL, and keeps polling across repeated missing workflow rows until the suspended row appears', async () => {
+    const pubsub = new ControlledLeasePubSub();
+    const runtime = new AgentThreadStreamRuntime();
+    const resourceId = 'res-late-ttl-missing';
+
+    // 1. Partial resume wins while local parked-owner transferLease is pending -> lease is handed
+    // back to the running predecessor and the contender waits instead of rotating the thread away.
+    const tPartial = 'thread-partial-race';
+    const kPartial = [resourceId, tPartial].join(AGENT_THREAD_KEY_SEPARATOR);
+    const agentP = { id: 'agent-partial-race' } as Agent<any, any, any, any>;
+    const runP = 'partial-race-run';
+    let finishP!: () => void;
+    const doneP = new Promise<void>(resolve => {
+      finishP = resolve;
+    });
+    let partsP!: ReadableStreamDefaultController<unknown>;
+    const outP = {
+      runId: runP,
+      status: 'running',
+      fullStream: new ReadableStream({
+        start(controller) {
+          partsP = controller;
+        },
+      }),
+      _waitUntilFinished: () => doneP,
+    } as any;
+    const publishSpyP = vi.spyOn(pubsub, 'publish');
+    const regP = runtime.registerRun(
+      agentP,
+      outP,
+      { runId: runP, memory: { thread: tPartial, resource: resourceId } },
+      pubsub,
+      { continuation: 'across-suspension' },
+    );
+    partsP.enqueue({ type: 'tool-call-approval', runId: runP, payload: { toolCallId: 'c1', toolName: 'one' } });
+    partsP.enqueue({ type: 'tool-call-approval', runId: runP, payload: { toolCallId: 'c2', toolName: 'two' } });
+    await vi.waitFor(() =>
+      expect(
+        publishSpyP.mock.calls.filter(([, event]) => (event as any).data?.part?.type === 'tool-call-approval'),
+      ).toHaveLength(2),
+    );
+    publishSpyP.mockRestore();
+    await waitForCondition(() => pubsub.owners.get(kPartial) !== undefined);
+    outP.status = 'suspended';
+    await waitForCondition(() => runtime.isRunParked(runP, pubsub));
+    const originalOwnerP = pubsub.owners.get(kPartial)!;
+
+    let atPartialTransfer!: () => void;
+    const partialTransferEntered = new Promise<void>(resolve => {
+      atPartialTransfer = resolve;
+    });
+    let releasePartialTransfer!: (won: boolean) => void;
+    const partialTransferGate = new Promise<boolean>(resolve => {
+      releasePartialTransfer = resolve;
+    });
+    const origTransfer = pubsub.transferLease.bind(pubsub);
+    let interceptPartial = true;
+    const partialSpy = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+      if (interceptPartial && k === kPartial) {
+        interceptPartial = false;
+        pubsub.owners.set(k, to);
+        atPartialTransfer();
+        return await partialTransferGate;
+      }
+      return origTransfer(k, from, to, ttl);
+    });
+    try {
+      let contenderDone = false;
+      const contender = runtime
+        .waitForThreadRunReservation(
+          { runId: 'contender-after-partial-race', memory: { thread: tPartial, resource: resourceId } },
+          pubsub,
+          agentP.id,
+          agentP,
+        )
+        .then(() => {
+          contenderDone = true;
+        });
+      await partialTransferEntered;
+
+      // Partial resume arrives while contender's transferLease is pending.
+      const resumedSeg = { runId: runP, status: 'running', consumeStream: async () => {} } as any;
+      expect(
+        runtime.continueRun(
+          agentP,
+          resumedSeg,
+          { runId: runP, memory: { thread: tPartial, resource: resourceId }, toolCallId: 'c1' } as any,
+          pubsub,
+        ),
+      ).toBe(true);
+
+      releasePartialTransfer(true);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      // Contender must NOT have rotated the thread away, and the lease must be handed back to originalOwnerP.
+      expect(contenderDone).toBe(false);
+      expect(runtime.getActiveThreadRunId({ resourceId, threadId: tPartial }, pubsub)).toBe(runP);
+      expect(pubsub.owners.get(kPartial)).toBe(originalOwnerP);
+
+      resumedSeg.status = 'success';
+      outP.status = 'success';
+      partsP.close();
+      finishP();
+      await regP;
+      await contender;
+      expect(contenderDone).toBe(true);
+    } finally {
+      releasePartialTransfer(false);
+      partialSpy.mockRestore();
+    }
+
+    // 2a. Delayed LOCAL parked-owner transfer acknowledgement arriving past lease TTL while another
+    // process took the thread must NOT install renewal, adopt the lease, or touch the foreign winner.
+    const tLateLocal = 'thread-late-ttl-local';
+    const kLateLocal = [resourceId, tLateLocal].join(AGENT_THREAD_KEY_SEPARATOR);
+    const localLateAgent = { id: 'agent-late-ttl-local' } as Agent<any, any, any, any>;
+    const localParkedRun = 'local-late-ttl-run';
+    const localForeignOwner = `mastra-thread-owner:${JSON.stringify(['other-local-winner', 'other-host', 'lw1'])}`;
+    let finishLocalLate!: () => void;
+    const doneLocalLate = new Promise<void>(resolve => {
+      finishLocalLate = resolve;
+    });
+    const outLocalLate = {
+      runId: localParkedRun,
+      status: 'running',
+      fullStream: new ReadableStream({
+        start(controller) {
+          controller.enqueue({
+            type: 'tool-call-approval',
+            runId: localParkedRun,
+            payload: { toolCallId: 'c-late-local', toolName: 'confirm' },
+          });
+          controller.close();
+        },
+      }),
+      _waitUntilFinished: () => doneLocalLate,
+    } as any;
+    const regLocalLate = runtime.registerRun(
+      localLateAgent,
+      outLocalLate,
+      { runId: localParkedRun, memory: { thread: tLateLocal, resource: resourceId } },
+      pubsub,
+    );
+    outLocalLate.status = 'suspended';
+    finishLocalLate();
+    await regLocalLate;
+    await waitForCondition(
+      () => runtime.isRunParked(localParkedRun, pubsub) && pubsub.owners.get(kLateLocal) !== undefined,
+    );
+
+    let localClockOffset = 0;
+    const realDateNowLocal = Date.now;
+    const localNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realDateNowLocal() + localClockOffset);
+    let atLocalLateTransfer!: () => void;
+    const localLateTransferEntered = new Promise<void>(resolve => {
+      atLocalLateTransfer = resolve;
+    });
+    let releaseLocalLateTransfer!: (won: boolean) => void;
+    const localLateTransferGate = new Promise<boolean>(resolve => {
+      releaseLocalLateTransfer = resolve;
+    });
+    let holdLocalLateTransfer = true;
+    const localLateTransferSpy = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+      if (holdLocalLateTransfer && k === kLateLocal) {
+        holdLocalLateTransfer = false;
+        atLocalLateTransfer();
+        return await localLateTransferGate;
+      }
+      return origTransfer(k, from, to, ttl);
+    });
+    try {
+      const localLateAbort = new AbortController();
+      let localLateTookOver = false;
+      const localLateWait = runtime
+        .waitForThreadRunReservation(
+          {
+            runId: 'expired-local-grant-contender',
+            memory: { thread: tLateLocal, resource: resourceId },
+            abortSignal: localLateAbort.signal,
+          },
+          pubsub,
+          localLateAgent.id,
+          localLateAgent,
+        )
+        .then(() => {
+          localLateTookOver = true;
+        });
+      await localLateTransferEntered;
+
+      localClockOffset = runtime.threadLeaseTtlMs + 5_000;
+      pubsub.owners.set(kLateLocal, localForeignOwner);
+      releaseLocalLateTransfer(true);
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(localLateTookOver).toBe(false);
+      expect(pubsub.owners.get(kLateLocal)).toBe(localForeignOwner);
+      localLateAbort.abort(new Error('done-local'));
+      await expect(localLateWait).rejects.toThrow('done-local');
+    } finally {
+      releaseLocalLateTransfer(false);
+      localLateTransferSpy.mockRestore();
+      localNowSpy.mockRestore();
+    }
+
+    // 2b. Delayed remote transfer acknowledgement arriving past lease TTL while another process took
+    // the thread must NOT install renewal or claim the thread.
+    const tLate = 'thread-late-ttl';
+    const kLate = [resourceId, tLate].join(AGENT_THREAD_KEY_SEPARATOR);
+    const topicLate = `agent.thread-stream.${encodeURIComponent(resourceId)}%00${encodeURIComponent(tLate)}`;
+    const parkedLate = 'remote-late-ttl-run';
+    const ownerLate = `mastra-thread-owner:${JSON.stringify([parkedLate, 'remote-host', 's1'])}`;
+    const foreignOwner = `mastra-thread-owner:${JSON.stringify(['other-winner-run', 'other-host', 'w1'])}`;
+    const lateAgent = {
+      id: 'agent-late-ttl',
+      getMastraInstance: () => ({
+        getStorage: () => ({
+          getStore: async (name: string) =>
+            name === 'workflows'
+              ? {
+                  loadWorkflowRunStatus: async ({ workflowName, runId }: any) =>
+                    workflowName === 'durable-agentic-loop' && runId === parkedLate ? 'suspended' : null,
+                  getWorkflowRunById: async ({ workflowName, runId }: any) =>
+                    workflowName === 'durable-agentic-loop' && runId === parkedLate
+                      ? {
+                          runId,
+                          snapshot: {
+                            status: 'suspended',
+                            context: { input: { __workflowKind: 'durable-agent', agentId: 'agent-late-ttl' } },
+                          },
+                        }
+                      : null,
+                  supportsRunFencing: async () => true,
+                  getRunOwnership: async () => null,
+                }
+              : undefined,
+        }),
+      }),
+    } as unknown as Agent<any, any, any, any>;
+
+    const subLate = await runtime.subscribeToThread(lateAgent, { resourceId, threadId: tLate }, pubsub);
+    let clockOffset = 0;
+    const realDateNow = Date.now;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realDateNow() + clockOffset);
+    let atLateTransfer!: () => void;
+    const lateTransferEntered = new Promise<void>(resolve => {
+      atLateTransfer = resolve;
+    });
+    let releaseLateTransfer!: (won: boolean) => void;
+    const lateTransferGate = new Promise<boolean>(resolve => {
+      releaseLateTransfer = resolve;
+    });
+    let holdLateTransfer = true;
+    const lateTransferSpy = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+      if (holdLateTransfer && k === kLate) {
+        holdLateTransfer = false;
+        atLateTransfer();
+        return await lateTransferGate;
+      }
+      return origTransfer(k, from, to, ttl);
+    });
+    try {
+      pubsub.owners.set(kLate, ownerLate);
+      await pubsub.publish(topicLate, {
+        type: 'run-registered',
+        runId: parkedLate,
+        data: {
+          type: 'run-registered',
+          runId: parkedLate,
+          streamId: 'late-s1',
+          streamSeq: 1,
+          sourceId: 'remote-host',
+          leaseOwner: ownerLate,
+          agentId: 'agent-late-ttl',
+        },
+      });
+      await pubsub.publish(topicLate, {
+        type: 'run-suspended',
+        runId: parkedLate,
+        data: { type: 'run-suspended', runId: parkedLate, streamId: 'late-s1', leaseOwner: ownerLate },
+      });
+      await waitForCondition(
+        () => runtime.getActiveThreadRunId({ resourceId, threadId: tLate }, pubsub) === parkedLate,
+      );
+      await nextTick();
+
+      const lateAbort = new AbortController();
+      let lateTookOver = false;
+      const lateWait = runtime
+        .waitForThreadRunReservation(
+          {
+            runId: 'expired-grant-contender',
+            memory: { thread: tLate, resource: resourceId },
+            abortSignal: lateAbort.signal,
+          },
+          pubsub,
+          lateAgent.id,
+          lateAgent,
+        )
+        .then(() => {
+          lateTookOver = true;
+        });
+      await lateTransferEntered;
+
+      // Advance clock past TTL and let another process take the expired lease before the ack arrives.
+      clockOffset = runtime.threadLeaseTtlMs + 5_000;
+      pubsub.owners.set(kLate, foreignOwner);
+      releaseLateTransfer(true);
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      // Must NOT have adopted the expired grant or touched the foreign winner's lease.
+      expect(lateTookOver).toBe(false);
+      expect(pubsub.owners.get(kLate)).toBe(foreignOwner);
+      lateAbort.abort(new Error('done'));
+      await expect(lateWait).rejects.toThrow('done');
+    } finally {
+      releaseLateTransfer(false);
+      lateTransferSpy.mockRestore();
+      nowSpy.mockRestore();
+      subLate.unsubscribe();
+    }
+
+    // 3. Delayed ordinary subscriber + repeated missing workflow rows: stall the ordinary subscriber's
+    // `run-suspended` storage read behind a gate so `suspendedRunIds` is guaranteed unset while the
+    // private waiter wakes directly from `run-suspended`, observes 3 consecutive `missing` reads after
+    // `sawSuspendedSignal` resets, and completes takeover once the 4th read finds the owned suspended row.
+    const tMissing = 'thread-missing-rows';
+    const kMissing = [resourceId, tMissing].join(AGENT_THREAD_KEY_SEPARATOR);
+    const topicMissing = `agent.thread-stream.${encodeURIComponent(resourceId)}%00${encodeURIComponent(tMissing)}`;
+    const parkedMissing = 'remote-missing-rows-run';
+    const ownerMissing = `mastra-thread-owner:${JSON.stringify([parkedMissing, 'remote-host', 'm1'])}`;
+    let releaseOrdinarySubRead!: () => void;
+    const ordinarySubReadGate = new Promise<void>(resolve => {
+      releaseOrdinarySubRead = resolve;
+    });
+    let stallFirstRead = true;
+    let missingReadsRemaining = 3;
+    let missingCalls = 0;
+    const missingAgent = {
+      id: 'agent-missing-rows',
+      getMastraInstance: () => ({
+        getStorage: () => ({
+          getStore: async (name: string) =>
+            name === 'workflows'
+              ? {
+                  loadWorkflowRunStatus: async ({ workflowName, runId }: any) => {
+                    if (workflowName !== 'durable-agentic-loop' || runId !== parkedMissing) return null;
+                    if (stallFirstRead) {
+                      stallFirstRead = false;
+                      await ordinarySubReadGate;
+                      return 'suspended';
+                    }
+                    missingCalls += 1;
+                    if (missingReadsRemaining > 0) {
+                      missingReadsRemaining -= 1;
+                      return null;
+                    }
+                    return 'suspended';
+                  },
+                  getWorkflowRunById: async ({ workflowName, runId }: any) =>
+                    workflowName === 'durable-agentic-loop' && runId === parkedMissing && missingReadsRemaining === 0
+                      ? {
+                          runId,
+                          snapshot: {
+                            status: 'suspended',
+                            context: { input: { __workflowKind: 'durable-agent', agentId: 'agent-missing-rows' } },
+                          },
+                        }
+                      : null,
+                  supportsRunFencing: async () => true,
+                  getRunOwnership: async () => null,
+                }
+              : undefined,
+        }),
+      }),
+    } as unknown as Agent<any, any, any, any>;
+
+    const subMissing = await runtime.subscribeToThread(missingAgent, { resourceId, threadId: tMissing }, pubsub);
+    try {
+      pubsub.owners.set(kMissing, ownerMissing);
+      await pubsub.publish(topicMissing, {
+        type: 'run-registered',
+        runId: parkedMissing,
+        data: {
+          type: 'run-registered',
+          runId: parkedMissing,
+          streamId: 'm-s1',
+          streamSeq: 1,
+          sourceId: 'remote-host',
+          leaseOwner: ownerMissing,
+          agentId: 'agent-missing-rows',
+        },
+      });
+      await waitForCondition(
+        () => runtime.getActiveThreadRunId({ resourceId, threadId: tMissing }, pubsub) === parkedMissing,
+      );
+
+      const missingTakeover = runtime.waitForThreadRunReservation(
+        { runId: 'takeover-after-missing-rows', memory: { thread: tMissing, resource: resourceId } },
+        pubsub,
+        missingAgent.id,
+        missingAgent,
+      );
+      await nextTick();
+
+      // Publish run-suspended: ordinary subscriber stalls on its first read (`suspendedRunIds` stays false),
+      // while the private waiter wakes, sees 3 consecutive `missing` reads, and keeps polling until read #4 succeeds.
+      await pubsub.publish(topicMissing, {
+        type: 'run-suspended',
+        runId: parkedMissing,
+        data: { type: 'run-suspended', runId: parkedMissing, streamId: 'm-s1', leaseOwner: ownerMissing },
+      });
+      await missingTakeover;
+      expect(missingCalls).toBeGreaterThanOrEqual(4);
+      expect(runtime.getActiveThreadRunId({ resourceId, threadId: tMissing }, pubsub)).toBe(
+        'takeover-after-missing-rows',
+      );
+      runtime.releaseThreadRunReservation('takeover-after-missing-rows', pubsub);
+      await waitForCondition(() => pubsub.owners.get(kMissing) === undefined);
+    } finally {
+      releaseOrdinarySubRead();
+      subMissing.unsubscribe();
+    }
+  });
 });

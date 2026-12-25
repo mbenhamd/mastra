@@ -14385,6 +14385,30 @@ export class Agent<
           () => undefined,
         ),
     });
+    const notifyBestEffortBoundRemoteAbort = () => {
+      if (heldBindingId) {
+        void this.requestBoundRemoteAbort(runId, heldBindingId).catch(() => {
+          // Best-effort remote notification; local abort/cancellation already settled and any failure was logged.
+        });
+      } else if (!this.#isRunIdReboundFrom(runId, undefined)) {
+        void publishAbortRequest(pubsub, runId).catch(error => {
+          this.logger.warn(`[Agent:${this.id}] failed to publish abort request`, { runId, error });
+        });
+      }
+    };
+    const readBindingStrictly = async (): Promise<
+      { ok: true; runtimeBindingId: string | undefined } | { ok: false }
+    > => {
+      if (heldBindingId !== undefined) return { ok: true, runtimeBindingId: heldBindingId };
+      try {
+        const stored = await this.#readStoredExecution(runId);
+        return { ok: true, runtimeBindingId: stored.runtimeBindingId };
+      } catch {
+        // Fail closed when the stored binding cannot be read so we never issue an unbound cancellation
+        // or unbound remote abort against a bound execution.
+        return { ok: false };
+      }
+    };
     const verifyNotStillSuspended = async (
       bindingId: string | undefined,
     ): Promise<'clear' | 'suspended' | 'indeterminate'> => {
@@ -14402,7 +14426,7 @@ export class Agent<
     };
     if (held) {
       abortCapturedLocalExecution();
-      if (!wasParked) void this.requestBoundRemoteAbort(runId, heldBindingId, undefined, heldBindingId === undefined);
+      if (!wasParked) notifyBestEffortBoundRemoteAbort();
       // The runtime closes only a storage-backed parked run, through `closeStoredRun`.
       const canceled = await (parkedCancel ?? this.cancelParkedExecution(runId, heldBindingId));
       if (!canceled) {
@@ -14414,18 +14438,22 @@ export class Agent<
           return false;
         }
         if (wasParked) {
-          const runtimeBindingId = heldBindingId ?? (await this.#resolveStoredRuntimeBindingId(runId));
+          const bindingResult = await readBindingStrictly();
+          if (!bindingResult.ok) return false;
+          const { runtimeBindingId } = bindingResult;
           if (heldBindingId !== undefined && this.#isRunIdReboundFrom(runId, heldBindingId)) return false;
           return runtimeBindingId
             ? requestBoundAcknowledgedAbort(pubsub, runId, runtimeBindingId)
             : requestAcknowledgedAbort(pubsub, runId);
         }
       }
-      if (wasParked) void this.requestBoundRemoteAbort(runId, heldBindingId, undefined, heldBindingId === undefined);
+      if (wasParked) notifyBestEffortBoundRemoteAbort();
       return true;
     }
     try {
-      const runtimeBindingId = heldBindingId ?? (await this.#resolveStoredRuntimeBindingId(runId));
+      const bindingResult = await readBindingStrictly();
+      if (!bindingResult.ok) return false;
+      const { runtimeBindingId } = bindingResult;
       const canceled = await this.cancelParkedExecution(runId, runtimeBindingId);
       if (!canceled) {
         const verification = await verifyNotStillSuspended(runtimeBindingId);

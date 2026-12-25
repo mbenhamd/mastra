@@ -1174,11 +1174,29 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           expect(workflows.supportsGuardedSnapshotWrites()).toBe(true);
           expect(workflows.supportsExecutionGenerationDeletes()).toBe(true);
           expect(await (agent as any).executionEngine.cancelParkedRun(runId, bindingA)).toBe(false);
+          // Even when the caller supplies no runtimeBindingId, a bound stored snapshot must STILL
+          // enforce execution-generation snapshot write support on non-concurrent stores.
+          expect(await (agent as any).executionEngine.cancelParkedRun(runId, undefined)).toBe(false);
           expect(persistSpy).not.toHaveBeenCalled();
           expect(await storedStatus()).toBe('suspended');
           // Acknowledged abort must NOT report success while storage refuses cancellation and keeps the run suspended.
           expect(await agent.__abortRunAcknowledged(runId)).toBe(false);
           expect(await storedStatus()).toBe('suspended');
+
+          // A transient failure on the initial binding read on an unheld server must fail closed
+          // rather than falling through to an unbound cancellation on a non-concurrent store.
+          await onOtherServer(async other => {
+            const getRunSpy = vi
+              .spyOn(workflows, 'getWorkflowRunById')
+              .mockRejectedValueOnce(new Error('transient binding read failure'));
+            try {
+              expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              expect(persistSpy).not.toHaveBeenCalled();
+              expect(await storedStatus()).toBe('suspended');
+            } finally {
+              getRunSpy.mockRestore();
+            }
+          });
 
           // Acknowledged abort must ALSO fail closed (not trust the parked abort listener) when the
           // follow-up snapshot verification read throws a storage error while the row stays suspended.

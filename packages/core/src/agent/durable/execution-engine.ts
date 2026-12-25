@@ -605,15 +605,17 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
       const run = await this.#loadRow(workflowsStore, workflowName, runId);
       const snapshot = run?.snapshot;
       if (snapshot?.status !== 'suspended') return false;
-      if (runtimeBindingId !== undefined && getDurableWorkflowInput(snapshot)?.runtimeBindingId !== runtimeBindingId) {
+      const snapshotBindingId = getDurableWorkflowInput(snapshot)?.runtimeBindingId;
+      if (runtimeBindingId !== undefined && snapshotBindingId !== runtimeBindingId) {
         return false;
       }
       if (!concurrent) {
         // Without atomic concurrent updates, canceling a bound execution via snapshot upsert is
         // only safe when the store explicitly guarantees atomic BOTH status and execution-generation
         // guards on `persistWorkflowSnapshot` and the snapshot carries an executionGeneration;
-        // otherwise a replacement suspended run reusing `runId` could be overwritten.
-        if (runtimeBindingId !== undefined) {
+        // otherwise a replacement suspended run reusing `runId` could be overwritten. Enforce this
+        // whenever EITHER the caller supplied a binding OR the stored snapshot itself is bound.
+        if (runtimeBindingId !== undefined || snapshotBindingId !== undefined) {
           if (
             !workflowsStore.supportsGuardedSnapshotWrites() ||
             !workflowsStore.supportsExecutionGenerationSnapshotWrites() ||
