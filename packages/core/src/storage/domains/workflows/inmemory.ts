@@ -3416,9 +3416,10 @@ export class WorkflowsInMemory extends WorkflowsStorage {
         value: 'value' in descriptor ? descriptor.value : descriptor.get?.call(opts),
       });
     }
-    const clonedPatch = cloneRunData(stateOptions);
     const record = storageVersion === 1 ? undefined : this.db.workflowRunHeaders.get(key);
     if (record) {
+      // Clone only for the storage-v2 branch so storage-v1 does not evaluate patch getters twice.
+      const clonedPatch = cloneRunData(stateOptions);
       // Assert fence and guard predicates AFTER caller getters on `opts` and nested patch values
       // have been materialized, so synchronous reentrancy during cloning cannot mutate a fenced header.
       this.assertFence(fence, runId, 'updateWorkflowState');
@@ -3641,18 +3642,20 @@ export class WorkflowsInMemory extends WorkflowsStorage {
       expectedCancelRequest,
       ...patch
     } = opts;
-    const materializedExpectedStatus = Array.isArray(expectedStatus) ? [...expectedStatus] : expectedStatus;
+    const pinnedExpectedCancelRequest = pinWorkflowCasGuardValue(expectedCancelRequest);
+    const pinnedExpectedStatus = pinWorkflowCasGuardValue(expectedStatus);
     const clonedPatch = cloneRunData(patch);
-    // Re-assert fence and verify live header after materializing all caller getters and nested patch values.
+    // Re-assert fence and verify live header after materializing all caller getters (including
+    // nested `expectedCancelRequest` properties) and nested patch values.
     this.assertFence(fence, runId, 'updateWorkflowRunHeader');
     const liveRecord = this.db.workflowRunHeaders.get(key);
     if (!liveRecord || liveRecord !== record) return;
     if (
       !matchesExpectedWorkflowState(liveRecord.header, {
-        expectedStatus: materializedExpectedStatus,
+        expectedStatus: pinnedExpectedStatus,
         expectedExecutionGeneration,
         expectedLifecycleResumeAttempt,
-        expectedCancelRequest,
+        expectedCancelRequest: pinnedExpectedCancelRequest,
       })
     )
       return;
@@ -4466,6 +4469,15 @@ export class WorkflowsInMemory extends WorkflowsStorage {
             second.headerStatus !== first.headerStatus ||
             second.headerGeneration !== first.headerGeneration ||
             second.headerGuardedId !== first.headerGuardedId))
+      ) {
+        return;
+      }
+      // Verify live map entries and fence once more AFTER the second guard read completed,
+      // in case an accessor replaced a row or revoked the fence during the second evaluation.
+      this.assertFence(fence, runId, 'deleteWorkflowRunById');
+      if (
+        (storageVersion !== 2 && this.db.workflows.get(key) !== second.storedV1) ||
+        (storageVersion !== 1 && this.db.workflowRunHeaders.get(key) !== second.storedV2)
       ) {
         return;
       }

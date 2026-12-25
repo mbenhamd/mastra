@@ -6,6 +6,7 @@ import type { Mastra } from '../../mastra';
 import type { ObservabilityContext } from '../../observability';
 import type { RequestContext } from '../../request-context';
 import type { MemoryStorage, WorkflowsStorage } from '../../storage';
+import { WorkflowStaleSnapshotPersistError } from '../../storage/workflow-snapshot-handoff';
 import { isUndispatched } from '../../workflows/evented/helpers';
 import { warnProcessLocalServerCache, warnUnsupportedEventedSetup } from '../../workflows/evented/setup-warning';
 import type { ShouldPersistSnapshotFn, WorkflowRunState, WorkflowRunStatus } from '../../workflows/types';
@@ -608,14 +609,35 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
         return false;
       }
       if (!concurrent) {
-        const written = await workflowsStore.persistWorkflowSnapshot({
-          workflowName,
-          runId,
-          resourceId: run?.persisted.resourceId,
-          snapshot: { ...snapshot, status: 'canceled' },
-          expectedStatus: 'suspended',
-        });
-        return written !== false;
+        // Without atomic concurrent updates, canceling a bound execution via snapshot upsert is
+        // only safe when the store atomically enforces BOTH status and execution-generation guards
+        // and the snapshot carries an executionGeneration; otherwise a replacement suspended run
+        // reusing `runId` could be overwritten with a canceled snapshot of the prior run.
+        if (runtimeBindingId !== undefined) {
+          if (
+            !workflowsStore.supportsGuardedSnapshotWrites() ||
+            !workflowsStore.supportsExecutionGenerationDeletes() ||
+            !snapshot.executionGeneration
+          ) {
+            return false;
+          }
+        }
+        try {
+          const written = await workflowsStore.persistWorkflowSnapshot({
+            workflowName,
+            runId,
+            resourceId: run?.persisted.resourceId,
+            snapshot: { ...snapshot, status: 'canceled' },
+            expectedStatus: 'suspended',
+            ...(snapshot.executionGeneration !== undefined
+              ? { expectedExecutionGeneration: snapshot.executionGeneration }
+              : {}),
+          });
+          return written !== false;
+        } catch (error) {
+          if (error instanceof WorkflowStaleSnapshotPersistError) return false;
+          throw error;
+        }
       }
       const updated = await workflowsStore.updateWorkflowState({
         workflowName,
@@ -652,7 +674,7 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
   async deleteStoppedRun(
     runId: string,
     runtimeBindingId: string,
-    { guardedOnly = false }: { guardedOnly?: boolean } = {},
+    { guardedOnly = false, beforeDelete }: { guardedOnly?: boolean; beforeDelete?: () => Promise<boolean> } = {},
   ): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
     if (!workflowsStore) return false;
@@ -709,6 +731,9 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
         continue;
       }
       if (guardedOnly && snapshot.status !== 'canceled') continue;
+      if (beforeDelete && !(await beforeDelete())) {
+        return false;
+      }
       await workflowsStore.deleteWorkflowRunById({
         runId: rowRunId,
         workflowName,

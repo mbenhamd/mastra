@@ -634,6 +634,8 @@ type DurableThreadStart = {
   beginWrite?: () => (() => void) | undefined;
   /** Registers an exact-owner cleanup to run immediately if aborted before release. */
   onAbortCleanup?: (cleanup: () => Promise<void>) => void;
+  /** Defers a teardown hook to run after in-flight preparation writes settle and before the reservation releases. */
+  deferAfterPendingWrites?: (hook: () => Promise<void>) => boolean;
   /** Detaches this attempt's abort tracker once the attempt registers or settles. */
   finish?: () => void;
 };
@@ -1402,8 +1404,8 @@ export class Agent<
   #storedVersionApplied = false;
   #pubsub?: PubSub;
   #inheritedPubSub?: PubSub;
-  /** In-flight parked-run cancellation settlements keyed by runtimeBindingId ?? runId. */
-  readonly #inFlightParkedCancels = new Map<string, Promise<unknown>>();
+  /** Active parked-run cancellation / abort-terminal barriers keyed by runtimeBindingId ?? runId. */
+  readonly #inFlightParkedCancels = new Map<string, Set<Promise<void>>>();
   /**
    * The agent the shared `AgentThreadStreamRuntime` addresses for this agent's
    * signal, message, and subscription APIs. Defaults to `this`. See
@@ -14012,12 +14014,12 @@ export class Agent<
     // deletion paths (`#deleteAbortedSuspendedRun`, `cancelFencedSuspendedRun`) always wait
     // for cancellation + signal close + terminal publication before freeing the run ID.
     let settleInFlight!: () => void;
-    const prevInFlight = this.#inFlightParkedCancels.get(executionKey);
     const barrier = new Promise<void>(resolve => {
       settleInFlight = resolve;
     });
-    const combined = prevInFlight ? prevInFlight.catch(() => {}).then(() => barrier) : barrier;
-    this.#inFlightParkedCancels.set(executionKey, combined);
+    const barriers = this.#inFlightParkedCancels.get(executionKey) ?? new Set<Promise<void>>();
+    barriers.add(barrier);
+    this.#inFlightParkedCancels.set(executionKey, barriers);
     try {
       if (segment) await this.#storedRunSettledBy(runId, segment);
       if (!(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId))) return false;
@@ -14042,8 +14044,35 @@ export class Agent<
       return true;
     } finally {
       settleInFlight();
-      if (this.#inFlightParkedCancels.get(executionKey) === combined) {
-        this.#inFlightParkedCancels.delete(executionKey);
+      const current = this.#inFlightParkedCancels.get(executionKey);
+      if (current) {
+        current.delete(barrier);
+        if (current.size === 0) this.#inFlightParkedCancels.delete(executionKey);
+      }
+    }
+  }
+
+  /** Wait until all parked-run cancel/terminal barriers for `executionKey` (other than `excludeBarrier`) settle. */
+  async #waitForParkedCancelBarriers(
+    runId: string,
+    runtimeBindingId: string | undefined,
+    excludeBarrier?: Promise<void>,
+  ): Promise<boolean> {
+    const executionKey = runtimeBindingId ?? runId;
+    for (;;) {
+      const barriers = this.#inFlightParkedCancels.get(executionKey);
+      const pendingCancels = barriers ? [...barriers].filter(b => b !== excludeBarrier) : [];
+      const pendingTerminal = this.#durableRuntime.pendingCanceledRunTerminal(runId, runtimeBindingId);
+      if (pendingCancels.length === 0 && !pendingTerminal) return true;
+      if (pendingCancels.length > 0) {
+        await Promise.allSettled(pendingCancels);
+      }
+      if (pendingTerminal) {
+        try {
+          await pendingTerminal;
+        } catch {
+          return false;
+        }
       }
     }
   }
@@ -14054,25 +14083,17 @@ export class Agent<
   }
 
   /** Delete the rows of a parked durable execution an abort stopped, and this process's instance of it. */
-  async #deleteStoppedRun(runId: string, runtimeBindingId: string, options?: { guardedOnly?: boolean }): Promise<void> {
-    const executionKey = runtimeBindingId ?? runId;
-    // Wait until every in-flight local parked cancellation and abort terminal publication for
-    // this exact execution has settled before freeing the public run ID. If an in-flight terminal
-    // publication rejects, retain the canceled row for retry.
-    for (;;) {
-      const pendingCancel = this.#inFlightParkedCancels.get(executionKey);
-      const pendingTerminal = this.#durableRuntime.pendingCanceledRunTerminal(runId, runtimeBindingId);
-      if (!pendingCancel && !pendingTerminal) break;
-      if (pendingCancel) await pendingCancel.catch(() => {});
-      if (pendingTerminal) {
-        try {
-          await pendingTerminal;
-        } catch {
-          return;
-        }
-      }
-    }
-    const stopped = await this.executionEngine.deleteStoppedRun(runId, runtimeBindingId, options);
+  async #deleteStoppedRun(
+    runId: string,
+    runtimeBindingId: string,
+    options?: { guardedOnly?: boolean; excludeBarrier?: Promise<void> },
+  ): Promise<void> {
+    const waitBeforeDelete = () => this.#waitForParkedCancelBarriers(runId, runtimeBindingId, options?.excludeBarrier);
+    if (!(await waitBeforeDelete())) return;
+    const stopped = await this.executionEngine.deleteStoppedRun(runId, runtimeBindingId, {
+      guardedOnly: options?.guardedOnly,
+      beforeDelete: waitBeforeDelete,
+    });
     if (stopped && !this.#isRunIdReboundFrom(runId, runtimeBindingId)) this.forgetStoppedRun(runId);
   }
 
@@ -19393,16 +19414,29 @@ export class Agent<
    * nothing about it. A failure is logged, since the caller is reporting the refusal.
    */
   protected async cancelFencedSuspendedRun(runId: string): Promise<void> {
+    let settleFencedBarrier: (() => void) | undefined;
+    let fencedBarrier: Promise<void> | undefined;
+    let executionKey: string | undefined;
     try {
       const snapshot = await this.executionEngine.loadRunSnapshot(runId);
       const runtimeBindingId = getDurableWorkflowInput(snapshot)?.runtimeBindingId;
       if (!agentThreadStreamRuntime.isResumeFenced(runId, this.#runPubSub(runId), runtimeBindingId)) return;
-      const executionKey = runtimeBindingId ?? runId;
+      executionKey = runtimeBindingId ?? runId;
+      // Hold an active barrier across cancellation AND terminal publication so a concurrent
+      // direct abort (`#deleteAbortedSuspendedRun` -> `#deleteStoppedRun`) cannot delete the
+      // canceled row before the abort terminal finishes publishing.
+      fencedBarrier = new Promise<void>(resolve => {
+        settleFencedBarrier = resolve;
+      });
+      const barriers = this.#inFlightParkedCancels.get(executionKey) ?? new Set<Promise<void>>();
+      barriers.add(fencedBarrier);
+      this.#inFlightParkedCancels.set(executionKey, barriers);
+
       let canceledSnapshot = snapshot?.status === 'canceled' ? snapshot : undefined;
       if (!canceledSnapshot) {
         const canceled = await this.cancelParkedExecution(runId, runtimeBindingId);
         // Wait for any concurrent local cancel (signal close + terminal publication) before checking storage.
-        await this.#inFlightParkedCancels.get(executionKey)?.catch(() => {});
+        await this.#waitForParkedCancelBarriers(runId, runtimeBindingId, fencedBarrier);
         if (canceled) {
           canceledSnapshot = snapshot ? { ...snapshot, status: 'canceled' as const } : undefined;
         } else {
@@ -19415,7 +19449,7 @@ export class Agent<
           canceledSnapshot = latest;
         }
       } else {
-        await this.#inFlightParkedCancels.get(executionKey)?.catch(() => {});
+        await this.#waitForParkedCancelBarriers(runId, runtimeBindingId, fencedBarrier);
       }
       // Always ensure the shared abort terminal has finished publishing before freeing the run ID.
       // This is a fast no-op if the winning cancel already published, joins if still in flight,
@@ -19428,10 +19462,22 @@ export class Agent<
         canceledWrite ? this.#canceledRunTerminal(runId, canceledWrite) : undefined,
       );
       if (runtimeBindingId !== undefined) {
-        await this.#deleteStoppedRun(runId, runtimeBindingId, { guardedOnly: true });
+        await this.#deleteStoppedRun(runId, runtimeBindingId, {
+          guardedOnly: true,
+          excludeBarrier: fencedBarrier,
+        });
       }
     } catch (error) {
       this.#mastra?.getLogger?.()?.warn?.(`Failed to cancel aborted suspended run ${runId}`, { runId, error });
+    } finally {
+      settleFencedBarrier?.();
+      if (executionKey && fencedBarrier) {
+        const current = this.#inFlightParkedCancels.get(executionKey);
+        if (current) {
+          current.delete(fencedBarrier);
+          if (current.size === 0) this.#inFlightParkedCancels.delete(executionKey);
+        }
+      }
     }
   }
 
@@ -19577,6 +19623,7 @@ export class Agent<
       isAborted: preparationAbort.isAborted,
       beginWrite: preparationAbort.beginWrite,
       onAbortCleanup: preparationAbort.onAbortCleanup,
+      deferAfterPendingWrites: preparationAbort.deferAfterPendingWrites,
       finish: preparationAbort.finish,
     };
     try {
@@ -19668,7 +19715,14 @@ export class Agent<
       });
     } catch (error) {
       // The run never started: drop its owner record rather than leave it behind.
-      await executionFence.settle(async () => {});
+      // If an abort-triggered marker close is still in flight, keep the execution claim
+      // held until that close finishes and settle it before releasing the thread reservation.
+      const deferred = thread.deferAfterPendingWrites?.(async () => {
+        await executionFence.settle(async () => {});
+      });
+      if (!deferred) {
+        await executionFence.settle(async () => {});
+      }
       throw error;
     }
 

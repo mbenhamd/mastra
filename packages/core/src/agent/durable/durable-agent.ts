@@ -805,6 +805,8 @@ interface ThreadStartReservation {
   beginWrite?: () => (() => void) | undefined;
   /** Registers an exact-owner cleanup that runs immediately if preparation is aborted before release. */
   onAbortCleanup?: (cleanup: () => Promise<void>) => void;
+  /** Defers a teardown hook to run after in-flight preparation writes settle and before the reservation releases. */
+  deferAfterPendingWrites?: (hook: () => Promise<void>) => boolean;
   /** Detaches this attempt's abort tracker once the attempt registers or exits. */
   finish?: () => void;
 }
@@ -5066,6 +5068,7 @@ export class DurableAgent<
     let executionFence: ExecutionFence | undefined;
     let startReservation: ThreadStartReservation | undefined;
     const claimRequestContext = options?.requestContext ?? new RequestContext();
+    let releaseRunIdDeferred = false;
     try {
       const prepared = this.#preparedExecutions.get(allocatedRunId)?.preparation;
       if (prepared) {
@@ -5185,10 +5188,28 @@ export class DurableAgent<
       startReservation?.release?.();
       startReservation?.finish?.();
       // The run never started: drop its owner record rather than leave it behind.
-      await executionFence?.settle(async () => {});
+      // If an abort-triggered marker close is still in flight, keep the execution claim
+      // and run-id reservation held until that close finishes and settle both before the
+      // thread reservation releases.
+      const releaseRunId = releaseRunIdReservation;
+      const fenceToSettle = executionFence;
+      const deferred = startReservation?.deferAfterPendingWrites?.(async () => {
+        try {
+          await fenceToSettle?.settle(async () => {});
+        } finally {
+          releaseRunId?.();
+        }
+      });
+      if (deferred) {
+        releaseRunIdDeferred = true;
+      } else {
+        await executionFence?.settle(async () => {});
+      }
       throw error;
     } finally {
-      releaseRunIdReservation?.();
+      if (!releaseRunIdDeferred) {
+        releaseRunIdReservation?.();
+      }
     }
 
     if (!preparation || !executionFence) throw new Error('Durable execution preparation did not complete.');
@@ -5620,6 +5641,7 @@ export class DurableAgent<
       isAborted: preparationAbort.isAborted,
       beginWrite: preparationAbort.beginWrite,
       onAbortCleanup: preparationAbort.onAbortCleanup,
+      deferAfterPendingWrites: preparationAbort.deferAfterPendingWrites,
       finish: preparationAbort.finish,
     };
   }
@@ -7707,6 +7729,7 @@ export class DurableAgent<
     let executionFence: ExecutionFence | undefined;
     let startReservation: ThreadStartReservation | undefined;
     const claimRequestContext = options?.requestContext ?? new RequestContext();
+    let releaseRunIdDeferred = false;
     try {
       if (options?.runId !== undefined) {
         await this.#assertPublicAgentResumePreflight({
@@ -7761,10 +7784,28 @@ export class DurableAgent<
       startReservation?.release?.();
       startReservation?.finish?.();
       // The run never started: drop its owner record rather than leave it behind.
-      await executionFence?.settle(async () => {});
+      // If an abort-triggered marker close is still in flight, keep the execution claim
+      // and run-id reservation held until that close finishes and settle both before the
+      // thread reservation releases.
+      const releaseRunId = releaseRunIdReservation;
+      const fenceToSettle = executionFence;
+      const deferred = startReservation?.deferAfterPendingWrites?.(async () => {
+        try {
+          await fenceToSettle?.settle(async () => {});
+        } finally {
+          releaseRunId?.();
+        }
+      });
+      if (deferred) {
+        releaseRunIdDeferred = true;
+      } else {
+        await executionFence?.settle(async () => {});
+      }
       throw error;
     } finally {
-      releaseRunIdReservation?.();
+      if (!releaseRunIdDeferred) {
+        releaseRunIdReservation?.();
+      }
     }
 
     const { runId, messageId, workflowInput, registryEntry, messageList, threadId, resourceId } = preparation;

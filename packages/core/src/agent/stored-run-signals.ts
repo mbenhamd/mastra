@@ -45,6 +45,17 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
   const followUpInputs = new Map<string, Set<string>>();
   /** Per thread key, stored signals that belong to one run (`ifActive.expireWithRun`), with owner and locality. */
   const runScoped = new Map<string, Map<string, { ownerKey: string; remote: boolean }>>();
+  /** Bounded LRU of remotely terminated owners (`${key}\0${ownerKey}`) so delayed insert acks cannot resurrect them. */
+  const retiredRemoteOwners = new Set<string>();
+  const retiredOwnerKey = (key: string, ownerKey: string) => `${key}\0${ownerKey}`;
+  const rememberRetiredRemoteOwner = (key: string, ownerKey: string) => {
+    const entry = retiredOwnerKey(key, ownerKey);
+    retiredRemoteOwners.delete(entry);
+    retiredRemoteOwners.add(entry);
+    if (retiredRemoteOwners.size > maxEndedRuns) {
+      retiredRemoteOwners.delete(retiredRemoteOwners.values().next().value!);
+    }
+  };
 
   const settlePreRunWaiters = (runId: string): void => {
     const waiters = preRunSignalWaiters.get(runId);
@@ -245,15 +256,20 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       followUpInputs.get(key)?.delete(signalId);
     },
 
-    /** Notes that the stored signal expires with the execution `ownerKey`. */
-    noteRunScoped(key: string, signalId: string, ownerKey: string, remote = false): void {
+    /** Notes that the stored signal expires with the execution `ownerKey`. Returns `false` if a remote owner was already retired. */
+    noteRunScoped(key: string, signalId: string, ownerKey: string, remote = false): boolean {
+      if (remote && retiredRemoteOwners.has(retiredOwnerKey(key, ownerKey))) {
+        return false;
+      }
       const ids = runScoped.get(key) ?? new Map<string, { ownerKey: string; remote: boolean }>();
       ids.set(signalId, { ownerKey, remote });
       runScoped.set(key, ids);
+      return true;
     },
 
     /** Drops sender-side run-scoped tracking entries for an execution that terminated remotely. */
     forgetRunScopedOwner(key: string, ownerKey: string): void {
+      rememberRetiredRemoteOwner(key, ownerKey);
       const ids = runScoped.get(key);
       if (!ids) return;
       for (const [id, entry] of ids) {
@@ -301,6 +317,7 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       endOfRunChecks.clear();
       followUpInputs.clear();
       runScoped.clear();
+      retiredRemoteOwners.clear();
     },
   };
 }

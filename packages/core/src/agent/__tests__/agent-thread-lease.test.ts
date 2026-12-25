@@ -720,4 +720,156 @@ describe('registerRun thread lease', () => {
       sub.unsubscribe();
     }
   });
+
+  it('retries same-agent takeover when a remote parked run claim releases after initial check and keeps lease transfer abortable', async () => {
+    const pubsub = new ControlledLeasePubSub();
+    const observerRuntime = new AgentThreadStreamRuntime();
+    const resourceId = 'res-remote-retry';
+    const threadId = 'thread-remote-retry';
+    const key = [resourceId, threadId].join(AGENT_THREAD_KEY_SEPARATOR);
+    const topic = `agent.thread-stream.${encodeURIComponent(resourceId)}%00${encodeURIComponent(threadId)}`;
+    const parkedRunId = 'remote-parked-live-claim';
+    const remoteOwner = `mastra-thread-owner:${JSON.stringify([parkedRunId, 'remote-parked-retry-nonce'])}`;
+    pubsub.owners.set(key, remoteOwner);
+
+    // Simulate a live workflow ownership claim that releases after 100ms while the remote lease stays held.
+    let claimLive = true;
+    const agentA = {
+      id: 'agent-a',
+      getMastraInstance: () => ({
+        getStorage: () => ({
+          getStore: async (name: string) =>
+            name === 'workflows'
+              ? {
+                  loadWorkflowRunStatus: async ({ workflowName, runId }: any) =>
+                    workflowName === 'durable-agentic-loop' && runId === parkedRunId ? 'suspended' : null,
+                  getWorkflowRunById: async ({ workflowName, runId }: any) =>
+                    workflowName === 'durable-agentic-loop' && runId === parkedRunId
+                      ? {
+                          runId,
+                          snapshot: {
+                            status: 'suspended',
+                            context: { input: { __workflowKind: 'durable-agent', agentId: 'agent-a' } },
+                          },
+                        }
+                      : null,
+                  supportsRunFencing: async () => true,
+                  getRunOwnership: async ({ runId }: any) =>
+                    runId === parkedRunId && claimLive
+                      ? {
+                          runId: parkedRunId,
+                          ownerId: 'remote-owner',
+                          generation: 1,
+                          live: true,
+                          expiresAt: new Date(Date.now() + 60_000),
+                        }
+                      : null,
+                }
+              : undefined,
+        }),
+      }),
+    } as unknown as Agent<any, any, any, any>;
+    const sub = await observerRuntime.subscribeToThread(agentA, { resourceId, threadId }, pubsub);
+
+    try {
+      await pubsub.publish(topic, {
+        type: 'run-registered',
+        runId: parkedRunId,
+        data: {
+          type: 'run-registered',
+          runId: parkedRunId,
+          streamId: 'remote-parked-retry-stream',
+          streamSeq: 1,
+          sourceId: 'remote-host',
+          leaseOwner: remoteOwner,
+          agentId: 'agent-a',
+        },
+      });
+      await pubsub.publish(topic, {
+        type: 'run-suspended',
+        runId: parkedRunId,
+        data: {
+          type: 'run-suspended',
+          runId: parkedRunId,
+          streamId: 'remote-parked-retry-stream',
+          leaseOwner: remoteOwner,
+        },
+      });
+      await vi.waitFor(() =>
+        expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe(parkedRunId),
+      );
+
+      // 1. Aborting during a pending transferLease rejects promptly and releases any late win.
+      let releaseSlowTransfer!: (won: boolean) => void;
+      const slowTransfer = new Promise<boolean>(resolve => {
+        releaseSlowTransfer = resolve;
+      });
+      let transferStarted!: () => void;
+      const atTransfer = new Promise<void>(resolve => {
+        transferStarted = resolve;
+      });
+      const origTransfer = pubsub.transferLease.bind(pubsub);
+      let stallTransferOnce = true;
+      let capturedLateOwner: string | undefined;
+      const transferSpy = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+        if (stallTransferOnce) {
+          stallTransferOnce = false;
+          capturedLateOwner = to;
+          transferStarted();
+          const won = await slowTransfer;
+          if (won) pubsub.owners.set(k, to);
+          return won;
+        }
+        return origTransfer(k, from, to, ttl);
+      });
+
+      try {
+        claimLive = false;
+        const abortCtrl = new AbortController();
+        const abortedWait = observerRuntime.waitForThreadRunReservation(
+          {
+            runId: 'aborted-transfer-run',
+            memory: { thread: threadId, resource: resourceId },
+            abortSignal: abortCtrl.signal,
+          },
+          pubsub,
+          'agent-a',
+          agentA,
+        );
+        await atTransfer;
+        abortCtrl.abort(new Error('abort during lease transfer'));
+        await expect(abortedWait).rejects.toThrow('abort during lease transfer');
+        // Late transfer win must release under its exact owner token.
+        releaseSlowTransfer(true);
+        await vi.waitFor(() => expect(pubsub.owners.get(key)).not.toBe(capturedLateOwner));
+      } finally {
+        transferSpy.mockRestore();
+      }
+
+      // 2. Transient live claim followed by claim release completes same-agent takeover without deadlock.
+      pubsub.owners.set(key, remoteOwner);
+      claimLive = true;
+      setTimeout(() => {
+        claimLive = false;
+      }, 100);
+
+      const freshOptions = {
+        runId: 'same-agent-after-claim-release',
+        memory: { thread: threadId, resource: resourceId },
+      };
+      await observerRuntime.waitForCrossAgentThreadRun(agentA, freshOptions, pubsub, false);
+      await observerRuntime.waitForThreadRunReservation(freshOptions, pubsub, 'agent-a', agentA);
+      const release = observerRuntime.reserveRun(freshOptions, pubsub, 'agent-a');
+      expect(release).toBeDefined();
+      try {
+        expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe(
+          'same-agent-after-claim-release',
+        );
+      } finally {
+        release?.();
+      }
+    } finally {
+      sub.unsubscribe();
+    }
+  });
 });

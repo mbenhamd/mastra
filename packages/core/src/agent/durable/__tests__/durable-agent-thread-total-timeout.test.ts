@@ -10,6 +10,7 @@ import type { LanguageModelV2 } from '@ai-sdk/provider-v5';
 import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-sdk-v5/test';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
+import { MastraTimeoutError } from '../../../loop/timeout';
 import { Mastra } from '../../../mastra';
 import { MockMemory } from '../../../memory/mock';
 import { InMemoryStore } from '../../../storage';
@@ -22,7 +23,7 @@ const THREAD = 'total-timeout-thread';
 const RESOURCE = 'total-timeout-resource';
 
 /** Hangs on the first call, answers every later one. */
-function hangThenAnswerModel() {
+function hangThenAnswerModel(onFirstCall?: () => void) {
   let calls = 0;
   const answer = async () => ({
     rawCall: { rawPrompt: null, rawSettings: {} },
@@ -37,7 +38,13 @@ function hangThenAnswerModel() {
     ]),
   });
   return new MockLanguageModelV2({
-    doStream: () => (++calls === 1 ? new Promise(() => {}) : answer()),
+    doStream: () => {
+      if (++calls === 1) {
+        onFirstCall?.();
+        return new Promise(() => {});
+      }
+      return answer();
+    },
   });
 }
 
@@ -111,11 +118,15 @@ describe('DurableAgent thread run with an exhausted totalMs (#30632)', () => {
       const threadId = `${THREAD}-tripwire-${mode}`;
       const resourceId = RESOURCE;
       const runId = `tripwire-timeout-${mode}-${crypto.randomUUID()}`;
+      let markFirstModelCall!: () => void;
+      const firstModelCallEntered = new Promise<void>(resolve => {
+        markFirstModelCall = resolve;
+      });
       const baseConfig = {
         id: `tripwire-timeout-agent-${mode}`,
         name: 'Tripwire Timeout Agent',
         instructions: 'You are a helpful agent.',
-        model: hangThenAnswerModel() as LanguageModelV2,
+        model: hangThenAnswerModel(markFirstModelCall) as LanguageModelV2,
         memory: new MockMemory({ storage }),
       };
       const agent: Agent<any, any, any> =
@@ -137,19 +148,30 @@ describe('DurableAgent thread run with an exhausted totalMs (#30632)', () => {
         });
         const memoryStore = (await storage.getStore('memory'))!;
         await expect.poll(() => memoryStore.getSignalRun({ threadId }), { timeout: 5_000 }).toBe(runId);
+        // Wait until the hanging model call is actually executing before setting tripwire so
+        // llm-execution does not short-circuit via pre-call tripwire handling instead of totalTimeout.
+        await firstModelCallEntered;
 
         // Simulate a tripwire having fired on the active run right before totalTimeout fires.
         const entry = getRunRegistryEntry(runId, mastra);
         expect(entry).toBeDefined();
         entry!.tripwire = { reason: 'guardrail tripwire' } as any;
 
+        let timeoutError: unknown;
         try {
-          for await (const _chunk of stream.fullStream) {
-            // Drain stream until totalTimeout terminates it.
+          for await (const chunk of stream.fullStream as AsyncIterable<any>) {
+            if (chunk?.type === 'error') {
+              timeoutError = chunk.payload?.error ?? chunk.error ?? timeoutError;
+            }
           }
-        } catch {
-          // Expected MastraTimeoutError rejection on stream drain.
+        } catch (error) {
+          timeoutError = error;
         }
+        expect(
+          timeoutError instanceof MastraTimeoutError ||
+            (timeoutError instanceof Error &&
+              (timeoutError.name === 'MastraTimeoutError' || /timed out/i.test(timeoutError.message))),
+        ).toBe(true);
         // Even with tripwire set, totalTimeout must still close the stored signal run marker.
         await expect.poll(() => memoryStore.getSignalRun({ threadId }), { timeout: 5_000 }).toBeNull();
       } finally {

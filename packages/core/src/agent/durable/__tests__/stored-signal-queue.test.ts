@@ -33,6 +33,7 @@ import { createSignal, mastraDBMessageToSignal } from '../../signals';
 import { expireRowWithRun } from '../../stored-signals';
 import { AgentThreadStreamRuntime, agentThreadStreamRuntime } from '../../thread-stream-runtime';
 import { agentThreadStreamKey, agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
+import { AgentStreamEventTypes } from '../constants';
 import { createEventedAgent } from '../create-evented-agent';
 import { evictLostRunRegistryEntry, globalRunRegistry } from '../run-registry';
 import { closeStoredSignalRun, durableRunSignalsStore, storedSignalDrain } from '../stored-signal-drain';
@@ -1625,11 +1626,11 @@ describe('drains of a storage-backed run', () => {
     let failedSite1 = false;
     const pubSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event, options) => {
       const serialized = JSON.stringify(event);
-      if (!failedSite2 && serialized.includes('VALID_SITE_2')) {
+      if (!failedSite2 && event.type === AgentStreamEventTypes.CHUNK && serialized.includes('VALID_SITE_2')) {
         failedSite2 = true;
         throw new Error('site 2 signal chunk publish failed');
       }
-      if (!failedSite1 && serialized.includes('VALID_SITE_1')) {
+      if (!failedSite1 && event.type === AgentStreamEventTypes.CHUNK && serialized.includes('VALID_SITE_1')) {
         failedSite1 = true;
         throw new Error('site 1 signal chunk publish failed');
       }
@@ -1644,6 +1645,8 @@ describe('drains of a storage-backed run', () => {
       await memoryStore.enqueuePendingSignal({ message: expired2, toRunId: stream.runId });
       const valid2 = agent.sendSignal({ type: 'user', contents: 'VALID_SITE_2' }, scope);
       await expect(valid2.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
+      // Must not have fired prematurely on user-message-presentation before the drain runs.
+      expect(failedSite2).toBe(false);
 
       toolGate.release();
       await done;
@@ -1662,7 +1665,11 @@ describe('drains of a storage-backed run', () => {
       const site1PubSub = new EventEmitterPubSub();
       const origSite1Publish = site1PubSub.publish.bind(site1PubSub);
       vi.spyOn(site1PubSub, 'publish').mockImplementation(async (topic, event, options) => {
-        if (!failedSite1 && JSON.stringify(event).includes('VALID_SITE_1')) {
+        if (
+          !failedSite1 &&
+          event.type === AgentStreamEventTypes.CHUNK &&
+          JSON.stringify(event).includes('VALID_SITE_1')
+        ) {
           failedSite1 = true;
           throw new Error('site 1 signal chunk publish failed');
         }
@@ -1718,6 +1725,8 @@ describe('drains of a storage-backed run', () => {
         await site1Store.enqueuePendingSignal({ message: expired1, toRunId: 'site1-run' });
         const valid1 = site1Agent.sendSignal({ type: 'user', contents: 'VALID_SITE_1' }, site1Scope);
         await expect(valid1.accepted).resolves.toEqual({ action: 'deliver', runId: 'site1-run' });
+        // Must not have fired prematurely on user-message-presentation before the drain runs.
+        expect(failedSite1).toBe(false);
 
         model2Held.release();
         for await (const _chunk of run1.fullStream) {
@@ -1798,6 +1807,40 @@ describe('drains of a storage-backed run', () => {
         input: { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-B' },
       });
       expect(resolvedNew?.store).toBe(storeB);
+
+      // P2 #7: an unbound legacy llm-execution step MUST NOT write completedStepsState into
+      // a stamped successor's globalRunRegistry entry under the same public runId.
+      const stampedEntry = globalRunRegistry.get(runId)!;
+      stampedEntry.timeoutTotalMs = 5_000;
+      const { createDurableLLMExecutionStep } = await import('../workflows/steps/llm-execution');
+      const { MessageList } = await import('../../message-list');
+      const llmStep = createDurableLLMExecutionStep();
+      const legacyMessages = new MessageList().add('LEGACY_UNBOUND_TRANSCRIPT', 'user').serialize();
+      await (llmStep as any)
+        .execute({
+          inputData: {
+            runId,
+            agentId: agent.id,
+            messages: legacyMessages,
+            previousSteps: [],
+            modelSettings: {},
+            maxSteps: 1,
+            stepNumber: 0,
+            methodType: 'stream',
+            state: scope,
+            // Deliberately omit runtimeBindingId (unbound legacy step).
+          },
+          mastra,
+          runId,
+          requestContext: new RequestContext(),
+          getInitData: () => ({}),
+          getStepResult: () => undefined,
+          suspend: async () => undefined,
+          setState: async () => undefined,
+          state: {},
+        })
+        .catch(() => undefined);
+      expect(stampedEntry.completedStepsState).toBeUndefined();
     } finally {
       globalRunRegistry.delete(runId);
     }

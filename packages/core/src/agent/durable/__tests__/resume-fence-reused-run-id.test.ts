@@ -1019,5 +1019,142 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
         }
       },
     );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'delays thread-bound direct abort deletion behind a winning fenced refusal terminal publication (agent.ts:14228 path)',
+      async () => {
+        const threadScope = { memory: { thread: `t-bound-race-${crypto.randomUUID()}`, resource: 'r-bound-race' } };
+        const stopped = await streamToApproval(agent, threadScope);
+        await suspensionStored();
+        const runPubSub = pubsub;
+        const publish = runPubSub.publish.bind(runPubSub);
+        let releaseTerminal!: () => void;
+        const terminalGate = new Promise<void>(resolve => {
+          releaseTerminal = resolve;
+        });
+        let terminalStarted = false;
+        const publishSpy = vi.spyOn(runPubSub, 'publish').mockImplementation(async (topic, event: any, options) => {
+          if (event?.type === 'abort' && !terminalStarted) {
+            terminalStarted = true;
+            await terminalGate;
+          }
+          return publish(topic, event, options);
+        });
+
+        const engineRef = (agent as any).executionEngine;
+        const origCancel = engineRef.cancelParkedRun.bind(engineRef);
+        let cancelCount = 0;
+        let firstCancelEntered!: () => void;
+        const atFirstCancel = new Promise<void>(resolve => {
+          firstCancelEntered = resolve;
+        });
+        let releaseFirstCancel!: () => void;
+        const firstCancelGate = new Promise<void>(resolve => {
+          releaseFirstCancel = resolve;
+        });
+        const cancelSpy = vi.spyOn(engineRef, 'cancelParkedRun').mockImplementation(async (...args: any[]) => {
+          cancelCount++;
+          if (cancelCount === 1) {
+            firstCancelEntered();
+            await firstCancelGate;
+          }
+          return origCancel(...args);
+        });
+
+        try {
+          // Thread-bound direct abort enters #deleteAbortedSuspendedRun -> #deleteStoppedRun -> deleteStoppedRun -> cancelParkedRun.
+          const stopping = stopped.abort();
+          await atFirstCancel;
+
+          // Concurrent fenced refusal enters cancelFencedSuspendedRun, wins cancelParkedRun, and stalls publishing abort terminal.
+          const refusal = answerOf(approve(agent, threadScope));
+          await vi.waitFor(() => expect(terminalStarted).toBe(true));
+
+          // Direct abort resumes inside deleteStoppedRun, sees canceled row, and must wait at beforeDelete barrier.
+          releaseFirstCancel();
+          await new Promise(resolve => setTimeout(resolve, 40));
+          expect(await storedStatus()).toBe('canceled');
+
+          releaseTerminal();
+          await stopping;
+          expect(await refusal).toBe('AGENT_RESUME_ABORTED_RUN');
+          expect(await storedRun()).toBeFalsy();
+        } finally {
+          releaseFirstCancel();
+          releaseTerminal();
+          cancelSpy.mockRestore();
+          publishSpy.mockRestore();
+          stopped.cleanup?.();
+        }
+      },
+    );
+
+    it.runIf(engine === 'native-default' && storageVersion === 1)(
+      'does not let a non-concurrent cancelParkedRun overwrite a replacement suspended run with stale executionGeneration',
+      async () => {
+        const parkedA = await streamToApproval();
+        await suspensionStored();
+        const workflows = (await storage.getStore('workflows'))!;
+        const rawA = (await storedRun())?.snapshot;
+        const snapA = typeof rawA === 'string' ? JSON.parse(rawA) : rawA;
+        expect(snapA?.status).toBe('suspended');
+        const bindingA = (snapA?.context?.input as { runtimeBindingId?: string } | undefined)?.runtimeBindingId!;
+        expect(bindingA).toBeTruthy();
+
+        const concurrentSpy = vi.spyOn(workflows, 'supportsConcurrentUpdates').mockReturnValue(false);
+        const origPersist = workflows.persistWorkflowSnapshot.bind(workflows);
+        let readCompleted!: () => void;
+        const atPersist = new Promise<void>(resolve => {
+          readCompleted = resolve;
+        });
+        let releasePersist!: () => void;
+        const persistGate = new Promise<void>(resolve => {
+          releasePersist = resolve;
+        });
+        let intercepted = false;
+        const persistSpy = vi.spyOn(workflows, 'persistWorkflowSnapshot').mockImplementation(async args => {
+          if (!intercepted && args.runId === runId && args.snapshot.status === 'canceled') {
+            intercepted = true;
+            readCompleted();
+            await persistGate;
+          }
+          return origPersist(args);
+        });
+
+        try {
+          const cancelA = (agent as any).executionEngine.cancelParkedRun(runId, bindingA);
+          await atPersist;
+
+          // Replace suspended A with suspended B (new executionGeneration and runtimeBindingId) before A's persist lands.
+          await origPersist({
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            runId,
+            snapshot: {
+              ...snapA!,
+              status: 'suspended',
+              executionGeneration: 'wfeg:replacement-b',
+              context: {
+                ...snapA!.context,
+                input: { ...(snapA!.context.input as Record<string, unknown>), runtimeBindingId: 'binding-b' },
+              },
+            },
+          });
+
+          releasePersist();
+          expect(await cancelA).toBe(false);
+
+          // Replacement suspended B must remain intact and NOT overwritten with canceled A.
+          const rawAfter = (await storedRun())?.snapshot;
+          const after = typeof rawAfter === 'string' ? JSON.parse(rawAfter) : rawAfter;
+          expect(after?.status).toBe('suspended');
+          expect(after?.executionGeneration).toBe('wfeg:replacement-b');
+        } finally {
+          releasePersist();
+          persistSpy.mockRestore();
+          concurrentSpy.mockRestore();
+          parkedA.cleanup?.();
+        }
+      },
+    );
   },
 );

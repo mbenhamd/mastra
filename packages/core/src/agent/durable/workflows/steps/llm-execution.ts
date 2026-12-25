@@ -1254,8 +1254,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
       // completed steps plus what was added between steps (completion-check feedback, signals).
       const rawDeadlineEntry = getRunRegistryEntry(runId, mastra as Mastra | undefined);
       const deadlineEntry =
-        rawDeadlineEntry &&
-        (typedInput.runtimeBindingId === undefined || rawDeadlineEntry.runtimeBindingId === typedInput.runtimeBindingId)
+        rawDeadlineEntry && rawDeadlineEntry.runtimeBindingId === typedInput.runtimeBindingId
           ? rawDeadlineEntry
           : undefined;
       if (deadlineEntry?.timeoutTotalMs) {

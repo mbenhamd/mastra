@@ -1693,6 +1693,145 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
       15_000,
     );
 
+    it.runIf(storesSignals)(
+      'refuses provisional registration on acquired:false with undefined owner or same-runId competing token without leaking save listeners or unregisteredStreamIds',
+      async () => {
+        const threadSaves = await import('../../thread-saves');
+        for (const refusal of [
+          { acquired: false as const, owner: undefined },
+          { acquired: false as const, owner: `run:${RUN_ID}:attempt:other-attempt` },
+        ]) {
+          const { agent, prompts, pubsub } = createServer();
+          const { resolveLeaseProvider } = await import('../../../events/pubsub');
+          const provider = resolveLeaseProvider(pubsub);
+          let failOnce = true;
+          const acquireSpy = vi.spyOn(provider, 'acquireLease').mockImplementation(async () => {
+            if (failOnce) {
+              failOnce = false;
+              return refusal;
+            }
+            return { acquired: true };
+          });
+          // Track every onThreadMessagesSaved listener added during the refused start and assert it unsubscribes.
+          let activeSaveListeners = 0;
+          const origOnSaved = threadSaves.onThreadMessagesSaved;
+          const saveSpy = vi.spyOn(threadSaves, 'onThreadMessagesSaved').mockImplementation((args, listener) => {
+            activeSaveListeners += 1;
+            const unsub = origOnSaved(args, listener);
+            let called = false;
+            return () => {
+              if (!called) {
+                called = true;
+                activeSaveListeners -= 1;
+              }
+              unsub();
+            };
+          });
+          // Skip pre-registration claimThreadLease refusal so the refusal hits registerRun itself.
+          const claimSpy = vi.spyOn(agentThreadStreamRuntime, 'claimThreadLease').mockResolvedValueOnce(undefined);
+          try {
+            await expect(agent.stream('Refused lease start', { runId: RUN_ID, memory: MEMORY })).rejects.toMatchObject({
+              name: 'AgentThreadLeaseConflictError',
+            });
+            // Workflow must not have launched on lease refusal.
+            expect(prompts).toEqual([]);
+            expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+            // Provisional failure must cancel its broadcast and detach its save listener immediately.
+            await vi.waitFor(() => expect(activeSaveListeners).toBe(0), { timeout: 5_000 });
+            // Retry succeeds cleanly once lease acquisition is allowed.
+            expect((await agent.generate('Recovered after lease refusal', { memory: MEMORY })).text).toBe('answered');
+          } finally {
+            saveSpy.mockRestore();
+            claimSpy.mockRestore();
+            acquireSpy.mockRestore();
+          }
+        }
+      },
+      15_000,
+    );
+
+    it.runIf(storesSignals)(
+      'holds reservation and execution claim while an abort-triggered marker close is stalled even if preparation throws first',
+      async () => {
+        const processorReached = gate();
+        const processorHeld = gate();
+        const closeReached = gate();
+        const closeHeld = gate();
+        let failFirst = true;
+        const { agent } = createServer({
+          inputProcessors: [
+            {
+              id: 'fail-before-close-finishes',
+              processInput: async ({ messages }) => {
+                if (!failFirst) return messages;
+                failFirst = false;
+                processorReached.release();
+                await processorHeld.promise;
+                throw new Error('preparation threw while marker close was stalled');
+              },
+            },
+          ],
+        });
+
+        const store = await memoryStore();
+        const origClose = store.closeSignalRun.bind(store);
+        let stallOnce = true;
+        const closeSpy = vi.spyOn(store, 'closeSignalRun').mockImplementation(async args => {
+          if (stallOnce && args.runId === RUN_ID) {
+            stallOnce = false;
+            closeReached.release();
+            await closeHeld.promise;
+          }
+          return origClose(args);
+        });
+
+        try {
+          const first = agent.stream('Aborted A', { runId: RUN_ID, memory: MEMORY });
+          await processorReached.promise;
+          expect(await signalRun()).toBe(RUN_ID);
+
+          // Abort A: triggers immediate closeSignalRun which stalls on closeHeld.
+          expect(agent.abortRunStream(RUN_ID)).toBe(true);
+          await closeReached.promise;
+
+          // Let preparation throw BEFORE closeSignalRun finishes.
+          processorHeld.release();
+          await expect(first).rejects.toThrow(
+            /preparation threw while marker close was stalled|Input processor error|aborted/i,
+          );
+
+          // Attempting to reuse the exact same public runId while A's closeSignalRun is STILL stalled
+          // must be refused (holding reservation + execution claim) rather than letting B open its marker,
+          // and a fresh turn on the same thread must also wait until A's delayed close finishes.
+          const setSpy = vi.spyOn(store, 'setSignalRun');
+          let nextTurn: Promise<{ text: string }> | undefined;
+          try {
+            await expect(agent.generate('Successor B too early', { runId: RUN_ID, memory: MEMORY })).rejects.toThrow(
+              /already reserved|already executing|already in use|conflict|in progress/i,
+            );
+            nextTurn = agent.generate('Successor B waiting on close', { memory: MEMORY });
+            expect(await isQuiet(nextTurn)).toBe(true);
+            expect(setSpy).not.toHaveBeenCalled();
+          } finally {
+            setSpy.mockRestore();
+          }
+
+          // Unblock A's delayed close: it closes A's marker cleanly, settles A's execution fence
+          // and run-id reservation, releases A's thread reservation, and nextTurn completes without
+          // A's delayed close clearing its marker.
+          closeHeld.release();
+          expect((await nextTurn!).text).toBe('answered');
+          expect(await signalRun()).toBeNull();
+          expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+        } finally {
+          processorHeld.release();
+          closeHeld.release();
+          closeSpy.mockRestore();
+        }
+      },
+      15_000,
+    );
+
     async function expectSignalStored(agent: Agent<any, any, any>) {
       expect(await signalRun()).toBe(RUN_ID);
       const sent = agent.sendSignal({ type: 'user', contents: 'WHILE_IT_IS_PARKED' }, SCOPE);
