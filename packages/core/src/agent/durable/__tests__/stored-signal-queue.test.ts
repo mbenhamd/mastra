@@ -2006,15 +2006,26 @@ describe('drains of a storage-backed run', () => {
       id: 'stale-output-a',
       processOutputResult: ({ messages }: { messages: MastraDBMessage[] }) => messages,
     };
+    const capturedPrompts: string[] = [];
     const model = new MockLanguageModelV2({
-      doStream: async () => ({
-        rawCall: { rawPrompt: null, rawSettings: {} },
-        warnings: [],
-        stream: convertArrayToReadableStream([
-          { type: 'stream-start', warnings: [] },
-          { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
-        ]),
-      }),
+      doStream: async (call: any) => {
+        capturedPrompts.push(JSON.stringify(call.prompt));
+        return {
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream: convertArrayToReadableStream([
+            { type: 'stream-start', warnings: [] },
+            { type: 'text-start' as const, id: 't1' },
+            { type: 'text-delta' as const, id: 't1', delta: 'ok' },
+            { type: 'text-end' as const, id: 't1' },
+            {
+              type: 'finish' as const,
+              finishReason: 'stop' as const,
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            },
+          ]),
+        };
+      },
     });
     const agent = new Agent({
       id: 'warm-rebind-agent',
@@ -2164,6 +2175,191 @@ describe('drains of a storage-backed run', () => {
       expect(entryAfter3?.processorStates?.has('from-legacy-a')).toBe(false);
       expect(entryAfter3?.outputProcessors?.some(p => p.id === 'live-output-b')).toBe(true);
       expect(entryAfter3?.outputProcessors?.some(p => p.id === 'stale-output-a')).toBe(false);
+
+      // 4. Actual durable LLM step transcript hydration across a warm unbound placeholder +
+      // poisoned unbound runMessageRefs cache: must resolve B-only rows and colliding IDs from
+      // memoryB/storeB, never from memoryA/storeA or A's cached refs.
+      const { createDurableLLMExecutionStep } = await import('../workflows/steps/llm-execution');
+      const { getRunMessageRefs, releaseRunMessageRefs } = await import('../run-message-refs');
+      const { PUBSUB_SYMBOL } = await import('../../../workflows/constants');
+      const { ensureRemoteAbortListener } = await import('../abort-transport');
+      const hydrateRunId = `warm-rebind-hydrate-${crypto.randomUUID()}`;
+      const hydrateThreadId = `hydrate-thread-${crypto.randomUUID()}`;
+      const hydrateScope = { threadId: hydrateThreadId, resourceId: scope.resourceId, fixedMemory: true as const };
+      await storeA.saveThread({
+        thread: {
+          id: hydrateThreadId,
+          resourceId: scope.resourceId,
+          title: 'A-hydrate',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      await storeB.saveThread({
+        thread: {
+          id: hydrateThreadId,
+          resourceId: scope.resourceId,
+          title: 'B-hydrate',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      const sharedId = `shared-msg-${crypto.randomUUID()}`;
+      const bOnlyId = `b-only-msg-${crypto.randomUUID()}`;
+      const msgA: MastraDBMessage = {
+        id: sharedId,
+        role: 'user',
+        threadId: hydrateThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(1_000),
+        content: { format: 2, parts: [{ type: 'text', text: 'STALE_CONTENT_FROM_A' }] },
+      };
+      const msgBShared: MastraDBMessage = {
+        id: sharedId,
+        role: 'user',
+        threadId: hydrateThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(2_000),
+        content: { format: 2, parts: [{ type: 'text', text: 'FRESH_CONTENT_FROM_B' }] },
+      };
+      const msgBOnly: MastraDBMessage = {
+        id: bOnlyId,
+        role: 'user',
+        threadId: hydrateThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(3_000),
+        content: { format: 2, parts: [{ type: 'text', text: 'ONLY_IN_STORE_B' }] },
+      };
+      await storeA.saveMessages({ messages: [msgA] });
+      await storeB.saveMessages({ messages: [msgBShared, msgBOnly] });
+
+      // Seed A's unbound placeholder (carrying memoryA) AND poison A's unbound runMessageRefs cache.
+      globalRunRegistry.set(
+        hydrateRunId,
+        {
+          isPlaceholder: true,
+          memory: memoryA,
+          saveQueueManager: saveQueueManagerA,
+        } as unknown as RunRegistryEntry,
+        mastra,
+      );
+      getRunMessageRefs(hydrateRunId).recordSaved([msgA], {
+        threadId: hydrateThreadId,
+        resourceId: scope.resourceId,
+      });
+
+      // Dehydrate B's transcript using B's verified rows so the step payload holds memory refs.
+      const bList = new MessageList({ threadId: hydrateThreadId, resourceId: scope.resourceId });
+      bList.add([msgBShared, msgBOnly], 'memory');
+      const bRefs = getRunMessageRefs(`${hydrateRunId}-dehydrate-helper`);
+      bRefs.recordSaved([msgBShared, msgBOnly], { threadId: hydrateThreadId, resourceId: scope.resourceId });
+      const dehydratedForB = bRefs.dehydrate(bList.serialize());
+      releaseRunMessageRefs(`${hydrateRunId}-dehydrate-helper`);
+
+      capturedPrompts.length = 0;
+      const stepBus = new EventEmitterPubSub();
+      try {
+        const llmStep = createDurableLLMExecutionStep();
+        const bInitData = {
+          __workflowKind: 'durable-agent' as const,
+          runId: hydrateRunId,
+          agentId: agent.id,
+          runtimeBindingId: 'binding-hydrate-B',
+          toolsMetadata: [],
+          state: hydrateScope,
+          options: {},
+        };
+        const stepOut = await (llmStep as any).execute({
+          inputData: {
+            __workflowKind: 'durable-agent',
+            runId: hydrateRunId,
+            messageId: `msg-${crypto.randomUUID()}`,
+            agentId: agent.id,
+            runtimeBindingId: 'binding-hydrate-B',
+            messageListState: dehydratedForB,
+            modelConfig: {
+              provider: model.provider,
+              modelId: model.modelId,
+              specificationVersion: model.specificationVersion,
+            },
+            toolsMetadata: [],
+            options: {},
+            previousSteps: [],
+            modelSettings: {},
+            maxSteps: 1,
+            stepIndex: 0,
+            methodType: 'stream',
+            state: hydrateScope,
+          },
+          mastra,
+          runId: hydrateRunId,
+          requestContext: new RequestContext(),
+          getInitData: () => bInitData,
+          getStepResult: () => undefined,
+          getState: async () => ({ messageListState: dehydratedForB }),
+          suspend: async () => undefined,
+          setState: async () => undefined,
+          state: { messageListState: dehydratedForB },
+          [PUBSUB_SYMBOL]: stepBus,
+        });
+        expect(stepOut?.error).toBeUndefined();
+        expect(capturedPrompts).toHaveLength(1);
+        expect(capturedPrompts[0]).toContain('ONLY_IN_STORE_B');
+        expect(capturedPrompts[0]).toContain('FRESH_CONTENT_FROM_B');
+        expect(capturedPrompts[0]).not.toContain('STALE_CONTENT_FROM_A');
+      } finally {
+        globalRunRegistry.delete(hydrateRunId, mastra);
+        releaseRunMessageRefs(hydrateRunId);
+        await stepBus.close();
+      }
+
+      // 5. Legacy tool-first reconstruction (real ensureRemoteAbortListener seeding + unbound
+      // rebuildRunToolsFromMastra) must preserve placeholder classification so a later bound
+      // successor reusing `runId` cleanly supersedes it instead of tripping rebound rejection.
+      const toolFirstRunId = `warm-rebind-tool-first-${crypto.randomUUID()}`;
+      const toolFirstBus = new EventEmitterPubSub();
+      try {
+        await ensureRemoteAbortListener(toolFirstBus, toolFirstRunId, undefined, mastra, undefined, agent.id);
+        await rebuildRunToolsFromMastra({
+          mastra,
+          runId: toolFirstRunId,
+          agentId: agent.id,
+          runtimeBindingId: undefined,
+          state: scope as any,
+          toolsMetadata: [],
+          rehydrateProcessors: true,
+        });
+        const afterUnboundToolBuild = getRunRegistryEntry(toolFirstRunId, mastra);
+        expect(afterUnboundToolBuild?.isPlaceholder).toBe(true);
+        expect(afterUnboundToolBuild?.runtimeBindingId).toBeUndefined();
+
+        const mlB = new MessageList({ threadId: scope.threadId, resourceId: scope.resourceId });
+        mlB.add('bound-after-tool-first', 'input');
+        const resolvedAfterToolFirst = await resolveRuntimeDependencies({
+          mastra,
+          runId: toolFirstRunId,
+          agentId: agent.id,
+          input: {
+            __workflowKind: 'durable-agent',
+            runId: toolFirstRunId,
+            agentId: agent.id,
+            runtimeBindingId: 'binding-after-tool-first-B',
+            messageListState: mlB.serialize(),
+            modelConfig: { provider: 'mock', modelId: 'mock' },
+            toolsMetadata: [],
+            state: scope,
+            options: {},
+          } as any,
+        });
+        expect(resolvedAfterToolFirst.memory).toBe(memoryB);
+        const boundEntryAfterToolFirst = getRunRegistryEntry(toolFirstRunId, mastra);
+        expect(boundEntryAfterToolFirst).not.toBe(afterUnboundToolBuild);
+        expect(boundEntryAfterToolFirst?.runtimeBindingId).toBe('binding-after-tool-first-B');
+      } finally {
+        getRunRegistryEntry(toolFirstRunId, mastra)?.cleanup?.();
+        globalRunRegistry.delete(toolFirstRunId, mastra);
+        await toolFirstBus.close();
+      }
     } finally {
       globalRunRegistry.delete(runId1, mastra);
       globalRunRegistry.delete(runId2, mastra);

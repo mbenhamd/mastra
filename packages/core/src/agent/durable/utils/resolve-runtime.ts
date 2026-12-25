@@ -353,9 +353,14 @@ function makeSaveQueueManager(
   memory: MastraMemory | undefined,
   runId: string,
   mastra?: Mastra,
+  runtimeBindingId?: string,
 ): SaveQueueManager | undefined {
   if (!memory) return undefined;
-  return new SaveQueueManager({ logger: mastra?.getLogger?.(), memory, onSaved: recordRunSavedMessages(runId) });
+  return new SaveQueueManager({
+    logger: mastra?.getLogger?.(),
+    memory,
+    onSaved: recordRunSavedMessages(runId, runtimeBindingId),
+  });
 }
 
 /**
@@ -1109,7 +1114,7 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
     logger?.debug?.(`[DurableAgent:${agentId}] No tools resolved for run ${runId}`);
   }
 
-  saveQueueManager ??= makeSaveQueueManager(memory, runId, mastra);
+  saveQueueManager ??= makeSaveQueueManager(memory, runId, mastra, input.runtimeBindingId);
 
   // Write the rebuilt state back into the per-process registry so sibling
   // durable steps in THIS process (e.g. the tool-call step that runs after the
@@ -1452,7 +1457,7 @@ async function buildRunTools(
     const workspace: Workspace | undefined = await restore.phase('workspace', () =>
       (agent as any).getWorkspace?.({ requestContext: resolveRequestContext }),
     );
-    const saveQueueManager = makeSaveQueueManager(memory, runId, mastra);
+    const saveQueueManager = makeSaveQueueManager(memory, runId, mastra, options.runtimeBindingId);
     let existing = getBoundRunRegistryEntry(runId, options.runtimeBindingId, mastra);
     const rebuiltProcessors: Partial<Awaited<ReturnType<typeof rebuildProcessorPipeline>>> =
       !options.rehydrateProcessors
@@ -1535,7 +1540,12 @@ async function buildRunTools(
       // The step seeded this entry only to hear aborts while it waited; without that seed the build would
       // have created the entry, unmarked. Readers of the mark must see the same. It is still not
       // hydrated: that needs a model, which only a model step adds.
-      if (isAbortListenerSeed(existing)) existing.isPlaceholder = undefined;
+      // Only clear `isPlaceholder` for bound executions: an unbound legacy execution's worker
+      // placeholder must remain classified as a placeholder so a later bound successor reusing `runId`
+      // can supersede it instead of tripping the rebound-entry rejection.
+      if (isAbortListenerSeed(existing) && options.runtimeBindingId !== undefined) {
+        existing.isPlaceholder = undefined;
+      }
       if (agentId) existing.agentId ??= agentId;
       existing.workspace ??= workspace;
       existing.memory ??= memory;

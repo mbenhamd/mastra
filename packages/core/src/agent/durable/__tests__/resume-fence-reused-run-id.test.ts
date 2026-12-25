@@ -92,7 +92,24 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
     let runId: string;
 
     /** An agent on its own server: its own bus, the shared storage. With `memory` its runs can be on a thread. */
-    function createServer(bus: EventEmitterPubSub, { memory = false, processors = false } = {}) {
+    function createServer(
+      bus: EventEmitterPubSub,
+      {
+        memory = false,
+        hideMemoryStorage = false,
+        processors = false,
+        model,
+        recovery,
+        store = storage,
+      }: {
+        memory?: boolean;
+        hideMemoryStorage?: boolean;
+        processors?: boolean;
+        model?: any;
+        recovery?: { durableAgents: 'auto' | 'off' };
+        store?: InMemoryStore;
+      } = {},
+    ) {
       const transfer = createTool({
         id: 'transfer',
         description: 'Transfer an approved amount',
@@ -103,14 +120,23 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           return { transferred: amount };
         },
       });
+      const memoryInstance = memory ? new MockMemory({ storage: store, options: { lastMessages: false } }) : undefined;
+      if (memoryInstance && hideMemoryStorage) {
+        Object.defineProperty(memoryInstance, '_storage', {
+          value: (memoryInstance as any)._storage,
+          enumerable: false,
+          writable: true,
+          configurable: true,
+        });
+      }
       const config = {
         id: 'teller',
         name: 'Teller',
         instructions: 'Transfer money once approved.',
-        model: approvalModel(),
+        model: model ?? approvalModel(),
         tools: { transfer },
         // Without history no memory processor needs state of this process, so another server can resume its runs.
-        ...(memory ? { memory: new MockMemory({ storage, options: { lastMessages: false } }) } : {}),
+        ...(memoryInstance ? { memory: memoryInstance } : {}),
         ...(processors ? { inputProcessors: [{ id: 'passes', processInputStep: () => undefined }] } : {}),
       };
       const served: Agent<any, any, any> =
@@ -122,7 +148,16 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                 ...config,
                 durable: { executionEngine: engine === 'native-evented' ? 'evented' : 'default', storageVersion },
               });
-      return { agent: served, mastra: new Mastra({ agents: { teller: served }, storage, pubsub: bus, logger: false }) };
+      return {
+        agent: served,
+        mastra: new Mastra({
+          agents: { teller: served },
+          storage: store,
+          pubsub: bus,
+          ...(recovery ? { recovery } : {}),
+          logger: false,
+        }),
+      };
     }
 
     beforeEach(() => {
@@ -3106,6 +3141,644 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
       },
     );
 
+    it.runIf((engine === 'native-default' || engine === 'durable' || engine === 'evented') && storageVersion === 2)(
+      'retries and reconciles lost-resume cancellation cleanup across transient snapshot read failures',
+      async () => {
+        const workflows = (await storage.getStore('workflows'))!;
+        const lostResumeRunId = `${runId}-lost-resume-outage`;
+        await onOtherServer(
+          async serverA => {
+            // Transient snapshot read failures during lost-resume cancellation check:
+            // (a) 1 failure -> immediate retry confirms cancellation and detaches reader immediately;
+            // (b) 3 failures -> sustained outage reconciles in the background once storage recovers.
+            for (const outageFailures of [1, 3] as const) {
+              const retryLostRunId = `${lostResumeRunId}-snap-outage-${outageFailures}`;
+              const retryLostThread = { resource: 'customer', thread: `lost-outage-${outageFailures}-${runId}` };
+              const run1 = await serverA.agent.stream('Transfer 25', {
+                runId: retryLostRunId,
+                memory: retryLostThread,
+                closeOnSuspend: false,
+              });
+              try {
+                let sawApproval1!: () => void;
+                const approval1Seen = new Promise<void>(resolve => {
+                  sawApproval1 = resolve;
+                });
+                let run1Settled = false;
+                const run1Consumed = (async () => {
+                  for await (const chunk of run1.fullStream) {
+                    if (chunk.type === 'tool-call-approval') sawApproval1();
+                  }
+                })().finally(() => {
+                  run1Settled = true;
+                });
+                await approval1Seen;
+                await vi.waitFor(async () => {
+                  const snap = await workflows.loadWorkflowSnapshot({
+                    workflowName: DurableStepIds.AGENTIC_LOOP,
+                    runId: retryLostRunId,
+                  });
+                  expect(snap?.status).toBe('suspended');
+                  expect(agentThreadStreamRuntime.isRunParked(retryLostRunId, serverA.agent.getPubSub())).toBe(true);
+                });
+
+                const workflow = (serverA.agent as any).getWorkflow();
+                const origCreateRun = workflow.createRun.bind(workflow);
+                const origLoadSnap = workflows.loadWorkflowSnapshot.bind(workflows);
+                let canceledInStorage = false;
+                let remainingLoadFailures = outageFailures;
+                const createRunSpy = vi.spyOn(workflow, 'createRun').mockImplementation(async (args: any) => {
+                  if (!canceledInStorage && args?.runId === retryLostRunId) {
+                    canceledInStorage = true;
+                    const updated = await workflows.updateWorkflowState({
+                      workflowName: DurableStepIds.AGENTIC_LOOP,
+                      runId: retryLostRunId,
+                      opts: { status: 'canceled', expectedStatus: 'suspended' },
+                    });
+                    expect(updated?.status).toBe('canceled');
+                  }
+                  return origCreateRun(args);
+                });
+                const loadSnapSpy = vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(async args => {
+                  if (canceledInStorage && args.runId === retryLostRunId && remainingLoadFailures > 0) {
+                    remainingLoadFailures -= 1;
+                    throw new Error('transient lost-resume snapshot outage');
+                  }
+                  return origLoadSnap(args);
+                });
+                try {
+                  const resumed = await serverA.agent.approveToolCall({
+                    runId: retryLostRunId,
+                    toolCallId: TOOL_CALL_ID,
+                    memory: retryLostThread,
+                  });
+                  try {
+                    for await (const _chunk of resumed.fullStream) {
+                      // drain resumed segment error/abort
+                    }
+                  } catch {
+                    // expected rejection/error on lost resume
+                  }
+                  expect(canceledInStorage).toBe(true);
+
+                  // Even WITHOUT calling `run1.cleanup()`, both immediate retry (outageFailures=1)
+                  // and background reconciliation (outageFailures=3) MUST detach `run1` and free the thread!
+                  await vi.waitFor(
+                    () => {
+                      expect(remainingLoadFailures).toBe(0);
+                      expect(run1Settled).toBe(true);
+                      expect(
+                        agentThreadStreamRuntime.getActiveThreadRunId(
+                          { resourceId: retryLostThread.resource, threadId: retryLostThread.thread },
+                          serverA.agent.getPubSub(),
+                        ),
+                      ).toBeUndefined();
+                      expect(agentThreadStreamRuntime.hasThreadRun(retryLostRunId, serverA.agent.getPubSub())).toBe(
+                        false,
+                      );
+                    },
+                    { timeout: 5_000 },
+                  );
+                  await run1Consumed;
+                } finally {
+                  loadSnapSpy.mockRestore();
+                  createRunSpy.mockRestore();
+                }
+              } finally {
+                (run1 as any).cleanup?.();
+              }
+            }
+          },
+          { memory: true },
+        );
+      },
+    );
+
+    it.runIf((engine === 'native-default' || engine === 'durable' || engine === 'evented') && storageVersion === 2)(
+      'detaches both initial and intermediate continued readers on lost resume after partial approval',
+      async () => {
+        const workflows = (await storage.getStore('workflows'))!;
+        const lostResumeRunId = `${runId}-lost-resume-partial`;
+        // Start -> successful partial resume (continues with closeOnSuspend: false) -> suspend ->
+        // losing resume: BOTH the initial reader AND the intermediate resumed reader must settle
+        // BEFORE manual cleanup and receive ZERO events from a same-ID successor!
+        const partialRunId = `${lostResumeRunId}-intermediate-readers`;
+        const partialThread = { resource: 'customer', thread: `partial-lost-${runId}` };
+        const twoToolModel = () =>
+          new MockLanguageModelV2({
+            doStream: async ({ prompt }) => ({
+              rawCall: { rawPrompt: null, rawSettings: {} },
+              warnings: [],
+              stream: convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                { type: 'response-metadata', id: 'id-two', modelId: 'mock-model-id', timestamp: new Date(0) },
+                ...(prompt.some(m => m.role === 'tool')
+                  ? [
+                      { type: 'text-start' as const, id: 't-done' },
+                      { type: 'text-delta' as const, id: 't-done', delta: 'all-done' },
+                      { type: 'text-end' as const, id: 't-done' },
+                      {
+                        type: 'finish' as const,
+                        finishReason: 'stop' as const,
+                        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                      },
+                    ]
+                  : [
+                      {
+                        type: 'tool-call' as const,
+                        toolCallId: 'call-a',
+                        toolName: 'ask_step',
+                        input: JSON.stringify({ step: 'a' }),
+                      },
+                      {
+                        type: 'tool-call' as const,
+                        toolCallId: 'call-b',
+                        toolName: 'ask_step',
+                        input: JSON.stringify({ step: 'b' }),
+                      },
+                      {
+                        type: 'finish' as const,
+                        finishReason: 'tool-calls' as const,
+                        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                      },
+                    ]),
+              ]),
+            }),
+          });
+        const partialBus = new EventEmitterPubSub();
+        const partialConfig = {
+          id: 'teller',
+          name: 'Teller',
+          instructions: 'Ask two parallel questions.',
+          model: twoToolModel(),
+          memory: new MockMemory({ storage, options: { lastMessages: false } }),
+          tools: {
+            ask_step: createTool({
+              id: 'ask_step',
+              description: 'Ask a question and suspend for the answer',
+              inputSchema: z.object({ step: z.string() }),
+              resumeSchema: z.object({ answer: z.string() }),
+              outputSchema: z.object({ step: z.string(), answer: z.string() }),
+              execute: async (input, context) => {
+                const resumeData = context?.agent?.resumeData as { answer?: string } | undefined;
+                if (!resumeData?.answer) {
+                  return context?.agent?.suspend({ step: input.step });
+                }
+                return { step: input.step, answer: resumeData.answer };
+              },
+            }),
+          },
+        };
+        const partialAgent: any =
+          engine === 'durable'
+            ? new DurableAgent({ agent: new Agent(partialConfig), pubsub: partialBus, storageVersion })
+            : engine === 'evented'
+              ? new EventedAgent({ agent: new Agent(partialConfig), pubsub: partialBus, storageVersion })
+              : new Agent({
+                  ...partialConfig,
+                  durable: { executionEngine: 'default', storageVersion },
+                });
+        const partialMastra = new Mastra({
+          storage,
+          pubsub: partialBus,
+          agents: { teller: partialAgent },
+          logger: false,
+        });
+        if (engine === 'evented') {
+          await partialMastra.startWorkers();
+        }
+        try {
+          const startRun = await partialAgent.stream('Ask a and b', {
+            runId: partialRunId,
+            memory: partialThread,
+            closeOnSuspend: false,
+          });
+          let sawStartSuspended!: () => void;
+          const startSuspendedSeen = new Promise<void>(resolve => {
+            sawStartSuspended = resolve;
+          });
+          let startSuspended = false;
+          const startPostChunks: any[] = [];
+          let startSettled = false;
+          const startConsumed = (async () => {
+            for await (const chunk of startRun.fullStream) {
+              if (startSuspended) {
+                startPostChunks.push(chunk);
+              } else if (chunk.type === 'tool-call-suspended') {
+                sawStartSuspended();
+              }
+            }
+          })().finally(() => {
+            startSettled = true;
+          });
+          await startSuspendedSeen;
+          await vi.waitFor(async () => {
+            const snap = await workflows.loadWorkflowSnapshot({
+              workflowName: DurableStepIds.AGENTIC_LOOP,
+              runId: partialRunId,
+            });
+            expect(snap?.status).toBe('suspended');
+            expect(Object.keys(snap?.resumeLabels ?? {}).sort()).toEqual(['call-a', 'call-b']);
+            expect(agentThreadStreamRuntime.isRunParked(partialRunId, partialAgent.getPubSub())).toBe(true);
+          });
+          startSuspended = true;
+
+          // Resume only call-a with closeOnSuspend: false so the intermediate resumed reader
+          // ALSO stays open while call-b remains suspended!
+          const intermediateRun = await partialAgent.resumeStream(
+            { answer: 'alpha' },
+            {
+              runId: partialRunId,
+              toolCallId: 'call-a',
+              memory: partialThread,
+              closeOnSuspend: false,
+            },
+          );
+          let sawIntermediateToolResult!: () => void;
+          const intermediateToolResultSeen = new Promise<void>(resolve => {
+            sawIntermediateToolResult = resolve;
+          });
+          let afterIntermediateToolResult = false;
+          const intermediatePostChunks: any[] = [];
+          let intermediateSettled = false;
+          const intermediateConsumed = (async () => {
+            for await (const chunk of intermediateRun.fullStream) {
+              if (afterIntermediateToolResult) {
+                intermediatePostChunks.push(chunk);
+              } else if (chunk.type === 'tool-result') {
+                afterIntermediateToolResult = true;
+                sawIntermediateToolResult();
+              }
+            }
+          })().finally(() => {
+            intermediateSettled = true;
+          });
+          await intermediateToolResultSeen;
+          await vi.waitFor(() =>
+            expect(agentThreadStreamRuntime.isRunParked(partialRunId, partialAgent.getPubSub())).toBe(true),
+          );
+
+          // Now cancel storage directly when resuming call-b (no terminal delivered to either reader).
+          const partialWf = partialAgent.getWorkflow();
+          const origPartialCreate = partialWf.createRun.bind(partialWf);
+          let canceledPartial = false;
+          const createPartialSpy = vi.spyOn(partialWf, 'createRun').mockImplementation(async (args: any) => {
+            if (!canceledPartial && args?.runId === partialRunId) {
+              canceledPartial = true;
+              const updated = await workflows.updateWorkflowState({
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                runId: partialRunId,
+                opts: { status: 'canceled', expectedStatus: 'suspended' },
+              });
+              expect(updated?.status).toBe('canceled');
+            }
+            return origPartialCreate(args);
+          });
+          try {
+            const losingRun = await partialAgent.resumeStream(
+              { answer: 'beta' },
+              {
+                runId: partialRunId,
+                toolCallId: 'call-b',
+                memory: partialThread,
+              },
+            );
+            try {
+              for await (const _chunk of losingRun.fullStream) {
+                // drain losing segment error/abort
+              }
+            } catch {
+              // expected abort/error
+            }
+            expect(canceledPartial).toBe(true);
+
+            // BEFORE calling either `startRun.cleanup()` or `intermediateRun.cleanup()`, BOTH
+            // readers must settle and the thread must be released!
+            await vi.waitFor(() => {
+              expect(startSettled).toBe(true);
+              expect(intermediateSettled).toBe(true);
+              expect(agentThreadStreamRuntime.hasThreadRun(partialRunId, partialAgent.getPubSub())).toBe(false);
+            });
+            await Promise.all([startConsumed, intermediateConsumed]);
+
+            const startChunksBeforeRerun = startPostChunks.length;
+            const intermediateChunksBeforeRerun = intermediatePostChunks.length;
+            // STILL WITHOUT calling cleanup() on startRun or intermediateRun, delete the canceled
+            // rows and start a same-ID successor: neither old reader may receive any successor event!
+            await workflows.deleteWorkflowRunClosure({
+              workflowName: DurableStepIds.AGENTIC_LOOP,
+              runId: partialRunId,
+              expectedResourceId: partialThread.resource,
+            });
+            await workflows.deleteWorkflowRunById({
+              workflowName: DurableStepIds.AGENTIC_EXECUTION,
+              runId: partialRunId,
+            });
+            await workflows.deleteWorkflowRunById({
+              workflowName: DurableStepIds.AGENTIC_LOOP,
+              runId: partialRunId,
+            });
+            const partialRerun = await partialAgent.stream('Ask a and b again', {
+              runId: partialRunId,
+              memory: partialThread,
+            });
+            try {
+              const rerunTypes: string[] = [];
+              for await (const chunk of partialRerun.fullStream) {
+                rerunTypes.push(chunk.type);
+                if (chunk.type === 'tool-call-suspended') break;
+              }
+              expect(rerunTypes).toContain('tool-call-suspended');
+              expect(startPostChunks.length).toBe(startChunksBeforeRerun);
+              expect(intermediatePostChunks.length).toBe(intermediateChunksBeforeRerun);
+            } finally {
+              await partialAgent.__abortRunAcknowledged(partialRunId).catch(() => {});
+              partialRerun.cleanup?.();
+            }
+          } finally {
+            createPartialSpy.mockRestore();
+            startRun.cleanup?.();
+            intermediateRun.cleanup?.();
+          }
+        } finally {
+          if (engine === 'evented') {
+            await partialMastra.stopWorkers();
+          }
+          await partialMastra.shutdown();
+          await partialBus.close();
+        }
+      },
+    );
+
+    it.runIf((engine === 'native-default' || engine === 'durable' || engine === 'evented') && storageVersion === 1)(
+      'detaches recovered reader on lost resume before caller cleanup with zero successor events',
+      async () => {
+        const workflows = (await storage.getStore('workflows'))!;
+        const lostResumeRunId = `${runId}-lost-resume-recovered`;
+        await onOtherServer(
+          async _serverA => {
+            // Recovery -> suspend -> losing resume: simulate a crash mid-model-call on a separate
+            // process so `serverB.agent.recover()` genuinely restarts from the `running` snapshot
+            // via `#setupRecoveredStream` (`continuation: 'across-suspension'` + `terminateReader`),
+            // parks on `tool-call-approval`, and then loses its subsequent resume to storage
+            // cancellation — settling BEFORE caller cleanup with ZERO successor events!
+            const recoveredRunId = `${lostResumeRunId}-recovered-reader`;
+            const recoveredThread = { resource: 'customer', thread: `recovered-lost-${runId}` };
+            const crashBus = new EventEmitterPubSub();
+            let atCrashModel!: () => void;
+            const crashModelEntered = new Promise<void>(resolve => {
+              atCrashModel = resolve;
+            });
+            let releaseCrashModel!: () => void;
+            const crashModelGate = new Promise<void>(resolve => {
+              releaseCrashModel = resolve;
+            });
+            const crashModel = new MockLanguageModelV2({
+              doStream: async () => {
+                atCrashModel();
+                await crashModelGate;
+                throw new Error('simulated process crash');
+              },
+            });
+            const { agent: crashAgent, mastra: crashMastra } = createServer(crashBus, {
+              memory: true,
+              hideMemoryStorage: true,
+              model: crashModel,
+              recovery: { durableAgents: 'auto' },
+            });
+            let crashRun: any;
+            try {
+              if (engine === 'evented') {
+                await crashMastra.startWorkers();
+              }
+              crashRun = await crashAgent.stream('Transfer 41', {
+                runId: recoveredRunId,
+                memory: recoveredThread,
+              });
+              await crashModelEntered;
+              // Snapshot is now `running` in storage; capture loop + nested execution snapshots before
+              // letting the crashed model fail and shutting down the crashed server.
+              let runningSnap: any;
+              await vi.waitFor(async () => {
+                runningSnap = await workflows.loadWorkflowSnapshot({
+                  workflowName: DurableStepIds.AGENTIC_LOOP,
+                  runId: recoveredRunId,
+                });
+                expect(runningSnap?.status).toBe('running');
+              });
+              const runningNestedSnap = await workflows.loadWorkflowSnapshot({
+                workflowName: DurableStepIds.AGENTIC_EXECUTION,
+                runId: recoveredRunId,
+              });
+              releaseCrashModel();
+              crashRun.cleanup?.();
+              if (engine === 'evented') {
+                await crashMastra.stopWorkers();
+              }
+              await crashMastra.shutdown();
+              await crashBus.close();
+              const seededOwner = await workflows.getRunOwnership({ runId: recoveredRunId });
+              if (seededOwner) {
+                await workflows.releaseRunOwnership({
+                  runId: recoveredRunId,
+                  generation: seededOwner.generation,
+                  ownerId: seededOwner.ownerId,
+                });
+              }
+              // Restore the captured `running` snapshot(s) and strip any failure terminalization
+              // marker written while tearing down the simulated crashed process.
+              await workflows.deleteWorkflowRunClosure({
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                runId: recoveredRunId,
+                expectedResourceId: recoveredThread.resource,
+              });
+              const terminalRevisions: Map<string, unknown> | undefined = (workflows as any).db
+                ?.workflowTerminalParentRevisions;
+              if (terminalRevisions) {
+                for (const key of [...terminalRevisions.keys()]) {
+                  if (key.includes(recoveredRunId)) terminalRevisions.delete(key);
+                }
+              }
+              await workflows.persistWorkflowSnapshot({
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                runId: recoveredRunId,
+                resourceId: recoveredThread.resource,
+                snapshot: runningSnap as any,
+              });
+              if (runningNestedSnap) {
+                await workflows.persistWorkflowSnapshot({
+                  workflowName: DurableStepIds.AGENTIC_EXECUTION,
+                  runId: recoveredRunId,
+                  resourceId: recoveredThread.resource,
+                  snapshot: runningNestedSnap as any,
+                });
+              }
+            } finally {
+              releaseCrashModel();
+              crashRun?.cleanup?.();
+            }
+            await onOtherServer(
+              async serverB => {
+                if (engine === 'evented') {
+                  await serverB.mastra.startWorkers();
+                }
+                const recovered = await (serverB.agent as any).recover(recoveredRunId, { closeOnSuspend: false });
+                let sawRecoveredApproval!: () => void;
+                const recoveredApprovalSeen = new Promise<void>(resolve => {
+                  sawRecoveredApproval = resolve;
+                });
+                let afterRecoveredApproval = false;
+                const recoveredPostChunks: any[] = [];
+                let recoveredSettled = false;
+                const recoveredConsumed = (async () => {
+                  for await (const chunk of recovered.fullStream) {
+                    if (afterRecoveredApproval) {
+                      recoveredPostChunks.push(chunk);
+                    } else if (chunk.type === 'tool-call-approval') {
+                      afterRecoveredApproval = true;
+                      sawRecoveredApproval();
+                    }
+                  }
+                })().finally(() => {
+                  recoveredSettled = true;
+                });
+                try {
+                  await recoveredApprovalSeen;
+                  await vi.waitFor(async () => {
+                    const snap = await workflows.loadWorkflowSnapshot({
+                      workflowName: DurableStepIds.AGENTIC_LOOP,
+                      runId: recoveredRunId,
+                    });
+                    expect(snap?.status).toBe('suspended');
+                    expect(agentThreadStreamRuntime.isRunParked(recoveredRunId, serverB.agent.getPubSub())).toBe(true);
+                  });
+
+                  const recWf = (serverB.agent as any).getWorkflow();
+                  const origRecCreate = recWf.createRun.bind(recWf);
+                  let canceledRec = false;
+                  const recCreateSpy = vi.spyOn(recWf, 'createRun').mockImplementation(async (args: any) => {
+                    if (!canceledRec && args?.runId === recoveredRunId) {
+                      canceledRec = true;
+                      const updated = await workflows.updateWorkflowState({
+                        workflowName: DurableStepIds.AGENTIC_LOOP,
+                        runId: recoveredRunId,
+                        opts: { status: 'canceled', expectedStatus: 'suspended' },
+                      });
+                      expect(updated?.status).toBe('canceled');
+                    }
+                    return origRecCreate(args);
+                  });
+                  try {
+                    const losingRecResume = await serverB.agent.approveToolCall({
+                      runId: recoveredRunId,
+                      toolCallId: TOOL_CALL_ID,
+                      memory: recoveredThread,
+                    });
+                    try {
+                      for await (const _chunk of losingRecResume.fullStream) {
+                        // drain error/abort
+                      }
+                    } catch {
+                      // expected
+                    }
+                    expect(canceledRec).toBe(true);
+
+                    // BEFORE calling `recovered.cleanup()`, the recovered reader must settle and free the thread!
+                    await vi.waitFor(() => {
+                      expect(recoveredSettled).toBe(true);
+                      expect(agentThreadStreamRuntime.hasThreadRun(recoveredRunId, serverB.agent.getPubSub())).toBe(
+                        false,
+                      );
+                    });
+                    await recoveredConsumed;
+
+                    // STILL WITHOUT calling `recovered.cleanup()`, delete canceled rows and reuse
+                    // `recoveredRunId` on serverB: `recoveredPostChunks` must receive 0 successor events!
+                    await workflows.deleteWorkflowRunClosure({
+                      workflowName: DurableStepIds.AGENTIC_LOOP,
+                      runId: recoveredRunId,
+                      expectedResourceId: recoveredThread.resource,
+                    });
+                    await workflows.deleteWorkflowRunById({
+                      workflowName: DurableStepIds.AGENTIC_EXECUTION,
+                      runId: recoveredRunId,
+                    });
+                    await workflows.deleteWorkflowRunById({
+                      workflowName: DurableStepIds.AGENTIC_LOOP,
+                      runId: recoveredRunId,
+                    });
+                    if (engine === 'evented') {
+                      // Evented storage intentionally retires spent runIds (`isRunIdSpent`), so
+                      // verify both (1) the detached recovered reader ignores any subsequent chunk
+                      // on `AGENT_STREAM_TOPIC(recoveredRunId)` and (2) `recoveredThread` is free
+                      // for a successor run before `recovered.cleanup()` is called.
+                      const serverBPubSub = serverB.agent.getPubSub();
+                      expect(serverBPubSub).toBeDefined();
+                      await serverBPubSub!.publish(AGENT_STREAM_TOPIC(recoveredRunId), {
+                        id: 'post-detach-probe',
+                        type: AgentStreamEventTypes.CHUNK,
+                        runId: recoveredRunId,
+                        data: {
+                          type: 'text-delta',
+                          runId: recoveredRunId,
+                          from: 'AGENT',
+                          payload: { id: 'probe', text: 'must-not-reach-detached-recovered-reader' },
+                        },
+                        createdAt: new Date(),
+                      });
+                      const nextRunId = `${recoveredRunId}-successor`;
+                      const recRerun = await serverB.agent.stream('Transfer 42', {
+                        runId: nextRunId,
+                        memory: recoveredThread,
+                      });
+                      try {
+                        const recRerunTypes: string[] = [];
+                        for await (const chunk of recRerun.fullStream) {
+                          recRerunTypes.push(chunk.type);
+                          if (chunk.type === 'tool-call-approval') break;
+                        }
+                        expect(recRerunTypes).toContain('tool-call-approval');
+                        expect(recoveredPostChunks).toHaveLength(0);
+                      } finally {
+                        await serverB.agent.__abortRunAcknowledged(nextRunId).catch(() => {});
+                        (recRerun as any).cleanup?.();
+                      }
+                    } else {
+                      const recRerun = await serverB.agent.stream('Transfer 42', {
+                        runId: recoveredRunId,
+                        memory: recoveredThread,
+                      });
+                      try {
+                        const recRerunTypes: string[] = [];
+                        for await (const chunk of recRerun.fullStream) {
+                          recRerunTypes.push(chunk.type);
+                          if (chunk.type === 'tool-call-approval') break;
+                        }
+                        expect(recRerunTypes).toContain('tool-call-approval');
+                        expect(recoveredPostChunks).toHaveLength(0);
+                      } finally {
+                        await serverB.agent.__abortRunAcknowledged(recoveredRunId).catch(() => {});
+                        (recRerun as any).cleanup?.();
+                      }
+                    }
+                  } finally {
+                    recCreateSpy.mockRestore();
+                  }
+                } finally {
+                  recovered.cleanup?.();
+                  if (engine === 'evented') {
+                    await serverB.mastra.stopWorkers();
+                  }
+                }
+              },
+              { memory: true, hideMemoryStorage: true },
+            );
+          },
+          { memory: true },
+        );
+      },
+    );
+
     it.runIf(engine === 'native-evented' && storageVersion === 2)(
       'protects replacement stored signal queue and produced thread target on real evented legacy unbound cancellation',
       async () => {
@@ -4041,6 +4714,117 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
             await mastraA.shutdown();
             await prepBusA.close();
           }
+        }
+
+        // Part G: Delayed `setSignalRun` opening outliving its lease across same-ID takeover and
+        // completion: A raises its memory fence, then stalls right before `setSignalRun` commits.
+        // A's workflow lease expires, B takes over the same `runId`, raises the fence, opens its
+        // signal marker, and completes (closing the marker to `null`). When A's delayed
+        // `setSignalRun` executes, it MUST reject atomically with `RunFenceConflictError` and
+        // MUST NOT reopen the closed marker!
+        const staleOpenRunId = `${runId}-stale-open-set-signal`;
+        const staleOpenThread = `thread-stale-open-${runId}`;
+        await memoryStore.saveThread({
+          thread: {
+            id: staleOpenThread,
+            resourceId: 'customer',
+            title: 'stale-open',
+            metadata: {},
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        });
+        const openBusA = new EventEmitterPubSub();
+        const openEventedA = new EventedAgent({
+          agent: new Agent({
+            id: 'teller',
+            name: 'Teller',
+            instructions: 'Transfer money once approved.',
+            model: approvalModel(),
+            memory: new MockMemory({ storage, options: { lastMessages: false } }),
+          }),
+          pubsub: openBusA,
+          storageVersion,
+        });
+        const openMastraA = new Mastra({
+          storage,
+          pubsub: openBusA,
+          agents: { teller: openEventedA },
+          logger: false,
+        });
+        const origSetSignalRunForG = memoryStore.setSignalRun.bind(memoryStore);
+        let atStaleSetSignal!: () => void;
+        const staleSetSignalEntered = new Promise<void>(resolve => {
+          atStaleSetSignal = resolve;
+        });
+        let releaseStaleSetSignal!: () => void;
+        const staleSetSignalGate = new Promise<void>(resolve => {
+          releaseStaleSetSignal = resolve;
+        });
+        let holdFirstStaleSet = true;
+        let staleSetError: unknown;
+        const staleSetSpy = vi.spyOn(memoryStore, 'setSignalRun').mockImplementation(async args => {
+          if (holdFirstStaleSet && args.runId === staleOpenRunId && args.threadId === staleOpenThread) {
+            holdFirstStaleSet = false;
+            atStaleSetSignal();
+            await staleSetSignalGate;
+            try {
+              return await origSetSignalRunForG(args);
+            } catch (err) {
+              staleSetError = err;
+              throw err;
+            }
+          }
+          return origSetSignalRunForG(args);
+        });
+        let openStreamAPromise: Promise<any> | undefined;
+        let fenceBForG: ExecutionFence | undefined;
+        try {
+          openStreamAPromise = openEventedA.stream('Transfer 66', {
+            runId: staleOpenRunId,
+            memory: { resource: 'customer', thread: staleOpenThread },
+          });
+          await staleSetSignalEntered;
+
+          // Simulate A's workflow claim expiring while A's `setSignalRun` is paused before mutation.
+          const ownerA = await workflows.getRunOwnership({ runId: staleOpenRunId });
+          expect(ownerA).toBeTruthy();
+          await workflows.releaseRunOwnership({
+            runId: staleOpenRunId,
+            generation: ownerA!.generation,
+            ownerId: ownerA!.ownerId,
+          });
+
+          // Replacement B claims the same `runId`, raises the memory fence, opens its marker, and
+          // completes (closing the marker back to `null`).
+          fenceBForG = await ExecutionFence.claim({
+            leaseProvider: resolveLeaseProvider(openBusA),
+            workflowsStore: workflows,
+            agentId: 'teller',
+            runId: staleOpenRunId,
+            mode: 'acquire',
+          });
+          await fenceBForG.coverMemory(memoryStore);
+          await fenceBForG.run(async () => {
+            await memoryStore.setSignalRun({ threadId: staleOpenThread, runId: staleOpenRunId });
+            await memoryStore.closeSignalRun({ threadId: staleOpenThread, runId: staleOpenRunId, consumedIds: [] });
+          });
+          await fenceBForG.settle(async () => {});
+          expect(await memoryStore.getSignalRun({ threadId: staleOpenThread })).toBeNull();
+
+          // Release A's delayed `setSignalRun`: it MUST fail atomically with RunFenceConflictError
+          // and MUST NOT reopen the closed signal marker!
+          releaseStaleSetSignal();
+          await expect(openStreamAPromise).rejects.toThrow();
+          expect(staleSetError).toBeInstanceOf(RunFenceConflictError);
+          expect(await memoryStore.getSignalRun({ threadId: staleOpenThread })).toBeNull();
+        } finally {
+          releaseStaleSetSignal();
+          await openStreamAPromise?.then(s => s?.cleanup?.()).catch(() => {});
+          await fenceBForG?.settle(async () => {}).catch(() => {});
+          staleSetSpy.mockRestore();
+          await openMastraA.shutdown();
+          await openBusA.close();
         }
       },
     );

@@ -686,6 +686,31 @@ export async function prepareForDurableExecution<OUTPUT = undefined>(
 }
 
 /**
+ * Run a memory-storage signal mutation carrying the originating execution's exact `RunFence`,
+ * even if `executionFence` has already settled/disarmed (e.g. a delayed preparation opening or
+ * abort cleanup that outlives its lease). Storage atomically rejects stale mutations via
+ * `RunFenceConflictError` if a successor execution has already raised the memory fence.
+ */
+function runWithCapturedExecutionFence<T>(
+  store: MemoryStorage,
+  executionFence: ExecutionFence | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!executionFence || executionFence.generation === undefined) return fn();
+  const capturedFence: RunFence = {
+    runId: executionFence.runId,
+    generation: executionFence.generation,
+    ownerId: executionFence.executionId,
+  };
+  return runInRunFenceScope(
+    {
+      fenceFor: candidate => (candidate === store ? capturedFence : undefined),
+    },
+    fn,
+  );
+}
+
+/**
  * Where a run that takes its thread keeps the signals sent to it: the storage of its memory, once the run is named the
  * one the thread's signals go to. `undefined` when that storage keeps none, or for a read-only run, which leaves the
  * thread's signals alone; they then stay in the thread runtime's queues.
@@ -720,7 +745,9 @@ export async function openRunSignalsStore(run: {
       throw new Error(`Agent thread run id "${runId}" lost its reservation before opening the signal store`);
     }
     try {
-      await store.setSignalRun({ threadId: threadId!, runId });
+      await runWithCapturedExecutionFence(store, run.executionFence, () =>
+        store.setSignalRun({ threadId: threadId!, runId }),
+      );
       opened = { store, threadId: threadId!, resourceId: resourceId! };
       let markerClosed = false;
       const closeMarker = () => {
@@ -757,27 +784,10 @@ export async function closeUnstartedSignalRun(
   executionFence?: ExecutionFence,
 ): Promise<void> {
   if (!signalsStore) return;
-  const close = () => signalsStore.store.closeSignalRun({ threadId: signalsStore.threadId, runId, consumedIds: [] });
   try {
-    if (executionFence && executionFence.generation !== undefined) {
-      // Carry the originating execution's exact RunFence even if `executionFence` has already
-      // settled/disarmed (e.g. a delayed preparation-abort cleanup outliving its lease). If a
-      // successor execution has already raised the memory fence for `runId`, storage atomically
-      // rejects this stale close via RunFenceConflictError instead of clearing B's marker.
-      const capturedFence: RunFence = {
-        runId: executionFence.runId,
-        generation: executionFence.generation,
-        ownerId: executionFence.executionId,
-      };
-      await runInRunFenceScope(
-        {
-          fenceFor: store => (store === signalsStore.store ? capturedFence : undefined),
-        },
-        close,
-      );
-      return;
-    }
-    await close();
+    await runWithCapturedExecutionFence(signalsStore.store, executionFence, () =>
+      signalsStore.store.closeSignalRun({ threadId: signalsStore.threadId, runId, consumedIds: [] }),
+    );
   } catch (error) {
     logger?.warn?.('A run that never started stays the signal run of its thread until the next run', { runId, error });
   }
@@ -1543,7 +1553,7 @@ async function prepareInScope<OUTPUT>(
       ? new SaveQueueManager({
           logger,
           memory,
-          onSaved: recordRunSavedMessages(runId),
+          onSaved: recordRunSavedMessages(runId, runtimeBindingId),
         })
       : undefined;
 

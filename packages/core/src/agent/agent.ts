@@ -18527,6 +18527,15 @@ export class Agent<
             ? // Local subscribers get the recovered stream's start from the local copy, as for a produced resume.
               { produced: true, resumes: true }
             : {}),
+          terminateReader: () => {
+            stream.detach();
+            if (this.#durableRuntime.registry.get(runId) === registryEntry) {
+              this.#durableRuntime.registry.cleanup(runId);
+            }
+            if (getRunRegistryEntry(runId, this.#mastra) === registryEntry) {
+              deleteRunRegistryEntry(runId, this.#mastra);
+            }
+          },
         },
       );
       this.executionEngine.assertRecoveryActive();
@@ -18817,7 +18826,7 @@ export class Agent<
       ? new SaveQueueManager({
           logger: this.#mastra?.getLogger?.() as any,
           memory,
-          onSaved: recordRunSavedMessages(runId),
+          onSaved: recordRunSavedMessages(runId, workflowInput.runtimeBindingId),
         })
       : undefined;
     const backgroundTasksConfig = this.getBackgroundTasksConfig?.();
@@ -21586,6 +21595,13 @@ export class Agent<
       const threadRegistration = (async (): Promise<
         { streamId: string; threadId: string; resourceId?: string; produced: boolean; continued: boolean } | undefined
       > => {
+        const terminateResumeReader = () => {
+          detachResumeStream();
+          this.#durableRuntime.releaseSegment(runId, segment, entry);
+          if (getRunRegistryEntry(runId, this.#mastra) === globalEntry) {
+            deleteRunRegistryEntry(runId, this.#mastra);
+          }
+        };
         const continued = agentThreadStreamRuntime.continueRun(
           this as unknown as Agent<any, any, any, any>,
           output,
@@ -21595,6 +21611,7 @@ export class Agent<
             generation: executionFence.generation,
             // An owned deadline is lost but still owns the run. Only a takeover does not.
             ownershipLost: () => !executionFence.ownsRunTopics(),
+            terminateReader: terminateResumeReader,
           },
         );
         if (continued) {
@@ -21642,13 +21659,7 @@ export class Agent<
             // Local subscribers get the resumed stream's start from the local copy; followers elsewhere get the copy
             // #publishProducedStart writes. A relayed stream keeps the relay's own rule.
             ...(produced ? { resumes: true } : {}),
-            terminateReader: () => {
-              detachResumeStream();
-              this.#durableRuntime.releaseSegment(runId, segment, entry);
-              if (getRunRegistryEntry(runId, this.#mastra) === globalEntry) {
-                deleteRunRegistryEntry(runId, this.#mastra);
-              }
-            },
+            terminateReader: terminateResumeReader,
           },
         );
         return registered && { ...registered, produced, continued: false };
@@ -21763,9 +21774,34 @@ export class Agent<
                 (error.id === 'WORKFLOW_RUN_NOT_SUSPENDED' || error.id === 'WORKFLOW_RESUME_ALREADY_CLAIMED')
               ) {
                 // An abort cancels the stored run the same way, and then no resume ran it.
-                const canceledSnap = await workflowsStore
-                  ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
-                  .catch(() => undefined);
+                // Distinguish a transient snapshot read error from a definite non-canceled status:
+                // retry once immediately, and if storage remains unavailable schedule bounded
+                // reconciliation so a canceled continued record cannot stay wedged indefinitely.
+                const loadCanceledSnapshotStrict = async (): Promise<
+                  { ok: true; snapshot: WorkflowRunState | null | undefined } | { ok: false }
+                > => {
+                  if (!workflowsStore) return { ok: true, snapshot: undefined };
+                  try {
+                    return {
+                      ok: true,
+                      snapshot: await workflowsStore.loadWorkflowSnapshot({
+                        workflowName: DurableStepIds.AGENTIC_LOOP,
+                        runId,
+                      }),
+                    };
+                  } catch {
+                    return { ok: false };
+                  }
+                };
+                let canceledRead = await loadCanceledSnapshotStrict();
+                if (!canceledRead.ok) {
+                  await new Promise<void>(resolve => {
+                    const t = setTimeout(resolve, 20);
+                    t.unref?.();
+                  });
+                  canceledRead = await loadCanceledSnapshotStrict();
+                }
+                const canceledSnap = canceledRead.ok ? canceledRead.snapshot : undefined;
                 const canceled = canceledSnap?.status === 'canceled';
                 const lost = canceled
                   ? this.abortedRunError(runId)
@@ -21790,16 +21826,17 @@ export class Agent<
                 // local thread record, finalize/release that exact continued record so the thread
                 // does not remain wedged even when its original stored-watcher reader misses the terminal.
                 const resumedBindingId = entry.runtimeBindingId ?? globalEntry?.runtimeBindingId;
-                const canceledInput = canceledSnap ? getDurableWorkflowInput(canceledSnap) : undefined;
-                const canceledMatchesExecution =
-                  canceled &&
-                  !this.#isRunIdReboundFrom(runId, resumedBindingId) &&
-                  canceledInput?.runId === runId &&
-                  canceledInput?.agentId === this.id &&
-                  (resumedBindingId !== undefined
-                    ? canceledInput.runtimeBindingId === resumedBindingId
-                    : canceledInput.runtimeBindingId === undefined);
-                if (canceledMatchesExecution) {
+                const finalizeIfMatchesCanceled = (snap: WorkflowRunState | null | undefined) => {
+                  const canceledInput = snap ? getDurableWorkflowInput(snap) : undefined;
+                  const matches =
+                    snap?.status === 'canceled' &&
+                    !this.#isRunIdReboundFrom(runId, resumedBindingId) &&
+                    canceledInput?.runId === runId &&
+                    canceledInput?.agentId === this.id &&
+                    (resumedBindingId !== undefined
+                      ? canceledInput.runtimeBindingId === resumedBindingId
+                      : canceledInput.runtimeBindingId === undefined);
+                  if (!matches) return false;
                   agentThreadStreamRuntime.finalizeCanceledContinuation(
                     runId,
                     output,
@@ -21810,6 +21847,27 @@ export class Agent<
                   if (getRunRegistryEntry(runId, this.#mastra) === globalEntry) {
                     deleteRunRegistryEntry(runId, this.#mastra);
                   }
+                  return true;
+                };
+                if (canceledRead.ok) {
+                  finalizeIfMatchesCanceled(canceledSnap);
+                } else if (workflowsStore && agentThreadStreamRuntime.hasThreadRun(runId, this.getPubSub())) {
+                  void (async () => {
+                    for (const waitMs of [50, 100, 200, 500, 1000, 2000, 4000]) {
+                      await new Promise<void>(resolve => {
+                        const t = setTimeout(resolve, waitMs);
+                        t.unref?.();
+                      });
+                      const lifecycle = this.#mastra?.getLifecycleStatus?.();
+                      if (lifecycle === 'stopped' || lifecycle === 'failed') return;
+                      if (!agentThreadStreamRuntime.hasThreadRun(runId, this.getPubSub())) return;
+                      if (this.#isRunIdReboundFrom(runId, resumedBindingId)) return;
+                      const retryRead = await loadCanceledSnapshotStrict();
+                      if (!retryRead.ok) continue;
+                      finalizeIfMatchesCanceled(retryRead.snapshot);
+                      return;
+                    }
+                  })();
                 }
                 return;
               }

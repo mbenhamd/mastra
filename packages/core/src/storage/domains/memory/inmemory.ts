@@ -2692,6 +2692,9 @@ export class InMemoryMemory extends MemoryStorage {
 
   async setSignalRun({ threadId, runId }: { threadId: string; runId: string }): Promise<void> {
     assertNotQueueThreadId(threadId, 'setSignalRun');
+    // A delayed preparation opening can outlive the claim that issued it while a later execution reuses the public id.
+    const fence = resolveRunFence(this, undefined);
+    if (fence?.runId === runId) this.assertFence(fence, 'setSignalRun');
     if (!this.db.threads.has(threadId)) return;
     const previous = this.db.signalRunIds.get(threadId);
     if (previous !== runId) this.releaseQueuedRows(threadId);

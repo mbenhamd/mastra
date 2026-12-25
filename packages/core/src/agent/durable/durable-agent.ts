@@ -1429,6 +1429,15 @@ export class DurableAgent<
           ...(this.#producesThreadStream(workflowInput.options?.callOutputProcessors === true)
             ? { produced: true, resumes: true }
             : {}),
+          terminateReader: () => {
+            stream.detach();
+            if (registryEntry.runtimeBindingId) {
+              this.#cleanupBoundRun(runId, registryEntry.runtimeBindingId, {
+                keepTopic: true,
+                expectedEntry: registryEntry,
+              });
+            }
+          },
         },
       );
       this.#assertRecoveryActive();
@@ -1782,7 +1791,7 @@ export class DurableAgent<
       ? new SaveQueueManager({
           logger: this.#mastra?.getLogger?.() as any,
           memory,
-          onSaved: recordRunSavedMessages(runId),
+          onSaved: recordRunSavedMessages(runId, workflowInput.runtimeBindingId),
         })
       : undefined;
 
@@ -4662,7 +4671,11 @@ export class DurableAgent<
       });
     }
     const saveQueueManager = memory
-      ? new SaveQueueManager({ logger: this.#mastra?.getLogger(), memory, onSaved: recordRunSavedMessages(runId) })
+      ? new SaveQueueManager({
+          logger: this.#mastra?.getLogger(),
+          memory,
+          onSaved: recordRunSavedMessages(runId, workflowInput.runtimeBindingId),
+        })
       : undefined;
     const registryEntry: RunRegistryEntry = {
       returnScorerData: workflowInput.options?.returnScorerData,
@@ -6823,6 +6836,16 @@ export class DurableAgent<
       const threadRegistration = (async (): Promise<
         { streamId: string; threadId: string; resourceId?: string; produced: boolean; continued: boolean } | undefined
       > => {
+        const terminateResumeReader = () => {
+          detachResumeStream();
+          if (this.#segmentOwner.get(runId) === segment) this.#segmentOwner.delete(runId);
+          if (runtimeBindingId && entry) {
+            this.#cleanupBoundRun(runId, runtimeBindingId, {
+              keepTopic: true,
+              expectedEntry: entry,
+            });
+          }
+        };
         const continued = agentThreadStreamRuntime.continueRun(
           this as unknown as Agent<any, any, any, any>,
           output,
@@ -6831,6 +6854,7 @@ export class DurableAgent<
           {
             generation: executionFence.generation,
             ownershipLost: () => !executionFence.ownsRunTopics(),
+            terminateReader: terminateResumeReader,
           },
         );
         if (continued) {
@@ -6874,16 +6898,7 @@ export class DurableAgent<
             ...(await this.#storedSignalRegistration(runId, persistedInput, resumeRequestContext)),
             produced,
             ...(produced ? { resumes: true } : {}),
-            terminateReader: () => {
-              detachResumeStream();
-              if (this.#segmentOwner.get(runId) === segment) this.#segmentOwner.delete(runId);
-              if (runtimeBindingId && entry) {
-                this.#cleanupBoundRun(runId, runtimeBindingId, {
-                  keepTopic: true,
-                  expectedEntry: entry,
-                });
-              }
-            },
+            terminateReader: terminateResumeReader,
           },
         );
         const registeredStream =
@@ -7040,9 +7055,34 @@ export class DurableAgent<
                   (error.id === 'WORKFLOW_RUN_NOT_SUSPENDED' || error.id === 'WORKFLOW_RESUME_ALREADY_CLAIMED')
                 ) {
                   // An abort cancels the stored run the same way, and then no resume ran it.
-                  const canceledSnap = await workflowsStore
-                    ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
-                    .catch(() => undefined);
+                  // Distinguish a transient snapshot read error from a definite non-canceled status:
+                  // retry once immediately, and if storage remains unavailable schedule bounded
+                  // reconciliation so a canceled continued record cannot stay wedged indefinitely.
+                  const loadCanceledSnapshotStrict = async (): Promise<
+                    { ok: true; snapshot: WorkflowRunState | null | undefined } | { ok: false }
+                  > => {
+                    if (!workflowsStore) return { ok: true, snapshot: undefined };
+                    try {
+                      return {
+                        ok: true,
+                        snapshot: await workflowsStore.loadWorkflowSnapshot({
+                          workflowName: DurableStepIds.AGENTIC_LOOP,
+                          runId,
+                        }),
+                      };
+                    } catch {
+                      return { ok: false };
+                    }
+                  };
+                  let canceledRead = await loadCanceledSnapshotStrict();
+                  if (!canceledRead.ok) {
+                    await new Promise<void>(resolve => {
+                      const t = setTimeout(resolve, 20);
+                      t.unref?.();
+                    });
+                    canceledRead = await loadCanceledSnapshotStrict();
+                  }
+                  const canceledSnap = canceledRead.ok ? canceledRead.snapshot : undefined;
                   const canceled = canceledSnap?.status === 'canceled';
                   const lost = canceled
                     ? this.abortedRunError(runId)
@@ -7066,16 +7106,18 @@ export class DurableAgent<
                   // If storage confirmed THIS execution was canceled after `continueRun` unparked our
                   // local thread record, finalize/release that exact continued record so the thread
                   // does not remain wedged even when its original stored-watcher reader misses the terminal.
-                  const canceledInput = canceledSnap ? getDurableWorkflowInput(canceledSnap) : undefined;
-                  const canceledMatchesExecution =
-                    canceled &&
-                    canceledInput?.runId === runId &&
-                    canceledInput?.agentId === this.id &&
-                    (runtimeBindingId !== undefined
-                      ? canceledInput.runtimeBindingId === runtimeBindingId &&
-                        agentThreadStreamRuntime.getThreadRunBindingId(runId, this.getPubSub()) === runtimeBindingId
-                      : canceledInput.runtimeBindingId === undefined);
-                  if (canceledMatchesExecution) {
+                  const finalizeIfMatchesCanceled = (snap: WorkflowRunState | null | undefined) => {
+                    const canceledInput = snap ? getDurableWorkflowInput(snap) : undefined;
+                    const matches =
+                      snap?.status === 'canceled' &&
+                      !isRunIdReboundFrom(runId, runtimeBindingId, this.#mastra) &&
+                      canceledInput?.runId === runId &&
+                      canceledInput?.agentId === this.id &&
+                      (runtimeBindingId !== undefined
+                        ? canceledInput.runtimeBindingId === runtimeBindingId &&
+                          agentThreadStreamRuntime.getThreadRunBindingId(runId, this.getPubSub()) === runtimeBindingId
+                        : canceledInput.runtimeBindingId === undefined);
+                    if (!matches) return false;
                     agentThreadStreamRuntime.finalizeCanceledContinuation(
                       runId,
                       output,
@@ -7089,6 +7131,27 @@ export class DurableAgent<
                         expectedEntry: entry,
                       });
                     }
+                    return true;
+                  };
+                  if (canceledRead.ok) {
+                    finalizeIfMatchesCanceled(canceledSnap);
+                  } else if (workflowsStore && agentThreadStreamRuntime.hasThreadRun(runId, this.getPubSub())) {
+                    void (async () => {
+                      for (const waitMs of [50, 100, 200, 500, 1000, 2000, 4000]) {
+                        await new Promise<void>(resolve => {
+                          const t = setTimeout(resolve, waitMs);
+                          t.unref?.();
+                        });
+                        const lifecycle = this.#mastra?.getLifecycleStatus?.();
+                        if (lifecycle === 'stopped' || lifecycle === 'failed') return;
+                        if (!agentThreadStreamRuntime.hasThreadRun(runId, this.getPubSub())) return;
+                        if (isRunIdReboundFrom(runId, runtimeBindingId, this.#mastra)) return;
+                        const retryRead = await loadCanceledSnapshotStrict();
+                        if (!retryRead.ok) continue;
+                        finalizeIfMatchesCanceled(retryRead.snapshot);
+                        return;
+                      }
+                    })();
                   }
                   return;
                 }

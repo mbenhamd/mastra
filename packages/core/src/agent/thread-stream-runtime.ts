@@ -901,11 +901,12 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
   /** Force the broadcast/replay view closed after the bounded abort drain grace. */
   abortBroadcast?: () => Promise<void>;
   /**
-   * Synchronously detach the owning reader (close its ReadableStream, unsubscribe from pubsub,
-   * and drop its exact local/global registry entries without clearing shared topics) when a
-   * continued segment learns from storage that this exact execution was canceled elsewhere.
+   * Synchronously detach every owning/continued reader for this execution (closing each
+   * ReadableStream, unsubscribing from pubsub, and dropping exact local/global registry entries
+   * without clearing shared topics) when a continued segment learns from storage that this exact
+   * execution was canceled elsewhere.
    */
-  terminateReader?: () => void;
+  terminateReaders?: Set<() => void>;
   /** Reliable registration/fence/broadcast/final-terminal delivery for abort. */
   abortDelivery?: Promise<void>;
   /** Shutdown owns this stream's terminal and its lease until running steps settle. */
@@ -11490,6 +11491,9 @@ export class AgentThreadStreamRuntime {
         }
       : resumeOptions;
     existing.currentSegmentOutput = output;
+    if (claim?.terminateReader) {
+      (existing.terminateReaders ??= new Set()).add(claim.terminateReader);
+    }
     if (claim?.generation !== undefined) existing.generation = claim.generation;
     if (claim?.ownershipLost) existing.ownershipLost = claim.ownershipLost;
     if (claim?.stepOwner) {
@@ -11586,12 +11590,23 @@ export class AgentThreadStreamRuntime {
       return false;
     }
     const runtimeBindingId = record.runtimeBindingId ?? options.runtimeBindingId;
+    const detachAllReaders = () => {
+      const callbacks = record.terminateReaders ? [...record.terminateReaders] : [];
+      record.terminateReaders?.clear();
+      for (const detach of callbacks) {
+        try {
+          detach();
+        } catch {
+          // Best-effort per-reader teardown: never let one callback prevent releasing the others.
+        }
+      }
+    };
     if (!record.storedWatcher && !record.produced && record.finalizeAbort) {
       const aborted = this.abortRun(runId, resolvedPubSub, {
         runtimeBindingId,
         expectedAgentId: options.expectedAgentId,
       });
-      if (aborted) record.terminateReader?.();
+      if (aborted) detachAllReaders();
       return aborted;
     }
     this.#rememberParkedAbort(state, runId, runtimeBindingId);
@@ -11602,10 +11617,10 @@ export class AgentThreadStreamRuntime {
     record.continuation = undefined;
     state.displacedRecords.set(record, 'aborted');
     this.#stopReadingDisplacedRun(state, runId, record.streamId);
-    // Synchronously detach the original owning reader (closing its ReadableStream and unsubscribing
-    // from pubsub) and stop its broadcast pump so it settles immediately and cannot receive events
-    // from any successor execution reusing `runId` at a higher generation.
-    record.terminateReader?.();
+    // Synchronously detach the original owning reader and every continued segment reader
+    // (closing each ReadableStream and unsubscribing from pubsub) and stop its broadcast pump
+    // so every reader settles immediately and cannot receive events from a same-ID successor.
+    detachAllReaders();
     void record.abortBroadcast?.().catch(() => {});
     state.threadRunsByStreamId.delete(record.streamId);
     if (state.threadRunsById.get(runId) === record) state.threadRunsById.delete(runId);
@@ -12149,7 +12164,9 @@ export class AgentThreadStreamRuntime {
       streamOptions: streamOptions as AgentThreadRunRecord<OUTPUT>['streamOptions'],
       createSubscriberStream: broadcast.createSubscriberStream,
       abortBroadcast: broadcast.abortBroadcast,
-      terminateReader: registrationOptions?.terminateReader,
+      terminateReaders: registrationOptions?.terminateReader
+        ? new Set([registrationOptions.terminateReader])
+        : undefined,
       markAbortRequested: broadcast.markAbortRequested,
       suspensions: state.suspensionMetadataByRunId.get(output.runId),
       broadcastFinished: broadcast.broadcastFinished,

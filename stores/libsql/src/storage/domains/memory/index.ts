@@ -2058,24 +2058,24 @@ export class MemoryLibSQL extends MemoryStorage {
 
   async setSignalRun({ threadId, runId }: { threadId: string; runId: string }): Promise<void> {
     assertNotQueueThreadId(threadId, 'setSignalRun');
+    const check = this.#runFenceCheck(undefined, 'setSignalRun');
+    const fence = check?.fence.runId === runId ? check : undefined;
     try {
       // Any change of the recorded run releases the queued rows, also from none: a store that
       // predates queued rows clears the run on close without releasing them. The move reads the
       // previous run before the second statement replaces it.
-      await this.#write('setSignalRun', () =>
-        this.#client.batch(
-          [
-            {
-              sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
-                    WHERE thread_id = ? AND EXISTS (SELECT 1 FROM "${TABLE_THREADS}" WHERE id = ? AND "signalRunId" IS NOT ?)`,
-              args: [pendingQueueThreadId(threadId), queuedQueueThreadId(threadId), threadId, runId],
-            },
-            { sql: `UPDATE "${TABLE_THREADS}" SET "signalRunId" = ? WHERE id = ?`, args: [runId, threadId] },
-          ],
-          'write',
-        ),
+      await this.#fencedWrite('setSignalRun', fence, writer =>
+        writer.batch([
+          {
+            sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
+                  WHERE thread_id = ? AND EXISTS (SELECT 1 FROM "${TABLE_THREADS}" WHERE id = ? AND "signalRunId" IS NOT ?)`,
+            args: [pendingQueueThreadId(threadId), queuedQueueThreadId(threadId), threadId, runId],
+          },
+          { sql: `UPDATE "${TABLE_THREADS}" SET "signalRunId" = ? WHERE id = ?`, args: [runId, threadId] },
+        ]),
       );
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw this.#pendingSignalError('SET_SIGNAL_RUN', error, { threadId, runId });
     }
   }

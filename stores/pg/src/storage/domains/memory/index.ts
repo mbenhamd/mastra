@@ -4009,9 +4009,13 @@ export class MemoryPG extends MemoryStorage {
   async setSignalRun({ threadId, runId }: { threadId: string; runId: string }): Promise<void> {
     assertNotQueueThreadId(threadId, 'setSignalRun');
     const threadsTable = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
+    const fence = snapshotRunFence(resolveRunFence(this, undefined));
     try {
       const messagesTable = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
       await this.#db.client.tx(async t => {
+        if (fence?.runId === runId) {
+          await assertRunFence(t, this.#runFencesTable(), fence, 'setSignalRun');
+        }
         // Exclusive like a close, so a queued send sees either the run it replaces or this one.
         const thread = await t.oneOrNone<{ signalRunId: string | null }>(
           `SELECT "signalRunId" FROM ${threadsTable} WHERE id = $1 FOR UPDATE`,
@@ -4026,6 +4030,7 @@ export class MemoryPG extends MemoryStorage {
         });
       }, READ_COMMITTED_READ_ONLY_UNTIL_BEGIN);
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw this.#signalError('SET_SIGNAL_RUN', error, { threadId, runId });
     }
   }

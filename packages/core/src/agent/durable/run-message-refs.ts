@@ -14,22 +14,54 @@ const runMessageRefs = new TTLCache<string, MemoryMessageRefs>({
   updateAgeOnGet: true,
 });
 
-export function getRunMessageRefs(runId: string | undefined): MemoryMessageRefs {
-  let refs = runId ? runMessageRefs.get(runId) : undefined;
+function runMessageRefsKey(runId: string, runtimeBindingId: string | undefined): string {
+  return runtimeBindingId !== undefined ? `${runId}\u0000${runtimeBindingId}` : runId;
+}
+
+export function getRunMessageRefs(runId: string | undefined, runtimeBindingId?: string): MemoryMessageRefs {
+  const key = runId ? runMessageRefsKey(runId, runtimeBindingId) : undefined;
+  let refs = key ? runMessageRefs.get(key) : undefined;
   if (!refs) {
     refs = new MemoryMessageRefs();
-    if (runId) runMessageRefs.set(runId, refs);
+    if (key) runMessageRefs.set(key, refs);
   }
   return refs;
 }
 
-/** The run's refs if this process holds them, without creating an entry. */
-export function peekRunMessageRefs(runId: string | undefined): MemoryMessageRefs | undefined {
-  return runId ? runMessageRefs.get(runId) : undefined;
+/**
+ * The run's refs if this process holds them, without creating an entry.
+ * Passing a second argument performs an exact execution-scoped lookup (isolating
+ * bound executions from each other and from legacy unbound executions); omitting
+ * it checks whether any entry remains cached for `runId`.
+ */
+export function peekRunMessageRefs(
+  runId: string | undefined,
+  ...binding: [] | [runtimeBindingId: string | undefined]
+): MemoryMessageRefs | undefined {
+  if (!runId) return undefined;
+  if (binding.length > 0) {
+    return runMessageRefs.get(runMessageRefsKey(runId, binding[0]));
+  }
+  const direct = runMessageRefs.get(runId);
+  if (direct) return direct;
+  const prefix = `${runId}\u0000`;
+  for (const key of runMessageRefs.keys()) {
+    if (key.startsWith(prefix)) return runMessageRefs.get(key);
+  }
+  return undefined;
 }
 
-export function releaseRunMessageRefs(runId: string | undefined): void {
-  if (runId) runMessageRefs.delete(runId);
+export function releaseRunMessageRefs(runId: string | undefined, runtimeBindingId?: string): void {
+  if (!runId) return;
+  if (runtimeBindingId !== undefined) {
+    runMessageRefs.delete(runMessageRefsKey(runId, runtimeBindingId));
+    return;
+  }
+  runMessageRefs.delete(runId);
+  const prefix = `${runId}\u0000`;
+  for (const key of [...runMessageRefs.keys()]) {
+    if (key.startsWith(prefix)) runMessageRefs.delete(key);
+  }
 }
 
 /**
@@ -39,9 +71,9 @@ export function releaseRunMessageRefs(runId: string | undefined): void {
  * else by the transcript store), so saves for other runs, or landing after the
  * run released its entry, are not kept.
  */
-export function recordRunSavedMessages(runId: string): (rows: MastraDBMessage[]) => void {
+export function recordRunSavedMessages(runId: string, runtimeBindingId?: string): (rows: MastraDBMessage[]) => void {
   return rows => {
-    const refs = peekRunMessageRefs(runId);
+    const refs = peekRunMessageRefs(runId, runtimeBindingId);
     if (!refs) return;
     const byThread = new Map<string, MastraDBMessage[]>();
     for (const row of rows) {
