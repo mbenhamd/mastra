@@ -24,7 +24,16 @@ export function __resetRunLeaseFencesForTests(): void {
 
 /** Throws when the run no longer holds its thread lease. */
 export async function verifyRunLease(runId: string | undefined): Promise<void> {
-  if (runId) await fences.get(runId)?.();
+  if (!runId) return;
+  while (true) {
+    const fence = fences.get(runId);
+    if (!fence) return;
+    await fence();
+    // Revalidate if the registered fence was replaced while this check was in flight
+    // (for example, by a temporary blocking fence during lease handback or a rejecting
+    // lost-lease fence), so an in-flight read cannot bypass the replacement fence.
+    if (fences.get(runId) === fence) return;
+  }
 }
 
 /**

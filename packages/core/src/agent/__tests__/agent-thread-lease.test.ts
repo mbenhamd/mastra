@@ -2517,5 +2517,277 @@ describe('registerRun thread lease', () => {
       releaseRev6(false);
       spy6.mockRestore();
     }
+
+    // 7. An in-flight `verifyRunLease` call that started BEFORE forward transfer (holding a delayed
+    // `getLeaseOwner` response matching the original owner) must revalidate against the replacement
+    // temporary fence instead of bypassing it while reverse handback is stalled.
+    const case7 = await startParkedWithTwoApprovals('t-inflight-fence', 'run-inflight-fence', 'agent-if');
+    const origOwner7 = pubsub.owners.get(case7.key)!;
+    const origGetOwner = pubsub.getLeaseOwner.bind(pubsub);
+    let atDelayedRead7!: () => void;
+    const delayedRead7Entered = new Promise<void>(resolve => {
+      atDelayedRead7 = resolve;
+    });
+    let releaseDelayedRead7!: (owner: string | undefined) => void;
+    const delayedRead7Gate = new Promise<string | undefined>(resolve => {
+      releaseDelayedRead7 = resolve;
+    });
+    let holdRead7 = true;
+    const getOwnerSpy7 = vi.spyOn(pubsub, 'getLeaseOwner').mockImplementation(async k => {
+      if (holdRead7 && k === case7.key) {
+        holdRead7 = false;
+        atDelayedRead7();
+        return await delayedRead7Gate;
+      }
+      return origGetOwner(k);
+    });
+    let atFwd7!: () => void;
+    const fwd7Entered = new Promise<void>(resolve => {
+      atFwd7 = resolve;
+    });
+    let releaseFwd7!: (won: boolean) => void;
+    const fwd7Gate = new Promise<boolean>(resolve => {
+      releaseFwd7 = resolve;
+    });
+    let atRev7!: () => void;
+    const rev7Entered = new Promise<void>(resolve => {
+      atRev7 = resolve;
+    });
+    let releaseRev7!: (won: boolean) => void;
+    const rev7Gate = new Promise<boolean>(resolve => {
+      releaseRev7 = resolve;
+    });
+    let step7 = 0;
+    const transferSpy7 = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+      if (k === case7.key) {
+        step7 += 1;
+        if (step7 === 1) {
+          pubsub.owners.set(k, to);
+          atFwd7();
+          return await fwd7Gate;
+        }
+        if (step7 === 2) {
+          atRev7();
+          return await rev7Gate;
+        }
+      }
+      return origTransfer(k, from, to, ttl);
+    });
+    try {
+      const abort7 = new AbortController();
+      const contender7 = runtime.waitForThreadRunReservation(
+        {
+          runId: 'contender-if',
+          memory: { thread: 't-inflight-fence', resource: resourceId },
+          abortSignal: abort7.signal,
+        },
+        pubsub,
+        case7.agent.id,
+        case7.agent,
+      );
+      await fwd7Entered;
+
+      // Predecessor partially resumes and starts a tool verification BEFORE forward transfer resolves.
+      const resumed7 = { runId: 'run-inflight-fence', status: 'running', consumeStream: async () => {} } as any;
+      expect(
+        runtime.continueRun(
+          case7.agent,
+          resumed7,
+          {
+            runId: 'run-inflight-fence',
+            memory: { thread: 't-inflight-fence', resource: resourceId },
+            toolCallId: 'c1',
+          } as any,
+          pubsub,
+        ),
+      ).toBe(true);
+
+      let inflightSettled7 = false;
+      const inflightCheck7 = verifyRunLease('run-inflight-fence').then(
+        () => {
+          inflightSettled7 = true;
+        },
+        error => {
+          inflightSettled7 = true;
+          throw error;
+        },
+      );
+      inflightCheck7.catch(() => {});
+      await delayedRead7Entered;
+
+      // Forward transfer succeeds, temporary fence replaces original fence, reverse handback stalls.
+      releaseFwd7(true);
+      await rev7Entered;
+
+      // Now release the stale in-flight owner read returning `origOwner7`: `verifyRunLease` MUST
+      // revalidate against the replacement temporary fence and stay blocked, NOT return early.
+      releaseDelayedRead7(origOwner7);
+      await new Promise(resolve => setTimeout(resolve, 35));
+      expect(inflightSettled7).toBe(false);
+
+      // Fail reverse handback -> in-flight check MUST reject with AgentThreadLeaseLostError.
+      releaseRev7(false);
+      await expect(inflightCheck7).rejects.toThrow(AgentThreadLeaseLostError);
+      abort7.abort(new Error('done-if'));
+      await expect(contender7).rejects.toThrow('done-if');
+      resumed7.status = 'aborted';
+      await case7.cleanup();
+    } finally {
+      releaseDelayedRead7(undefined);
+      releaseFwd7(false);
+      releaseRev7(false);
+      getOwnerSpy7.mockRestore();
+      transferSpy7.mockRestore();
+    }
+
+    // 8. Reader failure during forward transfer (`lifecycle === 'running'`, `currentSegmentOutput.status === 'failed'`)
+    // must NOT allow premature rotation after confirmation; predecessor's lease is reconciled instead.
+    const case8 = await startParkedWithTwoApprovals('t-reader-fail-transfer', 'run-rft', 'agent-rft');
+    const origOwner8 = pubsub.owners.get(case8.key)!;
+    let atFwd8!: () => void;
+    const fwd8Entered = new Promise<void>(resolve => {
+      atFwd8 = resolve;
+    });
+    let releaseFwd8!: (won: boolean) => void;
+    const fwd8Gate = new Promise<boolean>(resolve => {
+      releaseFwd8 = resolve;
+    });
+    let holdFwd8 = true;
+    const transferSpy8 = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+      if (holdFwd8 && k === case8.key) {
+        holdFwd8 = false;
+        pubsub.owners.set(k, to);
+        atFwd8();
+        return await fwd8Gate;
+      }
+      return origTransfer(k, from, to, ttl);
+    });
+    try {
+      const abort8 = new AbortController();
+      let contender8Rotated = false;
+      const contender8 = runtime
+        .waitForThreadRunReservation(
+          {
+            runId: 'contender-rft',
+            memory: { thread: 't-reader-fail-transfer', resource: resourceId },
+            abortSignal: abort8.signal,
+          },
+          pubsub,
+          case8.agent.id,
+          case8.agent,
+        )
+        .then(() => {
+          contender8Rotated = true;
+        });
+      await fwd8Entered;
+
+      // Partial resume starts and its reader fails BEFORE forward transfer resolves.
+      const resumed8 = { runId: 'run-rft', status: 'running', consumeStream: async () => {} } as any;
+      expect(
+        runtime.continueRun(
+          case8.agent,
+          resumed8,
+          {
+            runId: 'run-rft',
+            memory: { thread: 't-reader-fail-transfer', resource: resourceId },
+            toolCallId: 'c1',
+          } as any,
+          pubsub,
+        ),
+      ).toBe(true);
+      resumed8.status = 'failed';
+
+      releaseFwd8(true);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(contender8Rotated).toBe(false);
+      expect(runtime.getActiveThreadRunId({ resourceId, threadId: 't-reader-fail-transfer' }, pubsub)).toBe('run-rft');
+      expect(pubsub.owners.get(case8.key)).toBe(origOwner8);
+
+      abort8.abort(new Error('done-rft'));
+      await expect(contender8).rejects.toThrow('done-rft');
+      await case8.cleanup();
+    } finally {
+      releaseFwd8(false);
+      transferSpy8.mockRestore();
+    }
+
+    // 9. Hung late-confirmation `renewLease` (without contender abort) must time out cleanly,
+    // settle the temporary blocking fence with `AgentThreadLeaseLostError`, and clean up any
+    // late-resolving token without hanging indefinitely.
+    const case9 = await startParkedWithTwoApprovals('t-hung-confirm', 'run-hung-confirm', 'agent-hc');
+    let clockOffset9 = 0;
+    const realNow9 = Date.now;
+    const nowSpy9 = vi.spyOn(Date, 'now').mockImplementation(() => realNow9() + clockOffset9);
+    let atRenew9!: () => void;
+    const renew9Entered = new Promise<void>(resolve => {
+      atRenew9 = resolve;
+    });
+    let releaseRenew9!: (won: boolean) => void;
+    const renew9Gate = new Promise<boolean>(resolve => {
+      releaseRenew9 = resolve;
+    });
+    let holdTransfer9 = true;
+    let holdRenew9 = true;
+    const transferSpy9 = vi.spyOn(pubsub, 'transferLease').mockImplementation(async (k, from, to, ttl) => {
+      if (holdTransfer9 && k === case9.key) {
+        holdTransfer9 = false;
+        const ok = await origTransfer(k, from, to, ttl);
+        clockOffset9 = runtime.threadLeaseTtlMs + 1_000;
+        return ok;
+      }
+      return origTransfer(k, from, to, ttl);
+    });
+    const renewSpy9 = vi.spyOn(pubsub, 'renewLease').mockImplementation(async (k, owner, ttl) => {
+      if (holdRenew9 && k === case9.key) {
+        holdRenew9 = false;
+        atRenew9();
+        return await renew9Gate;
+      }
+      return origRenew(k, owner, ttl);
+    });
+    try {
+      const abort9 = new AbortController();
+      const contender9 = runtime.waitForThreadRunReservation(
+        {
+          runId: 'contender-hc',
+          memory: { thread: 't-hung-confirm', resource: resourceId },
+          abortSignal: abort9.signal,
+        },
+        pubsub,
+        case9.agent.id,
+        case9.agent,
+      );
+      await renew9Entered;
+
+      // Tool verification starts while late confirmation `renewLease` is hung: blocked on temporary fence,
+      // then rejects once confirmation times out (~2s) WITHOUT any contender abort.
+      let settled9 = false;
+      const check9 = verifyRunLease('run-hung-confirm').then(
+        () => {
+          settled9 = true;
+        },
+        error => {
+          settled9 = true;
+          throw error;
+        },
+      );
+      check9.catch(() => {});
+      await new Promise(resolve => setTimeout(resolve, 35));
+      expect(settled9).toBe(false);
+
+      await expect(check9).rejects.toThrow(AgentThreadLeaseLostError);
+      // Late resolution of the hung `renewLease` releases the unadopted token cleanly.
+      releaseRenew9(true);
+      await waitForCondition(() => pubsub.owners.get(case9.key) === undefined);
+
+      abort9.abort(new Error('done-hc'));
+      await expect(contender9).rejects.toThrow('done-hc');
+      await case9.cleanup();
+    } finally {
+      releaseRenew9(false);
+      renewSpy9.mockRestore();
+      transferSpy9.mockRestore();
+      nowSpy9.mockRestore();
+    }
   });
 });

@@ -6954,7 +6954,10 @@ export class DurableAgent<
                     // Use the actor resolved for this resume call. A resumed segment
                     // must never recover the initial actor from serialized options.
                     actor: resolvedOptions.actor,
-                    ...(closesStoredSignals ? { outputOptions: { includeState: true } } : {}),
+                    outputOptions: {
+                      includeResumeLabels: true,
+                      ...(closesStoredSignals ? { includeState: true } : {}),
+                    },
                     ...createObservabilityContext({
                       currentSpan: activeEntry.resumeAgentSpan ?? activeEntry.agentSpan,
                     }),
@@ -7026,14 +7029,17 @@ export class DurableAgent<
                 | Array<{ toolCallId?: string; toolName?: string; kind: 'approval' | 'generic-tool' }>
                 | undefined;
               let snapshotConfirmedSuspended = true;
-              try {
-                let outerSnapshot = await workflowsStore?.loadWorkflowSnapshot({
+              const storedOuter = await workflowsStore
+                ?.loadWorkflowSnapshot({
                   workflowName: DurableStepIds.AGENTIC_LOOP,
                   runId,
-                });
-                if (outerSnapshot && outerSnapshot.status !== 'suspended') {
-                  snapshotConfirmedSuspended = false;
-                } else {
+                })
+                .catch(() => undefined);
+              if (storedOuter && storedOuter.status !== 'suspended') {
+                snapshotConfirmedSuspended = false;
+              } else {
+                try {
+                  let outerSnapshot: any = storedOuter;
                   let nestedSnapshot: unknown;
                   if (outerSnapshot) {
                     const nestedRunId = this.#resolveNestedExecutionRunId(runId, outerSnapshot) ?? runId;
@@ -7043,9 +7049,12 @@ export class DurableAgent<
                         runId: nestedRunId,
                       })
                       .catch(() => undefined);
-                  } else if (result && 'steps' in result) {
-                    const context = residentStepResults(result.steps) ?? (await loadStepResults(result.steps));
-                    outerSnapshot = { status: 'suspended', context, resumeLabels: (result as any).resumeLabels } as any;
+                  } else if (result && ('steps' in result || (result as any).resumeLabels)) {
+                    const context =
+                      'steps' in result && result.steps
+                        ? (residentStepResults(result.steps) ?? (await loadStepResults(result.steps).catch(() => ({}))))
+                        : {};
+                    outerSnapshot = { status: 'suspended', context, resumeLabels: (result as any).resumeLabels };
                   }
                   if (outerSnapshot) {
                     const { toolCalls } = this.#getDurableSuspendedToolCalls(outerSnapshot, nestedSnapshot);
@@ -7054,10 +7063,25 @@ export class DurableAgent<
                       toolName: tc.toolName,
                       kind: tc.requiresApproval ? ('approval' as const) : ('generic-tool' as const),
                     }));
+                    if (
+                      remainingSuspensions.length === 0 &&
+                      outerSnapshot.resumeLabels &&
+                      typeof outerSnapshot.resumeLabels === 'object'
+                    ) {
+                      const labels = Object.keys(outerSnapshot.resumeLabels);
+                      if (labels.length > 0) {
+                        const execPayload = outerSnapshot.context?.[DurableStepIds.AGENTIC_EXECUTION]?.suspendPayload;
+                        const kind: 'approval' | 'generic-tool' =
+                          execPayload?.requireToolApproval || execPayload?.type === 'approval'
+                            ? 'approval'
+                            : 'generic-tool';
+                        remainingSuspensions = labels.map(toolCallId => ({ toolCallId, kind }));
+                      }
+                    }
                   }
+                } catch {
+                  // Fall back to already-tracked local suspension metadata if extraction fails.
                 }
-              } catch {
-                // Fall back to already-tracked local suspension metadata if storage read fails.
               }
               if (snapshotConfirmedSuspended) {
                 agentThreadStreamRuntime.parkContinuedSegment(runId, output, this.getPubSub(), remainingSuspensions);

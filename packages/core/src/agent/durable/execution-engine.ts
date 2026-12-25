@@ -6,6 +6,7 @@ import type { Mastra } from '../../mastra';
 import type { ObservabilityContext } from '../../observability';
 import type { RequestContext } from '../../request-context';
 import type { MemoryStorage, WorkflowsStorage } from '../../storage';
+import { captureWorkflowRunIdentity } from '../../storage/domains/workflows/terminalization';
 import { WorkflowStaleSnapshotPersistError } from '../../storage/workflow-snapshot-handoff';
 import { isUndispatched } from '../../workflows/evented/helpers';
 import { warnProcessLocalServerCache, warnUnsupportedEventedSetup } from '../../workflows/evented/setup-warning';
@@ -1435,10 +1436,18 @@ export class EventedAgentExecutionEngine extends DefaultAgentExecutionEngine {
   override async isRunIdSpent(runId: string): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
     if (workflowsStore?.getWorkflowTerminalizationCapabilities().recoveryVersion !== 1) return false;
-    const stored = await workflowsStore.getWorkflowRunTerminalStatus({
-      workflowName: DurableStepIds.AGENTIC_LOOP,
-      runId,
-    });
+    let identity: { workflowName: string; runId: string };
+    try {
+      identity = captureWorkflowRunIdentity({
+        workflowName: DurableStepIds.AGENTIC_LOOP,
+        runId,
+      });
+    } catch {
+      // Malformed runIds (e.g. NUL bytes or overlong strings) are never admitted to
+      // terminalization storage; let workflow start validation report the exact error.
+      return false;
+    }
+    const stored = await workflowsStore.getWorkflowRunTerminalStatus(identity);
     return stored.status === 'terminal';
   }
 

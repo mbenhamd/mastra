@@ -11,6 +11,7 @@ import { MockMemory } from '../../../memory/mock';
 import { InMemoryStore } from '../../../storage';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
+import { agentThreadStreamRuntime } from '../../thread-stream-runtime';
 import { DurableStepIds } from '../constants';
 import { DurableAgent } from '../durable-agent';
 import { EventedAgent } from '../evented-agent';
@@ -1235,13 +1236,45 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                 workflowName: DurableStepIds.AGENTIC_LOOP,
                 snapshot: {
                   status: 'suspended',
-                  context: { input: { __workflowKind: 'durable-agent', runtimeBindingId: '' } },
+                  context: {
+                    input: { __workflowKind: 'durable-agent', runId, agentId: 'teller', runtimeBindingId: '' },
+                  },
                 },
               } as any);
               try {
                 expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
               } finally {
                 getRunEmptyBindingSpy.mockRestore();
+              }
+
+              // Truncated durable inputs missing required execution identity (`runId`/`agentId`)
+              // or naming a different `runId` must also fail closed without unbound cancellation.
+              const getRunTruncatedInputSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce({
+                runId,
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                snapshot: {
+                  status: 'suspended',
+                  context: { input: { __workflowKind: 'durable-agent' } },
+                },
+              } as any);
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunTruncatedInputSpy.mockRestore();
+              }
+
+              const getRunWrongRunIdSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce({
+                runId,
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                snapshot: {
+                  status: 'suspended',
+                  context: { input: { __workflowKind: 'durable-agent', runId: 'different-run-id', agentId: 'teller' } },
+                },
+              } as any);
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunWrongRunIdSpy.mockRestore();
               }
 
               expect(cancelParkedSpy).not.toHaveBeenCalled();
@@ -1534,6 +1567,180 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           loadSpy.mockRestore();
           parkedA.cleanup?.();
           successorB?.cleanup?.();
+        }
+      },
+    );
+
+    it.runIf((engine === 'native-default' || engine === 'durable') && storageVersion === 2)(
+      'unblocks a same-agent contender after a cold partial resume parks with sibling suspended even when post-resume snapshot load throws',
+      async () => {
+        const threadScope = {
+          memory: { thread: `t-cold-partial-${engine}-${crypto.randomUUID()}`, resource: 'r-cold-partial' },
+        };
+        const twoSuspendModel = () =>
+          new MockLanguageModelV2({
+            doStream: async ({ prompt }) => ({
+              rawCall: { rawPrompt: null, rawSettings: {} },
+              warnings: [],
+              stream: convertArrayToReadableStream([
+                { type: 'stream-start', warnings: [] },
+                { type: 'response-metadata', id: 'id-0', modelId: 'mock-model-id', timestamp: new Date(0) },
+                ...(prompt.some(message => message.role === 'tool')
+                  ? [
+                      { type: 'text-start' as const, id: 'text-1' },
+                      { type: 'text-delta' as const, id: 'text-1', delta: 'done' },
+                      { type: 'text-end' as const, id: 'text-1' },
+                      {
+                        type: 'finish' as const,
+                        finishReason: 'stop' as const,
+                        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                      },
+                    ]
+                  : [
+                      {
+                        type: 'tool-call' as const,
+                        toolCallId: 'call-q1',
+                        toolName: 'ask_step',
+                        input: JSON.stringify({ step: 'q1' }),
+                      },
+                      {
+                        type: 'tool-call' as const,
+                        toolCallId: 'call-q2',
+                        toolName: 'ask_step',
+                        input: JSON.stringify({ step: 'q2' }),
+                      },
+                      {
+                        type: 'finish' as const,
+                        finishReason: 'tool-calls' as const,
+                        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                      },
+                    ]),
+              ]),
+            }),
+          });
+        let q1Resumed = false;
+        const makeTwoSuspendServer = (bus: EventEmitterPubSub) => {
+          const askTool = createTool({
+            id: 'ask_step',
+            description: 'Ask user a question and suspend for the answer',
+            inputSchema: z.object({ step: z.string() }),
+            resumeSchema: z.object({ answer: z.string() }),
+            outputSchema: z.object({ step: z.string(), answer: z.string() }),
+            execute: async (input, context) => {
+              const resumeData = context?.agent?.resumeData as { answer?: string } | undefined;
+              if (!resumeData?.answer) {
+                return context?.agent?.suspend({ step: input.step });
+              }
+              if (input.step === 'q1') q1Resumed = true;
+              return { step: input.step, answer: resumeData.answer };
+            },
+          });
+          // Hide live InMemoryStore table maps from runtime-binding fingerprinting (like an external DB).
+          const mem = new MockMemory({ storage, options: { lastMessages: false } });
+          Object.defineProperty(mem, '_storage', {
+            value: (mem as any)._storage,
+            enumerable: false,
+            writable: true,
+            configurable: true,
+          });
+          const config = {
+            id: 'two-tool-teller',
+            name: 'Two Tool Teller',
+            instructions: 'Ask two parallel questions.',
+            model: twoSuspendModel(),
+            tools: { ask_step: askTool },
+            memory: mem,
+          };
+          const served: Agent<any, any, any> =
+            engine === 'durable'
+              ? new DurableAgent({ agent: new Agent(config), pubsub: bus, storageVersion })
+              : new Agent({ ...config, durable: { executionEngine: 'default', storageVersion } });
+          return {
+            agent: served,
+            mastra: new Mastra({ agents: { teller: served }, storage, pubsub: bus, logger: false }),
+          };
+        };
+
+        const busA = new EventEmitterPubSub();
+        const busB = new EventEmitterPubSub();
+        const serverA = makeTwoSuspendServer(busA);
+        const serverB = makeTwoSuspendServer(busB);
+        const workflows = (await storage.getStore('workflows'))!;
+        let serverAClosed = false;
+        let coldResumed: any;
+        let loadSpy: ReturnType<typeof vi.spyOn> | undefined;
+        try {
+          const gen = await serverA.agent.generate('Ask two questions', {
+            runId,
+            ...threadScope,
+            maxSteps: 5,
+          });
+          expect(gen.finishReason).toBe('suspended');
+          const initialSnap = await workflows.loadWorkflowSnapshot({
+            workflowName: DurableStepIds.AGENTIC_LOOP,
+            runId,
+          });
+          expect(Object.keys(initialSnap?.resumeLabels ?? {}).sort()).toEqual(['call-q1', 'call-q2']);
+
+          // Simulate host A shutting down so host B starts truly cold with no in-process registry or local suspension metadata.
+          await serverA.mastra.shutdown();
+          await busA.close();
+          serverAClosed = true;
+          (serverA.agent as any).executionRunRegistry?.cleanup?.(runId);
+
+          // Force post-resume outer snapshot read to throw so BOTH `Agent.resume()` and
+          // `DurableAgent.resume()` must recover remaining sibling `call-q2` from `result`
+          // using `outputOptions: { includeResumeLabels: true }`.
+          const origLoadSnapshot = workflows.loadWorkflowSnapshot.bind(workflows);
+          let failAfterFirstExec = false;
+          loadSpy = vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(async args => {
+            if (
+              q1Resumed &&
+              !failAfterFirstExec &&
+              args.workflowName === DurableStepIds.AGENTIC_LOOP &&
+              args.runId === runId
+            ) {
+              failAfterFirstExec = true;
+              throw new Error('transient post-resume snapshot outage');
+            }
+            return origLoadSnapshot(args);
+          });
+
+          // Cold host B resumes only `call-q1` with `closeOnSuspend: false`:
+          // no prior local suspension metadata, open stream, no second `tool-call-suspended`.
+          coldResumed = await (serverB.agent as any).resumeStream(
+            { answer: 'a1' },
+            { runId, toolCallId: 'call-q1', closeOnSuspend: false, ...threadScope },
+          );
+          await vi.waitFor(() => {
+            expect(q1Resumed).toBe(true);
+            expect(failAfterFirstExec).toBe(true);
+            expect(agentThreadStreamRuntime.isRunParked(runId, serverB.agent.getPubSub())).toBe(true);
+          });
+
+          // A contending same-agent turn on cold host B must rotate immediately without waiting for `call-q2`.
+          await agentThreadStreamRuntime.waitForThreadRunReservation(
+            { runId: `contender-cold-b-${engine}`, ...threadScope },
+            serverB.agent.getPubSub(),
+            serverB.agent.id,
+            serverB.agent,
+          );
+          expect(
+            agentThreadStreamRuntime.getActiveThreadRunId(
+              { resourceId: threadScope.memory.resource, threadId: threadScope.memory.thread },
+              serverB.agent.getPubSub(),
+            ),
+          ).toBe(`contender-cold-b-${engine}`);
+          agentThreadStreamRuntime.releaseThreadRunReservation(`contender-cold-b-${engine}`, serverB.agent.getPubSub());
+        } finally {
+          loadSpy?.mockRestore();
+          coldResumed?.cleanup?.();
+          await serverB.mastra.shutdown();
+          await busB.close();
+          if (!serverAClosed) {
+            await serverA.mastra.shutdown();
+            await busA.close();
+          }
         }
       },
     );
