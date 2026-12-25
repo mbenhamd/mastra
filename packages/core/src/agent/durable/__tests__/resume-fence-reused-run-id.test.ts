@@ -1183,18 +1183,45 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           expect(await agent.__abortRunAcknowledged(runId)).toBe(false);
           expect(await storedStatus()).toBe('suspended');
 
-          // A transient failure on the initial binding read on an unheld server must fail closed
-          // rather than falling through to an unbound cancellation on a non-concurrent store.
+          // A transient failure or SyntaxError / malformed snapshot on the initial binding read on
+          // an unheld server must fail closed without ever invoking `cancelParkedRun`.
           await onOtherServer(async other => {
-            const getRunSpy = vi
-              .spyOn(workflows, 'getWorkflowRunById')
-              .mockRejectedValueOnce(new Error('transient binding read failure'));
+            const cancelParkedSpy = vi.spyOn((other.agent as any).executionEngine, 'cancelParkedRun');
             try {
-              expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              const getRunErrSpy = vi
+                .spyOn(workflows, 'getWorkflowRunById')
+                .mockRejectedValueOnce(new Error('transient binding read failure'));
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunErrSpy.mockRestore();
+              }
+
+              const getRunSyntaxSpy = vi
+                .spyOn(workflows, 'getWorkflowRunById')
+                .mockRejectedValueOnce(new SyntaxError('unexpected token in stored snapshot'));
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunSyntaxSpy.mockRestore();
+              }
+
+              const getRunMalformedSpy = vi.spyOn(workflows, 'getWorkflowRunById').mockResolvedValueOnce({
+                runId,
+                workflowName: DurableStepIds.AGENTIC_LOOP,
+                snapshot: '{malformed-json',
+              } as any);
+              try {
+                expect(await other.agent.__abortRunAcknowledged(runId)).toBe(false);
+              } finally {
+                getRunMalformedSpy.mockRestore();
+              }
+
+              expect(cancelParkedSpy).not.toHaveBeenCalled();
               expect(persistSpy).not.toHaveBeenCalled();
               expect(await storedStatus()).toBe('suspended');
             } finally {
-              getRunSpy.mockRestore();
+              cancelParkedSpy.mockRestore();
             }
           });
 

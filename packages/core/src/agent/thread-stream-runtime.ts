@@ -11334,7 +11334,51 @@ export class AgentThreadStreamRuntime {
     if (claim?.stepOwner) existing.stepOwner = claim.stepOwner;
     // Resume callers may only send an approval and never read this segment.
     // Drain its native output so completion and subsequent approvals advance.
-    void output.consumeStream();
+    void output.consumeStream().catch(() => {});
+    // When a partially resumed segment settles back to suspended (e.g. an already-suspended
+    // sibling remains pending without emitting another SUSPENDED event), transition the active
+    // record back to `'suspended'` and wake contending reservation waiters.
+    if (typeof output._waitUntilFinished === 'function') {
+      void Promise.resolve(output._waitUntilFinished())
+        .catch(() => {})
+        .finally(() => {
+          if (output.status !== 'running') {
+            this.parkContinuedSegment(output.runId, output, pubsub);
+          }
+        });
+    }
+    return true;
+  }
+
+  /**
+   * Transition an actively running continued segment back to `'suspended'` when the resumed
+   * segment finishes while sibling suspensions remain pending (which may not emit another
+   * `tool-call-approval`/`tool-call-suspended` event), waking contending reservation waiters.
+   */
+  parkContinuedSegment(runId: string, expectedOutput: MastraModelOutput<any>, pubsub?: PubSub): boolean {
+    const resolvedPubSub = this.#getPubSub(pubsub);
+    const state = this.#getState(resolvedPubSub);
+    const record = state.threadRunsById.get(runId);
+    if (
+      !record ||
+      record.currentSegmentOutput !== expectedOutput ||
+      record.lifecycle !== 'running' ||
+      state.displacedRecords.get(record) === 'aborted' ||
+      !this.#isSuspendedRun(state, runId)
+    ) {
+      return false;
+    }
+    const key = state.threadKeysByRunId.get(runId);
+    if (key) {
+      // `#publishRunSuspended` transitions `record.lifecycle`, records `suspendedAt`, restores
+      // any missing parked lease deadline, and wakes reservation waiters synchronously before
+      // its first await.
+      void this.#publishRunSuspended(resolvedPubSub, key, record).catch(() => {});
+      return true;
+    }
+    record.lifecycle = 'suspended';
+    record.suspendedAt = Date.now();
+    this.#resolveReservationWaiters(state, runId);
     return true;
   }
 
@@ -16515,6 +16559,10 @@ export class AgentThreadStreamRuntime {
       });
       throw error;
     }
+    if (abortSignal?.aborted) {
+      if (reconfirmed) this.#releaseUnadoptedLeaseToken(pubsub, key, attemptLeaseOwner);
+      throw this.#abortError(abortSignal);
+    }
     if (reconfirmed && Date.now() < reconfirmSentAt + AGENT_THREAD_LEASE_TTL_MS) {
       return reconfirmSentAt;
     }
@@ -16523,6 +16571,118 @@ export class AgentThreadStreamRuntime {
       this.#releaseUnadoptedLeaseToken(pubsub, key, attemptLeaseOwner);
     }
     return undefined;
+  }
+
+  /**
+   * Reconcile a lease transferred away from a local predecessor when the takeover does not
+   * commit (e.g. a partial resume won mid-transfer, a collision occurred, or the contender
+   * aborted). If the exact predecessor is actively running without a renewal timer, attempt
+   * a bounded reverse transfer back to `fromOwner`; if that fails, arrives past TTL, times
+   * out, or is aborted, fence the exact resumed execution via `#abortLeaseLostRun` so it
+   * never continues executing unfenced without a thread lease.
+   */
+  async #restoreOrFenceDisplacedPredecessor(
+    state: AgentThreadRuntimeState,
+    resolvedPubSub: PubSub,
+    key: string,
+    activeRunId: string,
+    activeRecord: AgentThreadRunRecord<any>,
+    fromOwner: string | undefined,
+    attemptLeaseOwner: string,
+    abortSignal?: AbortSignal,
+  ): Promise<void> {
+    const isExactResumed = () =>
+      state.activeThreadRunIds.get(key) === activeRunId &&
+      state.threadRunsById.get(activeRunId) === activeRecord &&
+      this.#isActivelyRunning(activeRecord) &&
+      !state.leaseRenewalTimers.has(activeRunId);
+    const fenceIfUnprotected = () => {
+      if (
+        state.threadRunsById.get(activeRunId) === activeRecord &&
+        !state.leaseRenewalTimers.has(activeRunId) &&
+        activeRecord.lifecycle !== 'completed' &&
+        activeRecord.lifecycle !== 'failed' &&
+        activeRecord.lifecycle !== 'aborted'
+      ) {
+        this.#abortLeaseLostRun(state, activeRunId);
+      }
+    };
+    const releaseFromIfUnadopted = () => {
+      if (
+        fromOwner !== undefined &&
+        state.leaseOwners.get(activeRunId) !== fromOwner &&
+        state.leaseOwnerTokensByRunId.get(activeRunId) !== fromOwner
+      ) {
+        this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, fromOwner);
+      }
+    };
+
+    if (!isExactResumed() || fromOwner === undefined) {
+      this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, attemptLeaseOwner);
+      if (state.threadRunsById.get(activeRunId) === activeRecord && !state.leaseRenewalTimers.has(activeRunId)) {
+        if (this.#isActivelyRunning(activeRecord)) {
+          this.#abortLeaseLostRun(state, activeRunId);
+        } else if (activeRecord.lifecycle === 'suspended') {
+          activeRecord.continuation = undefined;
+        }
+      }
+      return;
+    }
+
+    const leaseProvider = this.#getLeaseProvider(resolvedPubSub);
+    const restoreSentAt = Date.now();
+    const restoreTimeoutMs = Math.min(2_000, AGENT_THREAD_LEASE_RENEW_INTERVAL_MS);
+    const restorePromise = leaseProvider
+      .transferLease(key, attemptLeaseOwner, fromOwner, AGENT_THREAD_LEASE_TTL_MS)
+      .catch(() => false);
+    const TIMED_OUT = Symbol('restore-timeout');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<typeof TIMED_OUT>(resolve => {
+      timer = setTimeout(() => resolve(TIMED_OUT), restoreTimeoutMs);
+      if (typeof timer === 'object' && timer && typeof (timer as any).unref === 'function') (timer as any).unref();
+    });
+    const attachLateCleanup = () => {
+      void restorePromise.then(lateRestored => {
+        if (lateRestored) releaseFromIfUnadopted();
+        else this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, attemptLeaseOwner);
+      });
+    };
+
+    let outcome: boolean | typeof TIMED_OUT;
+    try {
+      const raced = Promise.race([restorePromise, timeoutPromise]);
+      outcome = abortSignal ? await this.#awaitWithAbort(raced, abortSignal) : await raced;
+    } catch (error) {
+      clearTimeout(timer);
+      fenceIfUnprotected();
+      attachLateCleanup();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (outcome === TIMED_OUT) {
+      fenceIfUnprotected();
+      attachLateCleanup();
+      return;
+    }
+    if (
+      outcome &&
+      Date.now() < restoreSentAt + AGENT_THREAD_LEASE_TTL_MS &&
+      state.activeThreadRunIds.get(key) === activeRunId &&
+      state.threadRunsById.get(activeRunId) === activeRecord &&
+      !state.leaseRenewalTimers.has(activeRunId)
+    ) {
+      state.leaseOwnerTokensByRunId.set(activeRunId, fromOwner);
+      this.#startLeaseRenewal(resolvedPubSub, key, activeRunId, fromOwner, false, restoreSentAt);
+      return;
+    }
+    if (outcome) {
+      releaseFromIfUnadopted();
+    } else {
+      this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, attemptLeaseOwner);
+    }
+    fenceIfUnprotected();
   }
 
   /**
@@ -16772,7 +16932,15 @@ export class AgentThreadStreamRuntime {
                       state.leaseOwnerTokensByRunId.delete(activeRunId);
                     }
                   }
-                  this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, attemptLeaseOwner);
+                  void this.#restoreOrFenceDisplacedPredecessor(
+                    state,
+                    resolvedPubSub,
+                    key,
+                    activeRunId,
+                    activeRecord,
+                    fromOwner,
+                    attemptLeaseOwner,
+                  ).catch(() => {});
                 }
               });
               throw error;
@@ -16784,7 +16952,17 @@ export class AgentThreadStreamRuntime {
               }
             }
             if (options.abortSignal?.aborted) {
-              if (acquiredLease) this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, attemptLeaseOwner);
+              if (acquiredLease) {
+                void this.#restoreOrFenceDisplacedPredecessor(
+                  state,
+                  resolvedPubSub,
+                  key,
+                  activeRunId,
+                  activeRecord,
+                  fromOwner,
+                  attemptLeaseOwner,
+                ).catch(() => {});
+              }
               throw this.#abortError(options.abortSignal);
             }
             const retryDelayMs = isFallback
@@ -16794,25 +16972,78 @@ export class AgentThreadStreamRuntime {
               await this.#waitForDelay(retryDelayMs, options.abortSignal);
               continue;
             }
-            confirmedSentAt = await this.#confirmLateTakeoverLease(
-              resolvedPubSub,
-              key,
-              attemptLeaseOwner,
-              transferSentAt,
-              options.abortSignal,
-            );
+            try {
+              confirmedSentAt = await this.#confirmLateTakeoverLease(
+                resolvedPubSub,
+                key,
+                attemptLeaseOwner,
+                transferSentAt,
+                options.abortSignal,
+              );
+            } catch (error) {
+              if (
+                heldLease &&
+                state.threadRunsById.get(activeRunId) === activeRecord &&
+                !state.leaseRenewalTimers.has(activeRunId)
+              ) {
+                this.#abortLeaseLostRun(state, activeRunId);
+              }
+              throw error;
+            }
             if (confirmedSentAt === undefined) {
+              if (
+                heldLease &&
+                state.threadRunsById.get(activeRunId) === activeRecord &&
+                !state.leaseRenewalTimers.has(activeRunId)
+              ) {
+                this.#abortLeaseLostRun(state, activeRunId);
+              }
               await this.#waitForDelay(retryDelayMs, options.abortSignal);
               continue;
             }
+            if (options.abortSignal?.aborted) {
+              void this.#restoreOrFenceDisplacedPredecessor(
+                state,
+                resolvedPubSub,
+                key,
+                activeRunId,
+                activeRecord,
+                fromOwner,
+                attemptLeaseOwner,
+              ).catch(() => {});
+              throw this.#abortError(options.abortSignal);
+            }
           }
 
-          // Revalidate destination run-id collisions AND predecessor state (including active
-          // partial resumes that keep sibling suspensions) before adopting the lease token.
+          // Revalidate cancellation, destination run-id collisions, AND predecessor state
+          // (including active partial resumes that keep sibling suspensions) before adopting.
+          if (options.abortSignal?.aborted) {
+            if (acquiredLease && newLeaseOwner) {
+              void this.#restoreOrFenceDisplacedPredecessor(
+                state,
+                resolvedPubSub,
+                key,
+                activeRunId,
+                activeRecord,
+                fromOwner,
+                newLeaseOwner,
+              ).catch(() => {});
+            }
+            throw this.#abortError(options.abortSignal);
+          }
           const postCollision = requestedRunIdCollisionError(requestedRunId);
           if (postCollision) {
             if (acquiredLease && newLeaseOwner) {
-              this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, newLeaseOwner);
+              await this.#restoreOrFenceDisplacedPredecessor(
+                state,
+                resolvedPubSub,
+                key,
+                activeRunId,
+                activeRecord,
+                fromOwner,
+                newLeaseOwner,
+                options.abortSignal,
+              );
             }
             throw postCollision;
           }
@@ -16827,36 +17058,18 @@ export class AgentThreadStreamRuntime {
             !this.#isSuspendedRun(state, activeRunId)
           ) {
             if (acquiredLease && newLeaseOwner) {
-              if (predecessorResumed && fromOwner !== undefined) {
-                // A partial resume won while our transfer was in flight: hand the transferred
-                // lease back to the running predecessor so it does not execute without a lease.
-                const restoreSentAt = Date.now();
-                const restored = await leaseProvider
-                  .transferLease(key, newLeaseOwner, fromOwner, AGENT_THREAD_LEASE_TTL_MS)
-                  .catch(() => false);
-                if (
-                  restored &&
-                  Date.now() < restoreSentAt + AGENT_THREAD_LEASE_TTL_MS &&
-                  state.activeThreadRunIds.get(key) === activeRunId &&
-                  state.threadRunsById.get(activeRunId) === activeRecord &&
-                  !state.leaseRenewalTimers.has(activeRunId)
-                ) {
-                  state.leaseOwnerTokensByRunId.set(activeRunId, fromOwner);
-                  this.#startLeaseRenewal(resolvedPubSub, key, activeRunId, fromOwner, false, restoreSentAt);
-                } else if (restored) {
-                  if (
-                    state.leaseOwners.get(activeRunId) !== fromOwner &&
-                    state.leaseOwnerTokensByRunId.get(activeRunId) !== fromOwner
-                  ) {
-                    this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, fromOwner);
-                  }
-                } else {
-                  this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, newLeaseOwner);
-                }
-              } else {
-                this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, newLeaseOwner);
-              }
+              await this.#restoreOrFenceDisplacedPredecessor(
+                state,
+                resolvedPubSub,
+                key,
+                activeRunId,
+                activeRecord,
+                fromOwner,
+                newLeaseOwner,
+                options.abortSignal,
+              );
             }
+            if (options.abortSignal?.aborted) throw this.#abortError(options.abortSignal);
             continue;
           }
 
@@ -16952,6 +17165,14 @@ export class AgentThreadStreamRuntime {
               if (confirmedSentAt === undefined) {
                 return { ok: false, retryable: true };
               }
+              if (options.abortSignal?.aborted) {
+                if (acquiredLease) this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, newLeaseOwner);
+                throw this.#abortError(options.abortSignal);
+              }
+            }
+            if (options.abortSignal?.aborted) {
+              if (acquiredLease) this.#releaseUnadoptedLeaseToken(resolvedPubSub, key, newLeaseOwner);
+              throw this.#abortError(options.abortSignal);
             }
             const postLeaseCollision = requestedRunIdCollisionError(requestedRunId);
             if (postLeaseCollision) {

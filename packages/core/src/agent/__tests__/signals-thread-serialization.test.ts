@@ -152,10 +152,15 @@ describe('Agent signals: thread serialization', () => {
 
       // Resume only call-1. call-2 stays suspended, but the resumed segment is
       // actively executing — a new same-agent run must wait for it.
+      let finishResumed!: () => void;
+      const resumedFinished = new Promise<void>(resolve => {
+        finishResumed = resolve;
+      });
       const resumed = {
         runId,
         status: 'running',
         consumeStream: async () => {},
+        _waitUntilFinished: () => resumedFinished,
       } as any;
       expect(runtime.continueRun(agent, resumed, { ...options, toolCallId: 'call-1' }, pubsub)).toBe(true);
 
@@ -185,11 +190,90 @@ describe('Agent signals: thread serialization', () => {
       expect(contenderRotated).toBe(false);
       expect(runtime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe(runId);
 
-      resumed.status = 'success';
+      // The partial resume settles back to suspended with sibling `call-2` still pending and
+      // WITHOUT emitting another `tool-call-approval` event or finishing the outer continuation.
+      // The contender must unblock and rotate the thread immediately instead of waiting for human input.
+      resumed.status = 'suspended';
+      finishResumed();
+      await withTimeout(
+        contenderWait,
+        'Contender should unblock once the partial resume segment parks again with sibling suspended',
+      );
+      expect(contenderRotated).toBe(true);
+      expect(runtime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe('contender-during-partial-resume');
+      runtime.releaseThreadRunReservation('contender-during-partial-resume', pubsub);
       output.status = 'success';
       finishRun();
-      await withTimeout(contenderWait, 'Contender should unblock once the partially resumed run completes');
+    });
+
+    it('unblocks a contender via parkContinuedSegment when a closeOnSuspend:false partial resume parks without emitting a new suspension event', async () => {
+      const runtime = new AgentThreadStreamRuntime();
+      const pubsub = new EventEmitterPubSub();
+      const publish = vi.spyOn(pubsub, 'publish');
+      const agent = { id: 'same-agent-park-continued-agent' } as Agent<any, any, any, any>;
+      const runId = 'same-agent-park-continued-run';
+      const options = { memory: { thread: `${threadId}-park`, resource: resourceId } } as any;
+
+      let finishRun!: () => void;
+      const finished = new Promise<void>(resolve => {
+        finishRun = resolve;
+      });
+      let parts!: ReadableStreamDefaultController<unknown>;
+      const output = {
+        runId,
+        status: 'running',
+        fullStream: new ReadableStream({
+          start(controller) {
+            parts = controller;
+          },
+        }),
+        _waitUntilFinished: () => finished,
+      } as any;
+      void runtime.registerRun(agent, output, options, pubsub, { continuation: 'across-suspension' })?.catch(() => {});
+
+      parts.enqueue({ type: 'tool-call-approval', runId, payload: { toolCallId: 'call-1', toolName: 'one' } });
+      parts.enqueue({ type: 'tool-call-approval', runId, payload: { toolCallId: 'call-2', toolName: 'two' } });
+      await vi.waitFor(() =>
+        expect(
+          publish.mock.calls.filter(([, event]) => (event as any).data?.part?.type === 'tool-call-approval'),
+        ).toHaveLength(2),
+      );
+      output.status = 'suspended';
+
+      // Model durable `resume()` with `closeOnSuspend: false`: the resumed segment's stream stays
+      // open (`status: 'running'`, `_waitUntilFinished` never settles) while `settleExecution` observes
+      // `result.status === 'suspended'` and calls `parkContinuedSegment`.
+      const resumed = {
+        runId,
+        status: 'running',
+        consumeStream: async () => {},
+        _waitUntilFinished: () => new Promise<void>(() => {}),
+      } as any;
+      expect(runtime.continueRun(agent, resumed, { ...options, toolCallId: 'call-1' }, pubsub)).toBe(true);
+
+      let contenderRotated = false;
+      const contenderWait = runtime
+        .waitForThreadRunReservation(
+          { runId: 'contender-park-continued', memory: options.memory },
+          pubsub,
+          agent.id,
+          agent,
+        )
+        .then(() => {
+          contenderRotated = true;
+        });
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(contenderRotated).toBe(false);
+
+      expect(runtime.parkContinuedSegment(runId, resumed, pubsub)).toBe(true);
+      await withTimeout(contenderWait, 'Contender should unblock once parkContinuedSegment re-parks the run');
       expect(contenderRotated).toBe(true);
+      expect(runtime.getActiveThreadRunId({ resourceId, threadId: `${threadId}-park` }, pubsub)).toBe(
+        'contender-park-continued',
+      );
+      runtime.releaseThreadRunReservation('contender-park-continued', pubsub);
+      output.status = 'success';
+      finishRun();
     });
 
     it('still waits on a different-agent running record', async () => {

@@ -2932,15 +2932,21 @@ export class Agent<
    * Which execution the stored run of `runId` belongs to. Its binding is unknown when the snapshot is malformed, which
    * a resume's own validation reports. A storage failure rejects.
    */
-  async #readStoredExecution(runId: string): Promise<{ stored: boolean; runtimeBindingId?: string }> {
+  async #readStoredExecution(
+    runId: string,
+    options?: { strict?: boolean },
+  ): Promise<{ stored: boolean; runtimeBindingId?: string }> {
     const store = await this.#mastra?.getStorage()?.getStore('workflows');
     try {
       const record = await store?.getWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_LOOP, runId });
       if (!record) return { stored: false };
       const snapshot: unknown = typeof record.snapshot === 'string' ? JSON.parse(record.snapshot) : record.snapshot;
+      if (options?.strict && (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot))) {
+        throw new SyntaxError('Malformed stored workflow snapshot');
+      }
       return { stored: true, runtimeBindingId: getDurableWorkflowInput(snapshot)?.runtimeBindingId };
     } catch (error) {
-      if (error instanceof SyntaxError) return { stored: true };
+      if (error instanceof SyntaxError && !options?.strict) return { stored: true };
       throw error;
     }
   }
@@ -14401,11 +14407,11 @@ export class Agent<
     > => {
       if (heldBindingId !== undefined) return { ok: true, runtimeBindingId: heldBindingId };
       try {
-        const stored = await this.#readStoredExecution(runId);
+        const stored = await this.#readStoredExecution(runId, { strict: true });
         return { ok: true, runtimeBindingId: stored.runtimeBindingId };
       } catch {
-        // Fail closed when the stored binding cannot be read so we never issue an unbound cancellation
-        // or unbound remote abort against a bound execution.
+        // Fail closed when the stored binding cannot be read or parsed so we never issue an
+        // unbound cancellation or unbound remote abort against a bound execution.
         return { ok: false };
       }
     };
@@ -21362,6 +21368,12 @@ export class Agent<
                   : undefined,
               ...(closesStoredSignals ? { state: (result as { state?: unknown } | undefined)?.state } : {}),
             });
+            if (result?.status === 'suspended') {
+              // A partial resume segment can park again with an already-suspended sibling without
+              // emitting another SUSPENDED event while the original continuation stays open.
+              // Re-park the thread record and wake contending same-agent reservation waiters.
+              agentThreadStreamRuntime.parkContinuedSegment(runId, output, this.getPubSub());
+            }
             if (result?.status === 'suspended' && closeOnSuspend) {
               // The workflow result is the authoritative persisted suspension boundary.
               // Flush transport buffers, then wait for callbacks already delivered to

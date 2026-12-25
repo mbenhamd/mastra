@@ -7017,6 +7017,12 @@ export class DurableAgent<
               error: this.terminalWorkflowError(result, 'Workflow resume failed'),
               ...(closesStoredSignals ? { state: (result as { state?: unknown } | undefined)?.state } : {}),
             });
+            if (result?.status === 'suspended') {
+              // A partial resume segment can park again with an already-suspended sibling without
+              // emitting another SUSPENDED event while the original continuation stays open.
+              // Re-park the thread record and wake contending same-agent reservation waiters.
+              agentThreadStreamRuntime.parkContinuedSegment(runId, output, this.getPubSub());
+            }
             if (result?.status === 'suspended' && closeOnSuspend) {
               // The workflow result is the authoritative persisted suspension boundary.
               // Flush transport buffers, then wait for callbacks already delivered to
