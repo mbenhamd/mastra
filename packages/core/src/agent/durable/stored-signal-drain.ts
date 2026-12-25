@@ -79,11 +79,8 @@ export function durableRunSignalsStore({
 }): Promise<ThreadSignalsStore | undefined> | undefined {
   if (!input?.signalsStored) return undefined;
   const rawEntry = getRunRegistryEntry(runId, mastra);
-  // A later execution reusing `runId` owns its own store and thread; never read or mutate it from a stale binding.
-  const entry =
-    rawEntry && (input.runtimeBindingId === undefined || rawEntry.runtimeBindingId === input.runtimeBindingId)
-      ? rawEntry
-      : undefined;
+  // A later execution reusing `runId` owns its own store and thread; never read or mutate it from a stale or unbound execution.
+  const entry = rawEntry && rawEntry.runtimeBindingId === input.runtimeBindingId ? rawEntry : undefined;
   if (entry?.pendingSignalsStore) return Promise.resolve(entry.pendingSignalsStore);
   const logger = mastra?.getLogger?.();
   const { threadId, resourceId } = input.state ?? {};
@@ -151,10 +148,7 @@ export function closeStoredSignalRun({
   // Only the deadline's close knows that set, so when this process's deadline is going to close the run, the run's
   // other endings leave the close to it.
   const rawEntry = getRunRegistryEntry(runId, mastra);
-  const boundEntry =
-    rawEntry && (input?.runtimeBindingId === undefined || rawEntry.runtimeBindingId === input.runtimeBindingId)
-      ? rawEntry
-      : undefined;
+  const boundEntry = rawEntry && rawEntry.runtimeBindingId === input?.runtimeBindingId ? rawEntry : undefined;
   if (!deadline && boundEntry?.deadlineClosesStoredSignals) return undefined;
   return (async () => {
     try {
@@ -184,8 +178,11 @@ export type StoredSignalDrain = {
   signals: CreatedAgentSignal[];
   /** Workflow state to save together with the transcript that holds `signals`. */
   state: { [CONSUMED_SIGNAL_IDS_KEY]: string[] };
-  /** True when the consumed set grew (including expired run-scoped rows retired without delivering a signal). */
-  changed: boolean;
+  /**
+   * Workflow state containing only previously consumed IDs plus newly retired expired run-scoped IDs
+   * (never undelivered deliverable `signals`). Defined only when at least one expired row was retired.
+   */
+  retiredState: { [CONSUMED_SIGNAL_IDS_KEY]: string[] } | undefined;
 };
 
 /**
@@ -211,16 +208,18 @@ export async function claimStoredSignals({
   logger?: IMastraLogger;
 }): Promise<StoredSignalDrain> {
   const rows = await store.claimPendingSignals({ threadId, runId, consumedIds: [...consumed] });
-  const ids = new Set(consumed);
-  const initialSize = ids.size;
+  const retiredIds = new Set(consumed);
+  const initialSize = retiredIds.size;
   const signals = storedRowsToSignals(
     rows,
     (id, error) =>
       logger?.warn?.('Skipped a stored agent signal this version cannot read', { runId, signalId: id, error }),
-    { runId, runtimeBindingId, onExpired: id => ids.add(id) },
+    { runId, runtimeBindingId, onExpired: id => retiredIds.add(id) },
   );
-  for (const signal of signals) ids.add(signal.id);
-  return { signals, state: { [CONSUMED_SIGNAL_IDS_KEY]: [...ids] }, changed: ids.size > initialSize };
+  const allIds = new Set(retiredIds);
+  for (const signal of signals) allIds.add(signal.id);
+  const retiredState = retiredIds.size > initialSize ? { [CONSUMED_SIGNAL_IDS_KEY]: [...retiredIds] } : undefined;
+  return { signals, state: { [CONSUMED_SIGNAL_IDS_KEY]: [...allIds] }, retiredState };
 }
 
 /**

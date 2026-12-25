@@ -1587,6 +1587,222 @@ describe('drains of a storage-backed run', () => {
     void mastra;
   });
 
+  it('retires expired rows without consuming valid signals when signal chunk publication fails at both drain sites', async () => {
+    // 1. Unit contract on storedSignalDrain: retiredState() includes ONLY expired IDs, never deliverable IDs.
+    {
+      const { memoryStore, agent, mastra, scope } = setup({});
+      const runId = `drain-retired-only-${crypto.randomUUID()}`;
+      await memoryStore.saveThread({
+        thread: {
+          id: scope.threadId,
+          resourceId: scope.resourceId,
+          title: '',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      await memoryStore.setSignalRun({ threadId: scope.threadId, runId, runtimeBindingId: 'bind-live' });
+      const expired = createSignal({ type: 'user', contents: 'EXPIRED_MIXED' }).toDBMessage(scope);
+      expireRowWithRun(expired, runId, 'bind-stale');
+      const valid = createSignal({ type: 'user', contents: 'VALID_MIXED' }).toDBMessage(scope);
+      await memoryStore.enqueuePendingSignal({ message: expired, toRunId: runId });
+      await memoryStore.enqueuePendingSignal({ message: valid, toRunId: runId });
+
+      const input = { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'bind-live' };
+      const drained = await storedSignalDrain({ mastra, runId, input, getState: async () => ({}) })!();
+      expect(drained?.signals.map(s => s.id)).toEqual([valid.id]);
+      expect(drained?.retiredState).toEqual({ consumedSignalIds: [expired.id] });
+      expect(drained?.state).toEqual({ consumedSignalIds: [expired.id, valid.id] });
+    }
+
+    // 2. Real end-to-end post-tool drain (site 2) and post-stop drain (site 1): when signal chunk publication throws,
+    // expired rows are retired while valid rows remain unconsumed and still deliver cleanly.
+    const memoryStore = new ObservedMemory();
+    const pubsub = new EventEmitterPubSub();
+    const { agent, scope, prompts, toolGate, start, afterFollowUps } = setup({ memoryStore, pubsub });
+    const origPublish = pubsub.publish.bind(pubsub);
+    let failedSite2 = false;
+    let failedSite1 = false;
+    const pubSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+      const serialized = JSON.stringify(event);
+      if (!failedSite2 && serialized.includes('VALID_SITE_2')) {
+        failedSite2 = true;
+        throw new Error('site 2 signal chunk publish failed');
+      }
+      if (!failedSite1 && serialized.includes('VALID_SITE_1')) {
+        failedSite1 = true;
+        throw new Error('site 1 signal chunk publish failed');
+      }
+      return origPublish(topic, event, options);
+    });
+
+    try {
+      // Trigger site 2 (post-tool drain in dowhile condition) with mixed expired + valid rows.
+      const { stream, done } = await start();
+      const expired2 = createSignal({ type: 'user', contents: 'EXPIRED_SITE_2' }).toDBMessage(scope);
+      expireRowWithRun(expired2, stream.runId, 'different-binding-2');
+      await memoryStore.enqueuePendingSignal({ message: expired2, toRunId: stream.runId });
+      const valid2 = agent.sendSignal({ type: 'user', contents: 'VALID_SITE_2' }, scope);
+      await expect(valid2.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
+
+      toolGate.release();
+      await done;
+      await afterFollowUps();
+
+      expect(failedSite2).toBe(true);
+      expect(prompts.some(p => occurrences(p, 'EXPIRED_SITE_2') > 0)).toBe(false);
+      // VALID_SITE_2 MUST NOT be lost: it delivers on the next model step or follow-up turn.
+      expect(prompts.some(p => occurrences(p, 'VALID_SITE_2') > 0)).toBe(true);
+      expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+
+      // Trigger site 1 (drain-signals step after non-tool stop) with mixed expired + valid rows.
+      const model2Reached = gate();
+      const model2Held = gate();
+      const site1Store = new ObservedMemory();
+      const site1PubSub = new EventEmitterPubSub();
+      const origSite1Publish = site1PubSub.publish.bind(site1PubSub);
+      vi.spyOn(site1PubSub, 'publish').mockImplementation(async (topic, event, options) => {
+        if (!failedSite1 && JSON.stringify(event).includes('VALID_SITE_1')) {
+          failedSite1 = true;
+          throw new Error('site 1 signal chunk publish failed');
+        }
+        return origSite1Publish(topic, event, options);
+      });
+      const site1Prompts: unknown[] = [];
+      const site1Model = new MockLanguageModelV2({
+        doStream: async ({ prompt }) => {
+          site1Prompts.push(prompt);
+          if (site1Prompts.length === 1) {
+            model2Reached.release();
+            await model2Held.promise;
+          }
+          return {
+            warnings: [],
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              { type: 'text-start', id: 't1' },
+              { type: 'text-delta', id: 't1', delta: 'ok' },
+              { type: 'text-end', id: 't1' },
+              { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+            ]),
+          };
+        },
+      });
+      const site1Storage = new InMemoryStore();
+      site1Storage.stores.memory = site1Store;
+      const site1Agent = createEventedAgent({
+        agent: new Agent({
+          id: 'site1-agent',
+          name: 'site1-agent',
+          instructions: 'Reply.',
+          model: site1Model,
+          memory: new MockMemory({ storage: site1Storage }),
+        }),
+        pubsub: site1PubSub,
+      });
+      const site1Mastra = new Mastra({
+        agents: { 'site1-agent': site1Agent },
+        storage: site1Storage,
+        pubsub: site1PubSub,
+        logger: false,
+      });
+      const site1Scope = { resourceId: 'r-site1', threadId: 't-site1' };
+      try {
+        const run1 = await site1Agent.stream('Hello site 1', {
+          runId: 'site1-run',
+          memory: { resource: site1Scope.resourceId, thread: site1Scope.threadId },
+        });
+        await model2Reached.promise;
+        const expired1 = createSignal({ type: 'user', contents: 'EXPIRED_SITE_1' }).toDBMessage(site1Scope);
+        expireRowWithRun(expired1, 'site1-run', 'different-binding-1');
+        await site1Store.enqueuePendingSignal({ message: expired1, toRunId: 'site1-run' });
+        const valid1 = site1Agent.sendSignal({ type: 'user', contents: 'VALID_SITE_1' }, site1Scope);
+        await expect(valid1.accepted).resolves.toEqual({ action: 'deliver', runId: 'site1-run' });
+
+        model2Held.release();
+        for await (const _chunk of run1.fullStream) {
+          // drain run 1
+        }
+        await vi.waitFor(() => expect(site1Prompts.some(p => occurrences(p, 'VALID_SITE_1') > 0)).toBe(true), {
+          timeout: 10_000,
+        });
+        expect(failedSite1).toBe(true);
+        expect(site1Prompts.some(p => occurrences(p, 'EXPIRED_SITE_1') > 0)).toBe(false);
+        expect(await site1Store.listPendingSignals({ threadId: site1Scope.threadId })).toEqual([]);
+      } finally {
+        model2Held.release();
+        await site1Mastra.shutdown();
+      }
+    } finally {
+      pubSpy.mockRestore();
+    }
+  });
+
+  it('never adopts a mismatched or stamped successor memory from globalRunRegistry in resolveRunMemory and durableRunSignalsStore', async () => {
+    const { memoryStore: storeA, agent, mastra, scope } = setup({});
+    const storeB = new ObservedMemory();
+    const storageB = new InMemoryStore();
+    storageB.stores.memory = storeB;
+    const memoryB = new MockMemory({ storage: storageB });
+    const runId = `distinct-stores-${crypto.randomUUID()}`;
+
+    await storeA.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await storeB.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await storeA.setSignalRun({ threadId: scope.threadId, runId });
+    await storeB.setSignalRun({ threadId: scope.threadId, runId });
+
+    // Stamped successor entry has ONLY `memory: memoryB` (no pendingSignalsStore) so durableRunSignalsStore
+    // must go through resolveRunMemory().
+    globalRunRegistry.set(runId, {
+      runtimeBindingId: 'binding-B',
+      memory: memoryB,
+    } as unknown as RunRegistryEntry);
+
+    try {
+      // Mismatched stamped execution must resolve storeA, NOT storeB.
+      const resolvedOld = await durableRunSignalsStore({
+        mastra,
+        runId,
+        input: { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-A' },
+      });
+      expect(resolvedOld?.store).toBe(storeA);
+
+      // Unbound legacy input (runtimeBindingId: undefined) must NOT adopt stamped successor's storeB either.
+      const resolvedLegacy = await durableRunSignalsStore({
+        mastra,
+        runId,
+        input: { signalsStored: true, agentId: agent.id, state: scope },
+      });
+      expect(resolvedLegacy?.store).toBe(storeA);
+
+      // Matching binding-B DOES resolve storeB.
+      const resolvedNew = await durableRunSignalsStore({
+        mastra,
+        runId,
+        input: { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-B' },
+      });
+      expect(resolvedNew?.store).toBe(storeB);
+    } finally {
+      globalRunRegistry.delete(runId);
+    }
+  });
+
   it('ignores a newer binding reusing the same runId in durableRunSignalsStore and closeStoredSignalRun', async () => {
     const { memoryStore, agent, mastra, scope } = setup({});
     const runId = `reused-binding-${crypto.randomUUID()}`;

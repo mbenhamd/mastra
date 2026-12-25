@@ -632,6 +632,8 @@ type DurableThreadStart = {
   isAborted: () => boolean;
   /** Holds this attempt's reservation across a preparation storage write; undefined if lost. */
   beginWrite?: () => (() => void) | undefined;
+  /** Registers an exact-owner cleanup to run immediately if aborted before release. */
+  onAbortCleanup?: (cleanup: () => Promise<void>) => void;
   /** Detaches this attempt's abort tracker once the attempt registers or settles. */
   finish?: () => void;
 };
@@ -2103,7 +2105,12 @@ export class Agent<
         reservation.trackedPubSub = { runId: options.runId, ...reservation.target };
         break;
       }
-      await agentThreadStreamRuntime.waitForThreadRunReservation(options, pubsub, this.id);
+      await agentThreadStreamRuntime.waitForThreadRunReservation(
+        options,
+        pubsub,
+        this.id,
+        this as Agent<any, any, any, any>,
+      );
     }
     if (reservation.owned && reservation.target) {
       const preparedThreadTarget = this.#getThreadTarget(options);
@@ -2135,7 +2142,12 @@ export class Agent<
       // run prepares, so remote enqueues/cancellations cannot slip past it. The
       // fork's same-agent cross-agent wait no longer installs it, and the
       // owned reservation makes this wait return as soon as it is ready.
-      await agentThreadStreamRuntime.waitForThreadRunReservation(options, pubsub, this.id);
+      await agentThreadStreamRuntime.waitForThreadRunReservation(
+        options,
+        pubsub,
+        this.id,
+        this as Agent<any, any, any, any>,
+      );
     }
     if (turnOptions?.isResume && options.runId) {
       // PF-5928 (upstream #26871 over fork PF-513): resuming a parked suspension is a new attempt.
@@ -13995,10 +14007,20 @@ export class Agent<
     // Read before the first await: the abort's own cleanup can drop the registry entry.
     const segment =
       runtimeBindingId === undefined ? undefined : getExecutionSegment(runId, runtimeBindingId, this.#mastra);
-    if (segment) await this.#storedRunSettledBy(runId, segment);
-    if (!(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId))) return false;
     const executionKey = runtimeBindingId ?? runId;
-    const settlement = (async () => {
+    // Register the per-execution settlement BEFORE awaiting cancelParkedRun so concurrent
+    // deletion paths (`#deleteAbortedSuspendedRun`, `cancelFencedSuspendedRun`) always wait
+    // for cancellation + signal close + terminal publication before freeing the run ID.
+    let settleInFlight!: () => void;
+    const prevInFlight = this.#inFlightParkedCancels.get(executionKey);
+    const barrier = new Promise<void>(resolve => {
+      settleInFlight = resolve;
+    });
+    const combined = prevInFlight ? prevInFlight.catch(() => {}).then(() => barrier) : barrier;
+    this.#inFlightParkedCancels.set(executionKey, combined);
+    try {
+      if (segment) await this.#storedRunSettledBy(runId, segment);
+      if (!(await this.executionEngine.cancelParkedRun(runId, runtimeBindingId))) return false;
       // Best effort: the canceled run's end must reach its followers even when its stored signals cannot be closed.
       try {
         await (closing ?? this.#closeParkedRunSignals(runId, runtimeBindingId));
@@ -14006,7 +14028,7 @@ export class Agent<
         this.logger.warn('Failed to close the stored signals of a canceled parked run', { runId, error });
       }
       // A later run that took the id meanwhile shares the run's topic, and this abort would end it.
-      if (runtimeBindingId !== undefined && this.#isRunIdReboundFrom(runId, runtimeBindingId)) return;
+      if (runtimeBindingId !== undefined && this.#isRunIdReboundFrom(runId, runtimeBindingId)) return true;
       this.forgetStoppedRun(runId);
       if (announce) {
         await this.#durableRuntime.announceCanceledRun(
@@ -14017,16 +14039,13 @@ export class Agent<
         );
       }
       await releaseRemoteAbortListener(runId, this.#mastra);
-    })();
-    this.#inFlightParkedCancels.set(executionKey, settlement);
-    try {
-      await settlement;
+      return true;
     } finally {
-      if (this.#inFlightParkedCancels.get(executionKey) === settlement) {
+      settleInFlight();
+      if (this.#inFlightParkedCancels.get(executionKey) === combined) {
         this.#inFlightParkedCancels.delete(executionKey);
       }
     }
-    return true;
   }
 
   /** Drop this process's instance of a run that was canceled while it was parked, so a later run can take its id. */
@@ -14036,6 +14055,23 @@ export class Agent<
 
   /** Delete the rows of a parked durable execution an abort stopped, and this process's instance of it. */
   async #deleteStoppedRun(runId: string, runtimeBindingId: string, options?: { guardedOnly?: boolean }): Promise<void> {
+    const executionKey = runtimeBindingId ?? runId;
+    // Wait until every in-flight local parked cancellation and abort terminal publication for
+    // this exact execution has settled before freeing the public run ID. If an in-flight terminal
+    // publication rejects, retain the canceled row for retry.
+    for (;;) {
+      const pendingCancel = this.#inFlightParkedCancels.get(executionKey);
+      const pendingTerminal = this.#durableRuntime.pendingCanceledRunTerminal(runId, runtimeBindingId);
+      if (!pendingCancel && !pendingTerminal) break;
+      if (pendingCancel) await pendingCancel.catch(() => {});
+      if (pendingTerminal) {
+        try {
+          await pendingTerminal;
+        } catch {
+          return;
+        }
+      }
+    }
     const stopped = await this.executionEngine.deleteStoppedRun(runId, runtimeBindingId, options);
     if (stopped && !this.#isRunIdReboundFrom(runId, runtimeBindingId)) this.forgetStoppedRun(runId);
   }
@@ -16312,6 +16348,7 @@ export class Agent<
           mergedStreamOptions as unknown as AgentExecutionOptions<OUTPUT>,
           pubsub,
           this.id,
+          this as Agent<any, any, any, any>,
         );
       }
       if (ownsReservation && reservedThreadTarget) {
@@ -19514,7 +19551,7 @@ export class Agent<
       while (!release) {
         release = agentThreadStreamRuntime.reserveRun(startOptions, pubsub, this.id);
         if (release) break;
-        await agentThreadStreamRuntime.waitForThreadRunReservation(startOptions, pubsub, this.id);
+        await agentThreadStreamRuntime.waitForThreadRunReservation(startOptions, pubsub, this.id, agent);
       }
       // A start names no execution yet, so an abort that stopped an earlier one of this run id isn't its own.
       agentThreadStreamRuntime.forgetAbortOfOtherExecution(runId, pubsub);
@@ -19539,6 +19576,7 @@ export class Agent<
       release: releaseReservation,
       isAborted: preparationAbort.isAborted,
       beginWrite: preparationAbort.beginWrite,
+      onAbortCleanup: preparationAbort.onAbortCleanup,
       finish: preparationAbort.finish,
     };
     try {
@@ -19624,6 +19662,7 @@ export class Agent<
         // A run that holds no thread runs beside the thread's run and leaves its signals to it.
         signalsStored: thread.holdsThread && this.__usesSharedRunLog(),
         beginPreparationWrite: thread.beginWrite,
+        onPreparationAbortCleanup: thread.onAbortCleanup,
         isAborted: thread.isAborted,
         durableAgentName: this.name,
       });
@@ -19649,6 +19688,7 @@ export class Agent<
     // Until the workflow promise owns the listener, this method's own exit path must detach it.
     let workflowExecutionOwnsDetach = false;
     let streamCleanup: (() => void) | undefined;
+    let detachCreatedStream: (() => void) | undefined;
     let releaseStartupState: (() => void) | undefined;
     try {
       if (thread.isAborted()) {
@@ -19773,7 +19813,11 @@ export class Agent<
         messageList,
         messageListFollowsStream: () => !this.executionEngine.executesStepsLocally,
       });
+      // Observe `ready` immediately so a subscription failure while awaiting thread registration
+      // never surfaces as an unhandled promise rejection; `workflowExecution` still awaits `ready`.
+      void Promise.resolve(ready).catch(() => {});
       streamCleanup = createdStreamCleanup;
+      detachCreatedStream = detachStream;
 
       // A run aborted while it was prepared gives its thread up: it only has its aborted output left to deliver.
       const abortedBeforeStart = thread.isAborted();
@@ -19926,7 +19970,7 @@ export class Agent<
       };
     } finally {
       if (!workflowExecutionOwnsDetach) {
-        streamCleanup?.();
+        (detachCreatedStream ?? streamCleanup)?.();
         releaseStartupState?.();
         detachExternalAbort();
         await this.#closeUnstartedSignalRunGuarded(registryEntry.pendingSignalsStore, runId, thread);
@@ -20859,6 +20903,9 @@ export class Agent<
         messageList: globalEntry?.messageList ?? this.#durableRuntime.registry.getMessageList(runId),
         messageListFollowsStream: () => !this.executionEngine.executesStepsLocally,
       });
+      // Observe `ready` immediately so a subscription failure while awaiting thread registration
+      // never surfaces as an unhandled promise rejection; `workflowExecution` still awaits `ready`.
+      void Promise.resolve(ready).catch(() => {});
       streamCleanup = createdStreamCleanup;
 
       // Wait for subscription to be ready, then resume workflow

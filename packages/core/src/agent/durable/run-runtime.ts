@@ -213,6 +213,14 @@ export class DurableRunRuntime {
   }
 
   /**
+   * Returns any in-flight abort terminal publication for `(runId, runtimeBindingId)` so
+   * concurrent deletion paths can wait for it before freeing the run ID.
+   */
+  pendingCanceledRunTerminal(runId: string, runtimeBindingId: string | undefined): Promise<void> | undefined {
+    return this.#canceledRunTerminalPublications.get(runtimeBindingId ?? runId);
+  }
+
+  /**
    * Clear the abort of an ended run from the topic a new run with its id is about to use. A run's topic is cleared
    * when the run is released, so an abort published after that stays, and the new run would read it as its own end.
    */

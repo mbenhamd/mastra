@@ -1049,8 +1049,9 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
       try {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         expect(agent.abortRunStream(RUN_ID)).toBe(true);
-        // Advance past the 5-minute abort tombstone TTL while preparation is still mid-processor.
-        vi.advanceTimersByTime(6 * 60_000);
+        // Let the immediate abort marker-cleanup microtasks settle, then advance past the 5-minute
+        // abort tombstone TTL while preparation is still mid-processor.
+        await vi.advanceTimersByTimeAsync(6 * 60_000);
       } finally {
         vi.useRealTimers();
       }
@@ -1461,6 +1462,236 @@ describe.each(ENGINES)('what a starting run owns on its thread [%s]', engine => 
       await expectSignalStored(agent);
       (run as { cleanup?: () => void }).cleanup?.();
     });
+
+    it.each(['stream', 'generate'] as const)(
+      'rolls back cleanly on real async lease conflict during thread registration without mocking registerRun [%s]',
+      async method => {
+        const key = agentThreadStreamKey(SCOPE.resourceId, SCOPE.threadId);
+        let conflictOnNextAcquire = false;
+        let foreignOwner: string | undefined = 'foreign-run-holder';
+        class ConflictAtRegistrationPubSub extends EventEmitterPubSub {
+          private acquireCount = 0;
+          override async acquireLease(k: string, owner: string, ttlMs: number) {
+            if (k === key) {
+              this.acquireCount++;
+              // Let pre-preparation claimThreadLease succeed (call 1), then simulate another replica
+              // taking the lease right before #registerProducedRun acquires it (call 2+).
+              if (conflictOnNextAcquire && foreignOwner) {
+                return { acquired: false, owner: foreignOwner };
+              }
+              if (this.acquireCount === 1) {
+                conflictOnNextAcquire = true;
+              }
+            }
+            return super.acquireLease(k, owner, ttlMs);
+          }
+          override async getLeaseOwner(k: string) {
+            if (k === key && conflictOnNextAcquire && foreignOwner) return foreignOwner;
+            return super.getLeaseOwner(k);
+          }
+        }
+        const pubsub = new ConflictAtRegistrationPubSub();
+        const { agent } = createServer({ pubsub });
+
+        let waiterWoke = false;
+        const waiter = agentThreadStreamRuntime
+          .waitForThreadRunReservation({ runId: 'waiter-after-conflict', memory: MEMORY }, pubsub, agent.id, agent)
+          .then(() => {
+            waiterWoke = true;
+          });
+
+        const call =
+          method === 'stream'
+            ? agent.stream('Refused by lease', { runId: RUN_ID, memory: MEMORY })
+            : agent.generate('Refused by lease', { runId: RUN_ID, memory: MEMORY });
+        await expect(call).rejects.toThrow(/lease|occupied|conflict/i);
+
+        // Reservation, active thread slot, and signalRunId must all be cleanly released.
+        expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+        if (storesSignals) expect(await signalRun()).toBeFalsy();
+        await expect(waiter).resolves.toBeUndefined();
+        expect(waiterWoke).toBe(true);
+
+        // Once the foreign lease clears, retrying the exact same RUN_ID succeeds cleanly.
+        foreignOwner = undefined;
+        conflictOnNextAcquire = false;
+        expect((await agent.generate('Retry after real lease conflict', { runId: RUN_ID, memory: MEMORY })).text).toBe(
+          'answered',
+        );
+      },
+      15_000,
+    );
+
+    it.each(['stream', 'generate'] as const)(
+      'rolls back cleanly when run-registered publish rejects without mocking registerRun [%s]',
+      async method => {
+        const pubsub = new EventEmitterPubSub();
+        const { agent } = createServer({ pubsub });
+        const origPublish = pubsub.publish.bind(pubsub);
+        let failedOnce = false;
+        const publishSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+          const data = event.data as { type?: string; runId?: string } | undefined;
+          if (!failedOnce && data?.type === 'run-registered' && data.runId === RUN_ID) {
+            failedOnce = true;
+            throw new Error('run-registered publish failed');
+          }
+          return origPublish(topic, event, options);
+        });
+
+        try {
+          const call =
+            method === 'stream'
+              ? agent.stream('Refused publish', { runId: RUN_ID, memory: MEMORY })
+              : agent.generate('Refused publish', { runId: RUN_ID, memory: MEMORY });
+          await expect(call).rejects.toThrow('run-registered publish failed');
+
+          expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+          if (storesSignals) expect(await signalRun()).toBeFalsy();
+          expect(await pubsub.getLeaseOwner(agentThreadStreamKey(SCOPE.resourceId, SCOPE.threadId))).toBeUndefined();
+          expect((await agent.generate('Retry after publish failure', { runId: RUN_ID, memory: MEMORY })).text).toBe(
+            'answered',
+          );
+        } finally {
+          publishSpy.mockRestore();
+        }
+      },
+      15_000,
+    );
+
+    it.each(['stream', 'generate'] as const)(
+      'does not surface an unhandled rejection when stream subscription rejects while registration is blocked [%s]',
+      async method => {
+        const pubsub = new EventEmitterPubSub();
+        const { agent } = createServer({ pubsub });
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => {
+          unhandled.push(reason);
+        };
+        process.on('unhandledRejection', onUnhandled);
+
+        const regReached = gate();
+        const regHeld = gate();
+        const origPublish = pubsub.publish.bind(pubsub);
+        const origSubscribe = pubsub.subscribe.bind(pubsub);
+        let rejectedSub = false;
+        const subSpy = vi.spyOn(pubsub, 'subscribe').mockImplementation(async (topic, cb, opts) => {
+          if (!rejectedSub && topic.includes(RUN_ID)) {
+            rejectedSub = true;
+            throw new Error('run topic subscribe failed');
+          }
+          return origSubscribe(topic, cb, opts);
+        });
+        const pubSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event, opts) => {
+          const data = event.data as { type?: string; runId?: string } | undefined;
+          if (data?.type === 'run-registered' && data.runId === RUN_ID) {
+            regReached.release();
+            await regHeld.promise;
+            throw new Error('registration also failed');
+          }
+          return origPublish(topic, event, opts);
+        });
+
+        try {
+          const call =
+            method === 'stream'
+              ? agent.stream('Sub rejects during reg', { runId: RUN_ID, memory: MEMORY })
+              : agent.generate('Sub rejects during reg', { runId: RUN_ID, memory: MEMORY });
+          await regReached.promise;
+          // Give the rejected `ready` promise multiple turns to fire unhandledRejection if unobserved.
+          await new Promise(resolve => setTimeout(resolve, 40));
+          regHeld.release();
+          await expect(call).rejects.toThrow('registration also failed');
+          await new Promise(resolve => setTimeout(resolve, 40));
+          expect(unhandled).toEqual([]);
+        } finally {
+          regHeld.release();
+          subSpy.mockRestore();
+          pubSpy.mockRestore();
+          process.off('unhandledRejection', onUnhandled);
+        }
+      },
+      15_000,
+    );
+
+    it.runIf(storesSignals)(
+      'closes signalRunId immediately on preparation abort even while an input processor stays blocked and later throws without a successor',
+      async () => {
+        const processorReached = gate();
+        const processorHeld = gate();
+        let failFirst = true;
+        const { agent } = createServer({
+          inputProcessors: [
+            {
+              id: 'stalled-processor-after-marker',
+              processInput: async ({ messages }) => {
+                if (!failFirst) return messages;
+                failFirst = false;
+                processorReached.release();
+                await processorHeld.promise;
+                throw new Error('stalled processor failed after abort');
+              },
+            },
+          ],
+        });
+
+        const first = agent.stream('Aborted while stalled', { runId: RUN_ID, memory: MEMORY });
+        await processorReached.promise;
+        expect(await signalRun()).toBe(RUN_ID);
+
+        expect(agent.abortRunStream(RUN_ID)).toBe(true);
+        // Marker must close immediately on abort WITHOUT waiting for the stalled input processor.
+        await vi.waitFor(async () => expect(await signalRun()).toBeNull(), { timeout: 5_000 });
+
+        processorHeld.release();
+        await expect(first).rejects.toThrow(/stalled processor failed after abort|Input processor error|aborted/i);
+        expect(await signalRun()).toBeNull();
+        expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined();
+        expect((await agent.generate('Fresh turn after stalled abort', { memory: MEMORY })).text).toBe('answered');
+      },
+      15_000,
+    );
+
+    it.runIf(storesSignals)(
+      'cleans up caller-owned follow-up reservation state cleanly when follow-up startup fails',
+      async () => {
+        let failFollowUp = true;
+        const { agent, prompts } = createServer({
+          inputProcessors: [
+            {
+              id: 'fail-follow-up-once',
+              processInput: async ({ messages }) => {
+                const text = JSON.stringify(messages);
+                if (failFollowUp && text.includes('LEFTOVER_FOLLOW_UP')) {
+                  failFollowUp = false;
+                  throw new Error('follow-up input processor failed');
+                }
+                return messages;
+              },
+            },
+          ],
+        });
+        const store = await memoryStore();
+        const first = await agent.stream('Initial run', { runId: RUN_ID, memory: MEMORY });
+        for await (const _chunk of first.fullStream) {
+          // drain initial run
+        }
+        // Enqueue a pending leftover after run 1 and trigger follow-up via a second run whose close leaves it.
+        const second = await agent.stream('Run before follow-up', { runId: 'run-before-fu', memory: MEMORY });
+        await store.closeSignalRun({ threadId: SCOPE.threadId, runId: 'run-before-fu', consumedIds: [] });
+        const leftover = agent.sendSignal({ type: 'user', contents: 'LEFTOVER_FOLLOW_UP' }, SCOPE);
+        await expect(leftover.accepted).resolves.toEqual({ action: 'deliver', runId: 'run-before-fu' });
+        for await (const _chunk of second.fullStream) {
+          // drain second run so #drainStoredLeftovers attempts follow-up and hits the processor failure
+        }
+        await vi.waitFor(() => expect(failFollowUp).toBe(false), { timeout: 5_000 });
+        await vi.waitFor(() => expect(agent.getActiveThreadRunId(SCOPE)).toBeUndefined(), { timeout: 5_000 });
+
+        // Next clean turn succeeds and consumes the preserved leftover once.
+        expect((await agent.generate('Recovery turn', { memory: MEMORY })).text).toBe('answered');
+        expect(prompts.some(p => p.includes('LEFTOVER_FOLLOW_UP'))).toBe(true);
+      },
+      15_000,
+    );
 
     async function expectSignalStored(agent: Agent<any, any, any>) {
       expect(await signalRun()).toBe(RUN_ID);

@@ -3416,8 +3416,12 @@ export class WorkflowsInMemory extends WorkflowsStorage {
         value: 'value' in descriptor ? descriptor.value : descriptor.get?.call(opts),
       });
     }
+    const clonedPatch = cloneRunData(stateOptions);
     const record = storageVersion === 1 ? undefined : this.db.workflowRunHeaders.get(key);
     if (record) {
+      // Assert fence and guard predicates AFTER caller getters on `opts` and nested patch values
+      // have been materialized, so synchronous reentrancy during cloning cannot mutate a fenced header.
+      this.assertFence(fence, runId, 'updateWorkflowState');
       if (
         !matchesExpectedWorkflowState(record.header, {
           expectedStatus,
@@ -3427,11 +3431,8 @@ export class WorkflowsInMemory extends WorkflowsStorage {
         })
       )
         return;
-      // Re-assert fencing after caller getters on `opts` have run so a synchronous fence
-      // invalidation during getter evaluation cannot mutate the v2 header.
-      this.assertFence(fence, runId, 'updateWorkflowState');
       if (this.db.workflowRunHeaders.get(key) !== record) return;
-      record.header = { ...record.header, ...cloneRunData(stateOptions) };
+      record.header = { ...record.header, ...clonedPatch };
       record.updatedAt = new Date();
       return cloneRunData(this.materializedRow(key)!.snapshot);
     }
@@ -3640,20 +3641,24 @@ export class WorkflowsInMemory extends WorkflowsStorage {
       expectedCancelRequest,
       ...patch
     } = opts;
+    const materializedExpectedStatus = Array.isArray(expectedStatus) ? [...expectedStatus] : expectedStatus;
+    const clonedPatch = cloneRunData(patch);
+    // Re-assert fence and verify live header after materializing all caller getters and nested patch values.
+    this.assertFence(fence, runId, 'updateWorkflowRunHeader');
+    const liveRecord = this.db.workflowRunHeaders.get(key);
+    if (!liveRecord || liveRecord !== record) return;
     if (
-      !matchesExpectedWorkflowState(record.header, {
-        expectedStatus,
+      !matchesExpectedWorkflowState(liveRecord.header, {
+        expectedStatus: materializedExpectedStatus,
         expectedExecutionGeneration,
         expectedLifecycleResumeAttempt,
         expectedCancelRequest,
       })
     )
       return;
-    this.assertFence(fence, runId, 'updateWorkflowRunHeader');
-    if (this.db.workflowRunHeaders.get(key) !== record) return;
-    record.header = { ...record.header, ...cloneRunData(patch) };
-    record.updatedAt = new Date();
-    return storedHeader(record);
+    liveRecord.header = { ...liveRecord.header, ...clonedPatch };
+    liveRecord.updatedAt = new Date();
+    return storedHeader(liveRecord);
   }
 
   async writeWorkflowRunCheckpoint(args: {
@@ -4341,37 +4346,126 @@ export class WorkflowsInMemory extends WorkflowsStorage {
     expectedGuardedOnlySnapshotId?: string;
     expectedExecutionGeneration?: string;
   }): Promise<void> {
+    const materializedExpectedStatus = Array.isArray(expectedStatus) ? [...expectedStatus] : expectedStatus;
     this.assertFence(fence, runId, 'deleteWorkflowRunById');
     const key = this.getWorkflowKey(workflowName, runId);
     if (
-      expectedStatus !== undefined ||
+      materializedExpectedStatus !== undefined ||
       expectedGuardedOnlySnapshotId !== undefined ||
       expectedExecutionGeneration !== undefined
     ) {
-      const storedV1 = this.db.workflows.get(key);
-      const storedV2 = this.db.workflowRunHeaders.get(key);
-      const header = storageVersion === 1 ? undefined : storedV2?.header;
-      const stored = storageVersion === 2 ? undefined : storedV1?.snapshot;
-      const snapshot = typeof stored === 'string' ? (JSON.parse(stored) as WorkflowRunState) : stored;
-      for (const record of [header, snapshot]) {
-        if (!record) continue;
-        if (expectedStatus !== undefined && !matchesExpectedWorkflowStatus(record.status, expectedStatus)) return;
-        if (expectedExecutionGeneration !== undefined && record.executionGeneration !== expectedExecutionGeneration) {
-          return;
+      const checkDeleteGuards = () => {
+        const storedV1 = this.db.workflows.get(key);
+        const storedV2 = this.db.workflowRunHeaders.get(key);
+        const header = storageVersion === 1 ? undefined : storedV2?.header;
+        const stored = storageVersion === 2 ? undefined : storedV1?.snapshot;
+        const snapshot = typeof stored === 'string' ? (JSON.parse(stored) as WorkflowRunState) : stored;
+        const headerStatus = header?.status;
+        const headerGeneration = header?.executionGeneration;
+        const headerGuardedId = header?.guardedOnlySnapshotId;
+        const snapshotStatus = snapshot?.status;
+        const snapshotGeneration = snapshot?.executionGeneration;
+        const snapshotGuardedId = snapshot?.guardedOnlySnapshotId;
+        const candidates = [
+          header
+            ? { status: headerStatus, executionGeneration: headerGeneration, guardedOnlySnapshotId: headerGuardedId }
+            : undefined,
+          snapshot
+            ? {
+                status: snapshotStatus,
+                executionGeneration: snapshotGeneration,
+                guardedOnlySnapshotId: snapshotGuardedId,
+              }
+            : undefined,
+        ];
+        for (const record of candidates) {
+          if (!record) continue;
+          if (
+            materializedExpectedStatus !== undefined &&
+            !matchesExpectedWorkflowStatus(record.status, materializedExpectedStatus)
+          ) {
+            return {
+              ok: false,
+              storedV1,
+              storedV2,
+              header,
+              stored,
+              headerStatus,
+              headerGeneration,
+              headerGuardedId,
+              snapshotStatus,
+              snapshotGeneration,
+              snapshotGuardedId,
+            };
+          }
+          if (expectedExecutionGeneration !== undefined && record.executionGeneration !== expectedExecutionGeneration) {
+            return {
+              ok: false,
+              storedV1,
+              storedV2,
+              header,
+              stored,
+              headerStatus,
+              headerGeneration,
+              headerGuardedId,
+              snapshotStatus,
+              snapshotGeneration,
+              snapshotGuardedId,
+            };
+          }
+          if (
+            expectedGuardedOnlySnapshotId !== undefined &&
+            record.guardedOnlySnapshotId !== expectedGuardedOnlySnapshotId
+          ) {
+            return {
+              ok: false,
+              storedV1,
+              storedV2,
+              header,
+              stored,
+              headerStatus,
+              headerGeneration,
+              headerGuardedId,
+              snapshotStatus,
+              snapshotGeneration,
+              snapshotGuardedId,
+            };
+          }
         }
-        if (
-          expectedGuardedOnlySnapshotId !== undefined &&
-          record.guardedOnlySnapshotId !== expectedGuardedOnlySnapshotId
-        ) {
-          return;
-        }
-      }
-      // A guard may read an inherited accessor that synchronously replaces a row,
-      // mutates the header/snapshot in place, or changes ownership.
+        return {
+          ok: true,
+          storedV1,
+          storedV2,
+          header,
+          stored,
+          headerStatus,
+          headerGeneration,
+          headerGuardedId,
+          snapshotStatus,
+          snapshotGeneration,
+          snapshotGuardedId,
+        };
+      };
+      const first = checkDeleteGuards();
+      if (!first.ok) return;
+      // Re-assert fence, record identity, and guarded property values in case any caller accessor
+      // mutated a row, header/snapshot field in place, or ownership synchronously during evaluation.
       this.assertFence(fence, runId, 'deleteWorkflowRunById');
+      const second = checkDeleteGuards();
       if (
-        (storageVersion !== 2 && (this.db.workflows.get(key) !== storedV1 || storedV1?.snapshot !== stored)) ||
-        (storageVersion !== 1 && (this.db.workflowRunHeaders.get(key) !== storedV2 || storedV2?.header !== header))
+        !second.ok ||
+        (storageVersion !== 2 &&
+          (second.storedV1 !== first.storedV1 ||
+            second.stored !== first.stored ||
+            second.snapshotStatus !== first.snapshotStatus ||
+            second.snapshotGeneration !== first.snapshotGeneration ||
+            second.snapshotGuardedId !== first.snapshotGuardedId)) ||
+        (storageVersion !== 1 &&
+          (second.storedV2 !== first.storedV2 ||
+            second.header !== first.header ||
+            second.headerStatus !== first.headerStatus ||
+            second.headerGeneration !== first.headerGeneration ||
+            second.headerGuardedId !== first.headerGuardedId))
       ) {
         return;
       }

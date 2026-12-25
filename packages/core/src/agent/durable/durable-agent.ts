@@ -803,6 +803,8 @@ interface ThreadStartReservation {
   isAborted?: () => boolean;
   /** Holds this attempt's reservation across a storage write; returns undefined if the reservation was lost. */
   beginWrite?: () => (() => void) | undefined;
+  /** Registers an exact-owner cleanup that runs immediately if preparation is aborted before release. */
+  onAbortCleanup?: (cleanup: () => Promise<void>) => void;
   /** Detaches this attempt's abort tracker once the attempt registers or exits. */
   finish?: () => void;
 }
@@ -5154,6 +5156,7 @@ export class DurableAgent<
             startReservation?.beginWrite
               ? startReservation.beginWrite()
               : agentThreadStreamRuntime.beginPreparationWrite(allocatedRunId, this.getPubSub()),
+          onPreparationAbortCleanup: cleanup => startReservation?.onAbortCleanup?.(cleanup),
           isAborted: () =>
             Boolean(startReservation?.isAborted?.()) ||
             agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
@@ -5204,6 +5207,7 @@ export class DurableAgent<
     const { controller: abortController, detach: detachExternalAbort } = createRunAbortController(options?.abortSignal);
     let streamWorkflowOwnsDetach = false;
     let streamCleanup: (() => void) | undefined;
+    let detachCreatedStream: (() => void) | undefined;
     let releaseStartupState: (() => void) | undefined;
     let cleanedUp = false;
     try {
@@ -5373,7 +5377,11 @@ export class DurableAgent<
         tracingContext: registryEntry.agentSpan ? { currentSpan: registryEntry.agentSpan } : undefined,
         messageList,
       });
+      // Observe `ready` immediately so a subscription failure while awaiting thread registration
+      // never surfaces as an unhandled promise rejection; `workflowExecution` still awaits `ready`.
+      void Promise.resolve(ready).catch(() => {});
       streamCleanup = createdStreamCleanup;
+      detachCreatedStream = detachStream;
 
       // 4. Register the output handle on the thread the run holds since before its preparation. This gives durable
       // streams the same one-run-per-thread admission invariant as regular Agent.stream(), including the explicit
@@ -5521,7 +5529,7 @@ export class DurableAgent<
     } finally {
       if (!streamWorkflowOwnsDetach) {
         if (!cleanedUp) {
-          streamCleanup?.();
+          (detachCreatedStream ?? streamCleanup)?.();
           releaseStartupState?.();
           cleanedUp = true;
         }
@@ -5588,7 +5596,7 @@ export class DurableAgent<
       while (!release) {
         release = agentThreadStreamRuntime.reserveRun(startOptions, pubsub, this.id);
         if (release) break;
-        await agentThreadStreamRuntime.waitForThreadRunReservation(startOptions, pubsub, this.id);
+        await agentThreadStreamRuntime.waitForThreadRunReservation(startOptions, pubsub, this.id, agent);
       }
       agentThreadStreamRuntime.forgetAbortOfOtherExecution(runId, pubsub);
       preparationAbort = agentThreadStreamRuntime.trackPreparationAbort(runId, pubsub);
@@ -5611,6 +5619,7 @@ export class DurableAgent<
           },
       isAborted: preparationAbort.isAborted,
       beginWrite: preparationAbort.beginWrite,
+      onAbortCleanup: preparationAbort.onAbortCleanup,
       finish: preparationAbort.finish,
     };
   }
@@ -5637,6 +5646,7 @@ export class DurableAgent<
         startReservation?.beginWrite
           ? startReservation.beginWrite()
           : agentThreadStreamRuntime.beginPreparationWrite(runId, pubsub),
+      onPreparationAbortCleanup: cleanup => startReservation?.onAbortCleanup?.(cleanup),
     });
     if (!signalsStore) return;
     registryEntry.pendingSignalsStore = signalsStore;
@@ -7725,6 +7735,7 @@ export class DurableAgent<
           startReservation?.beginWrite
             ? startReservation.beginWrite()
             : agentThreadStreamRuntime.beginPreparationWrite(allocatedRunId, this.getPubSub()),
+        onPreparationAbortCleanup: cleanup => startReservation?.onAbortCleanup?.(cleanup),
         isAborted: () =>
           Boolean(startReservation?.isAborted?.()) ||
           agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
@@ -7771,6 +7782,7 @@ export class DurableAgent<
     const { controller: abortController, detach: detachExternalAbort } = createRunAbortController(options?.abortSignal);
     let generateWorkflowOwnsDetach = false;
     let streamCleanup: (() => void) | undefined;
+    let detachCreatedStream: (() => void) | undefined;
     let releaseStartupState: (() => void) | undefined;
     let cleanedUp = false;
     try {
@@ -7827,6 +7839,7 @@ export class DurableAgent<
       const {
         output,
         cleanup: createdStreamCleanup,
+        detach: detachStream,
         ready,
       } = createDurableAgentStream<TOutput>({
         agent: this.#wrappedAgent as Agent<any, any, any, any>,
@@ -7874,7 +7887,11 @@ export class DurableAgent<
         tracingContext: registryEntry.agentSpan ? { currentSpan: registryEntry.agentSpan } : undefined,
         messageList,
       });
+      // Observe `ready` immediately so a subscription failure while awaiting thread registration
+      // never surfaces as an unhandled promise rejection; `workflowExecution` still awaits `ready`.
+      void Promise.resolve(ready).catch(() => {});
       streamCleanup = createdStreamCleanup;
+      detachCreatedStream = detachStream;
 
       // 4. Register the run on its thread, as stream() does, so signals sent to the thread reach it.
       const producedThreadStream = this.#producesThreadStream(workflowInput.options?.callOutputProcessors === true);
@@ -7991,7 +8008,7 @@ export class DurableAgent<
     } finally {
       if (!generateWorkflowOwnsDetach) {
         if (!cleanedUp) {
-          streamCleanup?.();
+          (detachCreatedStream ?? streamCleanup)?.();
           releaseStartupState?.();
           cleanedUp = true;
         }

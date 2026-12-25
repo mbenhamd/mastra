@@ -555,4 +555,169 @@ describe('registerRun thread lease', () => {
       }
     },
   );
+
+  it('fails closed when an unidentified suspended plain row shares a runId with a different durable row owned by the caller', async () => {
+    const runtime = new AgentThreadStreamRuntime();
+    const pubsub = new ControlledLeasePubSub();
+    const threadId = 'cross-row-spoof-thread';
+    const resourceId = 'cross-row-spoof-user';
+    const key = [resourceId, threadId].join(AGENT_THREAD_KEY_SEPARATOR);
+    const parkedRunId = 'spoofed-parked-run';
+    pubsub.owners.set(key, `mastra-thread-owner:${JSON.stringify([parkedRunId, 'remote-nonce'])}`);
+
+    const agentA = {
+      id: 'agent-a',
+      getMastraInstance: () => ({
+        getStorage: () => ({
+          getStore: async (name: string) =>
+            name === 'workflows'
+              ? {
+                  // Both workflow tables have a row for `parkedRunId`: `agentic-loop` is unidentified,
+                  // while `durable-agentic-loop` carries agent-a. Must fail closed!
+                  loadWorkflowRunStatus: async ({ runId }: any) => (runId === parkedRunId ? 'suspended' : null),
+                  getWorkflowRunById: async ({ workflowName, runId }: any) => {
+                    if (runId !== parkedRunId) return null;
+                    if (workflowName === 'agentic-loop') {
+                      return { runId, snapshot: { status: 'suspended', context: {} } };
+                    }
+                    return {
+                      runId,
+                      snapshot: {
+                        status: 'suspended',
+                        context: { input: { __workflowKind: 'durable-agent', agentId: 'agent-a' } },
+                      },
+                    };
+                  },
+                  supportsRunFencing: async () => true,
+                  getRunOwnership: async () => null,
+                }
+              : undefined,
+        }),
+      }),
+    } as unknown as Agent<any, any, any, any>;
+
+    const abort = new AbortController();
+    const waiting = runtime.waitForThreadLease(
+      agentA,
+      {
+        runId: 'caller-after-spoof',
+        memory: { thread: threadId, resource: resourceId },
+        abortSignal: abort.signal,
+      },
+      pubsub,
+    );
+    await new Promise(resolve => setTimeout(resolve, 60));
+    abort.abort(new Error('spoof blocked'));
+    await expect(waiting).rejects.toThrow('spoof blocked');
+    expect(pubsub.owners.get(key)).toContain(parkedRunId);
+  });
+
+  it('allows same-agent fresh starts to take over an observed remote parked run while still blocking cross-agent starts', async () => {
+    const observerRuntime = new AgentThreadStreamRuntime();
+    const pubsub = new ControlledLeasePubSub();
+    const threadId = 'observed-remote-parked-thread';
+    const resourceId = 'observed-remote-parked-user';
+    const key = [resourceId, threadId].join(AGENT_THREAD_KEY_SEPARATOR);
+    const topic = `agent.thread-stream.${encodeURIComponent(resourceId)}%00${encodeURIComponent(threadId)}`;
+    const parkedRunId = 'observed-parked-run';
+    const remoteOwner = `mastra-thread-owner:${JSON.stringify([parkedRunId, 'remote-parked-nonce'])}`;
+    pubsub.owners.set(key, remoteOwner);
+
+    const makeAgent = (id: string) =>
+      ({
+        id,
+        getMastraInstance: () => ({
+          getStorage: () => ({
+            getStore: async (name: string) =>
+              name === 'workflows'
+                ? {
+                    loadWorkflowRunStatus: async ({ workflowName, runId }: any) =>
+                      workflowName === 'durable-agentic-loop' && runId === parkedRunId ? 'suspended' : null,
+                    getWorkflowRunById: async ({ workflowName, runId }: any) =>
+                      workflowName === 'durable-agentic-loop' && runId === parkedRunId
+                        ? {
+                            runId,
+                            snapshot: {
+                              status: 'suspended',
+                              context: { input: { __workflowKind: 'durable-agent', agentId: 'agent-a' } },
+                            },
+                          }
+                        : null,
+                    supportsRunFencing: async () => true,
+                    getRunOwnership: async () => null,
+                  }
+                : undefined,
+          }),
+        }),
+      }) as unknown as Agent<any, any, any, any>;
+
+    const agentA = makeAgent('agent-a');
+    const agentB = makeAgent('agent-b');
+    const sub = await observerRuntime.subscribeToThread(agentA, { resourceId, threadId }, pubsub);
+
+    try {
+      // Simulate observing a remote run register and park on a prompt while keeping its lease alive.
+      await pubsub.publish(topic, {
+        type: 'run-registered',
+        runId: parkedRunId,
+        data: {
+          type: 'run-registered',
+          runId: parkedRunId,
+          streamId: 'remote-parked-stream',
+          streamSeq: 1,
+          sourceId: 'remote-host',
+          leaseOwner: remoteOwner,
+          agentId: 'agent-a',
+        },
+      });
+      await pubsub.publish(topic, {
+        type: 'run-suspended',
+        runId: parkedRunId,
+        data: {
+          type: 'run-suspended',
+          runId: parkedRunId,
+          streamId: 'remote-parked-stream',
+          leaseOwner: remoteOwner,
+        },
+      });
+      await vi.waitFor(() =>
+        expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe(parkedRunId),
+      );
+
+      // Cross-agent contender MUST remain blocked by the observed remote parked run.
+      const crossAbort = new AbortController();
+      const crossWait = observerRuntime.waitForCrossAgentThreadRun(
+        agentB,
+        {
+          runId: 'cross-agent-fresh',
+          memory: { thread: threadId, resource: resourceId },
+          abortSignal: crossAbort.signal,
+        },
+        pubsub,
+        false,
+      );
+      await new Promise(resolve => setTimeout(resolve, 60));
+      crossAbort.abort(new Error('cross-agent blocked'));
+      await expect(crossWait).rejects.toThrow('cross-agent blocked');
+
+      // Same-agent fresh start MUST take over the observed remote parked run cleanly without deadlocking.
+      const freshOptions = {
+        runId: 'same-agent-fresh',
+        memory: { thread: threadId, resource: resourceId },
+      };
+      await observerRuntime.waitForThreadLease(agentA, freshOptions, pubsub);
+      await observerRuntime.waitForCrossAgentThreadRun(agentA, freshOptions, pubsub, false);
+      await observerRuntime.waitForThreadRunReservation(freshOptions, pubsub, 'agent-a', agentA);
+      const release = observerRuntime.reserveRun(freshOptions, pubsub, 'agent-a');
+      expect(release).toBeDefined();
+      try {
+        expect(observerRuntime.getActiveThreadRunId({ resourceId, threadId }, pubsub)).toBe('same-agent-fresh');
+        expect(pubsub.owners.get(key)).toContain('same-agent-fresh');
+      } finally {
+        release?.();
+      }
+    } finally {
+      sub.unsubscribe();
+    }
+  });
 });

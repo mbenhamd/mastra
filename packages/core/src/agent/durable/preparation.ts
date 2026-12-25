@@ -576,6 +576,8 @@ export interface PreparationOptions<OUTPUT = undefined> {
   reserveThread?: (target: PreparationThreadTarget) => Promise<{ signalsStored: boolean }>;
   /** Hold the reservation during a marker write or rollback. An undefined return means ownership was lost. */
   beginPreparationWrite?: () => (() => void) | undefined;
+  /** Registers an exact-owner cleanup that runs immediately if preparation is aborted before release. */
+  onPreparationAbortCleanup?: (cleanup: () => Promise<void>) => void;
   /** Whether the run was aborted while it was prepared. It then never becomes the run its thread's signals go to. */
   isAborted?: () => boolean;
   resumedSignalsStored?: boolean;
@@ -679,6 +681,7 @@ export async function openRunSignalsStore(run: {
   memory?: MastraMemory;
   memoryOptions: AgentExecutionOptions<any>['memory'];
   beginPreparationWrite?: () => (() => void) | undefined;
+  onPreparationAbortCleanup?: (cleanup: () => Promise<void>) => void;
   isAborted?: () => boolean;
   logger?: IMastraLogger;
   mastra?: Mastra;
@@ -687,6 +690,7 @@ export async function openRunSignalsStore(run: {
   if (run.memoryOptions?.options?.readOnly) return undefined;
   const hasThread = memory && threadId && resourceId;
   const store = hasThread ? await pendingSignalsStoreOf(memory) : undefined;
+  let opened: ThreadSignalsStore | undefined;
   if (store) {
     // Resolution can outlast an abort. Hold the reservation only around the actual marker write and its cleanup.
     if (run.isAborted?.()) return undefined;
@@ -696,10 +700,18 @@ export async function openRunSignalsStore(run: {
     }
     try {
       await store.setSignalRun({ threadId: threadId!, runId });
+      opened = { store, threadId: threadId!, resourceId: resourceId! };
+      let markerClosed = false;
+      const closeMarker = () => {
+        if (markerClosed) return Promise.resolve();
+        markerClosed = true;
+        return closeUnstartedSignalRun(opened, runId, run.logger);
+      };
       if (run.isAborted?.()) {
-        await closeUnstartedSignalRun({ store, threadId: threadId!, resourceId: resourceId! }, runId, run.logger);
+        await closeMarker();
         return undefined;
       }
+      run.onPreparationAbortCleanup?.(closeMarker);
     } finally {
       finishOpening?.();
     }
@@ -710,7 +722,7 @@ export async function openRunSignalsStore(run: {
       store ? 'unshared-memory-storage' : hasThread ? 'unsupported-memory-storage' : 'no-memory-thread',
     );
   }
-  return store && { store, threadId: threadId!, resourceId: resourceId! };
+  return opened;
 }
 
 /**
@@ -1121,6 +1133,7 @@ async function prepareInScope<OUTPUT>(
         logger,
         isAborted: options.isAborted,
         beginPreparationWrite: options.beginPreparationWrite,
+        onPreparationAbortCleanup: options.onPreparationAbortCleanup,
       });
       openedSignalsStore = signalsStore;
     }

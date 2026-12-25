@@ -974,4 +974,325 @@ describe('two messages queued behind one run through different replicas', () => 
       observer.unsubscribe();
     }
   });
+
+  it('propagates expireWithRun across cold idle-wake lease-loss forwarding and drops if the winner ends before draining', async () => {
+    const storage = new InMemoryStore();
+    const memoryStore = new RecordingSharedMemory();
+    storage.stores.memory = memoryStore;
+    const { scope, prompts, toolGate, replica, startRun } = replicas(storage);
+    const memory = new MockMemory({ storage });
+    const holder = replica({ memory: () => memory });
+    // Cold sender: never subscribed to the thread, has dynamic memory so it takes the event-only path.
+    const coldSender = replica({ memory: () => memory, workers: false });
+    // Cross-process mode so holder acquires an execution-unique lease token (generation/attempt).
+    Object.defineProperty(holder.pubsub, 'deliversAcrossProcesses', { value: true });
+    Object.defineProperty(coldSender.pubsub, 'deliversAcrossProcesses', { value: true });
+
+    const { runId, done } = await startRun(holder);
+    const forwardReached = gate();
+    const forwardHeld = gate();
+    const forwardedEvents: Array<Record<string, unknown>> = [];
+    const origPublish = coldSender.pubsub.publish.bind(coldSender.pubsub);
+    vi.spyOn(coldSender.pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+      const data = event.data as Record<string, unknown> | undefined;
+      if (data?.type === 'signal-enqueued') {
+        forwardedEvents.push(data);
+        forwardReached.release();
+        await forwardHeld.promise;
+      }
+      return origPublish(topic, event, options);
+    });
+
+    const sent = coldSender.agent.sendSignal(
+      { type: 'user', contents: 'COLD_WAKE_SCOPED' },
+      { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'wake' } },
+    );
+    await forwardReached.promise;
+    expect(forwardedEvents).toHaveLength(1);
+    expect(forwardedEvents[0]?.expireWithRun).toBe(true);
+    expect(forwardedEvents[0]?.targetLeaseOwner).toBeTruthy();
+
+    // Finish the winning run BEFORE the forwarded scoped signal arrives.
+    toolGate.release();
+    await done;
+    forwardHeld.release();
+    await expect(sent.accepted).resolves.toEqual({ action: 'deliver', runId });
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+    expect(prompts.some(p => occurrences(p, 'COLD_WAKE_SCOPED') > 0)).toBe(false);
+  });
+
+  it('rejects a delayed scoped signal-enqueued event after public runId reuse across both stored and in-memory paths', async () => {
+    // 1. Dynamic-memory stored path: Execution A -> Execution B reusing the exact same public runId.
+    const storage = new InMemoryStore();
+    const memoryStore = new RecordingSharedMemory();
+    storage.stores.memory = memoryStore;
+    const { scope, prompts, toolGate, replica, holdCall } = replicas(storage);
+    const memory = new MockMemory({ storage });
+    const holder = replica({ memory: () => memory });
+    const peer = replica({ memory: () => memory, workers: false });
+    const sharedRunId = `reused-scoped-${crypto.randomUUID()}`;
+
+    const observer = await peer.agent.subscribeToThread(scope);
+    const observed = observer.stream[Symbol.asyncIterator]();
+    const origPublish = peer.pubsub.publish.bind(peer.pubsub);
+    const forwardReached = gate();
+    const forwardHeld = gate();
+    const publishedScoped: Array<Record<string, unknown>> = [];
+    vi.spyOn(peer.pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+      const data = event.data as Record<string, unknown> | undefined;
+      if (data?.type === 'signal-enqueued' && data.expireWithRun) {
+        publishedScoped.push(data);
+        forwardReached.release();
+        await forwardHeld.promise;
+      }
+      return origPublish(topic, event, options);
+    });
+
+    try {
+      // Execution A starts with sharedRunId and parks inside its tool call.
+      const runA = await holder.agent.stream('Exec A', {
+        runId: sharedRunId,
+        memory: { thread: scope.threadId, resource: scope.resourceId },
+        maxSteps: 4,
+      });
+      for (let chunk = await observed.next(); !chunk.done; chunk = await observed.next()) {
+        if ((chunk.value as { runId?: string }).runId === sharedRunId) break;
+      }
+
+      // Peer forwards an expireWithRun signal intended ONLY for Execution A; hold it on the wire.
+      const forA = peer.agent.sendSignal(
+        { type: 'user', contents: 'ONLY_FOR_EXEC_A' },
+        { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+      );
+      await forwardReached.promise;
+      expect(publishedScoped[0]?.targetStreamId).toBeTruthy();
+
+      // Finish Execution A completely and release its registry + workflow rows so Execution B can reuse sharedRunId.
+      toolGate.release();
+      for await (const _chunk of runA.fullStream) {
+        // drain A
+      }
+      (runA as { cleanup?: () => void }).cleanup?.();
+      const workflows = (await storage.getStore('workflows'))!;
+      await vi.waitFor(
+        async () => expect((await workflows.getRunOwnership({ runId: sharedRunId }))?.live).toBeFalsy(),
+        {
+          timeout: 5_000,
+        },
+      );
+      for (const workflowName of ['durable-agentic-loop', 'durable-agentic-execution']) {
+        const { runs } = await workflows.listWorkflowRuns({ workflowName });
+        for (const row of runs) await workflows.deleteWorkflowRunById({ workflowName, runId: row.runId });
+      }
+
+      // Start Execution B under the EXACT same public sharedRunId and hold its model call.
+      const callB = holdCall(3);
+      const runB = holder.agent.stream('Exec B', {
+        runId: sharedRunId,
+        memory: { thread: scope.threadId, resource: scope.resourceId },
+        maxSteps: 4,
+      });
+      await callB.reached.promise;
+
+      // Release A's delayed scoped event while B is live under the same public runId.
+      forwardHeld.release();
+      await forA.accepted;
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      // Receiver MUST NOT stamp A's signal with B's binding or enqueue it for B.
+      expect(memoryStore.enqueued).not.toContain(forA.signal.id);
+      callB.release.release();
+      expect(await errorsOf(runB)).toEqual([]);
+      expect(prompts.some(p => occurrences(p, 'ONLY_FOR_EXEC_A') > 0)).toBe(false);
+      expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+    } finally {
+      forwardHeld.release();
+      observer.unsubscribe();
+    }
+  });
+
+  it('does not let a delayed local end-of-run expiry cancel a remote successor scoped signal and clears sender bookkeeping on remote terminal', async () => {
+    const storage = new InMemoryStore();
+    const memoryStore = new RecordingSharedMemory();
+    storage.stores.memory = memoryStore;
+    const { scope, leaseKey, prompts, toolGate, replica, startRun, holdCall } = replicas(storage);
+    const memory = new MockMemory({ storage });
+    const hostA = replica({ memory });
+    const hostB = replica({ memory, workers: false });
+    // Enable cross-process produced mode on hostA/hostB so hostA releases the lease before its
+    // claim-release wait (#waitForRunClaimRelease) triggers #drainStoredLeftovers/#expireStoredSignals.
+    Object.defineProperty(hostA.pubsub, 'deliversAcrossProcesses', { value: true });
+    Object.defineProperty(hostB.pubsub, 'deliversAcrossProcesses', { value: true });
+
+    const observer = await hostA.agent.subscribeToThread(scope);
+    const observed = observer.stream[Symbol.asyncIterator]();
+
+    try {
+      // Run A starts on hostA. Hold hostA's end-of-run claim-release check AFTER runA releases
+      // the thread lease and BEFORE #drainStoredLeftovers enters runWrite/#expireStoredSignals.
+      const { runId: runAId, done: doneA } = await startRun(hostA);
+      const workflows = (await storage.getStore('workflows'))!;
+      const origGetOwnership = workflows.getRunOwnership.bind(workflows);
+      const expiryCheckReached = gate();
+      const expiryCheckHeld = gate();
+      let holdRunAOwnership = false;
+      const releaseA = { key: leaseKey, released: gate() };
+      const origRelease = hostA.pubsub.releaseLease.bind(hostA.pubsub);
+      vi.spyOn(hostA.pubsub, 'releaseLease').mockImplementation(async (k, owner) => {
+        if (k === leaseKey) holdRunAOwnership = true;
+        return origRelease(k, owner);
+      });
+      hostA.pubsub.releaseOf = releaseA;
+      vi.spyOn(workflows, 'getRunOwnership').mockImplementation(async args => {
+        if (holdRunAOwnership && args.runId === runAId) {
+          holdRunAOwnership = false;
+          expiryCheckReached.release();
+          await expiryCheckHeld.promise;
+        }
+        return origGetOwnership(args);
+      });
+
+      // Let runA finish and release the lease while its end-of-run check is held before #expireStoredSignals.
+      toolGate.release();
+      await doneA;
+      await releaseA.released.promise;
+      await expiryCheckReached.promise;
+
+      // Start remote successor runB on hostB while hostA's delayed end-of-run check hasn't run #expireStoredSignals yet!
+      const callB = holdCall(3);
+      const runBId = `remote-successor-${crypto.randomUUID()}`;
+      const runB = hostB.agent.stream('Remote B', {
+        runId: runBId,
+        memory: { thread: scope.threadId, resource: scope.resourceId },
+        maxSteps: 4,
+      });
+      await callB.reached.promise;
+      // Wait for hostA's observer to see runB register (populating remoteStreamIdentityByThread with runB's binding).
+      for (let chunk = await observed.next(); !chunk.done; chunk = await observed.next()) {
+        if ((chunk.value as { runId?: string }).runId === runBId) break;
+      }
+
+      // hostA directly stores a run-scoped signal sigB for remote runB (fixed shared memory!).
+      const sigB = hostA.agent.sendSignal(
+        { type: 'user', contents: 'SCOPED_FOR_REMOTE_B' },
+        { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+      );
+      await expect(sigB.accepted).resolves.toEqual({ action: 'deliver', runId: runBId });
+      expect(memoryStore.enqueued).toContain(sigB.signal.id);
+
+      // Now release hostA's delayed end-of-run check from runA so #expireStoredSignals executes.
+      expiryCheckHeld.release();
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      // hostA's delayed expiry for runA MUST NOT cancel sigB!
+      expect(memoryStore.cancelled).not.toContain(sigB.signal.id);
+
+      // Let runB finish and assert it received sigB once.
+      callB.release.release();
+      expect(await errorsOf(runB)).toEqual([]);
+      expect(prompts.some(p => occurrences(p, 'SCOPED_FOR_REMOTE_B') === 1)).toBe(true);
+      expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+    } finally {
+      observer.unsubscribe();
+    }
+  });
+
+  it('rejects a delayed in-memory scoped signal-enqueued event after public runId reuse and clears remote sender runScoped bookkeeping', async () => {
+    // 1. In-memory path (non-stored agent): delayed `signal-enqueued` with `expireWithRun: true`
+    //    addressed to Execution A's streamId must be rejected once Execution B reuses the same public runId.
+    const storage = new InMemoryStore();
+    const { scope, prompts, toolGate, replica, holdCall } = replicas(storage);
+    const memory = new MockMemory({ storage });
+    const holder = replica({ memory, evented: false, workers: false });
+    const peer = replica({ memory, evented: false, workers: false });
+    const sharedRunId = `inmem-reused-${crypto.randomUUID()}`;
+
+    const observer = await peer.agent.subscribeToThread(scope);
+    const observed = observer.stream[Symbol.asyncIterator]();
+    const forwardReached = gate();
+    const forwardHeld = gate();
+    const origPublish = peer.pubsub.publish.bind(peer.pubsub);
+    vi.spyOn(peer.pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+      const data = event.data as Record<string, unknown> | undefined;
+      if (data?.type === 'signal-enqueued' && data.expireWithRun) {
+        forwardReached.release();
+        await forwardHeld.promise;
+      }
+      return origPublish(topic, event, options);
+    });
+
+    try {
+      const runA = await holder.agent.stream('InMem A', {
+        runId: sharedRunId,
+        memory: { thread: scope.threadId, resource: scope.resourceId },
+        maxSteps: 4,
+      });
+      for (let chunk = await observed.next(); !chunk.done; chunk = await observed.next()) {
+        if ((chunk.value as { runId?: string }).runId === sharedRunId) break;
+      }
+
+      const forA = peer.agent.sendSignal(
+        { type: 'user', contents: 'INMEM_ONLY_EXEC_A' },
+        { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+      );
+      await forwardReached.promise;
+
+      toolGate.release();
+      for await (const _chunk of runA.fullStream) {
+        // drain A
+      }
+      const { agentThreadStreamRuntime } = await import('../../thread-stream-runtime');
+      await vi.waitFor(
+        () => {
+          expect(holder.agent.getActiveThreadRunId(scope)).toBeUndefined();
+          expect(agentThreadStreamRuntime.hasThreadRun(sharedRunId, holder.pubsub)).toBe(false);
+        },
+        { timeout: 5_000 },
+      );
+
+      const callB = holdCall(3);
+      const runB = holder.agent.stream('InMem B', {
+        runId: sharedRunId,
+        memory: { thread: scope.threadId, resource: scope.resourceId },
+        maxSteps: 4,
+      });
+      await callB.reached.promise;
+
+      forwardHeld.release();
+      await forA.accepted;
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      callB.release.release();
+      expect(await errorsOf(runB)).toEqual([]);
+      expect(prompts.some(p => occurrences(p, 'INMEM_ONLY_EXEC_A') > 0)).toBe(false);
+    } finally {
+      forwardHeld.release();
+      observer.unsubscribe();
+    }
+
+    // 2. StoredRunSignals unit check (P1 #6 & P2 #14): remote-flagged entries survive unrelated local expiry
+    //    and are explicitly cleared when the remote owner reaches terminal state.
+    const { createStoredRunSignals } = await import('../../stored-run-signals');
+    const tracker = createStoredRunSignals();
+    tracker.noteRunScoped('t1', 'local-sig', 'local-owner-A', false);
+    tracker.noteRunScoped('t1', 'remote-sig', 'remote-owner-B', true);
+
+    const cancelled: string[][] = [];
+    await tracker.cancelExpired('t1', 'local-owner-A', undefined, async ids => {
+      cancelled.push([...ids]);
+      return ids;
+    });
+    expect(cancelled).toEqual([['local-sig']]);
+
+    // Clearing remote owner on remote terminal forgets its sender-side bookkeeping cleanly.
+    tracker.forgetRunScopedOwner('t1', 'remote-owner-B');
+    const cancelledAfterForget: string[][] = [];
+    await tracker.cancelExpired('t1', 'remote-owner-B', undefined, async ids => {
+      cancelledAfterForget.push([...ids]);
+      return ids;
+    });
+    expect(cancelledAfterForget).toEqual([]);
+  });
 });

@@ -1203,12 +1203,21 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         const taken = new Set(first.state[CONSUMED_SIGNAL_IDS_KEY]);
         const added = (second?.signals ?? []).filter(signal => !taken.has(signal.id));
         const mergedIds = [...new Set([...taken, ...(second?.state[CONSUMED_SIGNAL_IDS_KEY] ?? [])])];
+        const mergedRetiredIds =
+          first.retiredState || second?.retiredState
+            ? [
+                ...new Set([
+                  ...(first.retiredState?.[CONSUMED_SIGNAL_IDS_KEY] ?? []),
+                  ...(second?.retiredState?.[CONSUMED_SIGNAL_IDS_KEY] ?? []),
+                ]),
+              ]
+            : undefined;
         storedSignals = {
           signals: [...first.signals, ...added],
           state: {
             [CONSUMED_SIGNAL_IDS_KEY]: mergedIds,
           },
-          changed: first.changed || Boolean(second?.changed),
+          retiredState: mergedRetiredIds ? { [CONSUMED_SIGNAL_IDS_KEY]: mergedRetiredIds } : undefined,
         };
       }
       if (storedSignals) consumedSignalsState = storedSignals.state;

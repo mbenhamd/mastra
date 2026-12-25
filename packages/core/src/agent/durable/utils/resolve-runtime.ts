@@ -686,13 +686,17 @@ async function rebuildProcessorPipeline(options: {
 export async function resolveRunMemory(options: {
   mastra: Mastra;
   runId: string;
-  input: Pick<DurableAgenticWorkflowInput, 'agentId' | 'agentVersionId' | 'requestContextEntries'> & {
+  input: Pick<
+    DurableAgenticWorkflowInput,
+    'agentId' | 'agentVersionId' | 'requestContextEntries' | 'runtimeBindingId'
+  > & {
     state?: Pick<SerializableDurableState, 'scopeGrant'>;
   };
   requestContext?: RequestContext;
 }): Promise<MastraMemory | undefined> {
   const { mastra, runId, input } = options;
-  const entry = getRunRegistryEntry(runId, mastra);
+  const rawEntry = getRunRegistryEntry(runId, mastra);
+  const entry = rawEntry && rawEntry.runtimeBindingId === input.runtimeBindingId ? rawEntry : undefined;
   if (entry?.memory) return entry.memory;
   const agent = await resolveRunAgent(mastra, input.agentId, runId, input.agentVersionId);
   return agent.getMemory({

@@ -275,4 +275,97 @@ describe('WorkflowsInMemory guarded snapshot writes', () => {
     ).rejects.toThrow(/fence|ownership|generation|superseded/i);
     expect(await workflows.loadWorkflowRunStatus({ workflowName, runId })).toBe('running');
   });
+
+  it('re-asserts the fence after nested tracingContext getters on v2 updateWorkflowState and updateWorkflowRunHeader', async () => {
+    const workflows = (await new InMemoryStore().getStore('workflows'))!;
+    const workflowName = 'wf-v2-nested-getter';
+    const runId = 'run-v2-nested-getter';
+    const claim1 = await workflows.claimRunOwnership({ runId, ownerId: 'worker-1', leaseMs: 60_000 });
+    expect(claim1.acquired).toBe(true);
+    const { context: _c, value: _v, ...header } = makeSnapshot(runId, 'running');
+    await workflows.writeWorkflowRunCheckpoint({
+      workflowName,
+      runId,
+      header: { ...header, executionGeneration: 'wfeg:gen-1' },
+      steps: {},
+    });
+    const fence1 = { runId, generation: claim1.record!.generation, ownerId: 'worker-1' };
+
+    await expect(
+      workflows.updateWorkflowState({
+        workflowName,
+        runId,
+        fence: fence1,
+        opts: {
+          status: 'canceled',
+          tracingContext: {
+            get traceId() {
+              void workflows.claimRunOwnership({ runId, ownerId: 'worker-2', leaseMs: 60_000, force: true });
+              return 'nested-trace-1';
+            },
+          } as any,
+        },
+      }),
+    ).rejects.toThrow(/fence|ownership|generation|superseded/i);
+    expect(await workflows.loadWorkflowRunStatus({ workflowName, runId })).toBe('running');
+
+    const ownership2 = await workflows.getRunOwnership({ runId });
+    expect(ownership2?.ownerId).toBe('worker-2');
+    const fence2 = { runId, generation: ownership2!.generation, ownerId: 'worker-2' };
+
+    await expect(
+      workflows.updateWorkflowRunHeader({
+        workflowName,
+        runId,
+        fence: fence2,
+        opts: {
+          status: 'canceled',
+          tracingContext: {
+            get traceId() {
+              void workflows.claimRunOwnership({ runId, ownerId: 'worker-3', leaseMs: 60_000, force: true });
+              return 'nested-trace-2';
+            },
+          } as any,
+        },
+      }),
+    ).rejects.toThrow(/fence|ownership|generation|superseded/i);
+    expect(await workflows.loadWorkflowRunStatus({ workflowName, runId })).toBe('running');
+  });
+
+  it('aborts deleteWorkflowRunById when a getter mutates the stored header status property in place on the same object', async () => {
+    const storage = new InMemoryStore();
+    const workflows = (await storage.getStore('workflows'))!;
+    const workflowName = 'wf-v2-same-obj-mutate';
+    const runId = 'run-v2-same-obj-mutate';
+    const { context: _c, value: _v, ...header } = makeSnapshot(runId, 'canceled');
+    await workflows.writeWorkflowRunCheckpoint({
+      workflowName,
+      runId,
+      header: { ...header, executionGeneration: 'wfeg:gen-1' },
+      steps: {},
+    });
+
+    const storedEntry = [...(workflows as any).db.workflowRunHeaders.values()].find(
+      (entry: any) => entry?.header?.runId === runId,
+    );
+    expect(storedEntry).toBeDefined();
+
+    // Mutate storedEntry.header.status in place on the EXACT same header object during expectedStatus evaluation.
+    const expectedStatus: any = [];
+    Object.defineProperty(expectedStatus, '0', {
+      enumerable: true,
+      get() {
+        storedEntry.header.status = 'running';
+        return 'canceled';
+      },
+    });
+    expectedStatus.length = 1;
+
+    await workflows.deleteWorkflowRunById({
+      workflowName,
+      runId,
+      expectedStatus,
+    });
+    expect(await workflows.loadWorkflowRunStatus({ workflowName, runId })).toBe('running');
+  });
 });

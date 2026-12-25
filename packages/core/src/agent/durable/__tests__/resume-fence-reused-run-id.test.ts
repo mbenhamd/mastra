@@ -905,5 +905,119 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
         }
       },
     );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'retains a canceled row in deleteStoppedRun when the storage adapter lacks atomic status or execution-generation delete guards',
+      async () => {
+        const parked = await streamToApproval();
+        await suspensionStored();
+        const workflows = (await storage.getStore('workflows'))!;
+        const stored = await workflows.getWorkflowRunById({ workflowName: DurableStepIds.AGENTIC_LOOP, runId });
+        const snap = typeof stored?.snapshot === 'string' ? JSON.parse(stored.snapshot) : stored?.snapshot;
+        const runtimeBindingId = snap?.context?.input?.runtimeBindingId as string;
+        expect(runtimeBindingId).toBeTruthy();
+
+        await workflows.updateWorkflowState({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId,
+          opts: { status: 'canceled' },
+        });
+
+        const guardedSpy = vi.spyOn(workflows, 'supportsGuardedRunDeletes').mockReturnValue(false);
+        try {
+          expect(
+            await (agent as any).executionEngine.deleteStoppedRun(runId, runtimeBindingId, { guardedOnly: false }),
+          ).toBe(false);
+          expect(await workflows.loadWorkflowRunStatus({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })).toBe(
+            'canceled',
+          );
+        } finally {
+          guardedSpy.mockRestore();
+        }
+
+        const genSpy = vi.spyOn(workflows, 'supportsExecutionGenerationDeletes').mockReturnValue(false);
+        try {
+          expect(
+            await (agent as any).executionEngine.deleteStoppedRun(runId, runtimeBindingId, { guardedOnly: false }),
+          ).toBe(false);
+          expect(await workflows.loadWorkflowRunStatus({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })).toBe(
+            'canceled',
+          );
+        } finally {
+          genSpy.mockRestore();
+          parked.cleanup?.();
+        }
+      },
+    );
+
+    it.runIf(engine === 'native-default' && storageVersion === 2)(
+      'delays direct abort cleanup behind a winning fenced refusal terminal publication (reverse-order race)',
+      async () => {
+        const stopped = await streamToApproval();
+        await suspensionStored();
+        const runPubSub = pubsub;
+        const publish = runPubSub.publish.bind(runPubSub);
+        let releaseTerminal!: () => void;
+        const terminalGate = new Promise<void>(resolve => {
+          releaseTerminal = resolve;
+        });
+        let terminalStarted = false;
+        const publishSpy = vi.spyOn(runPubSub, 'publish').mockImplementation(async (topic, event: any, options) => {
+          if (event?.type === 'abort' && !terminalStarted) {
+            terminalStarted = true;
+            await terminalGate;
+          }
+          return publish(topic, event, options);
+        });
+
+        const engineRef = (agent as any).executionEngine;
+        const origCancel = engineRef.cancelParkedRun.bind(engineRef);
+        let cancelCount = 0;
+        let firstCancelEntered!: () => void;
+        const atFirstCancel = new Promise<void>(resolve => {
+          firstCancelEntered = resolve;
+        });
+        let releaseFirstCancel!: () => void;
+        const firstCancelGate = new Promise<void>(resolve => {
+          releaseFirstCancel = resolve;
+        });
+        const cancelSpy = vi.spyOn(engineRef, 'cancelParkedRun').mockImplementation(async (...args: any[]) => {
+          cancelCount++;
+          if (cancelCount === 1) {
+            firstCancelEntered();
+            await firstCancelGate;
+          }
+          return origCancel(...args);
+        });
+
+        try {
+          // Direct abort starts first, fences the run, and pauses BEFORE its storage cancelParkedRun.
+          const stopping = stopped.abort();
+          await atFirstCancel;
+
+          // Concurrent fenced refusal wins cancelParkedRun and blocks inside its abort terminal publication.
+          const refusal = answerOf(approve());
+          await vi.waitFor(() => expect(terminalStarted).toBe(true));
+
+          // Release the paused direct abort so it proceeds into #deleteAbortedSuspendedRun / deleteStoppedRun.
+          releaseFirstCancel();
+          await new Promise(resolve => setTimeout(resolve, 40));
+
+          // Direct abort MUST NOT delete the canceled row while the winning refusal's terminal publication is pending.
+          expect(await storedStatus()).toBe('canceled');
+
+          releaseTerminal();
+          await stopping;
+          expect(await refusal).toBe('AGENT_RESUME_ABORTED_RUN');
+          expect(await storedRun()).toBeFalsy();
+        } finally {
+          releaseFirstCancel();
+          releaseTerminal();
+          cancelSpy.mockRestore();
+          publishSpy.mockRestore();
+          stopped.cleanup?.();
+        }
+      },
+    );
   },
 );

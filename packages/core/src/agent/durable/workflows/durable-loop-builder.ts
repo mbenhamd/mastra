@@ -481,14 +481,14 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         return drained?.signals ?? [];
       },
       state: () => drained?.state,
-      changed: () => Boolean(drained?.changed),
+      retiredState: () => drained?.retiredState,
       /**
        * Call with the transcript holding what the drain took, before its state is saved, so a total deadline this
        * process runs from then on saves those signals with the transcript.
        */
       captureForDeadline: (messageListState: SerializedMessageListState) => {
         const entry = getRunRegistryEntry(rt.runId, rt.mastra);
-        if (entry?.timeoutTotalMs && (initBindingId === undefined || entry.runtimeBindingId === initBindingId)) {
+        if (entry?.timeoutTotalMs && entry.runtimeBindingId === initBindingId) {
           entry.completedStepsState = JSON.parse(JSON.stringify(messageListState));
         }
       },
@@ -593,10 +593,11 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
             logger: rt.logger,
           });
           if (!outcome.drained || !drainList) {
-            // Expired run-scoped rows retired during the claim must still land in consumedSignalIds
-            // so closing the run deletes them instead of returning them to pending.
-            if (stored?.changed() && stored.state()) {
-              await stepParams.setState(stored.state()!);
+            // Only persist newly retired expired run-scoped rows — never deliverable signals whose
+            // transcript append or chunk publish failed (they must stay unconsumed for redelivery).
+            const retired = stored?.retiredState();
+            if (retired) {
+              await stepParams.setState(retired);
             }
             return execOutput;
           }
@@ -1126,9 +1127,13 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
               state.lastStepResult.isContinued = true;
             }
             drainForcedContinue = true;
-          } else if (stored?.changed() && consumed) {
-            // Persist retired expired run-scoped signal IDs so closeSignalRun deletes them.
-            transcript.writeState(consumed);
+          } else {
+            // Only persist newly retired expired run-scoped rows — never deliverable signals whose
+            // transcript append or chunk publish failed (they must stay unconsumed for redelivery).
+            const retired = stored?.retiredState();
+            if (retired) {
+              transcript.writeState(retired);
+            }
           }
         } catch {
           // serialize() is best-effort too; state keeps the pre-drain
