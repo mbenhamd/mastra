@@ -14126,7 +14126,10 @@ export class Agent<
       if (runtimeBindingId === undefined && strictIdentity !== undefined) {
         // Revalidate that the stored row and local registries still name our canceled legacy
         // unbound execution before run-ID-scoped terminal announcement or listener cleanup.
-        const after = await this.executionEngine.loadRunSnapshot(runId).catch(() => undefined);
+        // Retry once on transient storage read errors before giving up.
+        const after = await this.executionEngine
+          .loadRunSnapshot(runId)
+          .catch(() => this.executionEngine.loadRunSnapshot(runId).catch(() => undefined));
         const afterInput = after ? getDurableWorkflowInput(after) : undefined;
         const currentLocal = this.executionRunRegistry.get(runId);
         const currentGlobal = getRunRegistryEntry(runId, this.#mastra);
@@ -20229,19 +20232,20 @@ export class Agent<
     signalsStore: ThreadSignalsStore | undefined,
     runId: string,
     thread: DurableThreadStart,
+    executionFence?: ExecutionFence,
   ): Promise<void> {
     if (!signalsStore) return;
     if (thread.beginWrite) {
       const finishClose = thread.beginWrite();
       if (!finishClose) return;
       try {
-        await closeUnstartedSignalRun(signalsStore, runId, this.logger);
+        await closeUnstartedSignalRun(signalsStore, runId, this.logger, executionFence);
       } finally {
         finishClose();
       }
       return;
     }
-    await closeUnstartedSignalRun(signalsStore, runId, this.logger);
+    await closeUnstartedSignalRun(signalsStore, runId, this.logger, executionFence);
   }
 
   async #prepareAndStartDurableRun(
@@ -20296,8 +20300,8 @@ export class Agent<
         signalsStored: thread.holdsThread && this.__usesSharedRunLog(),
         beginPreparationWrite: thread.beginWrite,
         onPreparationAbortCleanup: thread.onAbortCleanup,
-        beforeOpenSignalsStore: (mem, rc) =>
-          this.#durableRuntime.coverMemory(executionFence, rc, false, { value: mem }),
+        beforeSetSignalRun: store => this.#durableRuntime.coverMemoryStore(executionFence, store),
+        executionFence,
         isAborted: thread.isAborted,
         durableAgentName: this.name,
       });
@@ -20464,7 +20468,7 @@ export class Agent<
       // A run aborted while it was prepared gives its thread up: it only has its aborted output left to deliver.
       const abortedBeforeStart = thread.isAborted();
       if (abortedBeforeStart) {
-        await this.#closeUnstartedSignalRunGuarded(registryEntry.pendingSignalsStore, runId, thread);
+        await this.#closeUnstartedSignalRunGuarded(registryEntry.pendingSignalsStore, runId, thread, executionFence);
         thread.release?.();
         thread.finish?.();
       }
@@ -20492,6 +20496,17 @@ export class Agent<
               signalsStore: registryEntry.pendingSignalsStore,
               produced: producedThreadStream,
               refuseWithoutLease: true,
+              terminateReader: () => {
+                detachStream();
+                if (segment !== undefined) {
+                  this.#durableRuntime.releaseSegment(runId, segment, registryEntry);
+                } else if (this.#durableRuntime.registry.get(runId) === registryEntry) {
+                  this.#durableRuntime.registry.cleanup(runId);
+                }
+                if (getRunRegistryEntry(runId, this.#mastra) === globalRegistryEntry) {
+                  deleteRunRegistryEntry(runId, this.#mastra);
+                }
+              },
             },
           );
       // Await thread registration (including `refuseWithoutLease` checks) before launching
@@ -20615,7 +20630,7 @@ export class Agent<
         (detachCreatedStream ?? streamCleanup)?.();
         releaseStartupState?.();
         detachExternalAbort();
-        await this.#closeUnstartedSignalRunGuarded(registryEntry.pendingSignalsStore, runId, thread);
+        await this.#closeUnstartedSignalRunGuarded(registryEntry.pendingSignalsStore, runId, thread, executionFence);
         thread.release?.();
         thread.finish?.();
         // No workflow took ownership of the claim. Release it so the caller can retry the same id.
@@ -21627,6 +21642,13 @@ export class Agent<
             // Local subscribers get the resumed stream's start from the local copy; followers elsewhere get the copy
             // #publishProducedStart writes. A relayed stream keeps the relay's own rule.
             ...(produced ? { resumes: true } : {}),
+            terminateReader: () => {
+              detachResumeStream();
+              this.#durableRuntime.releaseSegment(runId, segment, entry);
+              if (getRunRegistryEntry(runId, this.#mastra) === globalEntry) {
+                deleteRunRegistryEntry(runId, this.#mastra);
+              }
+            },
           },
         );
         return registered && { ...registered, produced, continued: false };
@@ -21784,6 +21806,10 @@ export class Agent<
                     { runtimeBindingId: resumedBindingId, expectedAgentId: this.id },
                     this.getPubSub(),
                   );
+                  this.#durableRuntime.releaseSegment(runId, segment, entry);
+                  if (getRunRegistryEntry(runId, this.#mastra) === globalEntry) {
+                    deleteRunRegistryEntry(runId, this.#mastra);
+                  }
                 }
                 return;
               }

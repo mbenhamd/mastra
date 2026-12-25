@@ -3111,6 +3111,19 @@ export class DurableAgent<
         error,
       });
     }
+    await this.#coverResolvedMemoryStore(fence, store, recovering);
+  }
+
+  /**
+   * Raise a specific already-resolved memory store to `fence`'s claim (no redundant store
+   * resolution and no swallowed resolution errors).
+   */
+  async #coverResolvedMemoryStore(
+    fence: ExecutionFence,
+    store: MemoryStorage | undefined,
+    recovering = false,
+  ): Promise<void> {
+    if (fence.generation === undefined) return;
     if (recovering || this.#mastra?.recoveryConfig?.durableAgents === 'auto') {
       await this.#warnIfUnfenced(store, 'memory');
     }
@@ -5130,7 +5143,7 @@ export class DurableAgent<
           this.__usesSharedRunLog() &&
           !(startReservation.isAborted?.() || agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()))
         ) {
-          await this.#attachSignalsStore(preparation, startReservation);
+          await this.#attachSignalsStore(preparation, startReservation, executionFence);
         }
         reusedPreparedExecution = true;
       } else {
@@ -5150,7 +5163,7 @@ export class DurableAgent<
         // (and after preparation if no signal store was opened), keeping one
         // memory resolution per public call.
         executionFence = await this.#claimExecution(allocatedRunId, 'acquire');
-        let memoryCovered = false;
+        let coveredSignalStore: MemoryStorage | undefined;
         preparation = await prepareForDurableExecution<TOutput>({
           agent: this.#wrappedAgent as Agent<string, any, TOutput>,
           signalAgent: this,
@@ -5167,10 +5180,11 @@ export class DurableAgent<
               ? startReservation.beginWrite()
               : agentThreadStreamRuntime.beginPreparationWrite(allocatedRunId, this.getPubSub()),
           onPreparationAbortCleanup: cleanup => startReservation?.onAbortCleanup?.(cleanup),
-          beforeOpenSignalsStore: async (mem, rc) => {
-            await this.#coverMemory(executionFence!, rc, false, { value: mem });
-            memoryCovered = true;
+          beforeSetSignalRun: async store => {
+            await this.#coverResolvedMemoryStore(executionFence!, store);
+            coveredSignalStore = store;
           },
+          executionFence,
           isAborted: () =>
             Boolean(startReservation?.isAborted?.()) ||
             agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
@@ -5183,7 +5197,7 @@ export class DurableAgent<
           durableAgentName: this.name,
         });
         preparation.workflowInput.runtimeResolution = 'registry-required';
-        if (!memoryCovered) {
+        if (!coveredSignalStore) {
           await this.#coverMemory(
             executionFence,
             preparation.registryEntry.requestContext ?? claimRequestContext,
@@ -5197,6 +5211,7 @@ export class DurableAgent<
         preparation?.registryEntry.pendingSignalsStore,
         allocatedRunId,
         startReservation,
+        executionFence,
       );
       startReservation?.release?.();
       startReservation?.finish?.();
@@ -5429,6 +5444,16 @@ export class DurableAgent<
         executionFence,
         producedThreadStream,
         continuation: closeOnSuspend ? undefined : 'across-suspension',
+        terminateReader: () => {
+          detachStream();
+          if (this.#segmentOwner.get(runId) === segment) this.#segmentOwner.delete(runId);
+          if (runtimeBindingId) {
+            this.#cleanupBoundRun(runId, runtimeBindingId, {
+              keepTopic: true,
+              expectedEntry: registryEntry,
+            });
+          }
+        },
       });
       // Await thread registration (including `refuseWithoutLease` checks) before launching
       // `workflowExecution`, so a refused start rolls back cleanly without emitting a
@@ -5568,7 +5593,12 @@ export class DurableAgent<
           cleanedUp = true;
         }
         detachExternalAbort();
-        await this.#closeUnstartedSignalRunGuarded(registryEntry.pendingSignalsStore, runId, startReservation);
+        await this.#closeUnstartedSignalRunGuarded(
+          registryEntry.pendingSignalsStore,
+          runId,
+          startReservation,
+          executionFence,
+        );
         startReservation?.release?.();
         startReservation?.finish?.();
         // The workflow never started: drop the claim, or the run ID stays claimed by this process.
@@ -5585,19 +5615,20 @@ export class DurableAgent<
     signalsStore: ThreadSignalsStore | undefined,
     runId: string,
     startReservation: ThreadStartReservation | undefined,
+    executionFence?: ExecutionFence,
   ): Promise<void> {
     if (!signalsStore) return;
     if (startReservation?.beginWrite) {
       const finishClose = startReservation.beginWrite();
       if (!finishClose) return;
       try {
-        await closeUnstartedSignalRun(signalsStore, runId, this.logger);
+        await closeUnstartedSignalRun(signalsStore, runId, this.logger, executionFence);
       } finally {
         finishClose();
       }
       return;
     }
-    await closeUnstartedSignalRun(signalsStore, runId, this.logger);
+    await closeUnstartedSignalRun(signalsStore, runId, this.logger, executionFence);
   }
 
   /**
@@ -5663,6 +5694,7 @@ export class DurableAgent<
   async #attachSignalsStore(
     preparation: PreparationResult<TOutput>,
     startReservation?: ThreadStartReservation,
+    executionFence?: ExecutionFence,
   ): Promise<void> {
     const { runId, threadId, resourceId, memoryOptions, registryEntry, workflowInput } = preparation;
     const { memory } = registryEntry;
@@ -5682,6 +5714,8 @@ export class DurableAgent<
           ? startReservation.beginWrite()
           : agentThreadStreamRuntime.beginPreparationWrite(runId, pubsub),
       onPreparationAbortCleanup: cleanup => startReservation?.onAbortCleanup?.(cleanup),
+      beforeSetSignalRun: executionFence ? store => this.#coverResolvedMemoryStore(executionFence, store) : undefined,
+      executionFence,
     });
     if (!signalsStore) return;
     registryEntry.pendingSignalsStore = signalsStore;
@@ -5703,13 +5737,19 @@ export class DurableAgent<
     executionFence: ExecutionFence;
     producedThreadStream: boolean;
     continuation: 'across-suspension' | undefined;
+    terminateReader?: () => void;
   }): Promise<{ threadRegistration: ThreadRunRegistration }> {
     const { output, options, startReservation, executionFence } = run;
     const { runId, memoryOptions, registryEntry } = run.preparation;
     const { runtimeBindingId } = registryEntry;
     const pubsub = this.getPubSub();
     if (startReservation?.isAborted?.() || agentThreadStreamRuntime.isRunAborted(runId, pubsub)) {
-      await this.#closeUnstartedSignalRunGuarded(registryEntry.pendingSignalsStore, runId, startReservation);
+      await this.#closeUnstartedSignalRunGuarded(
+        registryEntry.pendingSignalsStore,
+        runId,
+        startReservation,
+        executionFence,
+      );
       startReservation?.release?.();
       startReservation?.finish?.();
       return { threadRegistration: undefined };
@@ -5737,6 +5777,7 @@ export class DurableAgent<
         signalsStore: registryEntry.pendingSignalsStore,
         produced: run.producedThreadStream,
         refuseWithoutLease: true,
+        terminateReader: run.terminateReader,
       },
     );
     return { threadRegistration };
@@ -6833,6 +6874,16 @@ export class DurableAgent<
             ...(await this.#storedSignalRegistration(runId, persistedInput, resumeRequestContext)),
             produced,
             ...(produced ? { resumes: true } : {}),
+            terminateReader: () => {
+              detachResumeStream();
+              if (this.#segmentOwner.get(runId) === segment) this.#segmentOwner.delete(runId);
+              if (runtimeBindingId && entry) {
+                this.#cleanupBoundRun(runId, runtimeBindingId, {
+                  keepTopic: true,
+                  expectedEntry: entry,
+                });
+              }
+            },
           },
         );
         const registeredStream =
@@ -7031,6 +7082,13 @@ export class DurableAgent<
                       { runtimeBindingId, expectedAgentId: this.id },
                       this.getPubSub(),
                     );
+                    if (this.#segmentOwner.get(runId) === segment) this.#segmentOwner.delete(runId);
+                    if (runtimeBindingId && entry) {
+                      this.#cleanupBoundRun(runId, runtimeBindingId, {
+                        keepTopic: true,
+                        expectedEntry: entry,
+                      });
+                    }
                   }
                   return;
                 }
@@ -7865,7 +7923,7 @@ export class DurableAgent<
       // The memory store is covered before preparation opens the signal marker
       // (and after preparation if no signal store was opened).
       executionFence = await this.#claimExecution(allocatedRunId, 'acquire');
-      let memoryCovered = false;
+      let coveredSignalStore: MemoryStorage | undefined;
       preparation = await prepareForDurableExecution<TOutput>({
         agent: this.#wrappedAgent as Agent<string, any, TOutput>,
         signalAgent: this,
@@ -7881,10 +7939,11 @@ export class DurableAgent<
             ? startReservation.beginWrite()
             : agentThreadStreamRuntime.beginPreparationWrite(allocatedRunId, this.getPubSub()),
         onPreparationAbortCleanup: cleanup => startReservation?.onAbortCleanup?.(cleanup),
-        beforeOpenSignalsStore: async (mem, rc) => {
-          await this.#coverMemory(executionFence!, rc, false, { value: mem });
-          memoryCovered = true;
+        beforeSetSignalRun: async store => {
+          await this.#coverResolvedMemoryStore(executionFence!, store);
+          coveredSignalStore = store;
         },
+        executionFence,
         isAborted: () =>
           Boolean(startReservation?.isAborted?.()) ||
           agentThreadStreamRuntime.isRunAborted(allocatedRunId, this.getPubSub()),
@@ -7898,7 +7957,7 @@ export class DurableAgent<
         durableAgentName: this.name,
       });
       preparation.workflowInput.runtimeResolution = 'registry-required';
-      if (!memoryCovered) {
+      if (!coveredSignalStore) {
         await this.#coverMemory(
           executionFence,
           preparation.registryEntry.requestContext ?? claimRequestContext,
@@ -7913,6 +7972,7 @@ export class DurableAgent<
         preparation?.registryEntry.pendingSignalsStore,
         allocatedRunId,
         startReservation,
+        executionFence,
       );
       startReservation?.release?.();
       startReservation?.finish?.();
@@ -8077,6 +8137,15 @@ export class DurableAgent<
         executionFence,
         producedThreadStream,
         continuation: undefined,
+        terminateReader: () => {
+          detachStream();
+          if (runtimeBindingId) {
+            this.#cleanupBoundRun(runId, runtimeBindingId, {
+              keepTopic: true,
+              expectedEntry: registryEntry,
+            });
+          }
+        },
       });
       const registered = await threadRegistration;
       startReservation?.finish?.();
@@ -8187,7 +8256,12 @@ export class DurableAgent<
           cleanedUp = true;
         }
         detachExternalAbort();
-        await this.#closeUnstartedSignalRunGuarded(registryEntry.pendingSignalsStore, runId, startReservation);
+        await this.#closeUnstartedSignalRunGuarded(
+          registryEntry.pendingSignalsStore,
+          runId,
+          startReservation,
+          executionFence,
+        );
         startReservation?.release?.();
         startReservation?.finish?.();
         // The workflow never started: drop the claim, or the run ID stays claimed by this process.

@@ -900,6 +900,12 @@ type AgentThreadRunRecord<OUTPUT = unknown> = {
   markAbortRequested?: () => void;
   /** Force the broadcast/replay view closed after the bounded abort drain grace. */
   abortBroadcast?: () => Promise<void>;
+  /**
+   * Synchronously detach the owning reader (close its ReadableStream, unsubscribe from pubsub,
+   * and drop its exact local/global registry entries without clearing shared topics) when a
+   * continued segment learns from storage that this exact execution was canceled elsewhere.
+   */
+  terminateReader?: () => void;
   /** Reliable registration/fence/broadcast/final-terminal delivery for abort. */
   abortDelivery?: Promise<void>;
   /** Shutdown owns this stream's terminal and its lease until running steps settle. */
@@ -1522,6 +1528,11 @@ type AgentThreadRunClaim = {
    * a synthetic `start` for it, as for a later stream of a run this process registered before.
    */
   resumes?: boolean;
+  /**
+   * Detach the owning stream reader (and drop its exact registry entries without clearing shared
+   * topics) if a continued segment observes storage-confirmed cancellation without terminal delivery.
+   */
+  terminateReader?: () => void;
 };
 
 export type AgentThreadStrictRegistrationOptions = AgentThreadRunClaim & {
@@ -11576,18 +11587,26 @@ export class AgentThreadStreamRuntime {
     }
     const runtimeBindingId = record.runtimeBindingId ?? options.runtimeBindingId;
     if (!record.storedWatcher && !record.produced && record.finalizeAbort) {
-      return this.abortRun(runId, resolvedPubSub, {
+      const aborted = this.abortRun(runId, resolvedPubSub, {
         runtimeBindingId,
         expectedAgentId: options.expectedAgentId,
       });
+      if (aborted) record.terminateReader?.();
+      return aborted;
     }
     this.#rememberParkedAbort(state, runId, runtimeBindingId);
     this.#fenceResume(state, runId, runtimeBindingId);
     const key = state.threadKeysByRunId.get(runId) ?? this.#threadKey(record.resourceId, record.threadId);
     this.#clearSuspendedRun(state, runId);
     record.lifecycle = 'completed';
+    record.continuation = undefined;
     state.displacedRecords.set(record, 'aborted');
     this.#stopReadingDisplacedRun(state, runId, record.streamId);
+    // Synchronously detach the original owning reader (closing its ReadableStream and unsubscribing
+    // from pubsub) and stop its broadcast pump so it settles immediately and cannot receive events
+    // from any successor execution reusing `runId` at a higher generation.
+    record.terminateReader?.();
+    void record.abortBroadcast?.().catch(() => {});
     state.threadRunsByStreamId.delete(record.streamId);
     if (state.threadRunsById.get(runId) === record) state.threadRunsById.delete(runId);
     if (state.threadKeysByRunId.get(runId) === key) state.threadKeysByRunId.delete(runId);
@@ -12130,6 +12149,7 @@ export class AgentThreadStreamRuntime {
       streamOptions: streamOptions as AgentThreadRunRecord<OUTPUT>['streamOptions'],
       createSubscriberStream: broadcast.createSubscriberStream,
       abortBroadcast: broadcast.abortBroadcast,
+      terminateReader: registrationOptions?.terminateReader,
       markAbortRequested: broadcast.markAbortRequested,
       suspensions: state.suspensionMetadataByRunId.get(output.runId),
       broadcastFinished: broadcast.broadcastFinished,

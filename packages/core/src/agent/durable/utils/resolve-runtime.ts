@@ -48,6 +48,7 @@ import {
   getBoundRunRegistryEntry,
   getRunRegistryEntry,
   getStepSegment,
+  isLegacyUnboundPlaceholderForBoundRun,
   setRunRegistryEntry,
   shareColdBuild,
 } from '../run-registry';
@@ -875,6 +876,8 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
   // runId can never rebind an older workflow to a newer run's runtime
   // dependencies (or clobber its MessageList) — it throws on binding mismatch.
   const globalEntry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
+  const initialRawEntry = getRunRegistryEntry(runId, mastra);
+  const rebindingUnboundPlaceholder = isLegacyUnboundPlaceholderForBoundRun(initialRawEntry, input.runtimeBindingId);
   assertDurableToolHookPolicyAvailable({
     serialized: input.options?.toolHookPolicy,
     registryEntry: globalEntry,
@@ -1141,22 +1144,21 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
       agent: rebuiltAgent,
       ...backgroundTasks,
     };
-    const currentEntry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
-    if (currentEntry !== globalEntry) {
+    // Validate binding first (throws on mismatch), then verify the underlying registry slot did
+    // not change while this step was rebuilding dependencies.
+    getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
+    const currentRawEntry = getRunRegistryEntry(runId, mastra);
+    if (currentRawEntry !== initialRawEntry) {
       throw new Error('Durable runtime changed while resolving run ' + runId);
     }
-    if (globalEntry) {
-      if (
-        globalEntry.isPlaceholder === true &&
-        globalEntry.runtimeBindingId === undefined &&
-        input.runtimeBindingId !== undefined
-      ) {
-        const previousListener = globalEntry.remoteAbortListener;
-        globalEntry.remoteAbortListener = undefined;
+    if (initialRawEntry) {
+      if (rebindingUnboundPlaceholder) {
+        const previousListener = initialRawEntry.remoteAbortListener;
+        initialRawEntry.remoteAbortListener = undefined;
         setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra);
         if (previousListener) void previousListener.detach().catch(() => {});
       } else {
-        Object.assign(globalEntry, rebuilt);
+        Object.assign(initialRawEntry, rebuilt);
       }
     } else {
       setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra);
@@ -1500,14 +1502,10 @@ async function buildRunTools(
     };
     // A sibling may have published during construction. Keep lookup, merge and return synchronous.
     existing = getBoundRunRegistryEntry(runId, options.runtimeBindingId, mastra);
-    if (
-      existing &&
-      existing.isPlaceholder === true &&
-      existing.runtimeBindingId === undefined &&
-      options.runtimeBindingId !== undefined
-    ) {
-      const previousListener = existing.remoteAbortListener;
-      existing.remoteAbortListener = undefined;
+    const rawExisting = existing ?? getRunRegistryEntry(runId, mastra);
+    if (!existing && isLegacyUnboundPlaceholderForBoundRun(rawExisting, options.runtimeBindingId)) {
+      const previousListener = rawExisting!.remoteAbortListener;
+      rawExisting!.remoteAbortListener = undefined;
       existing = {
         isPlaceholder: true,
         runtimeBindingId: options.runtimeBindingId,
@@ -1516,6 +1514,9 @@ async function buildRunTools(
       setRunRegistryEntry(runId, existing, mastra);
       if (previousListener) void previousListener.detach().catch(() => {});
     } else if (existing) {
+      if (options.runtimeBindingId !== undefined && existing.runtimeBindingId === undefined) {
+        existing.runtimeBindingId = options.runtimeBindingId;
+      }
       if (options.rehydrateProcessors && !existing.requestContext) {
         existing.requestContext = resolveRequestContext;
         existing.requestContextRebuilt = true;

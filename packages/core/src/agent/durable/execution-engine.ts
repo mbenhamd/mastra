@@ -1857,10 +1857,27 @@ export async function closeParkedStoredSignalRun(
 ): Promise<boolean> {
   const strictIdentity = options?.strictIdentity;
   const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
-  const snapshot = await workflowsStore
-    ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
-    .catch(() => null);
-  // The id was reused: these are the signals of a later run.
+  const loadSnapshotStrict = async (): Promise<
+    { ok: true; snapshot: WorkflowRunState | null | undefined } | { ok: false }
+  > => {
+    if (!workflowsStore) return { ok: true, snapshot: null };
+    try {
+      const snap = await workflowsStore.loadWorkflowSnapshot({
+        workflowName: DurableStepIds.AGENTIC_LOOP,
+        runId,
+      });
+      return { ok: true, snapshot: snap };
+    } catch {
+      return { ok: false };
+    }
+  };
+  let initialRead = await loadSnapshotStrict();
+  if (!initialRead.ok) initialRead = await loadSnapshotStrict();
+  // Distinguish transient storage unavailability from a confirmed replacement: never call
+  // `onIdentityMismatch` on a read error, which would wrongly suppress terminal delivery.
+  if (!initialRead.ok) return false;
+  const snapshot = initialRead.snapshot;
+  // The id was reused or removed: these are no longer the target execution's signals.
   if (!matchesParkedSnapshotIdentity(snapshot, runId, runtimeBindingId, strictIdentity)) {
     options?.onIdentityMismatch?.();
     return false;
@@ -1898,11 +1915,15 @@ export async function closeParkedStoredSignalRun(
   }
 
   try {
-    const currentSnapshot = claimedFence
-      ? await workflowsStore
-          ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
-          .catch(() => null)
-      : snapshot;
+    let currentSnapshot: WorkflowRunState | null | undefined = snapshot;
+    if (claimedFence) {
+      let underFenceRead = await loadSnapshotStrict();
+      if (!underFenceRead.ok) underFenceRead = await loadSnapshotStrict();
+      // On a transient storage read error under the claim, refuse the close without leaking
+      // `claimedFence.generation` AND without falsely asserting replacement via `onIdentityMismatch`.
+      if (!underFenceRead.ok) return false;
+      currentSnapshot = underFenceRead.snapshot;
+    }
     if (!matchesParkedSnapshotIdentity(currentSnapshot, runId, runtimeBindingId, strictIdentity)) {
       options?.onIdentityMismatch?.();
       return false;
@@ -1917,9 +1938,10 @@ export async function closeParkedStoredSignalRun(
     const revalidateBeforeClose =
       runtimeBindingId !== undefined || strictIdentity !== undefined
         ? async () => {
-            const current = await workflowsStore
-              ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
-              .catch(() => null);
+            let currentRead = await loadSnapshotStrict();
+            if (!currentRead.ok) currentRead = await loadSnapshotStrict();
+            if (!currentRead.ok) return false;
+            const current = currentRead.snapshot;
             if (!matchesParkedSnapshotIdentity(current, runId, runtimeBindingId, strictIdentity)) {
               options?.onIdentityMismatch?.();
               return false;

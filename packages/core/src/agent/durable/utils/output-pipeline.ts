@@ -10,7 +10,13 @@ import { restoreRequestContext } from '../../request-context-snapshot';
 import { emitChunkEvent } from '../../streams/events';
 import { isDurableAgentLike } from '../../types';
 import { DurableStepIds } from '../constants';
-import { getBoundRunRegistryEntry, getLiveRunRequestContext, setRunRegistryEntry } from '../run-registry';
+import {
+  getBoundRunRegistryEntry,
+  getLiveRunRequestContext,
+  getRunRegistryEntry,
+  isLegacyUnboundPlaceholderForBoundRun,
+  setRunRegistryEntry,
+} from '../run-registry';
 import type { DurableAgenticWorkflowInput, RunRegistryEntry } from '../types';
 import { leavesOutputProcessorsToCaller } from './call-output-processors';
 import { DurableAgentNotFoundError, DurableProcessorRebuildError, resolveRunAgent } from './resolve-runtime';
@@ -92,6 +98,11 @@ export async function installOutputProcessors(options: {
   const processorAgent = isDurableAgentLike(agent) && agent.agent !== agent ? agent.agent : agent;
   const entry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
   if (!entry) {
+    const raw = getRunRegistryEntry(runId, mastra);
+    const previousListener = isLegacyUnboundPlaceholderForBoundRun(raw, input.runtimeBindingId)
+      ? raw?.remoteAbortListener
+      : undefined;
+    if (previousListener && raw) raw.remoteAbortListener = undefined;
     // Not hydrated: the next step in this process that needs the run's tools or model still rebuilds them.
     setRunRegistryEntry(
       runId,
@@ -107,7 +118,11 @@ export async function installOutputProcessors(options: {
       } as unknown as RunRegistryEntry,
       mastra,
     );
+    if (previousListener) void previousListener.detach().catch(() => {});
     return getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
+  }
+  if (input.runtimeBindingId !== undefined && entry.runtimeBindingId === undefined) {
+    entry.runtimeBindingId = input.runtimeBindingId;
   }
   // Only fill what the entry lacks: a step of this run in this process may hold live processors.
   entry.outputProcessors ??= outputProcessors;

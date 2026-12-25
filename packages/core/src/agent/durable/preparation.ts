@@ -45,6 +45,8 @@ import type { VersionOverrides } from '../../request-context';
 import { getRequestContextInputValues } from '../../request-context/input-source';
 import { jsonSchemaValidatorLoading, jsonSchemaValidatorReady } from '../../schema';
 import { assertObservationalMemorySourceWriteGuardSupported } from '../../storage';
+import type { MemoryStorage } from '../../storage';
+import type { RunFence } from '../../storage/run-fencing';
 import { getToolDefinitionsForTracing } from '../../stream/aisdk/v5/compat/prepare-tools';
 import { sendsNativeResponseFormat, structuredOutputSourceDecision } from '../../stream/aisdk/v5/execute';
 import { getSemanticJsonSchema } from '../../stream/base/schema';
@@ -94,7 +96,9 @@ import {
   applyClientToolModelOutput,
   fireClientToolOutputHooks,
 } from '../workflows/prepare-stream/client-tool-output-hooks';
+import type { ExecutionFence } from './execution-fence';
 import { authorizeDurableMemory } from './memory-fga';
+import { runInRunFenceScope } from './run-fence-scope';
 import { recordRunSavedMessages } from './run-message-refs';
 import { setRunScorerInstances } from './run-registry';
 import { needsNullToUndefined, toLiveStructuredOutputSchema } from './structured-output-null-transform';
@@ -579,10 +583,17 @@ export interface PreparationOptions<OUTPUT = undefined> {
   /** Registers an exact-owner cleanup that runs immediately if preparation is aborted before release. */
   onPreparationAbortCleanup?: (cleanup: () => Promise<void>) => void;
   /**
-   * Runs right before `openRunSignalsStore` writes `setSignalRun` so the caller can raise
-   * the execution's memory fence against the resolved memory store before opening the marker.
+   * Runs right before `openRunSignalsStore` writes `setSignalRun` on the exact resolved
+   * memory store so the caller raises the execution's memory fence against that exact store
+   * instance before opening the marker (no second lookup, no swallowed resolution errors).
    */
-  beforeOpenSignalsStore?: (memory: MastraMemory | undefined, requestContext: RequestContext) => Promise<void>;
+  beforeSetSignalRun?: (store: MemoryStorage) => Promise<void>;
+  /**
+   * Execution fence for this starting run. Captured by preparation abort/failure cleanup so
+   * a delayed `closeSignalRun` outliving its lease carries A's exact RunFence and is rejected
+   * atomically by storage if a successor execution has already raised the memory fence.
+   */
+  executionFence?: ExecutionFence;
   /** Whether the run was aborted while it was prepared. It then never becomes the run its thread's signals go to. */
   isAborted?: () => boolean;
   resumedSignalsStored?: boolean;
@@ -687,6 +698,8 @@ export async function openRunSignalsStore(run: {
   memoryOptions: AgentExecutionOptions<any>['memory'];
   beginPreparationWrite?: () => (() => void) | undefined;
   onPreparationAbortCleanup?: (cleanup: () => Promise<void>) => void;
+  beforeSetSignalRun?: (store: MemoryStorage) => Promise<void>;
+  executionFence?: ExecutionFence;
   isAborted?: () => boolean;
   logger?: IMastraLogger;
   mastra?: Mastra;
@@ -697,7 +710,10 @@ export async function openRunSignalsStore(run: {
   const store = hasThread ? await pendingSignalsStoreOf(memory) : undefined;
   let opened: ThreadSignalsStore | undefined;
   if (store) {
-    // Resolution can outlast an abort. Hold the reservation only around the actual marker write and its cleanup.
+    // Resolution can outlast an abort. Raise the memory fence on this exact resolved store BEFORE
+    // writing `setSignalRun`, and hold the reservation around the marker write and its cleanup.
+    if (run.isAborted?.()) return undefined;
+    await run.beforeSetSignalRun?.(store);
     if (run.isAborted?.()) return undefined;
     const finishOpening = run.beginPreparationWrite?.();
     if (run.beginPreparationWrite && !finishOpening) {
@@ -710,7 +726,7 @@ export async function openRunSignalsStore(run: {
       const closeMarker = () => {
         if (markerClosed) return Promise.resolve();
         markerClosed = true;
-        return closeUnstartedSignalRun(opened, runId, run.logger);
+        return closeUnstartedSignalRun(opened, runId, run.logger, run.executionFence);
       };
       if (run.isAborted?.()) {
         await closeMarker();
@@ -738,9 +754,30 @@ export async function closeUnstartedSignalRun(
   signalsStore: ThreadSignalsStore | undefined,
   runId: string,
   logger?: IMastraLogger,
+  executionFence?: ExecutionFence,
 ): Promise<void> {
+  if (!signalsStore) return;
+  const close = () => signalsStore.store.closeSignalRun({ threadId: signalsStore.threadId, runId, consumedIds: [] });
   try {
-    await signalsStore?.store.closeSignalRun({ threadId: signalsStore.threadId, runId, consumedIds: [] });
+    if (executionFence && executionFence.generation !== undefined) {
+      // Carry the originating execution's exact RunFence even if `executionFence` has already
+      // settled/disarmed (e.g. a delayed preparation-abort cleanup outliving its lease). If a
+      // successor execution has already raised the memory fence for `runId`, storage atomically
+      // rejects this stale close via RunFenceConflictError instead of clearing B's marker.
+      const capturedFence: RunFence = {
+        runId: executionFence.runId,
+        generation: executionFence.generation,
+        ownerId: executionFence.executionId,
+      };
+      await runInRunFenceScope(
+        {
+          fenceFor: store => (store === signalsStore.store ? capturedFence : undefined),
+        },
+        close,
+      );
+      return;
+    }
+    await close();
   } catch (error) {
     logger?.warn?.('A run that never started stays the signal run of its thread until the next run', { runId, error });
   }
@@ -1128,7 +1165,6 @@ async function prepareInScope<OUTPUT>(
       const store = await pendingSignalsStoreOf(memory);
       if (store) signalsStore = { store, threadId, resourceId };
     } else if (signalsStoredOption && resumedSignalsStored === undefined && !options.isAborted?.()) {
-      await options.beforeOpenSignalsStore?.(memory, requestContext);
       signalsStore = await openRunSignalsStore({
         runId,
         threadId,
@@ -1140,6 +1176,8 @@ async function prepareInScope<OUTPUT>(
         isAborted: options.isAborted,
         beginPreparationWrite: options.beginPreparationWrite,
         onPreparationAbortCleanup: options.onPreparationAbortCleanup,
+        beforeSetSignalRun: options.beforeSetSignalRun,
+        executionFence: options.executionFence,
       });
       openedSignalsStore = signalsStore;
     }
@@ -1902,7 +1940,7 @@ async function prepareInScope<OUTPUT>(
       const finishSignalClose = options.beginPreparationWrite?.();
       if (!options.beginPreparationWrite || finishSignalClose) {
         try {
-          await closeUnstartedSignalRun(openedSignalsStore, runId, logger);
+          await closeUnstartedSignalRun(openedSignalsStore, runId, logger, options.executionFence);
         } finally {
           finishSignalClose?.();
         }

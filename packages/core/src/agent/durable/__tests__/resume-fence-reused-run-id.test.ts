@@ -10,6 +10,7 @@ import { Mastra } from '../../../mastra';
 import { MockMemory } from '../../../memory/mock';
 import { RequestContext } from '../../../request-context';
 import { InMemoryStore } from '../../../storage';
+import { RunFenceConflictError } from '../../../storage/run-fencing';
 import { createTool } from '../../../tools';
 import { Agent } from '../../agent';
 import { subscribeToAbortRequests } from '../../streams/abort-transport';
@@ -2945,9 +2946,28 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
               closeOnSuspend: false,
             });
             try {
-              for await (const chunk of firstRun.fullStream) {
-                if (chunk.type === 'tool-call-approval') break;
-              }
+              // Keep consuming `firstRun.fullStream` without breaking so the original owning
+              // reader (`closeOnSuspend: false`) stays actively subscribed across suspension.
+              let sawFirstApproval!: () => void;
+              const firstApprovalSeen = new Promise<void>(resolve => {
+                sawFirstApproval = resolve;
+              });
+              let afterApproval = false;
+              const firstRunPostApprovalChunks: any[] = [];
+              let firstRunSettled = false;
+              const firstRunConsumed = (async () => {
+                for await (const chunk of firstRun.fullStream) {
+                  if (afterApproval) {
+                    firstRunPostApprovalChunks.push(chunk);
+                  } else if (chunk.type === 'tool-call-approval') {
+                    afterApproval = true;
+                    sawFirstApproval();
+                  }
+                }
+              })().finally(() => {
+                firstRunSettled = true;
+              });
+              await firstApprovalSeen;
               await vi.waitFor(async () => {
                 const snap = await workflows.loadWorkflowSnapshot({
                   workflowName: DurableStepIds.AGENTIC_LOOP,
@@ -3005,9 +3025,10 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                 expect(continued).toBe(true);
                 expect(canceledDirectly).toBe(true);
 
-                // The local thread record must have been finalized/released by `finalizeCanceledContinuation`,
-                // NOT left wedged in `running` despite no terminal arriving on `firstRun`.
+                // The local thread record AND the original owning reader must BOTH settle immediately
+                // BEFORE `firstRun.cleanup()` is ever called, despite no cancellation terminal arriving.
                 await vi.waitFor(() => {
+                  expect(firstRunSettled).toBe(true);
                   expect(
                     agentThreadStreamRuntime.getActiveThreadRunId(
                       { resourceId: lostResumeThread.resource, threadId: lostResumeThread.thread },
@@ -3016,9 +3037,9 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                   ).toBeUndefined();
                   expect(agentThreadStreamRuntime.hasThreadRun(lostResumeRunId, serverA.agent.getPubSub())).toBe(false);
                 });
+                await firstRunConsumed;
 
-                // Even BEFORE `firstRun.cleanup()` is called (and with no terminal ever delivered to `firstRun`),
-                // the thread must immediately accept a fresh turn without blocking on the canceled continuation.
+                // Even BEFORE `firstRun.cleanup()` is called, the thread must immediately accept a fresh turn.
                 const nextTurnRunId = `${lostResumeRunId}-next-turn`;
                 const nextTurn = await serverA.agent.stream('Transfer 23', {
                   runId: nextTurnRunId,
@@ -3033,12 +3054,12 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                   expect(nextTurnTypes).toContain('tool-call-approval');
                 } finally {
                   await serverA.agent.__abortRunAcknowledged(nextTurnRunId).catch(() => {});
-                  nextTurn.cleanup?.();
+                  (nextTurn as any).cleanup?.();
                 }
 
-                // After releasing `firstRun`'s handle and deleting the canceled workflow rows, reusing the
-                // exact same `lostResumeRunId` on serverA must also succeed without `is already reserved`.
-                firstRun.cleanup?.();
+                // STILL WITHOUT calling `firstRun.cleanup()`, delete the canceled workflow rows and reuse
+                // the EXACT SAME `lostResumeRunId` on serverA: the successor must start cleanly, and the
+                // detached original reader must receive ZERO events from the higher-generation successor!
                 await workflows.deleteWorkflowRunClosure({
                   workflowName: DurableStepIds.AGENTIC_LOOP,
                   runId: lostResumeRunId,
@@ -3067,16 +3088,17 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                     }
                   }
                   expect(rerunTypes).toContain('tool-call-approval');
+                  expect(firstRunPostApprovalChunks).toHaveLength(0);
                 } finally {
                   await serverA.agent.__abortRunAcknowledged(lostResumeRunId).catch(() => {});
-                  rerun.cleanup?.();
+                  (rerun as any).cleanup?.();
                 }
               } finally {
                 createRunSpy.mockRestore();
                 continueSpy.mockRestore();
               }
             } finally {
-              firstRun.cleanup?.();
+              (firstRun as any).cleanup?.();
             }
           },
           { memory: true },
@@ -3514,6 +3536,82 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
                 raiseSpy.mockRestore();
                 setGenSpy.mockRestore();
               }
+
+              // Also verify that if an initial memory-store resolution rejects (e.g. during claimExecution
+              // coverMemory) and the subsequent signal-store lookup succeeds, the resolved store is STILL
+              // fenced via raiseRunFence strictly BEFORE setSignalRun — on both native Agent.stream() and
+              // EventedAgent prepare()+stream() (reused prepared execution).
+              for (const variant of ['native-stream', 'evented-reused-prepare'] as const) {
+                const retryFenceRunId = `${runId}-retry-fence-${variant}`;
+                const retryOps: string[] = [];
+                const origGetStore = storage.getStore;
+                let failFirstMemoryLookup = true;
+                let restoreGetStore: (() => void) | undefined;
+                const retryRaiseSpy = vi.spyOn(memoryStore, 'raiseRunFence').mockImplementation(async fence => {
+                  if (fence.runId === retryFenceRunId) retryOps.push('raiseRunFence');
+                  return origRaise(fence);
+                });
+                const retrySetSpy = vi.spyOn(memoryStore, 'setSignalRun').mockImplementation(async args => {
+                  if (args.runId === retryFenceRunId) retryOps.push('setSignalRun');
+                  return origSetSignalRun(args);
+                });
+                let retryStream: any;
+                try {
+                  if (variant === 'native-stream') {
+                    storage.getStore = (async (domain: any) => {
+                      if (domain === 'memory' && failFirstMemoryLookup) {
+                        failFirstMemoryLookup = false;
+                        throw new Error('transient memory store lookup failure');
+                      }
+                      return origGetStore.call(storage, domain);
+                    }) as typeof storage.getStore;
+                    restoreGetStore = () => {
+                      storage.getStore = origGetStore;
+                    };
+                    retryStream = await other.agent.stream('Transfer 44', {
+                      runId: retryFenceRunId,
+                      memory: { resource: 'customer', thread: threadA },
+                    });
+                  } else {
+                    // Use a stateless wrapper (no vi.spyOn `.mock.calls` mutation) installed BEFORE
+                    // prepare() so the prepared-execution integrity fingerprint stays identical across
+                    // prepare() and stream(); flip the failure flag on only for stream().
+                    failFirstMemoryLookup = false;
+                    storage.getStore = (async (domain: any) => {
+                      if (domain === 'memory' && failFirstMemoryLookup) {
+                        failFirstMemoryLookup = false;
+                        throw new Error('transient memory store lookup failure');
+                      }
+                      return origGetStore.call(storage, domain);
+                    }) as typeof storage.getStore;
+                    restoreGetStore = () => {
+                      storage.getStore = origGetStore;
+                    };
+                    await eventedB.prepare('Transfer 45', {
+                      runId: retryFenceRunId,
+                      memory: { resource: 'customer', thread: threadA },
+                    });
+                    failFirstMemoryLookup = true;
+                    retryStream = await eventedB.stream('Transfer 45', {
+                      runId: retryFenceRunId,
+                      memory: { resource: 'customer', thread: threadA },
+                    });
+                  }
+                  expect(failFirstMemoryLookup).toBe(false);
+                  expect(retryOps.indexOf('raiseRunFence')).toBeGreaterThanOrEqual(0);
+                  expect(retryOps.indexOf('setSignalRun')).toBeGreaterThan(retryOps.indexOf('raiseRunFence'));
+                } finally {
+                  if (variant === 'native-stream') {
+                    await other.agent.__abortRunAcknowledged(retryFenceRunId).catch(() => {});
+                  } else {
+                    await eventedB.__abortRunAcknowledged(retryFenceRunId).catch(() => {});
+                  }
+                  retryStream?.cleanup?.();
+                  restoreGetStore?.();
+                  retryRaiseSpy.mockRestore();
+                  retrySetSpy.mockRestore();
+                }
+              }
             } finally {
               releaseCloseSignal();
               releaseSetSignalRunB();
@@ -3682,6 +3780,268 @@ describe.each(ENGINES.flatMap(engine => ([1, 2] as const).map(storageVersion => 
           },
           { memory: true },
         );
+
+        // Part E: Transient snapshot read failure during `closeParkedStoredSignalRun` MUST NOT be
+        // misclassified as replacement (`onIdentityMismatch`): cancellation must still publish A's
+        // ABORT terminal to A's followers and detach A's remote abort listener.
+        const transientSnapRunId = `${runId}-transient-snap-read`;
+        await workflows.persistWorkflowSnapshot({
+          workflowName: DurableStepIds.AGENTIC_LOOP,
+          runId: transientSnapRunId,
+          snapshot: {
+            ...legacySnapA,
+            runId: transientSnapRunId,
+            executionGeneration: 'gen-evented-transient-a',
+            context: {
+              input: {
+                __workflowKind: 'durable-agent',
+                runId: transientSnapRunId,
+                agentId: 'teller',
+                runtimeBindingId: 'binding-transient-a',
+                signalsStored: true,
+                state: { threadId: threadA, resourceId: 'customer' },
+              },
+            },
+          } as any,
+        });
+        await onOtherServer(
+          async other => {
+            const otherBus = other.agent.getPubSub()!;
+            await ensureRemoteAbortListener(
+              otherBus,
+              transientSnapRunId,
+              'binding-transient-a',
+              other.mastra,
+              undefined,
+              'teller',
+            );
+            let readerAAborted = false;
+            const readerA = createDurableAgentStream({
+              pubsub: otherBus,
+              runId: transientSnapRunId,
+              messageId: 'msg-reader-a-transient',
+              model: { modelId: 'test', provider: 'test', version: 'v3' },
+              onAbort: () => {
+                readerAAborted = true;
+              },
+            });
+            await readerA.ready;
+            const readerAChunks: any[] = [];
+            const readerAConsume = (async () => {
+              for await (const chunk of readerA.output.fullStream) readerAChunks.push(chunk);
+            })();
+
+            const origLoadSnap = workflows.loadWorkflowSnapshot.bind(workflows);
+            let cancelCommitted = false;
+            const origUpdate = workflows.updateWorkflowState.bind(workflows);
+            const updateSpy = vi.spyOn(workflows, 'updateWorkflowState').mockImplementation(async args => {
+              const res = await origUpdate(args);
+              if (args.runId === transientSnapRunId && res?.status === 'canceled') cancelCommitted = true;
+              return res;
+            });
+            let loadFailuresDuringSignalClose = 0;
+            const loadSpy = vi.spyOn(workflows, 'loadWorkflowSnapshot').mockImplementation(async args => {
+              if (cancelCommitted && args.runId === transientSnapRunId) {
+                loadFailuresDuringSignalClose += 1;
+                throw new Error('transient snapshot storage outage');
+              }
+              return origLoadSnap(args);
+            });
+            try {
+              expect(
+                await (other.agent as any).cancelParkedExecution(transientSnapRunId, 'binding-transient-a', {
+                  strictIdentity: { expectedAgentId: 'teller' },
+                }),
+              ).toBe(true);
+              expect(cancelCommitted).toBe(true);
+              expect(loadFailuresDuringSignalClose).toBeGreaterThanOrEqual(2);
+              await readerAConsume;
+              expect(readerAAborted).toBe(true);
+              expect(readerAChunks.some(c => c.type === 'abort')).toBe(true);
+              // A's remote abort listener must also have been cleaned up (not skipped by false mismatch).
+              expect(await requestBoundAcknowledgedAbort(otherBus, transientSnapRunId, 'binding-transient-a')).toBe(
+                false,
+              );
+            } finally {
+              loadSpy.mockRestore();
+              updateSpy.mockRestore();
+              readerA.cleanup();
+              getRunRegistryEntry(transientSnapRunId, other.mastra)?.cleanup?.();
+              deleteRunRegistryEntry(transientSnapRunId, other.mastra);
+            }
+          },
+          { memory: true },
+        );
+
+        // Part F: Delayed unstarted signal cleanup (`closeUnstartedSignalRun`) across lease expiry
+        // and same-ID takeover — covering BOTH `onPreparationAbortCleanup(closeMarker)` AND the
+        // `prepareInScope` catch-block rollback path. Both must carry A's captured RunFence even
+        // after A's lease/fence settles, so storage rejects A's stale close via RunFenceConflictError
+        // and leaves B's `signalRunIds` marker and taken signal row completely intact.
+        for (const mode of ['abort-cleanup', 'prepare-catch'] as const) {
+          const stalePrepRunId = `${runId}-stale-prep-${mode}`;
+          const stalePrepThread = `thread-stale-prep-${mode}-${runId}`;
+          await memoryStore.saveThread({
+            thread: {
+              id: stalePrepThread,
+              resourceId: 'customer',
+              title: `stale-${mode}`,
+              metadata: {},
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+          });
+          const prepBusA = new EventEmitterPubSub();
+          let atProcessorA!: () => void;
+          const processorAEntered = new Promise<void>(resolve => {
+            atProcessorA = resolve;
+          });
+          let releaseProcessorA!: () => void;
+          const processorAGate = new Promise<void>(resolve => {
+            releaseProcessorA = resolve;
+          });
+          const eventedA = new EventedAgent({
+            agent: new Agent({
+              id: 'teller',
+              name: 'Teller',
+              instructions: 'Transfer money once approved.',
+              model: approvalModel(),
+              memory: new MockMemory({ storage, options: { lastMessages: false } }),
+              inputProcessors: [
+                {
+                  id: `pause-prep-${mode}`,
+                  processInput: async ({ messages }) => {
+                    atProcessorA();
+                    await processorAGate;
+                    if (mode === 'prepare-catch') throw new Error('simulated preparation failure');
+                    return messages;
+                  },
+                },
+              ],
+            }),
+            pubsub: prepBusA,
+            storageVersion,
+          });
+          const mastraA = new Mastra({
+            storage,
+            pubsub: prepBusA,
+            agents: { teller: eventedA },
+            logger: false,
+          });
+
+          const origClose = memoryStore.closeSignalRun.bind(memoryStore);
+          let atStaleClose!: () => void;
+          const staleCloseEntered = new Promise<void>(resolve => {
+            atStaleClose = resolve;
+          });
+          let releaseStaleClose!: () => void;
+          const staleCloseGate = new Promise<void>(resolve => {
+            releaseStaleClose = resolve;
+          });
+          let holdFirstStaleClose = true;
+          let staleCloseError: unknown;
+          const closeSpy = vi.spyOn(memoryStore, 'closeSignalRun').mockImplementation(async args => {
+            if (holdFirstStaleClose && args.runId === stalePrepRunId && args.threadId === stalePrepThread) {
+              holdFirstStaleClose = false;
+              atStaleClose();
+              await staleCloseGate;
+            }
+            try {
+              return await origClose(args);
+            } catch (err) {
+              if (args.runId === stalePrepRunId && args.threadId === stalePrepThread) staleCloseError = err;
+              throw err;
+            }
+          });
+          let streamAPromise: Promise<any> | undefined;
+          let fenceB: ExecutionFence | undefined;
+          try {
+            streamAPromise = eventedA.stream('Transfer 55', {
+              runId: stalePrepRunId,
+              memory: { resource: 'customer', thread: stalePrepThread },
+            });
+            await processorAEntered;
+            expect(await memoryStore.getSignalRun({ threadId: stalePrepThread })).toBe(stalePrepRunId);
+
+            if (mode === 'abort-cleanup') {
+              // Abort A while A is paused in preparation -> triggers onPreparationAbortCleanup(closeMarker).
+              void eventedA.__abortRunAcknowledged(stalePrepRunId).catch(() => {});
+              await staleCloseEntered;
+            } else {
+              // Let A's input processor throw -> triggers prepareInScope catch-block closeUnstartedSignalRun.
+              releaseProcessorA();
+              await staleCloseEntered;
+            }
+
+            // Simulate A's workflow lease expiring while A's `closeSignalRun` is still in flight,
+            // then replacement B takes over the same `stalePrepRunId` on `stalePrepThread`, raises
+            // the memory fence, sets `signalRunIds`, and claims a taken signal row.
+            const ownerA = await workflows.getRunOwnership({ runId: stalePrepRunId });
+            expect(ownerA).toBeTruthy();
+            await workflows.releaseRunOwnership({
+              runId: stalePrepRunId,
+              generation: ownerA!.generation,
+              ownerId: ownerA!.ownerId,
+            });
+            fenceB = await ExecutionFence.claim({
+              leaseProvider: resolveLeaseProvider(prepBusA),
+              workflowsStore: workflows,
+              agentId: 'teller',
+              runId: stalePrepRunId,
+              mode: 'acquire',
+            });
+            await fenceB.coverMemory(memoryStore);
+            await memoryStore.setSignalRun({ threadId: stalePrepThread, runId: stalePrepRunId });
+            const takenSignalId = `taken-by-b-${mode}-${runId}`;
+            await memoryStore.enqueuePendingSignal({
+              toRunId: stalePrepRunId,
+              message: {
+                id: takenSignalId,
+                role: 'signal',
+                threadId: stalePrepThread,
+                resourceId: 'customer',
+                createdAt: new Date(),
+                content: { format: 2, parts: [{ type: 'text', text: 'taken by B' }] },
+              } as any,
+            });
+            const claimedByB = await memoryStore.claimPendingSignals({
+              threadId: stalePrepThread,
+              runId: stalePrepRunId,
+              consumedIds: [],
+            });
+            expect(claimedByB.map(m => m.id)).toContain(takenSignalId);
+
+            // Release A's delayed `closeSignalRun`: it MUST carry A's captured RunFence and fail
+            // atomically with RunFenceConflictError, leaving B's marker and taken row untouched!
+            releaseStaleClose();
+            releaseProcessorA();
+            await streamAPromise.then(s => s?.cleanup?.()).catch(() => {});
+
+            expect(staleCloseError).toBeInstanceOf(RunFenceConflictError);
+            expect(await memoryStore.getSignalRun({ threadId: stalePrepThread })).toBe(stalePrepRunId);
+            // B's taken row must NOT have been returned to pending!
+            expect((await memoryStore.listPendingSignals({ threadId: stalePrepThread })).map(m => m.id)).not.toContain(
+              takenSignalId,
+            );
+            expect(
+              (
+                await memoryStore.claimPendingSignals({
+                  threadId: stalePrepThread,
+                  runId: stalePrepRunId,
+                  consumedIds: [],
+                })
+              ).map(m => m.id),
+            ).toContain(takenSignalId);
+          } finally {
+            releaseStaleClose();
+            releaseProcessorA();
+            await streamAPromise?.then(s => s?.cleanup?.()).catch(() => {});
+            await fenceB?.settle(async () => {}).catch(() => {});
+            closeSpy.mockRestore();
+            await mastraA.shutdown();
+            await prepBusA.close();
+          }
+        }
       },
     );
   },

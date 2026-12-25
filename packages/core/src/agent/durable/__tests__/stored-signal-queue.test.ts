@@ -1957,6 +1957,221 @@ describe('drains of a storage-backed run', () => {
     }
   });
 
+  it('rebuilds distinct memory, saveQueueManager, outputProcessors, and processorStates when a bound execution supersedes a warm unbound placeholder', async () => {
+    const { resolveRuntimeDependencies, rebuildRunToolsFromMastra } = await import('../utils/resolve-runtime');
+    const { resolveOutputPipeline } = await import('../utils/output-pipeline');
+    const { ProcessorState } = await import('../../../processors/runner');
+    const { MessageList } = await import('../../message-list');
+    const { SaveQueueManager } = await import('../../save-queue');
+    const { getRunRegistryEntry } = await import('../run-registry');
+
+    const storeA = new ObservedMemory();
+    const storeB = new ObservedMemory();
+    const storageA = new InMemoryStore({ id: 'storage-a' });
+    const storageB = new InMemoryStore({ id: 'storage-b' });
+    vi.spyOn(storageA, 'getStore').mockImplementation(
+      async domain => (domain === 'memory' ? storeA : undefined) as any,
+    );
+    vi.spyOn(storageB, 'getStore').mockImplementation(
+      async domain => (domain === 'memory' ? storeB : undefined) as any,
+    );
+    const memoryA = new MockMemory({ storage: storageA, options: { lastMessages: false } });
+    const memoryB = new MockMemory({ storage: storageB, options: { lastMessages: false } });
+
+    const scope = { threadId: `rebind-thread-${crypto.randomUUID()}`, resourceId: 'res-rebind' };
+    await storeA.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: 'A',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await storeB.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: 'B',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+
+    const liveOutputProcessorB = {
+      id: 'live-output-b',
+      processOutputResult: ({ messages }: { messages: MastraDBMessage[] }) => messages,
+    };
+    const staleOutputProcessorA = {
+      id: 'stale-output-a',
+      processOutputResult: ({ messages }: { messages: MastraDBMessage[] }) => messages,
+    };
+    const model = new MockLanguageModelV2({
+      doStream: async () => ({
+        rawCall: { rawPrompt: null, rawSettings: {} },
+        warnings: [],
+        stream: convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+        ]),
+      }),
+    });
+    const agent = new Agent({
+      id: 'warm-rebind-agent',
+      name: 'Warm Rebind Agent',
+      instructions: 'test',
+      model,
+      memory: memoryB,
+      outputProcessors: [liveOutputProcessorB],
+    });
+    const mastra = new Mastra({
+      storage: storageB,
+      agents: { 'warm-rebind-agent': agent },
+      logger: false,
+    });
+
+    const saveASpy = vi.spyOn(memoryA, 'saveMessages');
+    const saveBSpy = vi.spyOn(memoryB, 'saveMessages');
+    const saveQueueManagerA = new SaveQueueManager({ memory: memoryA });
+    const staleStateA = new ProcessorState();
+    staleStateA.customState.leakedFromA = true;
+    const processorStatesA = new Map([['from-legacy-a', staleStateA]]);
+
+    const runId1 = `warm-rebind-deps-${crypto.randomUUID()}`;
+    const runId2 = `warm-rebind-tools-${crypto.randomUUID()}`;
+    const runId3 = `warm-rebind-pipeline-${crypto.randomUUID()}`;
+    try {
+      // 1. resolveRuntimeDependencies: must ignore A's unbound placeholder (memoryA, saveQueueManagerA,
+      // outputProcessorsA, processorStatesA), detach A's abort listener, install a fresh bound entry,
+      // and persist B's messages through memoryB/storeB (never memoryA/storeA).
+      const detachA1 = vi.fn().mockResolvedValue(undefined);
+      const placeholderA1 = {
+        isPlaceholder: true,
+        memory: memoryA,
+        saveQueueManager: saveQueueManagerA,
+        outputProcessors: [staleOutputProcessorA],
+        processorStates: processorStatesA,
+        remoteAbortListener: { detach: detachA1 },
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(runId1, placeholderA1, mastra);
+
+      const ml = new MessageList({ threadId: scope.threadId, resourceId: scope.resourceId });
+      ml.add('bound-B-message', 'user');
+      const resolved = await resolveRuntimeDependencies({
+        mastra,
+        runId: runId1,
+        agentId: agent.id,
+        input: {
+          __workflowKind: 'durable-agent',
+          runId: runId1,
+          agentId: agent.id,
+          runtimeBindingId: 'binding-rebind-B-1',
+          messageListState: ml.serialize(),
+          modelConfig: { provider: 'mock', modelId: 'mock' },
+          toolsMetadata: [],
+          state: scope,
+          options: {},
+        } as any,
+      });
+
+      expect(resolved.memory).toBe(memoryB);
+      expect(resolved._internal.memory).toBe(memoryB);
+      expect(resolved.saveQueueManager).toBeDefined();
+      expect(resolved.saveQueueManager).not.toBe(saveQueueManagerA);
+      expect(resolved._internal.saveQueueManager).toBe(resolved.saveQueueManager);
+      expect(resolved.processorStates).toBeDefined();
+      expect(resolved.processorStates).not.toBe(processorStatesA);
+      expect(resolved.processorStates?.has('from-legacy-a')).toBe(false);
+      expect(resolved.outputProcessors?.some(p => p.id === 'live-output-b')).toBe(true);
+      expect(resolved.outputProcessors?.some(p => p.id === 'stale-output-a')).toBe(false);
+      expect(detachA1).toHaveBeenCalledTimes(1);
+
+      const entryAfter1 = getRunRegistryEntry(runId1, mastra);
+      expect(entryAfter1).toBeDefined();
+      expect(entryAfter1).not.toBe(placeholderA1);
+      expect(entryAfter1?.isPlaceholder).toBe(false);
+      expect(entryAfter1?.runtimeBindingId).toBe('binding-rebind-B-1');
+      expect(entryAfter1?.memory).toBe(memoryB);
+      expect(entryAfter1?.saveQueueManager).toBe(resolved.saveQueueManager);
+      expect(entryAfter1?.processorStates).toBe(resolved.processorStates);
+
+      // Flush through the rebuilt saveQueueManager: writes must go to memoryB/storeB, NEVER memoryA/storeA.
+      resolved.messageList.add({ role: 'assistant', content: 'saved-via-rebuilt-queue' }, 'response');
+      await resolved.saveQueueManager!.flushMessages(resolved.messageList, scope.threadId);
+      expect(saveBSpy).toHaveBeenCalled();
+      expect(saveASpy).not.toHaveBeenCalled();
+      expect((await storeB.listMessages({ threadId: scope.threadId })).messages.length).toBeGreaterThan(0);
+      expect((await storeA.listMessages({ threadId: scope.threadId })).messages).toHaveLength(0);
+
+      // 2. rebuildRunToolsFromMastra(rehydrateProcessors: true): must not inherit A's unbound
+      // placeholder's outputProcessors, processorStates, memory, or saveQueueManager.
+      const detachA2 = vi.fn().mockResolvedValue(undefined);
+      const placeholderA2 = {
+        isPlaceholder: true,
+        memory: memoryA,
+        saveQueueManager: saveQueueManagerA,
+        outputProcessors: [staleOutputProcessorA],
+        processorStates: processorStatesA,
+        remoteAbortListener: { detach: detachA2 },
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(runId2, placeholderA2, mastra);
+
+      const rebuiltTools = await rebuildRunToolsFromMastra({
+        mastra,
+        runId: runId2,
+        agentId: agent.id,
+        runtimeBindingId: 'binding-rebind-B-2',
+        state: scope as any,
+        toolsMetadata: [],
+        rehydrateProcessors: true,
+      });
+      expect(rebuiltTools?.memory).toBe(memoryB);
+      expect(rebuiltTools?.saveQueueManager).not.toBe(saveQueueManagerA);
+      expect(rebuiltTools?.processorStates).not.toBe(processorStatesA);
+      expect(rebuiltTools?.processorStates?.has('from-legacy-a')).toBe(false);
+      expect(rebuiltTools?.outputProcessors?.some(p => p.id === 'live-output-b')).toBe(true);
+      expect(rebuiltTools?.outputProcessors?.some(p => p.id === 'stale-output-a')).toBe(false);
+      expect(detachA2).toHaveBeenCalledTimes(1);
+      const entryAfter2 = getRunRegistryEntry(runId2, mastra);
+      expect(entryAfter2).not.toBe(placeholderA2);
+      expect(entryAfter2?.runtimeBindingId).toBe('binding-rebind-B-2');
+
+      // 3. resolveOutputPipeline: must rebuild fresh processors/states and replace A's unbound placeholder.
+      const detachA3 = vi.fn().mockResolvedValue(undefined);
+      const placeholderA3 = {
+        isPlaceholder: true,
+        outputProcessors: [staleOutputProcessorA],
+        processorStates: processorStatesA,
+        remoteAbortListener: { detach: detachA3 },
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(runId3, placeholderA3, mastra);
+
+      await resolveOutputPipeline({
+        mastra,
+        runId: runId3,
+        input: {
+          agentId: agent.id,
+          runtimeBindingId: 'binding-rebind-B-3',
+          state: scope,
+          options: {},
+        },
+      });
+      expect(detachA3).toHaveBeenCalledTimes(1);
+      const entryAfter3 = getRunRegistryEntry(runId3, mastra);
+      expect(entryAfter3).not.toBe(placeholderA3);
+      expect(entryAfter3?.runtimeBindingId).toBe('binding-rebind-B-3');
+      expect(entryAfter3?.processorStates).not.toBe(processorStatesA);
+      expect(entryAfter3?.processorStates?.has('from-legacy-a')).toBe(false);
+      expect(entryAfter3?.outputProcessors?.some(p => p.id === 'live-output-b')).toBe(true);
+      expect(entryAfter3?.outputProcessors?.some(p => p.id === 'stale-output-a')).toBe(false);
+    } finally {
+      globalRunRegistry.delete(runId1, mastra);
+      globalRunRegistry.delete(runId2, mastra);
+      globalRunRegistry.delete(runId3, mastra);
+      await mastra.shutdown();
+    }
+  });
+
   it('ignores a newer binding reusing the same runId in durableRunSignalsStore and closeStoredSignalRun', async () => {
     const { memoryStore, agent, mastra, scope } = setup({});
     const runId = `reused-binding-${crypto.randomUUID()}`;

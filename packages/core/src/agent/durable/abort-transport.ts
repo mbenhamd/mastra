@@ -20,6 +20,7 @@ import { AGENT_CONTROL_TOPIC, AgentControlEventTypes } from './constants';
 import {
   getBoundRunRegistryEntry,
   getRunRegistryEntry,
+  isLegacyUnboundPlaceholderForBoundRun,
   isRuntimeBindingRetired,
   setRunRegistryEntry,
 } from './run-registry';
@@ -188,13 +189,14 @@ export async function ensureRemoteAbortListener(
   agentId?: string,
 ): Promise<void> {
   let entry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
-  if (entry?.isPlaceholder) {
-    if (runtimeBindingId && entry.runtimeBindingId === undefined) {
-      // Rebinding an unbound placeholder to a bound execution: never inherit the prior
-      // unbound placeholder object, its AbortController, or its unbound remoteAbortListener.
-      // Install a fresh bound placeholder entry so delayed cleanup or controller aborts from
-      // the superseded unbound execution cannot abort or detach this bound execution.
-      const previousEntry = entry;
+  if (!entry && runtimeBindingId && isRuntimeBindingRetired(runtimeBindingId)) return;
+  if (!entry) {
+    const rawEntry = getRunRegistryEntry(runId, mastra);
+    if (isLegacyUnboundPlaceholderForBoundRun(rawEntry, runtimeBindingId)) {
+      // Rebinding a populated legacy unbound placeholder to a bound execution: never inherit the
+      // prior unbound placeholder object, its AbortController, or its unbound remoteAbortListener.
+      // Install a fresh bound placeholder entry so delayed cleanup or controller aborts from the
+      // superseded unbound execution cannot abort or detach this bound execution.
       const freshEntry = {
         isPlaceholder: true,
         runtimeBindingId,
@@ -202,18 +204,18 @@ export async function ensureRemoteAbortListener(
       } as RunRegistryEntry;
       abortListenerSeeds.add(freshEntry);
       if (!setRunRegistryEntry(runId, freshEntry, mastra)) return;
-      if (previousEntry.remoteAbortListener) {
-        const previousListener = previousEntry.remoteAbortListener;
-        previousEntry.remoteAbortListener = undefined;
+      if (rawEntry?.remoteAbortListener) {
+        const previousListener = rawEntry.remoteAbortListener;
+        rawEntry.remoteAbortListener = undefined;
         void previousListener.detach().catch(() => {});
       }
       entry = freshEntry;
-    } else {
-      if (runtimeBindingId) entry.runtimeBindingId = runtimeBindingId;
-      if (agentId && !entry.agentId) entry.agentId = agentId;
     }
   }
-  if (!entry && runtimeBindingId && isRuntimeBindingRetired(runtimeBindingId)) return;
+  if (entry?.isPlaceholder) {
+    if (runtimeBindingId && entry.runtimeBindingId === undefined) entry.runtimeBindingId = runtimeBindingId;
+    if (agentId && !entry.agentId) entry.agentId = agentId;
+  }
 
   if (!entry) {
     // A worker can reach its first step before anything has populated the

@@ -430,6 +430,15 @@ export class DurableRunRuntime {
         error,
       });
     }
+    await this.coverMemoryStore(fence, store, recovering);
+  }
+
+  /**
+   * Raise a specific already-resolved memory store to `fence`'s claim (no redundant store
+   * resolution and no swallowed resolution errors).
+   */
+  async coverMemoryStore(fence: ExecutionFence, store: MemoryStorage | undefined, recovering = false): Promise<void> {
+    if (fence.generation === undefined) return;
     if (recovering || this.#mastra?.recoveryConfig?.durableAgents === 'auto') {
       await this.#engine.warnIfUnfenced(store, 'memory', this.#guardrailLogger);
     }
