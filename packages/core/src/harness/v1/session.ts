@@ -144,7 +144,7 @@ import type { Workspace } from '../../workspace';
 
 // §5.1 stable-hash canonicalization (centralized in ./canonical-json). Admission hashing here
 // always validates caller-reachable input, so the checked variant is bound to the local name.
-import { activityTimelineMessageReadBound, buildActivityTimeline } from './activity-timeline';
+import { ACTIVITY_TIMELINE_MAX_LIMIT, activityTimelineMessageReadBound, buildActivityTimeline } from './activity-timeline';
 import type { ActivityTimelineSessionInput } from './activity-timeline';
 import { assertJsonValue, jsonValuesEqual, sha256CanonicalJsonChecked as sha256CanonicalJson } from './canonical-json';
 // §5.1k / §6.4 plan-task session operations (TM-3/TM-4): the live session is the
@@ -11667,13 +11667,9 @@ export class Session {
   }
 
   /**
-   * Read a thread's persisted message log for the activity timeline, BOUNDED to the
-   * oldest `limit + 1` messages at/after the optional cursor (P6.3). Previously this
-   * read `perPage: false` (the whole thread log) for every session in the timeline —
-   * up to 1 + MAX_DESCENDANTS threads — then discarded all but `limit` entries. The
-   * inclusive `dateRange.start` + ascending order + `perPage = limit + 1` are a correct
-   * superset of what `buildActivityTimeline` can place on the page; it still applies the
-   * precise `> cursor` filter and the final `limit` slice, so output is unchanged.
+   * Fetch the oldest visible messages at or after the cursor, with one extra
+   * for truncation and the complete timestamp groups needed for tiebreaking.
+   * Start small for short timelines and keep each storage request bounded.
    */
   private async _activityMessagesForThread(
     threadId: string,
@@ -11682,16 +11678,32 @@ export class Session {
   ): Promise<HarnessMessage[]> {
     const memory = await this._harness._internalTryGetMemoryStorage();
     if (!memory) return [];
-    const pageSize = bound.limit + 1;
-    const fetchPage = (page: number, startMs: number | undefined, startExclusive: boolean) =>
-      memory.listMessages({
-        threadId,
-        resourceId,
-        perPage: pageSize,
-        page,
-        orderBy: { field: 'createdAt', direction: 'ASC' },
-        ...(startMs !== undefined ? { filter: { dateRange: { start: new Date(startMs), startExclusive } } } : {}),
-      });
+    const visibleTarget = bound.limit + 1;
+    let pageSize = visibleTarget;
+    const fetchPage = async (page: number, startMs: number | undefined, startExclusive: boolean) => {
+      const read = () =>
+        memory.listMessages({
+          threadId,
+          resourceId,
+          perPage: pageSize,
+          page,
+          includeTotal: false,
+          orderBy: { field: 'createdAt', direction: 'ASC' },
+          ...(startMs !== undefined ? { filter: { dateRange: { start: new Date(startMs), startExclusive } } } : {}),
+        });
+      let result = await read();
+      if (result.messages.length < pageSize && result.hasMore) {
+        // A short page must mean the range ended. Confirm once in case a
+        // concurrent write raced the read before reporting an adapter limit.
+        result = await read();
+        if (result.messages.length < pageSize && result.hasMore) {
+          throw new Error(
+            `Memory storage returned inconsistent short message pages (${result.messages.length}/${pageSize}) with hasMore=true`,
+          );
+        }
+      }
+      return result;
+    };
     const msgTs = (msg: { createdAt: unknown }) => new Date(msg.createdAt as Date).getTime();
 
     // PR #200 review (P2): storage orders only by createdAt while the timeline
@@ -11719,8 +11731,18 @@ export class Session {
       if (bound.sinceOccurredAt === undefined || msgTs(msg) > bound.sinceOccurredAt) beyondCursorCount++;
     };
     for (;;) {
-      const first = await fetchPage(0, windowStartMs, windowExclusive);
-      const fetched = first.messages;
+      let { messages: fetched } = await fetchPage(0, windowStartMs, windowExclusive);
+      // A run of internal notes can fill many small pages, even at a single
+      // timestamp. Grow only the first page of this range. Its offsets must
+      // stay fixed once we start finishing the trailing timestamp below.
+      while (
+        fetched.length === pageSize &&
+        pageSize < ACTIVITY_TIMELINE_MAX_LIMIT + 1 &&
+        fetched.filter(isVisibleHistoryMessage).length + beyondCursorCount < visibleTarget
+      ) {
+        pageSize = Math.min(pageSize * 2, ACTIVITY_TIMELINE_MAX_LIMIT + 1);
+        ({ messages: fetched } = await fetchPage(0, windowStartMs, windowExclusive));
+      }
       for (const msg of fetched) collect(msg);
       let exhausted = fetched.length < pageSize;
       if (!exhausted) {
@@ -11728,7 +11750,7 @@ export class Session {
         const boundaryMs = msgTs(fetched[fetched.length - 1]!);
         for (let page = 1; ; page++) {
           const next = await fetchPage(page, windowStartMs, windowExclusive);
-          let advanced = next.messages.length === 0;
+          let advanced = false;
           for (const msg of next.messages) {
             if (msgTs(msg) === boundaryMs) {
               collect(msg);
@@ -11737,14 +11759,17 @@ export class Session {
               break;
             }
           }
-          if (next.messages.length < pageSize) exhausted = !advanced && true;
-          if (advanced || next.messages.length < pageSize) break;
+          if (advanced) break;
+          if (next.messages.length < pageSize) {
+            exhausted = true;
+            break;
+          }
         }
         // Invariant 2: continue strictly past the completed cohort if needed.
         windowStartMs = boundaryMs;
         windowExclusive = true;
       }
-      if (exhausted || beyondCursorCount >= pageSize) break;
+      if (exhausted || beyondCursorCount >= visibleTarget) break;
     }
     return rows.map(msg => convertStoredMessageToHarnessMessage(msg as unknown as StoredMessageRow));
   }

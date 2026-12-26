@@ -218,6 +218,97 @@ describe('Session.getActivityTimeline() — session wiring (§5.1b.4)', () => {
     }
   });
 
+  it.each(['distinct', 'shared'] as const)(
+    'bounds storage calls across hidden rows with %s timestamps',
+    async timestamps => {
+      const { harness } = setupHarness();
+      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+      try {
+        await seed(harness, [
+          ...Array.from({ length: 200 }, (_, i) =>
+            assistantMessage(
+              `hidden-${i}`,
+              session.threadId,
+              'u1',
+              `retry-${i}`,
+              new Date(timestamps === 'shared' ? 1000 : 1000 + i),
+              {
+                completionResult: { suppressFeedback: true },
+              },
+            ),
+          ),
+          userMessage('visible-1', session.threadId, 'u1', 'visible answer', new Date(2000)),
+          userMessage('visible-2', session.threadId, 'u1', 'next answer', new Date(3000)),
+        ]);
+
+        const memory = await harness._internalTryGetMemoryStorage();
+        if (!memory) throw new Error('test setup expected memory storage');
+        const listSpy = vi.spyOn(memory, 'listMessages');
+
+        const first = await session.getActivityTimeline({ limit: 1 });
+
+        expect(first.entries.map(entry => entry.summary)).toEqual(['visible answer']);
+        expect(first.truncated).toBe(true);
+        expect(listSpy).toHaveBeenCalled();
+        expect(listSpy.mock.calls.length).toBeLessThan(20);
+        for (const [args] of listSpy.mock.calls) {
+          expect(args.includeTotal).toBe(false);
+        }
+        const last = await session.getActivityTimeline({ limit: 1, cursor: first.nextCursor });
+        expect(last.entries.map(entry => entry.summary)).toEqual(['next answer']);
+        expect(last.truncated).toBe(false);
+      } finally {
+        await harness.shutdown();
+      }
+    },
+  );
+
+  it('completes tied visible entries after crossing hidden rows, then continues beyond that timestamp', async () => {
+    const { harness } = setupHarness();
+    const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+    try {
+      await seed(harness, [
+        ...Array.from({ length: 5 }, (_, i) =>
+          assistantMessage(`skip-${i}`, session.threadId, 'u1', 'internal', new Date(500 + i), {
+            completionResult: { suppressFeedback: true },
+          }),
+        ),
+        ...['d', 'c', 'b', 'a'].map(id => userMessage(id, session.threadId, 'u1', id, new Date(1000))),
+        userMessage('z', session.threadId, 'u1', 'last', new Date(2000)),
+      ]);
+      let cursor: string | undefined;
+      for (const summary of ['a', 'b', 'c', 'd', 'last']) {
+        const page = await session.getActivityTimeline({ limit: 1, cursor });
+        expect(page.entries.map(entry => entry.summary)).toEqual([summary]);
+        expect(page.truncated).toBe(summary !== 'last');
+        cursor = page.nextCursor;
+      }
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('does not silently end the timeline when storage clamps the expanded window', async () => {
+    const { harness } = setupHarness();
+    const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+    try {
+      await seed(harness, [
+        ...[1, 2, 3].map(i =>
+          assistantMessage(`skip-${i}`, session.threadId, 'u1', 'internal', new Date(i), {
+            completionResult: { suppressFeedback: true },
+          }),
+        ),
+        userMessage('end', session.threadId, 'u1', 'not hidden', new Date(500)),
+      ]);
+      const memory = (await harness._internalTryGetMemoryStorage())!;
+      const list = memory.listMessages.bind(memory);
+      vi.spyOn(memory, 'listMessages').mockImplementation(args => list({ ...args, perPage: 2 }));
+      await expect(session.getActivityTimeline({ limit: 1 })).rejects.toThrow(/short message page/);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
   it('omits framework feedback from timeline pages while retaining ordinary identical text', async () => {
     const { harness } = setupHarness();
     const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
