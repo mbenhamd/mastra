@@ -217,6 +217,8 @@ export function createDurableLLMMappingStep() {
       }
 
       if (llmOutput.stepResult.signalPreempted) {
+        const preemptedDeadlineTimeout = llmOutput.deadlineTimeout;
+        const preemptedRunAborted = llmOutput.stepResult.reason === 'abort';
         return {
           ...(await storeMessageListState(params, messageList.serialize())),
           messageId,
@@ -229,6 +231,14 @@ export function createDurableLLMMappingStep() {
             steps: [],
           },
           state,
+          ...(llmOutput.modelSpanData !== undefined ? { modelSpanData: llmOutput.modelSpanData } : {}),
+          ...(llmOutput.responseRecoveryConsumed ? { responseRecoveryConsumed: true } : {}),
+          ...(llmOutput.recoveryToolCeiling ? { recoveryToolCeiling: llmOutput.recoveryToolCeiling } : {}),
+          ...(llmOutput.tracingTermination ? { tracingTermination: llmOutput.tracingTermination } : {}),
+          ...(preemptedDeadlineTimeout ? { deadlineTimeout: preemptedDeadlineTimeout } : {}),
+          ...(preemptedRunAborted ? { runAborted: true } : {}),
+          ...(llmOutput.completionStartTime ? { completionStartTime: llmOutput.completionStartTime } : {}),
+          ...(llmOutput.timeToFirstTokenMs !== undefined ? { timeToFirstTokenMs: llmOutput.timeToFirstTokenMs } : {}),
         } satisfies DurableAgenticExecutionOutput;
       }
 
@@ -433,6 +443,7 @@ export function createDurableLLMMappingStep() {
           if (
             !toolResult.error &&
             !toolResult.aborted &&
+            toolResult.disposition !== 'denied' &&
             toolResult.result != null &&
             !toolResult.providerExecuted &&
             !toolResult.modelOutputComputed
@@ -729,10 +740,13 @@ export function createDurableLLMMappingStep() {
           const pendingPayload = llmOutput.stepFinishPayload as any;
           const signal = runAbortSignal ?? params.abortSignal;
           const abortReason = getAbortReason(signal);
-          // A late run abort does not change completed tool work. Calls that
-          // observed cancellation or total-deadline expiry interrupt this logical step.
+          // A late run abort does not change completed tool work. Only calls
+          // that actually observed cancellation (or failed pre-dispatch due to
+          // cancellation/deadline) interrupt this logical step.
           const interrupted = toolResults.some(
-            result => result.aborted || result.runAborted === true || result.deadlineTimeout !== undefined,
+            result =>
+              result.aborted ||
+              (result.error !== undefined && (result.runAborted === true || result.deadlineTimeout !== undefined)),
           );
           const termination = interrupted
             ? isMastraTimeoutError(abortReason)

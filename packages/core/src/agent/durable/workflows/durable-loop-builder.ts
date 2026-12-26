@@ -1095,6 +1095,12 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         return false;
       }
 
+      // A terminal preemption (`isContinued: false`, e.g. fatal bail or abort during preemption)
+      // must stop before draining queued signals so new signals cannot resurrect the stopped run.
+      if (state.lastStepResult?.signalPreempted && state.lastStepResult.isContinued !== true) {
+        return false;
+      }
+
       // The transcript lives in workflow state, or on the iteration state for
       // runs that thread it through step payloads. Writes below land on
       // whichever object holds it; both persist into the next iteration.
@@ -1416,13 +1422,28 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       // check. Re-check before any deferred terminal chunk can be committed:
       // a terminal answer and its step-finish are dropped (fork), while an
       // ordinary completed step still reports its boundary (upstream #26348).
+      // Preserve total-deadline vs cancellation classification across workers.
       const abortedAfterDecision = rt.abortSignal?.aborted === true;
+      const postDecisionAbortReason = abortedAfterDecision ? getAbortReason(rt.abortSignal) : undefined;
+      const postDecisionTotalTimeout =
+        isMastraTimeoutError(postDecisionAbortReason) && postDecisionAbortReason.timeoutType === 'total'
+          ? postDecisionAbortReason
+          : undefined;
       if (abortedAfterDecision) {
         if (state.terminalToolResult) {
           state.terminalToolResult = undefined;
           state.deferredStepFinishChunk = undefined;
         }
         state.responseRecovery = undefined;
+        if (postDecisionTotalTimeout && !state.deadlineTimeout) {
+          state.deadlineTimeout = { timeoutType: 'total', timeoutMs: postDecisionTotalTimeout.timeoutMs };
+        } else if (!postDecisionTotalTimeout) {
+          state.runAborted = true;
+        }
+        if (postDecisionTotalTimeout && state.lastStepResult?.reason !== 'error' && !initData.inputTripwire) {
+          await emitStepFinish(true);
+          return true;
+        }
         isFinal = true;
       }
 
@@ -1435,7 +1456,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       await emitStepFinish(!isFinal);
 
       if (abortedAfterDecision && state.lastStepResult) {
-        state.lastStepResult.reason = 'abort';
+        state.lastStepResult.reason = postDecisionTotalTimeout ? 'error' : 'abort';
       }
       if (isFinal && state.lastStepResult) {
         state.lastStepResult.isContinued = false;

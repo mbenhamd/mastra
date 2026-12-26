@@ -722,5 +722,257 @@ describe('durable tool-call remote abort listener', () => {
         await pubsub.close();
       }
     });
+
+    it('settles in-execution suspend abort cleanly even when toolAbortSignal was initially absent, retaining flushed data parts and removing orphaned pendingSuspensionEvents', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const messageList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      messageList.add(
+        {
+          id: 'assistant-msg-stale-sig',
+          role: 'assistant',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: 'call-stale-sig', toolName: 'lateAbortSuspend', args: {} },
+              },
+            ],
+          },
+        },
+        'response',
+      );
+      const pendingSuspensionEvents: Array<() => Promise<void>> = [];
+      let flushCount = 0;
+      const entry = {
+        runtimeBindingId: 'binding-stale-sig',
+        // No abortSignal at step start so captured `toolAbortSignal` is undefined; armed mid-step!
+        messageList,
+        pendingSuspensionEvents,
+        saveQueueManager: {
+          flushMessages: vi.fn(async () => {
+            flushCount += 1;
+            if (flushCount === 1) {
+              // Arm and abort live registry entry AFTER pre-suspension flush succeeded:
+              (entry as any).abortController = abortController;
+              (entry as any).abortSignal = abortController.signal;
+              abortController.abort(new Error('late live abort after flush'));
+            }
+          }),
+        },
+        tools: {
+          lateAbortSuspend: {
+            id: 'lateAbortSuspend',
+            execute: async (_args: unknown, ctx: any) => {
+              await ctx.outputWriter?.({ type: 'data-progress', data: { step: 'before-suspend' } });
+              return await ctx.suspend({ reason: 'need confirm' }, { requireToolApproval: true });
+            },
+          },
+        },
+        model: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(RUN_ID, entry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const suspend = vi.fn();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: 'call-stale-sig', toolName: 'lateAbortSuspend', args: {} },
+          suspend,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-stale-sig',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(suspend).not.toHaveBeenCalled();
+        expect(output.error).toBeUndefined();
+        expect(output.aborted).toBe(true);
+        expect(output.runAborted).toBe(true);
+        // Retained flushed non-transient data-* part must survive cancellation after successful flush.
+        expect(output.processorDataParts).toEqual([
+          expect.objectContaining({ type: 'data-progress', data: { step: 'before-suspend' } }),
+        ]);
+        expect(pendingSuspensionEvents).toHaveLength(0);
+      } finally {
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
+
+    it('returns aborted result instead of throwing when an awaited background task is already suspended on cancellation', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const mastra = new Mastra({ logger: false, storage: new MockStore() });
+      const manager = new BackgroundTaskManager({ enabled: true });
+      await mastra.startWorkers();
+      manager.__registerMastra(mastra);
+      await manager.init(pubsub);
+      const bgTool = {
+        id: 'bgSuspendTool',
+        backgroundConfig: { enabled: true, defaultDisposition: 'awaited' as const },
+        execute: async (_args: unknown, ctx: any) => {
+          await new Promise<void>(resolve => {
+            if (ctx?.abortSignal?.aborted) return resolve();
+            ctx?.abortSignal?.addEventListener('abort', () => resolve(), { once: true });
+            setTimeout(resolve, 2000);
+          });
+          return 'done';
+        },
+      };
+      globalRunRegistry.set(
+        RUN_ID,
+        {
+          runtimeBindingId: 'binding-bg-susp-abort',
+          abortController,
+          abortSignal: abortController.signal,
+          backgroundTaskManager: manager,
+          backgroundTasksConfig: { enabled: true },
+          tools: { bgSuspendTool: bgTool },
+          model: {},
+          saveQueueManager: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry,
+        mastra,
+      );
+
+      // Stub manager wait to return an already-suspended task while the run aborts before toolOptions.suspend:
+      const waitSpy = vi.spyOn(manager, 'waitForNextTask').mockImplementationOnce(async () => {
+        abortController.abort(new Error('cancelled while awaiting suspended bg task'));
+        return {
+          id: 'bg-task-susp-1',
+          status: 'suspended',
+          toolCallId: 'call-bg-susp-abort',
+          toolName: 'bgSuspendTool',
+          suspendPayload: { reason: 'bg-paused' },
+        } as any;
+      });
+      try {
+        const step = createDurableToolCallStep();
+        const suspend = vi.fn();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: 'call-bg-susp-abort', toolName: 'bgSuspendTool', args: {} },
+          suspend,
+          mastra,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-bg-susp-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(suspend).not.toHaveBeenCalled();
+        expect(output.aborted).toBe(true);
+        expect(output.runAborted).toBe(true);
+      } finally {
+        waitSpy.mockRestore();
+        globalRunRegistry.delete(RUN_ID, mastra);
+        await manager.shutdown();
+        await pubsub.close();
+        await mastra.stopWorkers();
+      }
+    });
+
+    it('serializes runAborted on unknown-tool error and client-tool onInputAvailable returns', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      globalRunRegistry.set(RUN_ID, {
+        runtimeBindingId: 'binding-early-err-abort',
+        abortController,
+        abortSignal: abortController.signal,
+        tools: {
+          clientOnly: {
+            id: 'clientOnly',
+            onInputAvailable: async () => {
+              abortController.abort(new Error('cancelled during onInputAvailable'));
+            },
+          },
+        },
+        model: {},
+        saveQueueManager: {},
+        outputProcessors: [
+          {
+            id: 'abort-on-error-chunk',
+            processOutputStream: async ({ part }: any) => {
+              abortController.abort(new Error('cancelled while publishing unknown-tool error'));
+              return part;
+            },
+          },
+        ],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const unknownOut = await (step as any).execute({
+          inputData: { toolCallId: 'call-unknown', toolName: 'missingTool', args: {} },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-early-err-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(unknownOut.error?.name).toBe('ToolNotFoundError');
+        expect(unknownOut.runAborted).toBe(true);
+
+        const clientCtrl = new AbortController();
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-client-abort',
+          abortController: clientCtrl,
+          abortSignal: clientCtrl.signal,
+          tools: {
+            clientOnly: {
+              id: 'clientOnly',
+              onInputAvailable: async () => {
+                clientCtrl.abort(new Error('cancelled during onInputAvailable'));
+              },
+            },
+          },
+          model: {},
+          saveQueueManager: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        const clientOut = await (step as any).execute({
+          inputData: { toolCallId: 'call-client', toolName: 'clientOnly', args: {} },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-client-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(clientOut.result).toBeUndefined();
+        expect(clientOut.runAborted).toBe(true);
+      } finally {
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
   });
 });

@@ -639,5 +639,133 @@ describe('durable mapping step when the run stopped while a call settled', () =>
     });
     expect(continueForLocalBail).toBe(true);
     expect((localTimeoutState as any).deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 250 });
+
+    // 5. signalPreempted early return in llm-mapping preserves deadlineTimeout & runAborted, and
+    //    cold continuation predicate stops without draining queued signals.
+    const preemptedTimeoutMap = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
+      inputData: {
+        llmOutput: {
+          messageListState: baseState.messageListState,
+          stepResult: { reason: 'error', warnings: [], isContinued: false, signalPreempted: true },
+          text: '',
+          toolCalls: [],
+          deadlineTimeout: { timeoutType: 'total', timeoutMs: 300 },
+        },
+        toolResults: [],
+        runId: RUN_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        state: baseState.state,
+      },
+      requestContext: new Map(),
+    });
+    expect(preemptedTimeoutMap.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 300 });
+
+    const preemptedAbortMap = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
+      inputData: {
+        llmOutput: {
+          messageListState: baseState.messageListState,
+          stepResult: { reason: 'abort', warnings: [], isContinued: false, signalPreempted: true },
+          text: '',
+          toolCalls: [],
+        },
+        toolResults: [],
+        runId: RUN_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        state: baseState.state,
+      },
+      requestContext: new Map(),
+    });
+    expect(preemptedAbortMap.runAborted).toBe(true);
+
+    // Cold worker with queued signal must stop on terminal signalPreempted without draining.
+    const drainSpy = vi.fn(async () => [{ id: 'sig-1', text: 'late signal' }]);
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      drainPendingSignals: drainSpy,
+    } as any);
+    const coldPreemptedState = structuredClone({
+      ...baseState,
+      lastStepResult: { reason: 'other', warnings: [], isContinued: false, signalPreempted: true },
+    });
+    const shouldContinuePreempted = await predicate({
+      inputData: coldPreemptedState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(shouldContinuePreempted).toBe(false);
+    expect(drainSpy).not.toHaveBeenCalled();
+
+    // 6. Total deadline firing during async `stopWhen` stamps `state.deadlineTimeout` and routes
+    //    the fatal timeout bail instead of collapsing into an ordinary 'abort'.
+    const hookTimeoutCtrl = new AbortController();
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      abortSignal: hookTimeoutCtrl.signal,
+      stopWhen: async () => {
+        hookTimeoutCtrl.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 450 }));
+        return false;
+      },
+    } as any);
+    const hookTimeoutState = structuredClone({
+      ...baseState,
+      terminalToolResult: undefined,
+      accumulatedSteps: [{ text: '', toolCalls: [], toolResults: [], finishReason: 'tool-calls' }],
+    });
+    const hookContinue = await predicate({
+      inputData: hookTimeoutState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(hookContinue).toBe(true);
+    expect((hookTimeoutState as any).deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 450 });
+
+    // 7. Policy-denied synthetic result skips `toModelOutput` so a strict mapper cannot mask stop flags.
+    const throwingMapper = vi.fn(() => {
+      throw new Error('toModelOutput must not run on policy-denied synthetic string');
+    });
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      tools: { [SERVER_TOOL]: { id: SERVER_TOOL, toModelOutput: throwingMapper } },
+      outputProcessors: [],
+      processorStates: new Map(),
+    } as any);
+    const { output: deniedOut } = await runMappingStep(
+      [
+        {
+          toolCallId: SERVER_CALL_ID,
+          toolName: SERVER_TOOL,
+          args: SERVER_ARGS,
+          disposition: 'denied',
+          result: 'Tool "serverTool" was denied by the session permission policy.',
+          runAborted: true,
+        },
+      ],
+      [{ toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS }],
+    );
+    expect(throwingMapper).not.toHaveBeenCalled();
+    expect(deniedOut.runAborted).toBe(true);
+    expect(deniedOut.stepResult.isContinued).toBe(false);
   });
 });

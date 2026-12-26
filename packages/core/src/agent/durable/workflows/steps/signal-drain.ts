@@ -38,6 +38,7 @@ export function createDurableSignalDrainStep() {
     execute: async params => {
       const { inputData, getInitData } = params;
       const execOutput = inputData as Record<string, any>;
+      if (execOutput.stepResult?.signalPreempted && !execOutput.stepResult.isContinued) return execOutput;
       if (execOutput.runAborted === true || execOutput.deadlineTimeout !== undefined) return execOutput;
       const initData = getInitData<{
         runId: string;

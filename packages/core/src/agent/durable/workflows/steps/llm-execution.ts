@@ -1180,14 +1180,15 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
           error instanceof Error ? error : undefined,
         );
         if (totalTimeout) return emitFatalErrorBail(totalTimeout, modelId, { signalPreempted: true });
+        const preemptedByAbort = executionAbortSignalEarly?.aborted === true;
         return {
           ...(await storeStepTranscript()),
           text: '',
           toolCalls: [],
           stepResult: {
-            reason: 'other',
+            reason: preemptedByAbort ? 'abort' : 'other',
             warnings: [],
-            isContinued: executionAbortSignalEarly?.aborted !== true,
+            isContinued: !preemptedByAbort,
             signalPreempted: true,
           },
           metadata: { modelId },
