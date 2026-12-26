@@ -282,13 +282,19 @@ describe('Session.listMessages', () => {
     expect((await session.listMessages({ limit: 2 })).map(m => m.id)).toEqual(['visible-1', 'visible-2']);
   });
 
-  it('does not repeat an answer when another recovery note arrives during a recent history read', async () => {
+  it.each([
+    ['append feedback', ['answer-a', 'answer-b']],
+    ['append reply', ['answer-b', 'answer-c']],
+    ['delete feedback', ['answer-a', 'answer-b']],
+    ['delete reply', ['answer-z', 'answer-a']],
+  ] as const)('returns one consistent recent history window across a simultaneous %s', async (change, expected) => {
     const { harness } = setupHarness();
     try {
       const session = await harness.session({ resourceId: 'r1', threadId: { fresh: true } });
       const { threadId } = session;
       const hidden = { completionResult: { suppressFeedback: true } };
       await seedMessages(harness, [
+        makeAssistantMessage('answer-z', threadId, 'r1', 'older', new Date(500)),
         makeAssistantMessage('answer-a', threadId, 'r1', 'first', new Date(1000)),
         makeAssistantMessage('answer-b', threadId, 'r1', 'second', new Date(2000)),
         makeAssistantMessage('note-a', threadId, 'r1', 'retry', new Date(3000), hidden),
@@ -299,14 +305,115 @@ describe('Session.listMessages', () => {
       const read = memory.listMessages.bind(memory);
       vi.spyOn(memory, 'listMessages').mockImplementationOnce(async input => {
         const firstPage = await read(input);
-        await seedMessages(harness, [makeAssistantMessage('note-b', threadId, 'r1', 'retry', new Date(4000), hidden)]);
+        if (change === 'append feedback') {
+          await seedMessages(harness, [
+            makeAssistantMessage('note-b', threadId, 'r1', 'retry', new Date(4000), hidden),
+          ]);
+        } else if (change === 'append reply') {
+          await seedMessages(harness, [makeAssistantMessage('answer-c', threadId, 'r1', 'new', new Date(4000))]);
+        } else {
+          await memory.deleteMessages([change === 'delete feedback' ? 'note-a' : 'answer-b']);
+        }
         return firstPage;
       });
 
-      expect((await session.listMessages({ limit: 2 })).map(m => m.id)).toEqual(['answer-a', 'answer-b']);
+      expect((await session.listMessages({ limit: 2 })).map(m => m.id)).toEqual(expected);
     } finally {
       await harness.shutdown();
     }
+  });
+
+  it('finds an answer beneath many simultaneous notes without a query for every note', async () => {
+    const { harness } = setupHarness();
+    try {
+      const session = await harness.session({ resourceId: 'r1', threadId: { fresh: true } });
+      const { threadId } = session;
+      await seedMessages(harness, [
+        makeAssistantMessage('answer', threadId, 'r1', 'visible', new Date(1000)),
+        ...Array.from({ length: 200 }, (_, index) =>
+          makeAssistantMessage(`note-${index}`, threadId, 'r1', 'retry', new Date(2000), {
+            completionResult: { suppressFeedback: true },
+          }),
+        ),
+      ]);
+      const memory = await harness._internalTryGetMemoryStorage();
+      if (!memory) throw new Error('test setup expected memory storage');
+      const reads = vi.spyOn(memory, 'listMessages');
+      expect((await session.listMessages({ limit: 1 })).map(m => m.id)).toEqual(['answer']);
+      expect(reads.mock.calls.length).toBeLessThanOrEqual(10);
+      expect(reads.mock.calls.every(([input]) => typeof input.perPage === 'number')).toBe(true);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('uses one bounded descending read when the requested window is already visible', async () => {
+    const { harness } = setupHarness();
+    await createHarnessOperatorThreadController(harness).create({
+      resourceId: 'r1',
+      threadId: 'thread-single-read',
+      title: 't',
+    });
+    await seedMessages(harness, [
+      makeUserMessage('m1', 'thread-single-read', 'r1', 'first', new Date(1000)),
+      makeUserMessage('m2', 'thread-single-read', 'r1', 'second', new Date(2000)),
+    ]);
+
+    const memory = await harness._internalTryGetMemoryStorage();
+    if (!memory) throw new Error('test setup expected memory storage');
+    const reads = vi.spyOn(memory, 'listMessages');
+    const session = await harness.session({ resourceId: 'r1', threadId: 'thread-single-read' });
+
+    expect((await session.listMessages({ limit: 2 })).map(m => m.id)).toEqual(['m1', 'm2']);
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledWith(
+      expect.objectContaining({
+        perPage: 2,
+        page: 0,
+        includeTotal: false,
+        orderBy: { field: 'createdAt', direction: 'DESC' },
+      }),
+    );
+  });
+
+  it('fails closed when storage repeatedly returns a clamped short page with hasMore', async () => {
+    const { harness } = setupHarness();
+    await createHarnessOperatorThreadController(harness).create({
+      resourceId: 'r1',
+      threadId: 'thread-clamped',
+      title: 't',
+    });
+    await seedMessages(harness, [
+      makeUserMessage('m1', 'thread-clamped', 'r1', 'first', new Date(1000)),
+      makeUserMessage('m2', 'thread-clamped', 'r1', 'second', new Date(2000)),
+    ]);
+
+    const memory = await harness._internalTryGetMemoryStorage();
+    if (!memory) throw new Error('test setup expected memory storage');
+    const read = memory.listMessages.bind(memory);
+    vi.spyOn(memory, 'listMessages').mockImplementation(async input => {
+      const result = await read(input);
+      return { ...result, messages: result.messages.slice(0, 1), hasMore: true };
+    });
+    const session = await harness.session({ resourceId: 'r1', threadId: 'thread-clamped' });
+
+    await expect(session.listMessages({ limit: 2 })).rejects.toThrow(/inconsistent short message pages/);
+    expect(memory.listMessages).toHaveBeenCalledTimes(2);
+  });
+
+  it('propagates storage failures from the bounded history read', async () => {
+    const { harness } = setupHarness();
+    await createHarnessOperatorThreadController(harness).create({
+      resourceId: 'r1',
+      threadId: 'thread-storage-error',
+      title: 't',
+    });
+    const memory = await harness._internalTryGetMemoryStorage();
+    if (!memory) throw new Error('test setup expected memory storage');
+    vi.spyOn(memory, 'listMessages').mockRejectedValue(new Error('storage unavailable'));
+    const session = await harness.session({ resourceId: 'r1', threadId: 'thread-storage-error' });
+
+    await expect(session.listMessages({ limit: 1 })).rejects.toThrow('storage unavailable');
   });
 
   it('keeps user metadata and passed reports and stops when every remaining row is internal', async () => {
@@ -365,17 +472,20 @@ describe('Session.listMessages', () => {
     expect(await session.listMessages({ limit: 0 })).toEqual([]);
   });
 
-  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])('rejects invalid limit (%s)', async (bad: number) => {
-    const { harness } = setupHarness();
-    await createHarnessOperatorThreadController(harness).create({
-      resourceId: 'r1',
-      threadId: 'thread-bad',
-      title: 't',
-    });
-    const session = await harness.session({ resourceId: 'r1', threadId: 'thread-bad' });
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid limit (%s)',
+    async (bad: number) => {
+      const { harness } = setupHarness();
+      await createHarnessOperatorThreadController(harness).create({
+        resourceId: 'r1',
+        threadId: 'thread-bad',
+        title: 't',
+      });
+      const session = await harness.session({ resourceId: 'r1', threadId: 'thread-bad' });
 
-    await expect(session.listMessages({ limit: bad })).rejects.toBeInstanceOf(HarnessValidationError);
-  });
+      await expect(session.listMessages({ limit: bad })).rejects.toBeInstanceOf(HarnessValidationError);
+    },
+  );
 
   it('throws once the session is closed', async () => {
     const { harness } = setupHarness();

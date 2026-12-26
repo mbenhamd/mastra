@@ -11493,7 +11493,7 @@ export class Session {
     if (!memory) return [];
 
     const limit = opts?.limit;
-    if (limit !== undefined && (!Number.isFinite(limit) || limit < 0 || !Number.isInteger(limit))) {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
       throw new HarnessValidationError('limit', `\`limit\` must be a non-negative integer; received ${String(limit)}`);
     }
     if (limit === 0) return [];
@@ -11506,30 +11506,43 @@ export class Session {
         .map(msg => convertStoredMessageToHarnessMessage(msg as unknown as StoredMessageRow));
     }
 
-    // The limit counts visible messages. Read another bounded page only
-    // when continuation notes displaced part of the requested history.
-    // Anchor subsequent reads at the newest row already observed. A turn
-    // can append more feedback between reads, shifting an unbounded offset.
-    // Equal timestamps may still overlap, so count each message ID once.
-    const recent = new Map<string, HarnessMessage>();
-    let end: Date | undefined;
-    for (let page = 0; recent.size < limit; page++) {
-      const result = await memory.listMessages({
+    // The limit counts visible messages. Always reread page zero while growing
+    // the page geometrically: offset pages can skip rows when a concurrent
+    // append or delete shifts the history between reads.
+    const readPage = (perPage: number) =>
+      memory.listMessages({
         ...thread,
-        perPage: limit,
-        page,
+        perPage,
+        page: 0,
         orderBy: { field: 'createdAt', direction: 'DESC' },
-        ...(end ? { filter: { dateRange: { end } } } : {}),
+        includeTotal: false,
       });
-      for (const msg of result.messages) {
-        if (!isVisibleHistoryMessage(msg) || recent.has(msg.id)) continue;
-        recent.set(msg.id, convertStoredMessageToHarnessMessage(msg as unknown as StoredMessageRow));
-        if (recent.size === limit) break;
+    let perPage = limit;
+    for (;;) {
+      let result = await readPage(perPage);
+      let visible = result.messages.filter(isVisibleHistoryMessage);
+      if (visible.length < limit && result.messages.length < perPage && result.hasMore) {
+        // A concurrent write can cause a transient mismatch. Confirm once
+        // before reporting a clamped or otherwise inconsistent storage page.
+        result = await readPage(perPage);
+        visible = result.messages.filter(isVisibleHistoryMessage);
+        if (visible.length < limit && result.messages.length < perPage && result.hasMore) {
+          throw new Error(
+            `Memory storage returned inconsistent short message pages (${result.messages.length}/${perPage}) with hasMore=true`,
+          );
+        }
       }
-      if (!result.hasMore || !result.messages[0]) break;
-      end ??= result.messages[0].createdAt;
+      if (visible.length >= limit || result.messages.length < perPage) {
+        return visible
+          .slice(0, limit)
+          .map(msg => convertStoredMessageToHarnessMessage(msg as unknown as StoredMessageRow))
+          .reverse();
+      }
+      if (perPage === Number.MAX_SAFE_INTEGER) {
+        throw new Error(`Memory storage could not provide ${limit} visible messages within the safe page-size range`);
+      }
+      perPage = Math.min(Number.MAX_SAFE_INTEGER, perPage * 2);
     }
-    return [...recent.values()].reverse();
   }
 
   /**
