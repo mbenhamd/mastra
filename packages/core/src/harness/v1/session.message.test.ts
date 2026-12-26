@@ -3608,7 +3608,8 @@ describe('Session.message() — default path', () => {
         ...stored,
         ownerId: fixtureOwner,
         leaseExpiresAt: lease.expiresAt,
-        pendingResume: { ...stored.pendingResume, resumeRecoveryAt: Date.now() - 1 },
+        // The deadline is due at equality. Backdating by 1ms can precede a same-tick resume.
+        pendingResume: { ...stored.pendingResume, resumeRecoveryAt: stored.pendingResume.resumedAt },
       },
       { ownerId: fixtureOwner, ifVersion: lease.version },
     );
@@ -4458,7 +4459,8 @@ describe('Session.message() — default path', () => {
         ...stored,
         ownerId: fixtureOwner,
         leaseExpiresAt: lease.expiresAt,
-        pendingResume: { ...stored.pendingResume, resumeRecoveryAt: Date.now() - 1 },
+        // The deadline is due at equality. Backdating by 1ms can precede a same-tick resume.
+        pendingResume: { ...stored.pendingResume, resumeRecoveryAt: stored.pendingResume.resumedAt },
       },
       { ownerId: fixtureOwner, ifVersion: lease.version },
     );
