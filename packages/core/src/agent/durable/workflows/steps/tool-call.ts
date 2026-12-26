@@ -3,6 +3,7 @@ import { MastraFGAPermissions } from '../../../../auth/ee';
 import { executeAdoptedBackgroundOperation } from '../../../../background-tasks/adoption';
 import { sanitizeToolArguments } from '../../../../background-tasks/resolve-config';
 import type { ToolBackgroundConfig } from '../../../../background-tasks/types';
+import { BACKGROUND_TASK_ABORTED_ERROR_NAME } from '../../../../background-tasks/workflow-id';
 import { ErrorCategory, ErrorDomain, MastraError } from '../../../../error';
 import type { PubSub } from '../../../../events/pubsub';
 import { ConsoleLogger } from '../../../../logger';
@@ -1718,8 +1719,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           perPage: false,
         });
         if (messageList) {
-          const invocation =
-            [...messages].reverse().find(hasCurrentRunInvocation) ?? [...messages].reverse().find(hasInvocation);
+          const invocation = [...messages].reverse().find(hasCurrentRunInvocation);
           if (invocation) messageList.add(invocation, 'memory');
         } else if (messages.length) {
           resumeMessageList = attachOmSourceWriteGuard(
@@ -1797,9 +1797,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       // Remote workers have no registry message list; persist updates through the recovered resume list.
       const doFlush = async (messagesToFlush = messageList ?? resumeMessageList, beforePersist = assertOwned) => {
         if (!messagesToFlush && processorDataParts.length) {
-          const invocation =
-            [...(contextMessageList?.get.all.db() ?? [])].reverse().find(hasCurrentRunInvocation) ??
-            [...(contextMessageList?.get.all.db() ?? [])].reverse().find(hasInvocation);
+          const invocation = [...(contextMessageList?.get.all.db() ?? [])].reverse().find(hasCurrentRunInvocation);
           if (invocation) {
             // Replayed context is not new output. Seed only the invocation that owns the
             // questions, so adding data parts marks that one message for persistence.
@@ -1842,9 +1840,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         }
         let flushedDataParts: typeof processorDataParts = [];
         if (messagesToFlush && processorDataParts.length) {
-          const invocation =
-            [...messagesToFlush.get.all.db()].reverse().find(hasCurrentRunInvocation) ??
-            [...messagesToFlush.get.all.db()].reverse().find(hasInvocation);
+          const invocation = [...messagesToFlush.get.all.db()].reverse().find(hasCurrentRunInvocation);
           if (invocation) {
             flushedDataParts = processorDataParts.splice(0);
             for (const part of flushedDataParts) {
@@ -2950,17 +2946,31 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       // Delegated identity is trusted only after it is tied to framework-persisted
       // suspension state. A pre-execution approval gate (`tool-gate`) must remain a fresh
       // dispatch unless its authenticated envelope explicitly establishes a delegated suspension.
+      const authenticatedDelegatedRunId =
+        typeof suspendRecord?.suspendedToolRunId === 'string' && suspendRecord.suspendedToolRunId.length > 0
+          ? suspendRecord.suspendedToolRunId
+          : typeof suspendRecord?.delegatedRunId === 'string' && suspendRecord.delegatedRunId.length > 0
+            ? suspendRecord.delegatedRunId
+            : undefined;
       const isPreExecutionApprovalGate =
         hasValidApprovalDecision &&
         suspendRecord?.approvalSource !== 'tool-execution' &&
-        typeof suspendRecord?.suspendedToolRunId !== 'string';
+        authenticatedDelegatedRunId === undefined;
       const needsRunIdLookup =
         isResumableTool && !isPreExecutionApprovalGate && (resumeData !== undefined || !!approvalGrant);
       // Nullish model data follows the framework resume path; false, 0, and empty strings remain valid model payloads.
       // A forwarded delegated decline always resolves from framework state (upstream #27374).
       const hasModelResumeData = resumeDataFromArgs != null && !isDelegatedDeclineResume;
       const resolvedSuspensionIdentity: ResolvedSuspendedToolIdentity | undefined = needsRunIdLookup
-        ? resolveFrameworkSuspendedToolIdentity({
+        ? ((authenticatedDelegatedRunId
+            ? {
+                toolCallId: metadataToolCallId,
+                toolName,
+                runId: authenticatedDelegatedRunId,
+                type: (isApprovalResume ? 'approval' : 'suspension') as 'approval' | 'suspension',
+              }
+            : undefined) ??
+          resolveFrameworkSuspendedToolIdentity({
             toolCallId,
             toolName,
             resumeSource: hasModelResumeData ? 'model' : 'framework',
@@ -2970,9 +2980,23 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             expectedType: isApprovalResume ? 'approval' : isResumingFromSuspension ? 'suspension' : undefined,
             suspendData,
             messages: messageList?.get.all.db() ?? [],
-          })
+          }))
         : undefined;
       const suspendedToolRunId = resolvedSuspensionIdentity?.runId;
+      // Fail closed if a resumable tool (`agent-*`/`workflow-*`) is resuming from suspension
+      // without resolving its target suspended run ID — never discard the original suspension
+      // metadata or fall through to a fresh delegation dispatch.
+      if (isResumableTool && isResumingFromSuspension && !suspendedToolRunId) {
+        const validationAbortSig = getRunAbortSignal();
+        return {
+          ...typedInput,
+          error: {
+            name: 'DurableResumeValidationError',
+            message: 'Durable delegated tool resume could not resolve the suspended target run',
+          },
+          ...runStopOf(validationAbortSig, validationAbortSig),
+        };
+      }
       // When the delegation tool is itself approval-gated, an `{ approved: true }`
       // resume is ambiguous: it can answer this step's pre-execution gate (execute
       // fresh) or a delegated approval raised mid-execution by the sub-agent. A
@@ -3011,7 +3035,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               })
             : undefined;
         const cleanupTarget = isResumableTool
-          ? (resolvedSuspensionIdentity ?? { toolCallId: metadataToolCallId, toolName })
+          ? resolvedSuspensionIdentity
           : (plainResumeIdentity ?? { toolCallId: metadataToolCallId, toolName });
         if (cleanupTarget) {
           await removeToolMetadata(
@@ -3104,10 +3128,17 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
 
       // A queued step must not start tool side effects after its run has stopped.
       if (toolAbortSignal?.aborted) {
+        ownership?.throwIfLost();
+        if (isExecutionFenceError(toolAbortSignal.reason)) throw toolAbortSignal.reason;
+        const retainedParts = allProcessorDataParts();
         return {
           ...typedInput,
+          args: cleanedArgs,
+          ...resumeTarget,
           result: TOOL_ABORT_NOTICE,
           aborted: true,
+          ...(approvalGrant ?? {}),
+          ...(retainedParts.length ? { processorDataParts: retainedParts } : {}),
           ...runStopOf(toolAbortSignal, abortEntrySignal),
         };
       }
@@ -3910,6 +3941,20 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                         await runFencedToClaim(claimFenceArgs(), () =>
                           suspendToolCall(data, options, assertSuspensionNotSuperseded),
                         );
+                      } catch (suspendError) {
+                        if (
+                          info.disposition === 'awaited' &&
+                          abortedInExecutionSuspend &&
+                          !isExecutionFenceError(suspendError)
+                        ) {
+                          const abortErr = new Error(
+                            suspendError instanceof Error ? suspendError.message : 'Background tool suspension aborted',
+                            { cause: suspendError },
+                          );
+                          abortErr.name = BACKGROUND_TASK_ABORTED_ERROR_NAME;
+                          throw abortErr;
+                        }
+                        throw suspendError;
                       } finally {
                         capturingBackgroundSuspension = undefined;
                         capturingDeferredBackgroundSuspension = prevDeferred;
@@ -4230,12 +4275,20 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       });
 
       if (bgOutcome.status !== 'sync') {
+        const throwIfExecutionFenceAbort = () => {
+          ownership?.throwIfLost();
+          const suspendReason = abortedInExecutionSuspend?.reason;
+          if (isExecutionFenceError(suspendReason)) throw suspendReason;
+          const toolReason = toolAbortSignal?.reason;
+          if (isExecutionFenceError(toolReason)) throw toolReason;
+        };
         if (bgOutcome.disposition === 'awaited') {
           let completedTask: Awaited<ReturnType<typeof bgOutcome.waitForCompletion>>;
           try {
             completedTask = await bgOutcome.waitForCompletion({ abortSignal: toolAbortSignal, includeSuspended: true });
           } catch (error) {
             if (isExecutionFenceError(error)) throw error;
+            throwIfExecutionFenceAbort();
             const liveSig = getRunAbortSignal();
             const abortedWait =
               (toolAbortSignal?.aborted && error === toolAbortSignal.reason) ||
@@ -4253,6 +4306,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               ...liveRunStop(),
             };
           }
+          ownership?.throwIfLost();
           if (completedTask.status === 'suspended') {
             // The task's executor requests parent suspension through the
             // native suspend callback before the background workflow records
@@ -4267,6 +4321,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             if (!wasSuspended) {
               const liveSigBeforeSuspend = getRunAbortSignal();
               if (toolAbortSignal?.aborted || liveSigBeforeSuspend?.aborted) {
+                throwIfExecutionFenceAbort();
                 const retainedParts = allProcessorDataParts();
                 return {
                   ...typedInput,
@@ -4282,6 +4337,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 await toolOptions.suspend?.(completedTask.suspendPayload, undefined);
               } catch (suspendError) {
                 if (isExecutionFenceError(suspendError)) throw suspendError;
+                throwIfExecutionFenceAbort();
                 const liveSigAfterSuspend = getRunAbortSignal();
                 if (abortedInExecutionSuspend || toolAbortSignal?.aborted || liveSigAfterSuspend?.aborted) {
                   const retainedParts = allProcessorDataParts();
@@ -4310,6 +4366,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             (completedTask.status === 'failed' || completedTask.status === 'cancelled') &&
             (abortedInExecutionSuspend || toolAbortSignal?.aborted || getRunAbortSignal()?.aborted)
           ) {
+            throwIfExecutionFenceAbort();
             const retainedParts = allProcessorDataParts();
             return {
               ...typedInput,
@@ -4609,6 +4666,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         if (liveScopeContext && liveScopeContext !== toolRequestContext) {
           restoreRunAgentScopes(liveScopeContext, effectiveScopeGrant(), true);
         }
+        if ((outcome.status === 'error' || outcome.status === 'aborted') && isExecutionFenceError(outcome.error)) {
+          throw outcome.error;
+        }
         if (outcome.status === 'error') {
           if (
             !(outcome.error instanceof DurableOutputProcessorError) &&
@@ -4813,11 +4873,12 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 }
               }
               const postTripwireAbortSignal = getRunAbortSignal();
+              const tripwireProcessorDataParts = allProcessorDataParts();
               return {
                 ...typedInput,
                 resultBlocked: true,
                 tripwire,
-                ...(processorDataParts.length ? { processorDataParts } : {}),
+                ...(tripwireProcessorDataParts.length ? { processorDataParts: tripwireProcessorDataParts } : {}),
                 ...runStopOf(postTripwireAbortSignal, postTripwireAbortSignal),
               };
             }
@@ -4995,16 +5056,19 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         }
         ownership?.throwIfLost();
         if (mappingFailure?.error === error) {
+          const mappingProcessorDataParts = allProcessorDataParts();
           return {
             ...typedInput,
             scopeGrant: effectiveScopeGrant(),
             mappingError: serializeError(error),
+            ...(mappingProcessorDataParts.length ? { processorDataParts: mappingProcessorDataParts } : {}),
             ...liveRunStop(),
           };
         }
-        // Output processor failures and authorization denials must fail the run
-        // instead of being serialized as recoverable tool errors.
+        // Execution-fence conflicts, output processor failures, and authorization denials
+        // must fail the run instead of being serialized as recoverable tool errors.
         if (
+          isExecutionFenceError(error) ||
           error instanceof DurableOutputProcessorError ||
           (error instanceof Error && error.name === 'FGADeniedError')
         ) {

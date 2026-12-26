@@ -9,6 +9,7 @@ import { EventEmitterPubSub } from '../../../../events/event-emitter';
 import { MastraTimeoutError } from '../../../../loop/timeout';
 import { Mastra } from '../../../../mastra';
 import { MockStore } from '../../../../storage';
+import { RunFenceConflictError } from '../../../../storage/run-fencing';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { MessageList } from '../../../message-list';
 import { createToolCallIdentityDigest } from '../../../tool-call-identity';
@@ -843,7 +844,8 @@ describe('durable tool-call remote abort listener', () => {
         },
         'response',
       );
-      let flushCalls = 0;
+      let sawSuspendMetadata = false;
+      let executeCount = 0;
       const entry = {
         runtimeBindingId: 'binding-live-bg-susp',
         messageList,
@@ -851,9 +853,10 @@ describe('durable tool-call remote abort listener', () => {
         backgroundTasksConfig: { enabled: true },
         saveQueueManager: {
           flushMessages: vi.fn(async () => {
-            flushCalls += 1;
-            if (flushCalls === 1) {
-              // Arm and abort live run signal during pre-suspension flush inside live awaited bg ctx.suspend():
+            const msg = messageList.get.all.db().find(m => m.id === 'msg-live-bg-susp');
+            // Trigger cancellation ONLY during the suspension flush (not the initial onExecution flush):
+            if (!sawSuspendMetadata && (msg?.content.metadata as any)?.suspendedTools?.['call-live-bg-susp']) {
+              sawSuspendMetadata = true;
               (entry as any).abortController = abortController;
               (entry as any).abortSignal = abortController.signal;
               abortController.abort(new Error('cancelled during live awaited bg suspend'));
@@ -863,8 +866,9 @@ describe('durable tool-call remote abort listener', () => {
         tools: {
           liveBgSusp: {
             id: 'liveBgSusp',
-            backgroundConfig: { enabled: true, defaultDisposition: 'awaited' as const },
+            backgroundConfig: { enabled: true, defaultDisposition: 'awaited' as const, maxRetries: 2 },
             execute: async (_args: unknown, ctx: any) => {
+              executeCount += 1;
               return await ctx.suspend({ reason: 'live-awaited-pause' });
             },
           },
@@ -893,6 +897,9 @@ describe('durable tool-call remote abort listener', () => {
           getState: async () => ({}),
           [PUBSUB_SYMBOL]: pubsub,
         });
+        expect(sawSuspendMetadata).toBe(true);
+        // Awaited cancellation during suspend must be non-retryable even with maxRetries: 2.
+        expect(executeCount).toBe(1);
         expect(suspend).not.toHaveBeenCalled();
         expect(output.error).toBeUndefined();
         expect(output.aborted).toBe(true);
@@ -1019,6 +1026,7 @@ describe('durable tool-call remote abort listener', () => {
         },
         'response',
       );
+      let sawAwaitedResultFlush = false;
       const awaitedEntry = {
         runtimeBindingId: 'binding-bg-awaited-late',
         messageList: awaitedList,
@@ -1026,8 +1034,16 @@ describe('durable tool-call remote abort listener', () => {
         backgroundTasksConfig: { enabled: true },
         saveQueueManager: {
           flushMessages: vi.fn(async () => {
-            (awaitedEntry as any).abortSignal = awaitedAbort.signal;
-            awaitedAbort.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 888 }));
+            const msg = awaitedList.get.all.db().find(m => m.id === 'msg-bg-awaited-late');
+            const invPart = msg?.content.parts?.find(
+              (p: any) => p?.type === 'tool-invocation' && p.toolInvocation?.toolCallId === 'call-bg-awaited-late',
+            ) as any;
+            // Fire total deadline ONLY during onResult reconciliation flush (after result is applied, not onExecution):
+            if (!sawAwaitedResultFlush && invPart?.toolInvocation?.state === 'result') {
+              sawAwaitedResultFlush = true;
+              (awaitedEntry as any).abortSignal = awaitedAbort.signal;
+              awaitedAbort.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 888 }));
+            }
           }),
         },
         tools: {
@@ -1043,9 +1059,22 @@ describe('durable tool-call remote abort listener', () => {
       } as unknown as RunRegistryEntry;
       globalRunRegistry.set(RUN_ID, awaitedEntry, mastra);
 
-      // 2) Deferred dispatch where total deadline fires right after dispatch:
+      // 2) Deferred dispatch where total deadline fires DURING dispatch (not pre-aborted):
       const deferredAbort = new AbortController();
-      deferredAbort.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 999 }));
+      let sawDeferredDispatch = false;
+      const origPublish = pubsub.publish.bind(pubsub);
+      const publishSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event) => {
+        const res = await origPublish(topic, event);
+        if (
+          !sawDeferredDispatch &&
+          (event as any)?.type === 'task.dispatch' &&
+          (event as any)?.data?.toolCallId === 'call-bg-deferred-late'
+        ) {
+          sawDeferredDispatch = true;
+          deferredAbort.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 999 }));
+        }
+        return res;
+      });
       try {
         const step = createDurableToolCallStep();
         const awaitedOut = await (step as any).execute({
@@ -1063,6 +1092,7 @@ describe('durable tool-call remote abort listener', () => {
           getState: async () => ({}),
           [PUBSUB_SYMBOL]: pubsub,
         });
+        expect(sawAwaitedResultFlush).toBe(true);
         expect(awaitedOut.result).toEqual({ ok: true });
         expect(awaitedOut.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 888 });
 
@@ -1103,8 +1133,12 @@ describe('durable tool-call remote abort listener', () => {
           getState: async () => ({}),
           [PUBSUB_SYMBOL]: pubsub,
         });
+        expect(sawDeferredDispatch).toBe(true);
+        expect(deferredOut.aborted).toBeUndefined();
+        expect(deferredOut.providerMetadata?.mastra?.backgroundTask?.status).toBe('running');
         expect(deferredOut.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 999 });
       } finally {
+        publishSpy.mockRestore();
         globalRunRegistry.delete(RUN_ID, mastra);
         await manager.shutdown();
         await pubsub.close();
@@ -1587,6 +1621,234 @@ describe('durable tool-call remote abort listener', () => {
             sharedCallId
           ]?.originRunId,
         ).toBe('run-plain-a');
+
+        // 5) Delegated fresh-turn resume authenticated by outer originRunId with distinct
+        //    delegatedRunId resolves and routes to the inner delegatedRunId (never executes fresh).
+        const delArgs = { prompt: 'continue child' };
+        const delDigest = createToolCallIdentityDigest({
+          toolCallId: 'call-delegated-outer',
+          toolName: 'agent-child',
+          args: delArgs,
+        });
+        const delegatedList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+        delegatedList.add(
+          {
+            id: 'msg-delegated-outer',
+            role: 'assistant',
+            createdAt: new Date(1000),
+            content: {
+              format: 2,
+              metadata: {
+                suspendedTools: {
+                  'call-delegated-outer': {
+                    version: 1,
+                    originRunId: 'outer-parent-run',
+                    runId: 'outer-parent-run',
+                    delegatedRunId: 'inner-child-run',
+                    iterationCount: 0,
+                    stepId: 'durable-tool-call',
+                    toolCallId: 'call-delegated-outer',
+                    toolName: 'agent-child',
+                    identityDigest: delDigest,
+                    type: 'suspension',
+                  },
+                },
+              },
+              parts: [
+                {
+                  type: 'tool-invocation',
+                  toolInvocation: {
+                    state: 'call',
+                    toolCallId: 'call-delegated-outer',
+                    toolName: 'agent-child',
+                    args: delArgs,
+                  },
+                },
+              ],
+            },
+          },
+          'memory',
+        );
+        const childCalls: any[] = [];
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-delegated-outer',
+          messageList: delegatedList,
+          saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+          tools: {
+            'agent-child': {
+              id: 'agent-child',
+              execute: async (received: any) => {
+                childCalls.push(received);
+                return 'resumed-child-ok';
+              },
+            },
+          },
+          model: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        const delOut = await (step as any).execute({
+          inputData: {
+            toolCallId: 'fresh-delegated-call-id',
+            toolName: 'agent-child',
+            args: {
+              ...delArgs,
+              suspendedToolCallId: 'call-delegated-outer',
+              suspendedToolRunId: 'outer-parent-run',
+              resumeData: { step: 2 },
+            },
+          },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-delegated-outer',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(delOut.result).toBe('resumed-child-ok');
+        expect(childCalls).toHaveLength(1);
+        expect(childCalls[0].suspendedToolRunId).toBe('inner-child-run');
+        expect(
+          (delegatedList.get.all.db().find(m => m.id === 'msg-delegated-outer')?.content.metadata as any)
+            ?.suspendedTools,
+        ).toBeUndefined();
+
+        // 6) Cancellation after approval cleanup (during onInputAvailable) preserves approvalGrant & resumeTarget.
+        const postCleanupAbort = new AbortController();
+        const postCleanupDigest = createToolCallIdentityDigest({
+          toolCallId: 'call-approved-abort',
+          toolName: 'approvedAbortTool',
+          args: {},
+        });
+        const postCleanupList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+        postCleanupList.add(
+          {
+            id: 'msg-approved-abort',
+            role: 'assistant',
+            createdAt: new Date(1000),
+            content: {
+              format: 2,
+              metadata: {
+                pendingToolApprovals: {
+                  'call-approved-abort': {
+                    version: 1,
+                    originRunId: RUN_ID,
+                    runId: RUN_ID,
+                    stepId: 'durable-tool-call',
+                    toolCallId: 'call-approved-abort',
+                    toolName: 'approvedAbortTool',
+                    identityDigest: postCleanupDigest,
+                    type: 'approval',
+                    approvalSource: 'tool-gate',
+                  },
+                },
+              },
+              parts: [
+                {
+                  type: 'tool-invocation',
+                  toolInvocation: {
+                    state: 'call',
+                    toolCallId: 'call-approved-abort',
+                    toolName: 'approvedAbortTool',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          },
+          'memory',
+        );
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-approved-abort',
+          abortController: postCleanupAbort,
+          abortSignal: postCleanupAbort.signal,
+          messageList: postCleanupList,
+          saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+          tools: {
+            approvedAbortTool: {
+              id: 'approvedAbortTool',
+              onInputAvailable: async () => {
+                postCleanupAbort.abort(new Error('cancelled after approval cleanup'));
+              },
+              execute: async () => 'must-not-run',
+            },
+          },
+          model: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        const approvedAbortOut = await (step as any).execute({
+          inputData: { toolCallId: 'call-approved-abort', toolName: 'approvedAbortTool', args: {} },
+          resumeData: { approved: true, reason: 'confirmed' },
+          suspendData: {
+            version: 1,
+            type: 'approval',
+            approvalSource: 'tool-gate',
+            runId: RUN_ID,
+            iterationCount: 0,
+            stepId: 'durable-tool-call',
+            toolCallId: 'call-approved-abort',
+            toolName: 'approvedAbortTool',
+            args: {},
+            identityDigest: postCleanupDigest,
+          },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-approved-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(approvedAbortOut.aborted).toBe(true);
+        expect(approvedAbortOut.runAborted).toBe(true);
+        expect(approvedAbortOut.approval).toEqual({ id: 'call-approved-abort', approved: true, reason: 'confirmed' });
+
+        // 7) Execution-fence conflict (`RunFenceConflictError`) thrown during tool execution under live abort
+        //    must rethrow out of the step instead of being swallowed into `{ error }` or `{ aborted: true }`.
+        const fenceAbort = new AbortController();
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-fence-rethrow',
+          tools: {
+            fenceConflictTool: {
+              id: 'fenceConflictTool',
+              execute: async () => {
+                (globalRunRegistry.get(RUN_ID) as any).abortSignal = fenceAbort.signal;
+                fenceAbort.abort(new Error('concurrent abort'));
+                throw new RunFenceConflictError('run fenced by successor');
+              },
+            },
+          },
+          model: {},
+          saveQueueManager: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        await expect(
+          (step as any).execute({
+            inputData: { toolCallId: 'call-fence-rethrow', toolName: 'fenceConflictTool', args: {} },
+            suspend: vi.fn(),
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-fence-rethrow',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          }),
+        ).rejects.toThrow(RunFenceConflictError);
       } finally {
         globalRunRegistry.delete(RUN_ID);
         await pubsub.close();

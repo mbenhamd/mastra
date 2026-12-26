@@ -10,6 +10,9 @@
  */
 export const BACKGROUND_TASK_WORKFLOW_ID = '__background-task';
 
+/** Non-retryable abort error raised when an awaited background tool's foreground run cancels mid-suspend. */
+export const BACKGROUND_TASK_ABORTED_ERROR_NAME = 'BackgroundTaskAbortedError';
+
 /** Path of the attempt step (inside the attempt loop) in a stored run's steps. */
 export const RUN_ATTEMPT_STEP_PATH = `${BACKGROUND_TASK_WORKFLOW_ID}__attempt.run-attempt`;
 

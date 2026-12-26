@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isExecutionFenceError } from '../agent/durable/execution-fence';
 import { TOOL_PERMISSION_DENIED_ERROR_NAME } from '../agent/tool-permission-prefilter';
 import { resolveSuspendedToolRunId } from '../agent/utils';
 import { InternalSpans } from '../observability';
@@ -10,6 +11,7 @@ import { BACKGROUND_TASK_SHUTDOWN_ABORT_MESSAGE } from './shutdown';
 import { BACKGROUND_TASK_REQUIRES_PERMISSION_HOOK_KEY } from './types';
 import type { BackgroundTaskStatus } from './types';
 import {
+  BACKGROUND_TASK_ABORTED_ERROR_NAME,
   BACKGROUND_TASK_WORKFLOW_ID,
   nextAttemptStart,
   suspendEnvelope,
@@ -17,7 +19,7 @@ import {
   unwrapSuspendData,
 } from './workflow-id';
 
-export { BACKGROUND_TASK_WORKFLOW_ID } from './workflow-id';
+export { BACKGROUND_TASK_ABORTED_ERROR_NAME, BACKGROUND_TASK_WORKFLOW_ID } from './workflow-id';
 
 const inputSchema = z.object({ taskId: z.string() });
 
@@ -377,17 +379,44 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
           // Shutdown aborts are local process teardown, not task timeouts.
           manager.deregisterTaskContext(taskId);
           outcome = 'cancelled';
+        } else if (error?.name === BACKGROUND_TASK_ABORTED_ERROR_NAME) {
+          // An awaited background task's foreground run cancelled while suspending:
+          // cancel the task cleanly without retrying side effects or invoking failure hooks.
+          const marked = await storage.updateTask(
+            taskId,
+            {
+              status: 'cancelled',
+              completedAt: new Date(),
+              ownerId: undefined,
+              leaseExpiresAt: undefined,
+            },
+            { expectedStatus: 'running', expectedOwnerId: manager.ownerId },
+          );
+          if (marked) {
+            const cancelledTask = await storage.getTask(taskId);
+            if (cancelledTask) await manager.publishLifecycleEvent('task.cancelled', cancelledTask);
+          }
+          manager.deregisterTaskContext(taskId);
+          outcome = 'cancelled';
         } else if (
           abortController.signal.aborted ||
           error?.message === 'Task cancelled' ||
           error?.message?.startsWith('Task timed out after ')
         ) {
           outcome = 'timed_out';
-        } else if (error?.name === 'FGADeniedError' || error?.name === TOOL_PERMISSION_DENIED_ERROR_NAME) {
-          // Authorization denials are non-retryable — retrying cannot succeed
-          // and would just burn attempts before surfacing the denial.
+        } else if (
+          error?.name === 'FGADeniedError' ||
+          error?.name === TOOL_PERMISSION_DENIED_ERROR_NAME ||
+          isExecutionFenceError(error)
+        ) {
+          // Authorization denials and execution-fence losses are non-retryable — retrying
+          // cannot succeed and would just burn attempts or repeat side effects.
           outcome = 'failed';
-          attemptError = { name: error.name, message: error?.message ?? 'Authorization denied', stack: error?.stack };
+          attemptError = {
+            name: error?.name,
+            message: error?.message ?? 'Non-retryable task failure',
+            stack: error?.stack,
+          };
         } else {
           outcome = 'retry';
           attemptError = { message: error?.message ?? 'Unknown error', stack: error?.stack };
