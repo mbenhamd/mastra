@@ -5,6 +5,11 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BackgroundTaskManager } from '../../../../background-tasks/manager';
+import {
+  suspendEnvelope,
+  suspendedToolRunIdFromSuspendData,
+  toolSuspendPayload,
+} from '../../../../background-tasks/workflow-id';
 import { EventEmitterPubSub } from '../../../../events/event-emitter';
 import { applyBackgroundToolResult } from '../../../../loop/shared/steps/background-task-result-core';
 import { MastraTimeoutError } from '../../../../loop/timeout';
@@ -3091,6 +3096,328 @@ describe('durable tool-call remote abort listener', () => {
           expect(mappedOrigTool?.toolInvocation?.result).toBe('auth-target-settled');
           expect(mappedFreshTool?.providerMetadata?.mastra?.backgroundTask?.status).toBe('completed');
           expect(mappedFreshTool?.toolInvocation?.result).toBe('auth-target-settled');
+
+          // 16) Verify:
+          //     (a) foreign-primary-only list never overwrites the unrelated task's invocation;
+          //     (b) authenticated target carrying prior background task T1 is settled by fresh-turn task T2;
+          //     (c) normal 'running' placeholder commit in llm-mapping scopes to resumeTargetMessageId
+          //         and preserves a newer unrelated dispatch reusing the same call ID;
+          //     (d) suspendEnvelope preserves primitive & array payloads beside bridged child runId;
+          //     (e) fresh-turn resume reusing the original toolCallId retains resumeTargetMessageId.
+          const foreignOnlyList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          foreignOnlyList.add(
+            {
+              id: 'msg-foreign-only',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'result',
+                      toolCallId: 'call-reused-primary',
+                      toolName: 'boundTool',
+                      args: {},
+                      result: 'keep-foreign-result',
+                    },
+                    providerMetadata: {
+                      mastra: { backgroundTask: { taskId: 'foreign-task-1', status: 'completed' } },
+                    } as any,
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          await applyBackgroundToolResult({
+            params: {
+              status: 'completed',
+              result: 'new-task-result',
+              toolCallId: 'call-reused-primary',
+              toolName: 'boundTool',
+              runId: RUN_ID,
+              taskId: 'new-task-2',
+            },
+            currentRunId: RUN_ID,
+            hasResumeData: false,
+            args: {},
+            messageList: foreignOnlyList,
+            baseProviderMetadata: undefined,
+            flush: vi.fn(async () => {}),
+          });
+          const untouchedForeign = foreignOnlyList.get.all
+            .db()
+            .find(m => m.id === 'msg-foreign-only')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(untouchedForeign?.providerMetadata?.mastra?.backgroundTask?.taskId).toBe('foreign-task-1');
+          expect(untouchedForeign?.toolInvocation?.result).toBe('keep-foreign-result');
+
+          // (b) Authenticated target with prior suspended task T1 settled by new fresh-turn task T2:
+          const t1t2List = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          t1t2List.add(
+            {
+              id: 'msg-t1-orig',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'result',
+                      toolCallId: 'call-t1',
+                      toolName: 'boundTool',
+                      args: {},
+                      result: { status: 'running', taskId: 'T1' },
+                    },
+                    providerMetadata: {
+                      mastra: { backgroundTask: { taskId: 'T1', status: 'running' } },
+                    } as any,
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          t1t2List.add(
+            {
+              id: 'msg-t2-user',
+              role: 'user',
+              createdAt: new Date(1500),
+              content: { format: 2, parts: [{ type: 'text', text: 'resume' }] },
+            },
+            'input',
+          );
+          t1t2List.add(
+            {
+              id: 'msg-t2-new',
+              role: 'assistant',
+              createdAt: new Date(2000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-t2',
+                      toolName: 'boundTool',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          await applyBackgroundToolResult({
+            params: {
+              status: 'completed',
+              result: 't2-settled',
+              toolCallId: 'call-t2',
+              toolName: 'boundTool',
+              runId: RUN_ID,
+              taskId: 'T2',
+            },
+            currentRunId: RUN_ID,
+            hasResumeData: true,
+            args: {},
+            messageList: t1t2List,
+            baseProviderMetadata: undefined,
+            resumeTargetToolCallId: 'call-t1',
+            resumeTargetMessageId: 'msg-t1-orig',
+            flush: vi.fn(async () => {}),
+          });
+          const settledT1 = t1t2List.get.all
+            .db()
+            .find(m => m.id === 'msg-t1-orig')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(settledT1?.providerMetadata?.mastra?.backgroundTask).toEqual({ taskId: 'T2', status: 'completed' });
+          expect(settledT1?.toolInvocation?.result).toBe('t2-settled');
+
+          // (c) Normal 'running' placeholder commit in llm-mapping with newer unrelated message in snapshot:
+          const runningSnapList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          runningSnapList.add(
+            {
+              id: 'msg-auth-still-running',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-shared-running',
+                      toolName: 'boundTool',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          runningSnapList.add(
+            {
+              id: 'msg-u1',
+              role: 'user',
+              createdAt: new Date(1200),
+              content: { format: 2, parts: [{ type: 'text', text: 'turn 2' }] },
+            },
+            'input',
+          );
+          runningSnapList.add(
+            {
+              id: 'msg-unrelated-newer-running',
+              role: 'assistant',
+              createdAt: new Date(1500),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'result',
+                      toolCallId: 'call-shared-running',
+                      toolName: 'boundTool',
+                      args: {},
+                      result: 'keep-newer-unrelated',
+                    },
+                    providerMetadata: {
+                      mastra: { backgroundTask: { taskId: 'unrelated-task-777', status: 'completed' } },
+                    } as any,
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          runningSnapList.add(
+            {
+              id: 'msg-u2',
+              role: 'user',
+              createdAt: new Date(1800),
+              content: { format: 2, parts: [{ type: 'text', text: 'turn 3' }] },
+            },
+            'input',
+          );
+          runningSnapList.add(
+            {
+              id: 'msg-fresh-still-running',
+              role: 'assistant',
+              createdAt: new Date(2000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-shared-running',
+                      toolName: 'boundTool',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          const runningSnap = runningSnapList.serialize();
+          const runningLiveList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          globalRunRegistry.set(
+            RUN_ID,
+            {
+              runtimeBindingId: 'binding-mapping-running',
+              messageList: runningLiveList,
+              saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+              tools: { boundTool: { id: 'boundTool' } },
+              model: wfStubModel,
+              outputProcessors: [],
+              processorStates: new Map(),
+            } as unknown as RunRegistryEntry,
+            bgMastra,
+          );
+          const runningStateStore: Record<string, unknown> = { messageListState: runningSnap };
+          await (mappingStep as any).execute({
+            inputData: {
+              runId: RUN_ID,
+              agentId: 'agent-1',
+              messageId: 'msg-fresh-still-running',
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+              llmOutput: {
+                messageListState: runningSnap,
+                stepResult: { reason: 'tool-calls', isContinued: true },
+                toolCalls: [{ toolCallId: 'call-shared-running', toolName: 'boundTool', args: {} }],
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+              toolResults: [
+                {
+                  toolCallId: 'call-shared-running',
+                  toolName: 'boundTool',
+                  args: {},
+                  resumeTargetToolCallId: 'call-shared-running',
+                  resumeTargetMessageId: 'msg-auth-still-running',
+                  result: { status: 'running', taskId: 'task-running-new' },
+                  providerMetadata: {
+                    mastra: { backgroundTask: { taskId: 'task-running-new', status: 'running' } },
+                  },
+                },
+              ],
+            },
+            mastra: bgMastra,
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-mapping-running',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => runningStateStore,
+            setState: async (next: Record<string, unknown>) => {
+              Object.assign(runningStateStore, next);
+            },
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          const mappedAuthRunning = runningLiveList.get.all
+            .db()
+            .find(m => m.id === 'msg-auth-still-running')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          const mappedUnrelatedRunning = runningLiveList.get.all
+            .db()
+            .find(m => m.id === 'msg-unrelated-newer-running')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          const mappedFreshRunning = runningLiveList.get.all
+            .db()
+            .find(m => m.id === 'msg-fresh-still-running')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(mappedAuthRunning?.providerMetadata?.mastra?.backgroundTask).toEqual({
+            taskId: 'task-running-new',
+            status: 'running',
+          });
+          expect(mappedFreshRunning?.providerMetadata?.mastra?.backgroundTask).toEqual({
+            taskId: 'task-running-new',
+            status: 'running',
+          });
+          expect(mappedUnrelatedRunning?.providerMetadata?.mastra?.backgroundTask).toEqual({
+            taskId: 'unrelated-task-777',
+            status: 'completed',
+          });
+          expect(mappedUnrelatedRunning?.toolInvocation?.result).toBe('keep-newer-unrelated');
+
+          // (d) suspendEnvelope preserves primitive & array payloads alongside bridged child runId:
+          const primEnv = suspendEnvelope('confirm-step', { ownerId: 'w1', startedAt: 10 }, 'child-wf-run-1');
+          expect(toolSuspendPayload(primEnv)).toBe('confirm-step');
+          expect(suspendedToolRunIdFromSuspendData(primEnv)).toBe('child-wf-run-1');
+          const arrEnv = suspendEnvelope(['item-1', 'item-2'], { ownerId: 'w1', startedAt: 11 }, 'child-wf-run-2');
+          expect(toolSuspendPayload(arrEnv)).toEqual(['item-1', 'item-2']);
+          expect(suspendedToolRunIdFromSuspendData(arrEnv)).toBe('child-wf-run-2');
         } finally {
           globalRunRegistry.delete(RUN_ID, bgMastra);
           await bgMgr.shutdown();

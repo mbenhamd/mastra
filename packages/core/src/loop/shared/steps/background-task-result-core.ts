@@ -91,17 +91,20 @@ export async function applyBackgroundToolResult(deps: {
   const failed = params.status === 'failed';
   const terminalStatus = failed ? 'failed' : 'completed';
   const targetToolCallId =
-    deps.resumeTargetToolCallId && deps.resumeTargetToolCallId !== params.toolCallId
+    deps.resumeTargetToolCallId &&
+    (deps.resumeTargetToolCallId !== params.toolCallId || deps.resumeTargetMessageId !== undefined)
       ? deps.resumeTargetToolCallId
       : undefined;
 
   let primaryExists = false;
   let primaryForeignSeen = false;
   let primaryAlreadyTerminal = false;
-  let primaryMatchedMessageId: string | undefined;
+  let primaryExactMessageId: string | undefined;
+  let primaryUnmarkedMessageId: string | undefined;
   let targetExists = false;
   let targetAlreadyTerminal = false;
-  let targetMatchedMessageId: string | undefined;
+  let targetExactMessageId: string | undefined;
+  let targetFallbackMessageId: string | undefined;
   // Walk newest-first so we bind writes to the matching message without
   // touching an unrelated newer dispatch that reused the same toolCallId.
   const messages = messageList.get.all.db();
@@ -111,7 +114,17 @@ export async function applyBackgroundToolResult(deps: {
     for (const part of message.content.parts) {
       if (part.type !== 'tool-invocation') continue;
       const partToolCallId = part.toolInvocation?.toolCallId;
-      const isPrimary = partToolCallId === params.toolCallId;
+      const isAuthenticatedTargetMessage =
+        targetToolCallId !== undefined &&
+        partToolCallId === targetToolCallId &&
+        deps.resumeTargetMessageId !== undefined &&
+        message.id === deps.resumeTargetMessageId;
+      // When a fresh-turn resume reuses the original toolCallId on a new assistant
+      // message, keep the authenticated older message reserved for the target update
+      // so both invocations settle independently.
+      const isPrimary =
+        partToolCallId === params.toolCallId &&
+        !(targetToolCallId === params.toolCallId && isAuthenticatedTargetMessage);
       const isTarget =
         targetToolCallId !== undefined &&
         partToolCallId === targetToolCallId &&
@@ -120,35 +133,56 @@ export async function applyBackgroundToolResult(deps: {
       const backgroundTask = (part.providerMetadata as any)?.mastra?.backgroundTask as
         | { taskId?: string; status?: string }
         | undefined;
-      // A part whose taskId differs belongs to a DIFFERENT dispatch — typically
-      // an earlier (or newer) turn's invocation loaded from memory, because
-      // providers reuse tool-call ids (e.g. `call_0`) across turns and this
-      // scan covers the whole thread history on both engines. Skip it; it is
-      // neither a conflict nor a valid write target for this task.
-      if (backgroundTask && backgroundTask.taskId !== params.taskId) {
-        if (isPrimary) primaryForeignSeen = true;
-        continue;
-      }
+      const isForeignTask = Boolean(backgroundTask && backgroundTask.taskId !== params.taskId);
       if (isPrimary) {
-        primaryExists = true;
-        primaryMatchedMessageId ??= message.id;
+        // A part whose taskId differs belongs to a DIFFERENT dispatch — typically
+        // an earlier (or newer) turn's invocation loaded from memory, because
+        // providers reuse tool-call ids (e.g. `call_0`) across turns and this
+        // scan covers the whole thread history on both engines. Skip it; it is
+        // neither a conflict nor a valid write target for this task.
+        if (isForeignTask) {
+          primaryForeignSeen = true;
+        } else {
+          primaryExists = true;
+          if (backgroundTask && backgroundTask.taskId === params.taskId) {
+            primaryExactMessageId ??= message.id;
+            if (backgroundTask.status === 'completed' || backgroundTask.status === 'failed') {
+              if (backgroundTask.status !== terminalStatus) {
+                throw new Error(
+                  `Background task status conflict for task "${params.taskId}": expected "${terminalStatus}", found "${backgroundTask.status}"`,
+                );
+              }
+              primaryAlreadyTerminal = true;
+            }
+          } else {
+            primaryUnmarkedMessageId ??= message.id;
+          }
+        }
       }
       if (isTarget) {
+        // An authenticated target message may still carry the earlier suspended
+        // background task's placeholder (T1) while this fresh-turn resume runs
+        // under a new taskId (T2); never skip the authenticated target as foreign.
+        if (isForeignTask && !isAuthenticatedTargetMessage) continue;
         targetExists = true;
-        targetMatchedMessageId ??= message.id;
-      }
-      if (!backgroundTask) continue;
-      if (backgroundTask.status === 'completed' || backgroundTask.status === 'failed') {
-        if (backgroundTask.status !== terminalStatus) {
-          throw new Error(
-            `Background task status conflict for task "${params.taskId}": expected "${terminalStatus}", found "${backgroundTask.status}"`,
-          );
+        if (backgroundTask && backgroundTask.taskId === params.taskId) {
+          targetExactMessageId ??= message.id;
+          if (backgroundTask.status === 'completed' || backgroundTask.status === 'failed') {
+            if (backgroundTask.status !== terminalStatus) {
+              throw new Error(
+                `Background task status conflict for task "${params.taskId}": expected "${terminalStatus}", found "${backgroundTask.status}"`,
+              );
+            }
+            targetAlreadyTerminal = true;
+          }
+        } else {
+          targetFallbackMessageId ??= message.id;
         }
-        if (isPrimary) primaryAlreadyTerminal = true;
-        if (isTarget) targetAlreadyTerminal = true;
       }
     }
   }
+  const primaryMatchedMessageId = primaryExactMessageId ?? primaryUnmarkedMessageId;
+  const targetMatchedMessageId = targetExactMessageId ?? targetFallbackMessageId;
   if (
     (primaryAlreadyTerminal || targetAlreadyTerminal) &&
     (!primaryExists || primaryAlreadyTerminal) &&
@@ -229,11 +263,15 @@ export async function applyBackgroundToolResult(deps: {
       },
     },
   };
+  // When only a foreign dispatch exists for params.toolCallId, never fall back
+  // to an unscoped update that would overwrite the foreign task's invocation.
   const updated = primaryAlreadyTerminal
     ? true
-    : primaryForeignSeen && primaryMatchedMessageId !== undefined
-      ? messageList.updateToolInvocation(primaryPart, primaryMeta, { messageId: primaryMatchedMessageId })
-      : messageList.updateToolInvocation(primaryPart, primaryMeta);
+    : primaryForeignSeen && !primaryExists
+      ? false
+      : primaryMatchedMessageId !== undefined
+        ? messageList.updateToolInvocation(primaryPart, primaryMeta, { messageId: primaryMatchedMessageId })
+        : messageList.updateToolInvocation(primaryPart, primaryMeta);
 
   const updatedTarget = !targetToolCallId
     ? false
@@ -271,24 +309,63 @@ export async function applyBackgroundToolResult(deps: {
   // Fallback: no matching tool-invocation was found in the current message
   // list (can happen if the initial run's message list was cleared, e.g.
   // because the task completed after the process restarted and hooks were
-  // reattached without the original call). Append a standalone tool message
+  // reattached without the original call). Append a standalone message
   // so memory still records the result, even if it means a duplicate entry
-  // for that toolCallId.
+  // for that toolCallId. When a foreign task already owns `params.toolCallId`
+  // in `messageList`, append an unmerged assistant invocation directly so
+  // `MessageList.add` cannot merge a `role: 'tool'` result into the foreign turn.
   if (!updated && !updatedTarget) {
-    if (params.runId !== deps.currentRunId || deps.hasResumeData) {
+    if (primaryForeignSeen) {
+      messageList.add(
+        [
+          {
+            id: deps.generateId?.() ?? globalThis.crypto.randomUUID(),
+            role: 'assistant' as const,
+            createdAt: new Date(),
+            content: {
+              format: 2 as const,
+              parts: [primaryPart],
+              metadata: primaryMeta,
+            },
+          },
+        ],
+        'response',
+        { merge: false },
+      );
+    } else {
+      if (params.runId !== deps.currentRunId || deps.hasResumeData) {
+        messageList.add(
+          [
+            {
+              role: 'tool' as const,
+              type: 'tool-call',
+              id: deps.generateId?.() ?? globalThis.crypto.randomUUID(),
+              createdAt: new Date(),
+              content: [
+                {
+                  type: 'tool-call' as const,
+                  toolCallId: params.toolCallId,
+                  toolName: params.toolName,
+                  args: transformed.transcriptArgs,
+                },
+              ],
+            },
+          ],
+          'response',
+        );
+      }
       messageList.add(
         [
           {
             role: 'tool' as const,
-            type: 'tool-call',
-            id: deps.generateId?.() ?? globalThis.crypto.randomUUID(),
-            createdAt: new Date(),
             content: [
               {
-                type: 'tool-call' as const,
+                type: 'tool-result' as const,
                 toolCallId: params.toolCallId,
                 toolName: params.toolName,
-                args: transformed.transcriptArgs,
+                result: storedToolResult(transformed.transcriptResult),
+                isError: failed,
+                providerOptions: providerMetadata,
               },
             ],
           },
@@ -296,24 +373,6 @@ export async function applyBackgroundToolResult(deps: {
         'response',
       );
     }
-    messageList.add(
-      [
-        {
-          role: 'tool' as const,
-          content: [
-            {
-              type: 'tool-result' as const,
-              toolCallId: params.toolCallId,
-              toolName: params.toolName,
-              result: storedToolResult(transformed.transcriptResult),
-              isError: failed,
-              providerOptions: providerMetadata,
-            },
-          ],
-        },
-      ],
-      'response',
-    );
   }
 
   await deps.flush();

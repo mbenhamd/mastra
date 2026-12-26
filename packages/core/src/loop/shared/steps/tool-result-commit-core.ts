@@ -333,6 +333,8 @@ export function commitToolResult(deps: {
   messageList: MessageList;
   outcome: ToolResultCommitOutcome;
   toolCallId: string;
+  /** Optional assistant message ID to scope the update when a call ID is reused across turns. */
+  messageId?: string;
   toolName: string;
   toolArgs: unknown;
   /** Approval decision for an approved approval-gated tool, preserved so it
@@ -346,9 +348,10 @@ export function commitToolResult(deps: {
 }): boolean {
   const { messageList, outcome } = deps;
   const toolName = sanitizeToolName(deps.toolName);
+  const updateOptions = deps.messageId !== undefined ? { messageId: deps.messageId } : undefined;
 
   if (outcome.kind === 'denied') {
-    return messageList.updateToolInvocation({
+    const deniedPart = {
       type: 'tool-invocation' as const,
       toolInvocation: {
         state: 'output-denied' as const,
@@ -357,13 +360,16 @@ export function commitToolResult(deps: {
         args: deps.toolArgs,
         approval: outcome.approval,
       },
-    });
+    };
+    return updateOptions
+      ? messageList.updateToolInvocation(deniedPart, undefined, updateOptions)
+      : messageList.updateToolInvocation(deniedPart);
   }
 
   // Nullish, not truthy: a failure-hook may deliberately replace the error
   // text with an empty string, and that replacement must survive the commit.
   const errorText = outcome.kind === 'error' ? (outcome.errorText ?? 'Tool execution failed') : undefined;
-  const updated = messageList.updateToolInvocation({
+  const resolvedPart = {
     type: 'tool-invocation' as const,
     toolInvocation: {
       ...(outcome.kind === 'error'
@@ -379,7 +385,10 @@ export function commitToolResult(deps: {
       ...(deps.approval ? { approval: deps.approval } : {}),
     },
     ...(deps.providerMetadata ? { providerMetadata: deps.providerMetadata } : {}),
-  });
+  };
+  const updated = updateOptions
+    ? messageList.updateToolInvocation(resolvedPart, undefined, updateOptions)
+    : messageList.updateToolInvocation(resolvedPart);
 
   if (!updated && deps.fallbackAppend) {
     messageList.add(

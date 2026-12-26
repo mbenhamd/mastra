@@ -534,9 +534,17 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
         const persistPart = (
           part: Parameters<typeof rest.messageList.updateToolInvocation>[0],
           replaceArgs = false,
+          targetMessageId?: string,
         ) => {
-          const updated = replaceArgs
-            ? rest.messageList.updateToolInvocation(part, undefined, { replaceArgs: true })
+          const updateOpts =
+            replaceArgs || targetMessageId !== undefined
+              ? {
+                  ...(replaceArgs ? { replaceArgs: true } : {}),
+                  ...(targetMessageId !== undefined ? { messageId: targetMessageId } : {}),
+                }
+              : undefined;
+          const updated = updateOpts
+            ? rest.messageList.updateToolInvocation(part, undefined, updateOpts)
             : rest.messageList.updateToolInvocation(part);
           if (!updated) {
             rest.messageList.add(
@@ -551,28 +559,69 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           }
         };
         const resolvedToolCallId = toolCall.resumeTargetToolCallId ?? toolCall.toolCallId;
+        const resolvedTargetMessageId = toolCall.resumeTargetMessageId;
+        const hasDistinctTarget =
+          resolvedToolCallId !== toolCall.toolCallId ||
+          (resolvedTargetMessageId !== undefined && resolvedTargetMessageId !== initialResult.messageId);
+        const runningBgTask = (
+          resolvedPart.providerMetadata as
+            | { mastra?: { backgroundTask?: { taskId?: string; status?: string } } }
+            | undefined
+        )?.mastra?.backgroundTask;
+        // Recheck immediately before persisting a 'running' background placeholder:
+        // a fast task may have already settled into messageList while output mapping ran.
+        const isAlreadyTerminalInMessageList = (callId: string, scopedMessageId?: string): boolean => {
+          if (runningBgTask?.status !== 'running' || !runningBgTask.taskId) return false;
+          for (const msg of rest.messageList.get.all.db()) {
+            if (msg.role !== 'assistant' || !msg.content?.parts) continue;
+            if (scopedMessageId !== undefined && msg.id !== scopedMessageId) continue;
+            for (const part of msg.content.parts) {
+              if (part.type !== 'tool-invocation' || part.toolInvocation?.toolCallId !== callId) continue;
+              const bg = (
+                part.providerMetadata as { mastra?: { backgroundTask?: { taskId?: string; status?: string } } }
+              )?.mastra?.backgroundTask;
+              if (bg?.taskId === runningBgTask.taskId && (bg.status === 'completed' || bg.status === 'failed')) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
         const hasVerifiedApprovedArgs = toolCall.approvedArgs !== undefined;
-        persistPart(
-          {
-            ...resolvedPart,
-            toolInvocation: {
-              ...resolvedPart.toolInvocation,
-              toolCallId: resolvedToolCallId,
-              ...(hasVerifiedApprovedArgs ? { args: toolCall.approvedArgs } : {}),
+        if (!isAlreadyTerminalInMessageList(resolvedToolCallId, resolvedTargetMessageId)) {
+          persistPart(
+            {
+              ...resolvedPart,
+              toolInvocation: {
+                ...resolvedPart.toolInvocation,
+                toolCallId: resolvedToolCallId,
+                ...(hasVerifiedApprovedArgs ? { args: toolCall.approvedArgs } : {}),
+              },
             },
-          },
-          hasVerifiedApprovedArgs,
-        );
+            hasVerifiedApprovedArgs,
+            resolvedTargetMessageId,
+          );
+        }
 
-        if (resolvedToolCallId !== toolCall.toolCallId) {
-          const { approval: _approval, ...syntheticInvocation } = resolvedPart.toolInvocation;
-          persistPart({
-            ...resolvedPart,
-            toolInvocation: {
-              ...syntheticInvocation,
-              toolCallId: toolCall.toolCallId,
-            },
-          });
+        if (hasDistinctTarget) {
+          const currentMessageScope =
+            resolvedTargetMessageId !== undefined && resolvedTargetMessageId !== initialResult.messageId
+              ? initialResult.messageId
+              : undefined;
+          if (!isAlreadyTerminalInMessageList(toolCall.toolCallId, currentMessageScope)) {
+            const { approval: _approval, ...syntheticInvocation } = resolvedPart.toolInvocation;
+            persistPart(
+              {
+                ...resolvedPart,
+                toolInvocation: {
+                  ...syntheticInvocation,
+                  toolCallId: toolCall.toolCallId,
+                },
+              },
+              false,
+              currentMessageScope,
+            );
+          }
         }
       };
 

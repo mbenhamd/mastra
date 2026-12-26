@@ -161,14 +161,14 @@ export function createDurableLLMMappingStep() {
         }
         registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
       }
-      const terminalBackgroundParts = new Map<
-        string,
-        {
-          restore: (list: MessageList) => void;
-          restoreAs: (list: MessageList, targetToolCallId: string, targetMessageId?: string) => void;
-          taskId: string;
-        }
-      >();
+      type CapturedTerminalBackgroundPart = {
+        messageId?: string;
+        restore: (list: MessageList) => void;
+        restoreAs: (list: MessageList, targetToolCallId: string, targetMessageId?: string) => void;
+        taskId: string;
+      };
+      const terminalBackgroundKey = (callId: string, taskId: string) => `${callId}\0${taskId}`;
+      const terminalBackgroundParts = new Map<string, CapturedTerminalBackgroundPart[]>();
       const captureTerminalBackgroundParts = () => {
         for (const message of registryEntry?.messageList?.get.all.db() ?? []) {
           for (const part of message.content.parts) {
@@ -178,6 +178,7 @@ export function createDurableLLMMappingStep() {
               backgroundTask &&
               typeof backgroundTask === 'object' &&
               'taskId' in backgroundTask &&
+              typeof backgroundTask.taskId === 'string' &&
               (backgroundTask.status === 'completed' || backgroundTask.status === 'failed') &&
               toolResults.some(
                 result =>
@@ -194,10 +195,12 @@ export function createDurableLLMMappingStep() {
             ) {
               const capturedToolCallId = part.toolInvocation.toolCallId;
               const capturedMessageId = message.id;
+              const capturedTaskId = backgroundTask.taskId;
               const backgroundTaskEntry = (
                 message.content.metadata?.backgroundTasks as Record<string, unknown> | undefined
               )?.[capturedToolCallId];
-              terminalBackgroundParts.set(capturedToolCallId, {
+              const entry: CapturedTerminalBackgroundPart = {
+                messageId: capturedMessageId,
                 restore: list => {
                   list.updateToolInvocation(
                     part,
@@ -226,8 +229,17 @@ export function createDurableLLMMappingStep() {
                     targetMessageId !== undefined ? { messageId: targetMessageId } : undefined,
                   );
                 },
-                taskId: backgroundTask.taskId as string,
-              });
+                taskId: capturedTaskId,
+              };
+              const key = terminalBackgroundKey(capturedToolCallId, capturedTaskId);
+              const existing = terminalBackgroundParts.get(key) ?? [];
+              const existingIndex = existing.findIndex(item => item.messageId === capturedMessageId);
+              if (existingIndex >= 0) {
+                existing[existingIndex] = entry;
+              } else {
+                existing.push(entry);
+              }
+              terminalBackgroundParts.set(key, existing);
             }
           }
         }
@@ -255,8 +267,10 @@ export function createDurableLLMMappingStep() {
           }
         }
       }
-      for (const { restore } of terminalBackgroundParts.values()) {
-        restore(messageList);
+      for (const entries of terminalBackgroundParts.values()) {
+        for (const { restore } of entries) {
+          restore(messageList);
+        }
       }
 
       if (llmOutput.stepResult.signalPreempted) {
@@ -290,8 +304,15 @@ export function createDurableLLMMappingStep() {
       // recall. Mirrors the non-durable llm-mapping-step.
       const isDeniedApproval = (toolResult: { approval?: { approved?: boolean } }) =>
         toolResult?.approval?.approved === false;
-      const persistInvocation = (part: Parameters<typeof messageList.updateToolInvocation>[0]) => {
-        if (messageList.updateToolInvocation(part)) return;
+      const persistInvocation = (
+        part: Parameters<typeof messageList.updateToolInvocation>[0],
+        targetMessageId?: string,
+      ) => {
+        const updated =
+          targetMessageId !== undefined
+            ? messageList.updateToolInvocation(part, undefined, { messageId: targetMessageId })
+            : messageList.updateToolInvocation(part);
+        if (updated) return;
         messageList.add(
           {
             id: crypto.randomUUID(),
@@ -392,26 +413,42 @@ export function createDurableLLMMappingStep() {
       ): boolean => {
         if (backgroundTask?.status !== 'running' || !backgroundTask.taskId) return false;
         captureTerminalBackgroundParts();
-        const primary = terminalBackgroundParts.get(toolResult.toolCallId);
-        const matchingPrimary = primary?.taskId === backgroundTask.taskId ? primary : undefined;
+        const taskId = backgroundTask.taskId;
+        const primaryEntries = terminalBackgroundParts.get(terminalBackgroundKey(toolResult.toolCallId, taskId)) ?? [];
         const targetId =
-          toolResult.resumeTargetToolCallId && toolResult.resumeTargetToolCallId !== toolResult.toolCallId
+          toolResult.resumeTargetToolCallId &&
+          (toolResult.resumeTargetToolCallId !== toolResult.toolCallId ||
+            (toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId))
             ? toolResult.resumeTargetToolCallId
             : undefined;
-        const target = targetId ? terminalBackgroundParts.get(targetId) : undefined;
-        const matchingTarget = target?.taskId === backgroundTask.taskId ? target : undefined;
-        if (!matchingPrimary && !matchingTarget) return false;
+        const targetEntries =
+          targetId !== undefined ? (terminalBackgroundParts.get(terminalBackgroundKey(targetId, taskId)) ?? []) : [];
+        const allCaptured = [...primaryEntries, ...targetEntries];
+        if (allCaptured.length === 0) return false;
 
-        if (matchingPrimary) {
-          matchingPrimary.restore(messageList);
-        } else if (matchingTarget) {
-          matchingTarget.restoreAs(messageList, toolResult.toolCallId);
+        for (const entry of allCaptured) {
+          entry.restore(messageList);
         }
-        if (targetId) {
-          if (matchingTarget) {
-            matchingTarget.restore(messageList);
-          } else if (matchingPrimary) {
-            matchingPrimary.restoreAs(messageList, targetId, toolResult.resumeTargetMessageId);
+        const representative = allCaptured[0]!;
+        const primaryCaptured = primaryEntries.some(
+          entry =>
+            entry.messageId === messageId ||
+            (toolResult.resumeTargetMessageId === undefined && targetId !== toolResult.toolCallId),
+        );
+        if (!primaryCaptured) {
+          const scopeCurrentMessage =
+            targetId === toolResult.toolCallId && toolResult.resumeTargetMessageId !== undefined
+              ? messageId
+              : undefined;
+          representative.restoreAs(messageList, toolResult.toolCallId, scopeCurrentMessage);
+        }
+        if (targetId !== undefined) {
+          const targetCaptured = targetEntries.some(
+            entry =>
+              toolResult.resumeTargetMessageId === undefined || entry.messageId === toolResult.resumeTargetMessageId,
+          );
+          if (!targetCaptured) {
+            representative.restoreAs(messageList, targetId, toolResult.resumeTargetMessageId);
           }
         }
         return true;
@@ -466,6 +503,9 @@ export function createDurableLLMMappingStep() {
 
           if (isDeniedApproval(toolResult)) {
             const deniedToolCallId = toolResult.resumeTargetToolCallId ?? toolResult.toolCallId;
+            const hasDistinctDeniedTarget =
+              deniedToolCallId !== toolResult.toolCallId ||
+              (toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId);
             commitToolResult({
               messageList,
               outcome: {
@@ -477,20 +517,26 @@ export function createDurableLLMMappingStep() {
                 },
               },
               toolCallId: deniedToolCallId,
+              messageId: toolResult.resumeTargetMessageId,
               toolName: toolResult.toolName,
               toolArgs: toolResult.args,
             });
-            if (deniedToolCallId !== toolResult.toolCallId) {
-              persistInvocation({
-                type: 'tool-invocation' as const,
-                toolInvocation: {
-                  state: 'result' as const,
-                  toolCallId: toolResult.toolCallId,
-                  toolName: toolResult.toolName,
-                  args: toolResult.args,
-                  result: toolResult.approval?.reason ?? 'Tool call was not approved by the user',
+            if (hasDistinctDeniedTarget) {
+              persistInvocation(
+                {
+                  type: 'tool-invocation' as const,
+                  toolInvocation: {
+                    state: 'result' as const,
+                    toolCallId: toolResult.toolCallId,
+                    toolName: toolResult.toolName,
+                    args: toolResult.args,
+                    result: toolResult.approval?.reason ?? 'Tool call was not approved by the user',
+                  },
                 },
-              });
+                toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId
+                  ? messageId
+                  : undefined,
+              );
             }
             continue;
           }
@@ -556,31 +602,40 @@ export function createDurableLLMMappingStep() {
           // a normal result. Successful results keep `state: 'result'` + `result`.
           // The approval decision for an approved approval-gated tool is preserved
           // so it round-trips on recall as `approval: { approved: true }`.
+          const hasDistinctCommitTarget =
+            resolvedToolCallId !== toolResult.toolCallId ||
+            (toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId);
           commitToolResult({
             messageList,
             outcome: toolResult.error
               ? { kind: 'error', errorText: toolResult.error.message }
               : { kind: 'result', result: toolResult.result },
             toolCallId: resolvedToolCallId,
+            messageId: toolResult.resumeTargetMessageId,
             toolName: toolResult.toolName,
             toolArgs: toolResult.args,
             approval: toolResult.approval,
             providerMetadata: providerMetadata as any,
             fallbackAppend: true,
           });
-          if (resolvedToolCallId !== toolResult.toolCallId) {
-            persistInvocation({
-              type: 'tool-invocation' as const,
-              toolInvocation: {
-                ...(toolResult.error
-                  ? { state: 'output-error' as const, errorText: toolResult.error.message }
-                  : { state: 'result' as const, result: toolResult.result }),
-                toolCallId: toolResult.toolCallId,
-                toolName: toolResult.toolName,
-                args: toolResult.args,
+          if (hasDistinctCommitTarget) {
+            persistInvocation(
+              {
+                type: 'tool-invocation' as const,
+                toolInvocation: {
+                  ...(toolResult.error
+                    ? { state: 'output-error' as const, errorText: toolResult.error.message }
+                    : { state: 'result' as const, result: toolResult.result }),
+                  toolCallId: toolResult.toolCallId,
+                  toolName: toolResult.toolName,
+                  args: toolResult.args,
+                },
+                ...(providerMetadata ? { providerMetadata: providerMetadata as any } : {}),
               },
-              ...(providerMetadata ? { providerMetadata: providerMetadata as any } : {}),
-            });
+              toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId
+                ? messageId
+                : undefined,
+            );
           }
         }
       }

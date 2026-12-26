@@ -960,6 +960,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       let approvalGrant: { approval: ToolApprovalGrant } | undefined;
       let verifiedApprovedArgs: Record<string, unknown> | undefined;
       let resumeTargetToolCallId: string | undefined;
+      let resumeTargetMessageId: string | undefined;
       // Fork: the authenticated resume retires its metadata before execution, so the later
       // upstream #25491 ack sites read the entry cleared here.
       let retiredResumeEntry: Record<string, any> | undefined;
@@ -1171,6 +1172,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           const identityMatch = getStoredResumeIdentityMatch(stored, type);
           return {
             type,
+            messageId: message.id,
             // Delegated entries persist the OUTER resumable run under `runId` and
             // the delegate's inner suspended run under `delegatedRunId`. Resume
             // validation and the wrapper handoff both need the inner run, so
@@ -1565,9 +1567,22 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           // turn this provenance marker into resume authorization or a new approval envelope.
           verifiedApprovedArgs = structuredClone(args);
         }
-        const resumeTarget =
-          metadataToolCallId !== inputData.toolCallId ? { resumeTargetToolCallId: metadataToolCallId } : {};
+        const authenticatedTargetMessageId =
+          isResumeToolCall || metadataToolCallId !== inputData.toolCallId ? storedResumeMetadata?.messageId : undefined;
+        const hasDistinctResumeTarget =
+          metadataToolCallId !== inputData.toolCallId ||
+          (isResumeToolCall && authenticatedTargetMessageId !== undefined);
+        const resumeTarget: {
+          resumeTargetToolCallId?: string;
+          resumeTargetMessageId?: string;
+        } = hasDistinctResumeTarget
+          ? {
+              resumeTargetToolCallId: metadataToolCallId,
+              ...(authenticatedTargetMessageId ? { resumeTargetMessageId: authenticatedTargetMessageId } : {}),
+            }
+          : {};
         resumeTargetToolCallId = resumeTarget.resumeTargetToolCallId;
+        resumeTargetMessageId = resumeTarget.resumeTargetMessageId;
 
         // Check if approval is required
         // requireApproval can be:
@@ -2322,7 +2337,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               return publishDeclinedApproval({
                 ...inputData,
                 args: identityArgs,
-                ...(metadataToolCallId !== inputData.toolCallId ? { resumeTargetToolCallId: metadataToolCallId } : {}),
+                ...resumeTarget,
                 approval: {
                   id: metadataToolCallId,
                   approved: false as const,
@@ -3002,6 +3017,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     messageList,
                     approvalGrant: approvalGrant as Record<string, unknown> | undefined,
                     resumeTargetToolCallId,
+                    resumeTargetMessageId,
                     baseProviderMetadata,
                     transformForTranscript: async result => {
                       const transformCarrier = await applyToolPayloadTransformToChunk(
@@ -3341,6 +3357,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           error: serializeToolError(error),
           ...inputData,
           ...(resumeTargetToolCallId ? { resumeTargetToolCallId } : {}),
+          ...(resumeTargetMessageId ? { resumeTargetMessageId } : {}),
           ...(resumedFromSuspension ? { resumedFromSuspension: true as const } : {}),
           ...(approvalGrant ?? {}),
           ...(verifiedApprovedArgs ? { approvedArgs: verifiedApprovedArgs } : {}),

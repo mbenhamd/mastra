@@ -1965,8 +1965,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       const storedSuspendEntry =
         isFreshTurnResume && suspendedToolCallId ? getStoredSuspendRecordEntry(suspendedToolCallId) : undefined;
       const storedSuspendRecord = storedSuspendEntry?.record;
-      const resumeTargetMessageId =
-        isFreshTurnResume && metadataToolCallId !== toolCallId ? storedSuspendEntry?.messageId : undefined;
+      const resumeTargetMessageId = isFreshTurnResume ? storedSuspendEntry?.messageId : undefined;
       const suspendRecord = isFreshTurnResume ? storedSuspendRecord : workflowSuspendRecord;
       const suspensionType = suspendRecord?.type;
       const hasKnownSuspendType = suspensionType === 'approval' || suspensionType === 'suspension';
@@ -2320,17 +2319,18 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         };
       }
 
+      const hasDistinctResumeTarget =
+        metadataToolCallId !== toolCallId || (isFreshTurnResume && resumeTargetMessageId !== undefined);
       const resumeTarget: {
         resumeTargetToolCallId?: string;
         resumeTargetMessageId?: string;
         retiredToolMetadata?: RetiredToolMetadataEntry[];
-      } =
-        metadataToolCallId !== toolCallId
-          ? {
-              resumeTargetToolCallId: metadataToolCallId,
-              ...(resumeTargetMessageId ? { resumeTargetMessageId } : {}),
-            }
-          : {};
+      } = hasDistinctResumeTarget
+        ? {
+            resumeTargetToolCallId: metadataToolCallId,
+            ...(resumeTargetMessageId ? { resumeTargetMessageId } : {}),
+          }
+        : {};
       // Expose retired entries dynamically whenever `...resumeTarget` is spread into a step return.
       Object.defineProperty(resumeTarget, 'retiredToolMetadata', {
         enumerable: true,
@@ -4198,7 +4198,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                     // parity with main, which reads generateId from its run scope.
                     generateId: mastra ? () => (mastra as Mastra).generateId() : undefined,
                     logger: logger as any,
-                    resumeTargetToolCallId: metadataToolCallId !== toolCallId ? metadataToolCallId : undefined,
+                    resumeTargetToolCallId: hasDistinctResumeTarget ? metadataToolCallId : undefined,
                     resumeTargetMessageId,
                     flush,
                   });

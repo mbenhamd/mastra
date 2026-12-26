@@ -16,8 +16,8 @@ import {
   isBackgroundTaskAbortedError,
   nextAttemptStart,
   suspendEnvelope,
+  suspendedToolRunIdFromSuspendData,
   toolSuspendPayload,
-  unwrapSuspendData,
 } from './workflow-id';
 
 const NON_RETRYABLE_AUTH_ERROR_NAMES = new Set(['FGADeniedError', TOOL_PERMISSION_DENIED_ERROR_NAME]);
@@ -202,10 +202,8 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
         // Agent-as-tool and workflow-as-tool delegations carry the nested child's
         // runId in `suspendOptions.runId` (sub-agents also set `isAgentSuspend: true`;
         // workflow wrappers pass `runId` without that flag), never in the suspend
-        // payload. The resume path below restores it from the step's persisted
-        // `suspendData.suspendedToolRunId`, so bridge it into the engine suspend
-        // data here. Keep the user-facing `suspendPayload` stored by the manager
-        // untouched — this only augments the internal snapshot.
+        // payload. Store it separately on the suspension envelope so primitive and
+        // array `data` payloads are preserved verbatim through resume and recovery.
         const delegatedRunId =
           (suspendOptions?.isAgentSuspend || task.toolName.startsWith('workflow-')) &&
           typeof suspendOptions?.runId === 'string' &&
@@ -213,17 +211,16 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
           suspendOptions.runId !== taskId
             ? suspendOptions.runId
             : undefined;
-        const engineData = !delegatedRunId
-          ? data
-          : data && typeof data === 'object'
-            ? { ...(data as Record<string, unknown>), suspendedToolRunId: delegatedRunId }
-            : { suspendedToolRunId: delegatedRunId };
         // Named by the attempt this step started (its claim's owner and
         // `startedAt`). Crash recovery restores only a suspension saved by the
         // attempt the task still names, so an answered or superseded one is
         // never asked again.
         return suspend(
-          suspendEnvelope(engineData, { ownerId: manager.ownerId, startedAt: task.startedAt?.getTime() ?? 0 }),
+          suspendEnvelope(
+            data,
+            { ownerId: manager.ownerId, startedAt: task.startedAt?.getTime() ?? 0 },
+            delegatedRunId,
+          ),
           suspendOptions as SuspendOptions,
         );
       };
@@ -347,9 +344,7 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
         // value and restore only the id persisted in the suspension snapshot.
         delete args.suspendedToolRunId;
         const isTaskResume = suspendData !== undefined;
-        const suspendedToolRunId = resolveSuspendedToolRunId(
-          (unwrapSuspendData(suspendData) as { suspendedToolRunId?: unknown } | undefined)?.suspendedToolRunId,
-        );
+        const suspendedToolRunId = resolveSuspendedToolRunId(suspendedToolRunIdFromSuspendData(suspendData));
         if (isTaskResume && suspendedToolRunId) {
           args.suspendedToolRunId = suspendedToolRunId;
         }
