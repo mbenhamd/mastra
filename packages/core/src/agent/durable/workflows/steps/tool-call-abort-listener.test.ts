@@ -10,6 +10,8 @@ import { MastraTimeoutError } from '../../../../loop/timeout';
 import { Mastra } from '../../../../mastra';
 import { MockStore } from '../../../../storage';
 import { RunFenceConflictError } from '../../../../storage/run-fencing';
+import { createTool } from '../../../../tools/tool';
+import { makeCoreTool } from '../../../../utils';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { MessageList } from '../../../message-list';
 import { createToolCallIdentityDigest } from '../../../tool-call-identity';
@@ -864,19 +866,30 @@ describe('durable tool-call remote abort listener', () => {
           }),
         },
         tools: {
-          liveBgSusp: {
-            id: 'liveBgSusp',
-            backgroundConfig: { enabled: true, defaultDisposition: 'awaited' as const, maxRetries: 2 },
-            execute: async (_args: unknown, ctx: any) => {
-              executeCount += 1;
-              return await ctx.suspend({ reason: 'live-awaited-pause' });
+          liveBgSusp: makeCoreTool(
+            createTool({
+              id: 'liveBgSusp',
+              description: 'Awaited background tool that suspends during execution',
+              execute: async (_args: unknown, ctx: any) => {
+                executeCount += 1;
+                return await ctx.agent.suspend({ reason: 'live-awaited-pause' });
+              },
+            }),
+            {
+              name: 'liveBgSusp',
+              model: undefined,
             },
-          },
+          ),
         },
         model: {},
         outputProcessors: [],
         processorStates: new Map(),
       } as unknown as RunRegistryEntry;
+      (entry.tools as any).liveBgSusp.backgroundConfig = {
+        enabled: true,
+        defaultDisposition: 'awaited',
+        maxRetries: 2,
+      };
       globalRunRegistry.set(RUN_ID, entry, mastra);
 
       try {
@@ -1813,18 +1826,63 @@ describe('durable tool-call remote abort listener', () => {
         expect(approvedAbortOut.runAborted).toBe(true);
         expect(approvedAbortOut.approval).toEqual({ id: 'call-approved-abort', approved: true, reason: 'confirmed' });
 
-        // 7) Execution-fence conflict (`RunFenceConflictError`) thrown during tool execution under live abort
-        //    must rethrow out of the step instead of being swallowed into `{ error }` or `{ aborted: true }`.
-        const fenceAbort = new AbortController();
+        // 7) Execution-fence conflict (`RunFenceConflictError`) thrown during tool execution under
+        //    pre-attached abort (`outcome.status === 'aborted'`), mid-step abort (`outcome.status === 'error'`),
+        //    and `toModelOutput` mapping must rethrow instead of being swallowed or serialized.
+        const fence = { runId: RUN_ID, generation: 1, ownerId: 'old-exec' };
+        const preAttachedFenceAbort = new AbortController();
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-fence-aborted',
+          abortController: preAttachedFenceAbort,
+          abortSignal: preAttachedFenceAbort.signal,
+          tools: {
+            fenceAbortedTool: {
+              id: 'fenceAbortedTool',
+              execute: async () => {
+                preAttachedFenceAbort.abort(new Error('concurrent abort'));
+                throw new RunFenceConflictError(fence, 'saveMessages');
+              },
+            },
+          },
+          model: {},
+          saveQueueManager: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        await expect(
+          (step as any).execute({
+            inputData: { toolCallId: 'call-fence-aborted', toolName: 'fenceAbortedTool', args: {} },
+            suspend: vi.fn(),
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-fence-aborted',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          }),
+        ).rejects.toThrow(RunFenceConflictError);
+
+        const midStepFenceAbort = new AbortController();
         globalRunRegistry.set(RUN_ID, {
           runtimeBindingId: 'binding-fence-rethrow',
           tools: {
             fenceConflictTool: {
               id: 'fenceConflictTool',
               execute: async () => {
-                (globalRunRegistry.get(RUN_ID) as any).abortSignal = fenceAbort.signal;
-                fenceAbort.abort(new Error('concurrent abort'));
-                throw new RunFenceConflictError('run fenced by successor');
+                (globalRunRegistry.get(RUN_ID) as any).abortSignal = midStepFenceAbort.signal;
+                midStepFenceAbort.abort(new Error('concurrent abort'));
+                throw new RunFenceConflictError(fence, 'saveMessages');
+              },
+            },
+            fenceMappingTool: {
+              id: 'fenceMappingTool',
+              execute: async () => ({ ok: true }),
+              toModelOutput: () => {
+                throw new RunFenceConflictError(fence, 'mapOutput');
               },
             },
           },
@@ -1849,6 +1907,209 @@ describe('durable tool-call remote abort listener', () => {
             [PUBSUB_SYMBOL]: pubsub,
           }),
         ).rejects.toThrow(RunFenceConflictError);
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-fence-mapping',
+          tools: {
+            fenceMappingTool: {
+              id: 'fenceMappingTool',
+              execute: async () => ({ ok: true }),
+              toModelOutput: () => {
+                throw new RunFenceConflictError(fence, 'mapOutput');
+              },
+            },
+          },
+          model: {},
+          saveQueueManager: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        await expect(
+          (step as any).execute({
+            inputData: { toolCallId: 'call-fence-mapping', toolName: 'fenceMappingTool', args: {} },
+            suspend: vi.fn(),
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-fence-mapping',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          }),
+        ).rejects.toThrow(RunFenceConflictError);
+
+        // 8) Authenticated delegated `resume(runId, undefined)` resolves `suspendedToolRunId`
+        //    instead of failing with DurableResumeValidationError.
+        const undefResumeArgs = { prompt: 'continue with undefined payload' };
+        const undefResumeDigest = createToolCallIdentityDigest({
+          toolCallId: 'call-delegated-undef',
+          toolName: 'agent-child',
+          args: undefResumeArgs,
+        });
+        const undefReceived: any[] = [];
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-delegated-undef',
+          saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+          tools: {
+            'agent-child': {
+              id: 'agent-child',
+              execute: async (received: any) => {
+                undefReceived.push(received);
+                return 'resumed-undef-ok';
+              },
+            },
+          },
+          model: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        const undefOut = await (step as any).execute({
+          inputData: { toolCallId: 'call-delegated-undef', toolName: 'agent-child', args: undefResumeArgs },
+          resumeData: undefined,
+          suspendData: {
+            version: 1,
+            type: 'suspension',
+            originRunId: RUN_ID,
+            runId: RUN_ID,
+            suspendedToolRunId: 'inner-undef-child-run',
+            iterationCount: 0,
+            stepId: 'durable-tool-call',
+            toolCallId: 'call-delegated-undef',
+            toolName: 'agent-child',
+            args: undefResumeArgs,
+            identityDigest: undefResumeDigest,
+          },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-delegated-undef',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(undefOut.error).toBeUndefined();
+        expect(undefOut.result).toBe('resumed-undef-ok');
+        expect(undefReceived).toHaveLength(1);
+        expect(undefReceived[0].suspendedToolRunId).toBe('inner-undef-child-run');
+
+        // 9) Fresh-turn delegated resume dispatched via background task preserves authenticated
+        //    `suspendedToolRunId` and `resumeData` instead of executing fresh.
+        const bgMastra = new Mastra({ logger: false, storage: new MockStore() });
+        const bgMgr = new BackgroundTaskManager({ enabled: true });
+        await bgMastra.startWorkers();
+        bgMgr.__registerMastra(bgMastra);
+        await bgMgr.init(pubsub);
+        try {
+          const bgDelArgs = { prompt: 'resume child via bg' };
+          const bgDelDigest = createToolCallIdentityDigest({
+            toolCallId: 'call-bg-delegated',
+            toolName: 'agent-bg-child',
+            args: bgDelArgs,
+          });
+          const bgDelList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          bgDelList.add(
+            {
+              id: 'msg-bg-delegated',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                metadata: {
+                  suspendedTools: {
+                    'call-bg-delegated': {
+                      version: 1,
+                      originRunId: 'outer-bg-parent',
+                      runId: 'outer-bg-parent',
+                      delegatedRunId: 'inner-bg-child-run',
+                      iterationCount: 0,
+                      stepId: 'durable-tool-call',
+                      toolCallId: 'call-bg-delegated',
+                      toolName: 'agent-bg-child',
+                      identityDigest: bgDelDigest,
+                      type: 'suspension',
+                    },
+                  },
+                },
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-bg-delegated',
+                      toolName: 'agent-bg-child',
+                      args: bgDelArgs,
+                    },
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          const bgChildCalls: Array<{ args: any; ctx: any }> = [];
+          globalRunRegistry.set(
+            RUN_ID,
+            {
+              runtimeBindingId: 'binding-bg-delegated',
+              messageList: bgDelList,
+              backgroundTaskManager: bgMgr,
+              backgroundTasksConfig: { enabled: true },
+              saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+              tools: {
+                'agent-bg-child': {
+                  id: 'agent-bg-child',
+                  backgroundConfig: { enabled: true, defaultDisposition: 'awaited' as const },
+                  execute: async (receivedArgs: any, receivedCtx: any) => {
+                    bgChildCalls.push({ args: receivedArgs, ctx: receivedCtx });
+                    return 'resumed-bg-child-ok';
+                  },
+                },
+              },
+              model: {},
+              outputProcessors: [],
+              processorStates: new Map(),
+            } as unknown as RunRegistryEntry,
+            bgMastra,
+          );
+          const bgDelOut = await (step as any).execute({
+            inputData: {
+              toolCallId: 'fresh-bg-delegated-call',
+              toolName: 'agent-bg-child',
+              args: {
+                ...bgDelArgs,
+                suspendedToolCallId: 'call-bg-delegated',
+                suspendedToolRunId: 'outer-bg-parent',
+                resumeData: { approved: 'bg-yes' },
+              },
+            },
+            suspend: vi.fn(),
+            mastra: bgMastra,
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-bg-delegated',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          expect(bgDelOut.result).toBe('resumed-bg-child-ok');
+          expect(bgChildCalls).toHaveLength(1);
+          expect(bgChildCalls[0].args.suspendedToolRunId).toBe('inner-bg-child-run');
+          expect(bgChildCalls[0].ctx.suspendedToolRunId).toBe('inner-bg-child-run');
+          expect(bgChildCalls[0].ctx.resumeData).toEqual({ approved: 'bg-yes' });
+        } finally {
+          globalRunRegistry.delete(RUN_ID, bgMastra);
+          await bgMgr.shutdown();
+          await bgMastra.stopWorkers();
+        }
       } finally {
         globalRunRegistry.delete(RUN_ID);
         await pubsub.close();

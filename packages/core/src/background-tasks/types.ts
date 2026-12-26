@@ -34,7 +34,7 @@ export interface BackgroundTask {
 
   // Result
   result?: unknown;
-  error?: { message: string; stack?: string };
+  error?: { id?: string; name?: string; message: string; stack?: string };
 
   // Timing
   createdAt: Date;

@@ -2957,7 +2957,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         suspendRecord?.approvalSource !== 'tool-execution' &&
         authenticatedDelegatedRunId === undefined;
       const needsRunIdLookup =
-        isResumableTool && !isPreExecutionApprovalGate && (resumeData !== undefined || !!approvalGrant);
+        isResumableTool &&
+        !isPreExecutionApprovalGate &&
+        (resumeData !== undefined || !!approvalGrant || isResumingFromSuspension);
       // Nullish model data follows the framework resume path; false, 0, and empty strings remain valid model payloads.
       // A forwarded delegated decline always resolves from framework state (upstream #27374).
       const hasModelResumeData = resumeDataFromArgs != null && !isDelegatedDeclineResume;
@@ -2978,6 +2980,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             modelSuppliedSuspendedToolRunId: hasModelResumeData ? modelSuppliedSuspendedToolRunId : undefined,
             expectedOriginRunId: hasModelResumeData ? authenticatedOriginRunId : (authenticatedOriginRunId ?? runId),
             expectedType: isApprovalResume ? 'approval' : isResumingFromSuspension ? 'suspension' : undefined,
+            requireDelegatedRunId: isResumableTool,
             suspendData,
             messages: messageList?.get.all.db() ?? [],
           }))
@@ -3911,7 +3914,20 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                       );
                     }
                   }
-                  return tool.execute!(taskArgs, {
+                  const effectiveBgSuspendedToolRunId =
+                    taskContext?.suspendedToolRunId ??
+                    (isResumingFromSuspension || isDelegatedApprovalResume ? suspendedToolRunId : undefined);
+                  const effectiveBgTaskArgs =
+                    effectiveBgSuspendedToolRunId && taskArgs && typeof taskArgs === 'object'
+                      ? { ...taskArgs, suspendedToolRunId: effectiveBgSuspendedToolRunId }
+                      : taskArgs;
+                  const effectiveBgResumeContext =
+                    taskContext?.resumeData !== undefined
+                      ? { resumeData: taskContext.resumeData, suspendPayload: taskContext.suspendPayload }
+                      : isResumingFromSuspension || isDelegatedApprovalResume
+                        ? { resumeData }
+                        : {};
+                  return tool.execute!(effectiveBgTaskArgs, {
                     ...toolOptions,
                     isBackgroundTask: true,
                     abortSignal: taskContext?.abortSignal ?? toolAbortSignal,
@@ -3923,12 +3939,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                       invocationKind: isAgentTool ? 'agent' : 'tool',
                       disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
                     },
-                    ...(taskContext?.resumeData !== undefined
-                      ? { resumeData: taskContext.resumeData, suspendPayload: taskContext.suspendPayload }
-                      : {}),
+                    ...effectiveBgResumeContext,
                     // Framework-resolved delegated run id recovered from persisted
                     // suspension state (#23739) — never the model-authored one.
-                    suspendedToolRunId: taskContext?.suspendedToolRunId,
+                    suspendedToolRunId: effectiveBgSuspendedToolRunId,
                     suspend: async (data?: unknown, options?: SuspendOptions) => {
                       // The run may have settled and stopped fencing its writes. The suspension's
                       // memory save carries the run's claim, so storage rejects it once a successor
@@ -4281,6 +4295,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           if (isExecutionFenceError(suspendReason)) throw suspendReason;
           const toolReason = toolAbortSignal?.reason;
           if (isExecutionFenceError(toolReason)) throw toolReason;
+          const liveRunReason = getRunAbortSignal()?.reason;
+          if (isExecutionFenceError(liveRunReason)) throw liveRunReason;
         };
         if (bgOutcome.disposition === 'awaited') {
           let completedTask: Awaited<ReturnType<typeof bgOutcome.waitForCompletion>>;
@@ -4361,6 +4377,12 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               providerMetadata: backgroundResultMetadata(bgOutcome.taskId, 'running'),
               ...(approvalGrant ?? {}),
             };
+          }
+          if (completedTask.status === 'failed' && isExecutionFenceError(completedTask.error)) {
+            const fenceErr = new Error(completedTask.error?.message ?? 'Background task execution fenced');
+            (fenceErr as { id?: string }).id = completedTask.error?.id;
+            fenceErr.name = completedTask.error?.name ?? 'RunFenceConflictError';
+            throw fenceErr;
           }
           if (
             (completedTask.status === 'failed' || completedTask.status === 'cancelled') &&
@@ -5055,6 +5077,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           });
         }
         ownership?.throwIfLost();
+        if (isExecutionFenceError(error)) {
+          throw error;
+        }
         if (mappingFailure?.error === error) {
           const mappingProcessorDataParts = allProcessorDataParts();
           return {
@@ -5065,10 +5090,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             ...liveRunStop(),
           };
         }
-        // Execution-fence conflicts, output processor failures, and authorization denials
-        // must fail the run instead of being serialized as recoverable tool errors.
+        // Output processor failures and authorization denials must fail the run
+        // instead of being serialized as recoverable tool errors.
         if (
-          isExecutionFenceError(error) ||
           error instanceof DurableOutputProcessorError ||
           (error instanceof Error && error.name === 'FGADeniedError')
         ) {

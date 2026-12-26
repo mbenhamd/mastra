@@ -8406,12 +8406,11 @@ export class Agent<
 
               const { resumeData, suspend } = context?.agent ?? {};
 
-              // A delegation only resumes when the suspended-tool lookup actually found a run to
-              // resume. `resumeData` alone is model-authored and is present whenever the model
-              // decides to fill the always-exposed schema field, so branching on it would send an
-              // undefined runId into resumeGenerate/resumeStream and throw
-              // AGENT_RESUME_NO_SNAPSHOT_FOUND before the sub-agent ever runs. See issue #21608.
-              const shouldResumeSubAgent = !!resumeData && !!suspendedToolRunId;
+              // A delegation resumes whenever the framework resolved an authenticated suspended
+              // run ID (including falsy or undefined `resumeData` such as `false`, `0`, `''`, or
+              // `resume(runId, undefined)`). Model-authored `resumeData` without a framework-resolved
+              // `suspendedToolRunId` never resumes a child run (#21608).
+              const shouldResumeSubAgent = !!suspendedToolRunId;
               const subAgentThreadMetadata = shouldResumeSubAgent
                 ? undefined
                 : (startResult as DelegationStartResult | undefined)?.threadMetadata;

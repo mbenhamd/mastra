@@ -13,6 +13,24 @@ export const BACKGROUND_TASK_WORKFLOW_ID = '__background-task';
 /** Non-retryable abort error raised when an awaited background tool's foreground run cancels mid-suspend. */
 export const BACKGROUND_TASK_ABORTED_ERROR_NAME = 'BackgroundTaskAbortedError';
 
+/** Find an error name anywhere in `error` or its `.cause` chain (e.g. wrapped by CoreToolBuilder). */
+export function findErrorNameInCauseChain(error: unknown, names: ReadonlySet<string>): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current && typeof current === 'object'; depth++) {
+    const name = (current as { name?: unknown }).name;
+    if (typeof name === 'string' && names.has(name)) return name;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+const BACKGROUND_TASK_ABORTED_NAMES = new Set([BACKGROUND_TASK_ABORTED_ERROR_NAME]);
+
+/** Whether `error`, or anything in its `.cause` chain, is a foreground awaited-suspend abort marker. */
+export function isBackgroundTaskAbortedError(error: unknown): boolean {
+  return findErrorNameInCauseChain(error, BACKGROUND_TASK_ABORTED_NAMES) !== undefined;
+}
+
 /** Path of the attempt step (inside the attempt loop) in a stored run's steps. */
 export const RUN_ATTEMPT_STEP_PATH = `${BACKGROUND_TASK_WORKFLOW_ID}__attempt.run-attempt`;
 

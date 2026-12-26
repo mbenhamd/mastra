@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { isExecutionFenceError } from '../agent/durable/execution-fence';
+import { extractExecutionFenceErrorId } from '../agent/durable/execution-fence';
 import { TOOL_PERMISSION_DENIED_ERROR_NAME } from '../agent/tool-permission-prefilter';
 import { resolveSuspendedToolRunId } from '../agent/utils';
 import { InternalSpans } from '../observability';
@@ -11,13 +11,16 @@ import { BACKGROUND_TASK_SHUTDOWN_ABORT_MESSAGE } from './shutdown';
 import { BACKGROUND_TASK_REQUIRES_PERMISSION_HOOK_KEY } from './types';
 import type { BackgroundTaskStatus } from './types';
 import {
-  BACKGROUND_TASK_ABORTED_ERROR_NAME,
   BACKGROUND_TASK_WORKFLOW_ID,
+  findErrorNameInCauseChain,
+  isBackgroundTaskAbortedError,
   nextAttemptStart,
   suspendEnvelope,
   toolSuspendPayload,
   unwrapSuspendData,
 } from './workflow-id';
+
+const NON_RETRYABLE_AUTH_ERROR_NAMES = new Set(['FGADeniedError', TOOL_PERMISSION_DENIED_ERROR_NAME]);
 
 export { BACKGROUND_TASK_ABORTED_ERROR_NAME, BACKGROUND_TASK_WORKFLOW_ID } from './workflow-id';
 
@@ -226,7 +229,7 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
       }: {
         outcome: 'success' | 'retry' | 'failed' | 'cancelled' | 'timed_out';
         result?: unknown;
-        error?: { name?: string; message: string; stack?: string };
+        error?: { id?: string; name?: string; message: string; stack?: string };
       }) => {
         const currentTask = await storage.getTask(taskId);
         if (!currentTask) return { taskId, done: true };
@@ -329,7 +332,7 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
 
       let outcome: 'success' | 'retry' | 'failed' | 'cancelled' | 'timed_out';
       let attemptResult: unknown;
-      let attemptError: { name?: string; message: string; stack?: string } | undefined;
+      let attemptError: { id?: string; name?: string; message: string; stack?: string } | undefined;
       try {
         const args = { ...task.args };
         // Internal enqueue-time marker — never part of the tool's input.
@@ -379,7 +382,7 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
           // Shutdown aborts are local process teardown, not task timeouts.
           manager.deregisterTaskContext(taskId);
           outcome = 'cancelled';
-        } else if (error?.name === BACKGROUND_TASK_ABORTED_ERROR_NAME) {
+        } else if (isBackgroundTaskAbortedError(error)) {
           // An awaited background task's foreground run cancelled while suspending:
           // cancel the task cleanly without retrying side effects or invoking failure hooks.
           const marked = await storage.updateTask(
@@ -398,28 +401,38 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
           }
           manager.deregisterTaskContext(taskId);
           outcome = 'cancelled';
-        } else if (
-          abortController.signal.aborted ||
-          error?.message === 'Task cancelled' ||
-          error?.message?.startsWith('Task timed out after ')
-        ) {
-          outcome = 'timed_out';
-        } else if (
-          error?.name === 'FGADeniedError' ||
-          error?.name === TOOL_PERMISSION_DENIED_ERROR_NAME ||
-          isExecutionFenceError(error)
-        ) {
-          // Authorization denials and execution-fence losses are non-retryable — retrying
-          // cannot succeed and would just burn attempts or repeat side effects.
-          outcome = 'failed';
-          attemptError = {
-            name: error?.name,
-            message: error?.message ?? 'Non-retryable task failure',
-            stack: error?.stack,
-          };
         } else {
-          outcome = 'retry';
-          attemptError = { message: error?.message ?? 'Unknown error', stack: error?.stack };
+          const fenceErrorId = extractExecutionFenceErrorId(error);
+          const authErrorName = findErrorNameInCauseChain(error, NON_RETRYABLE_AUTH_ERROR_NAMES);
+          if (fenceErrorId) {
+            // Execution-fence loss is non-retryable and must retain its fence ID so awaiting
+            // durable steps recognize ownership loss even without local lease observation.
+            outcome = 'failed';
+            attemptError = {
+              id: fenceErrorId,
+              name: error?.name ?? 'RunFenceConflictError',
+              message: error?.message ?? 'Execution fenced',
+              stack: error?.stack,
+            };
+          } else if (
+            abortController.signal.aborted ||
+            error?.message === 'Task cancelled' ||
+            error?.message?.startsWith('Task timed out after ')
+          ) {
+            outcome = 'timed_out';
+          } else if (authErrorName) {
+            // Authorization denials are non-retryable — retrying cannot succeed
+            // and would just burn attempts before surfacing the denial.
+            outcome = 'failed';
+            attemptError = {
+              name: authErrorName,
+              message: error?.message ?? 'Authorization denied',
+              stack: error?.stack,
+            };
+          } else {
+            outcome = 'retry';
+            attemptError = { message: error?.message ?? 'Unknown error', stack: error?.stack };
+          }
         }
       } finally {
         clearTimeout(timeoutHandle);

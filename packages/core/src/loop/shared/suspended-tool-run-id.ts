@@ -12,6 +12,7 @@ type SuspendedToolCandidate = {
 
 type InternalSuspendedToolCandidate = SuspendedToolCandidate & {
   originRunId?: string;
+  hasDelegatedRunId: boolean;
 };
 
 export type ResolveSuspendedToolRunIdOptions = {
@@ -22,6 +23,7 @@ export type ResolveSuspendedToolRunIdOptions = {
   modelSuppliedSuspendedToolRunId?: unknown;
   expectedOriginRunId?: string;
   expectedType?: 'approval' | 'suspension';
+  requireDelegatedRunId?: boolean;
   suspendData?: unknown;
   messages: ReadonlyArray<MastraDBMessage>;
 };
@@ -90,12 +92,21 @@ function candidateFromEntry(
         ? value.runId
         : undefined;
 
+  const hasDelegatedRunId =
+    (typeof value.delegatedRunId === 'string' && value.delegatedRunId.length > 0) ||
+    (!fromMetadata &&
+      type === 'suspension' &&
+      typeof value.runId === 'string' &&
+      value.runId.length > 0 &&
+      value.runId !== value.originRunId);
+
   return {
     toolCallId: typeof value.toolCallId === 'string' ? value.toolCallId : fallbackToolCallId,
     toolName,
     runId,
     type,
     ...(originRunId ? { originRunId } : {}),
+    hasDelegatedRunId,
   };
 }
 
@@ -171,6 +182,7 @@ export function resolveFrameworkSuspendedToolIdentity({
   modelSuppliedSuspendedToolRunId,
   expectedOriginRunId,
   expectedType,
+  requireDelegatedRunId,
   suspendData,
   messages,
 }: ResolveSuspendedToolRunIdOptions): ResolvedSuspendedToolIdentity | undefined {
@@ -197,6 +209,7 @@ export function resolveFrameworkSuspendedToolIdentity({
       candidate =>
         candidate.toolName === toolName &&
         (!expectedType || candidate.type === expectedType) &&
+        (!requireDelegatedRunId || candidate.hasDelegatedRunId) &&
         (!expectedOriginRunId || !candidate.originRunId || candidate.originRunId === expectedOriginRunId),
     ),
   );
