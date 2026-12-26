@@ -985,6 +985,7 @@ describe('durable tool-call background task dispatch', () => {
     } as any;
     messageList.get.all.db.mockReturnValue([
       {
+        id: 'msg-foreign',
         role: 'assistant',
         content: {
           parts: [
@@ -999,6 +1000,23 @@ describe('durable tool-call background task dispatch', () => {
               },
               providerMetadata: {
                 mastra: { backgroundTask: { taskId: 'task-other', status: 'completed' } },
+              },
+            },
+          ],
+        },
+      },
+      {
+        id: 'msg-current',
+        role: 'assistant',
+        content: {
+          parts: [
+            {
+              type: 'tool-invocation',
+              toolInvocation: {
+                state: 'call',
+                toolCallId: TOOL_CALL_ID,
+                toolName: TOOL_NAME,
+                args: { topic: 'quantum' },
               },
             },
           ],
@@ -1038,6 +1056,7 @@ describe('durable tool-call background task dispatch', () => {
       expect.objectContaining({
         backgroundTasks: { [TOOL_CALL_ID]: expect.objectContaining({ taskId: 'task-terminal' }) },
       }),
+      { messageId: 'msg-current' },
     );
   });
 

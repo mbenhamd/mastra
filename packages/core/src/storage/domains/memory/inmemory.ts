@@ -68,7 +68,7 @@ import {
   MemoryStorage,
   ObservationalMemorySourceWriteConflictError,
 } from './base';
-import type { PendingSignalEnqueueResult } from './base';
+import type { EmptyThreadRollbackCondition, PendingSignalEnqueueResult } from './base';
 import {
   assertActiveObservationsApplied,
   compareObservationalMemoryHeadOrder,
@@ -592,6 +592,7 @@ export class InMemoryMemory extends MemoryStorage {
   readonly supportsAtomicObservationalMemoryRetraction = true;
   readonly supportsConditionalThreadErasure = true;
   readonly supportsFencedThreadLifecycle = true;
+  override readonly supportsConditionalEmptyThreadDelete = true;
   readonly supportsSessionLeaseFencedMessageDeletion = true;
   readonly supportsRevisionedWorkingMemory = true;
   readonly supportsThreadUpdatedBeforeFilter = true;
@@ -745,14 +746,25 @@ export class InMemoryMemory extends MemoryStorage {
     thread,
     observationalMemorySourceWriteGuard,
     fence,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     this.assertFence(fence, 'saveThread');
     const current = this.db.threads.get(thread.id);
+    if (ifNotExists && current) {
+      if (creationReceipt) {
+        creationReceipt.created = false;
+        creationReceipt.status = 'existing';
+      }
+      return cloneThreadBoundary(current);
+    }
     if (observationalMemorySourceWriteGuard) {
       this.assertSourceWriteGuardForThread(observationalMemorySourceWriteGuard, thread.id, thread.resourceId);
       if (current && current.resourceId !== observationalMemorySourceWriteGuard.resourceId) {
@@ -773,6 +785,10 @@ export class InMemoryMemory extends MemoryStorage {
     const stored = cloneThreadBoundary({ ...thread, metadata }, true);
     this.db.threads.set(thread.id, stored);
     this.rotateThreadGeneration(thread.id);
+    if (creationReceipt) {
+      creationReceipt.created = !current;
+      creationReceipt.status = !current ? 'created' : 'existing';
+    }
     return cloneThreadBoundary(stored);
   }
 
@@ -835,15 +851,59 @@ export class InMemoryMemory extends MemoryStorage {
     managedWorkingMemoryScope,
     observationalMemoryRetractions,
     fence,
+    onlyIfEmptyForRun,
   }: {
     threadId: string;
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     fence?: RunFence;
+    onlyIfEmptyForRun?: EmptyThreadRollbackCondition;
   }): Promise<void> {
     this.assertFence(fence, 'deleteThread');
     if (isQueueThreadId(threadId)) return;
     const thread = this.db.threads.get(threadId);
+    if (onlyIfEmptyForRun) {
+      if (!thread) return;
+      if (thread.resourceId !== onlyIfEmptyForRun.resourceId) return;
+      if (
+        onlyIfEmptyForRun.createdAt !== undefined &&
+        new Date(thread.createdAt).getTime() !== onlyIfEmptyForRun.createdAt.getTime()
+      ) {
+        return;
+      }
+      if (
+        onlyIfEmptyForRun.updatedAt !== undefined &&
+        new Date(thread.updatedAt).getTime() !== onlyIfEmptyForRun.updatedAt.getTime()
+      ) {
+        return;
+      }
+      if (onlyIfEmptyForRun.title !== undefined && (thread.title ?? '') !== onlyIfEmptyForRun.title) {
+        return;
+      }
+      if (
+        onlyIfEmptyForRun.metadata !== undefined &&
+        !jsonValueEquals(thread.metadata ?? {}, onlyIfEmptyForRun.metadata)
+      ) {
+        return;
+      }
+      const currentSignalRun = this.db.signalRunIds.get(threadId) ?? null;
+      if (currentSignalRun !== null && currentSignalRun !== onlyIfEmptyForRun.runId) return;
+      const ownedThreadIds = new Set([
+        threadId,
+        pendingQueueThreadId(threadId),
+        takenQueueThreadId(threadId),
+        queuedQueueThreadId(threadId),
+      ]);
+      for (const msg of this.db.messages.values()) {
+        if (ownedThreadIds.has(msg.thread_id)) return;
+      }
+      this.withMemoryStateRollback(true, () => {
+        this.db.signalRunIds.delete(threadId);
+        this.db.threads.delete(threadId);
+        this.db.memoryThreadGenerations.delete(threadId);
+      });
+      return;
+    }
     let committedRetraction: ObservationalMemoryRetractionReceipt | undefined;
 
     this.withMemoryStateRollback(true, () => {
@@ -2313,6 +2373,13 @@ export class InMemoryMemory extends MemoryStorage {
       if (input.mutation.type === 'update' && !currentThread) {
         throw new Error(`Thread with id ${threadId} not found`);
       }
+      if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
+        if (input.creationReceipt) {
+          input.creationReceipt.created = false;
+          input.creationReceipt.status = 'existing';
+        }
+        return { thread: cloneThreadBoundary(currentThread) };
+      }
 
       const proposedMetadata =
         input.mutation.type === 'save' ? input.mutation.thread.metadata : input.mutation.metadata;
@@ -2392,6 +2459,10 @@ export class InMemoryMemory extends MemoryStorage {
             );
       this.db.threads.set(threadId, thread);
       this.rotateThreadGeneration(threadId);
+      if (input.mutation.type === 'save' && input.creationReceipt) {
+        input.creationReceipt.created = !currentThread;
+        input.creationReceipt.status = !currentThread ? 'created' : 'existing';
+      }
       return {
         thread: cloneThreadBoundary(thread),
         ...(workingMemory === undefined ? {} : { workingMemory: structuredClone(workingMemory) }),
@@ -2416,6 +2487,16 @@ export class InMemoryMemory extends MemoryStorage {
       const currentThread = this.db.threads.get(threadId);
       if (input.mutation.type === 'update' && !currentThread) {
         throw new Error(`Thread with id ${threadId} not found`);
+      }
+      if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
+        if (input.creationReceipt) {
+          input.creationReceipt.created = false;
+          input.creationReceipt.status = 'existing';
+        }
+        return {
+          thread: cloneThreadBoundary(currentThread),
+          workingMemory: structuredClone(input.preparation.destinationResource.snapshot),
+        };
       }
       if (input.observationalMemorySourceWriteGuard) {
         this.assertSourceWriteGuardForThread(input.observationalMemorySourceWriteGuard, threadId, resourceId);
@@ -2478,6 +2559,10 @@ export class InMemoryMemory extends MemoryStorage {
       this.db.resources.set(resource.id, resource);
       this.db.threads.set(thread.id, thread);
       this.rotateThreadGeneration(thread.id);
+      if (input.mutation.type === 'save' && input.creationReceipt) {
+        input.creationReceipt.created = !currentThread;
+        input.creationReceipt.status = !currentThread ? 'created' : 'existing';
+      }
       return {
         thread: cloneThreadBoundary(thread),
         workingMemory: structuredClone(next),
@@ -2692,6 +2777,9 @@ export class InMemoryMemory extends MemoryStorage {
 
   async setSignalRun({ threadId, runId }: { threadId: string; runId: string }): Promise<void> {
     assertNotQueueThreadId(threadId, 'setSignalRun');
+    // A delayed preparation opening can outlive the claim that issued it while a later execution reuses the public id.
+    const fence = resolveRunFence(this, undefined);
+    if (fence?.runId === runId) this.assertFence(fence, 'setSignalRun');
     if (!this.db.threads.has(threadId)) return;
     const previous = this.db.signalRunIds.get(threadId);
     if (previous !== runId) this.releaseQueuedRows(threadId);
@@ -2771,6 +2859,9 @@ export class InMemoryMemory extends MemoryStorage {
     consumedIds: string[];
   }): Promise<void> {
     assertNotQueueThreadId(threadId, 'closeSignalRun');
+    // A deadline close can outlive the claim that issued it. A later execution may reuse the public id.
+    const fence = resolveRunFence(this, undefined);
+    if (fence?.runId === runId) this.assertFence(fence, 'closeSignalRun');
     // Taken rows belong to the thread. Only its signal run gives them back to pending; a later
     // close of an earlier run deletes what that run consumed. A second live run taking on this
     // thread is a bug outside storage; this does not guard against it. The delete goes by id;

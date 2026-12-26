@@ -137,6 +137,7 @@ import { trackOpenReasoning, watchInterruptibleStream } from '../../shared/inter
 import { buildMemoryHeaders, mergeLlmCallHeaders } from '../../shared/merge-llm-call-headers';
 import { describeNonSuccessFinishReason } from '../../shared/non-success-finish-reason';
 import { persistUnavailableAttachments } from '../../shared/persist-unavailable-attachments';
+import { readToolResultFromMessageList } from '../../shared/read-tool-result';
 import { recordTerminalErrorMessage } from '../../shared/record-terminal-error-message';
 import {
   boundResponseRecoveryToolSelection,
@@ -365,24 +366,6 @@ function hasPendingProviderToolCall(messageList: MessageList, toolCallId: string
     }
   }
   return false;
-}
-
-function readToolResultFromMessageList(messageList: MessageList, toolCallId: string): unknown {
-  const messages = messageList.get.all.db();
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (!msg || msg.role !== 'assistant' || !msg.content?.parts) continue;
-    for (const part of msg.content.parts) {
-      if (
-        part?.type === 'tool-invocation' &&
-        part.toolInvocation?.toolCallId === toolCallId &&
-        (part.toolInvocation?.state === 'result' || part.toolInvocation?.state === 'output-error')
-      ) {
-        return part.toolInvocation.result;
-      }
-    }
-  }
-  return undefined;
 }
 
 type ToolResolvers = {

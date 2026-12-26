@@ -159,6 +159,70 @@ describe('thread stream: runs taken over by a later claim generation', () => {
     },
   );
 
+  it.each([
+    ['before the first renewal tick', 20, 'local'],
+    ['after the first renewal tick', 120, 'local'],
+    ['before the first renewal tick', 20, 'remote'],
+    ['after the first renewal tick', 120, 'remote'],
+  ] as const)(
+    'keeps queued input when shutdown precedes successor registration %s (%i ms, %s)',
+    async (_when, delayMs, where) => {
+      vi.useFakeTimers();
+      const pubsub = new LeasePubSub();
+      const runtime = new AgentThreadStreamRuntime();
+      const successor = where === 'local' ? runtime : new AgentThreadStreamRuntime();
+      const owner = {};
+      const durable = {
+        ...agent,
+        getMastraInstance: () => owner,
+        __hasDurableExecution: () => true,
+      } as unknown as typeof agent;
+      const target = { resourceId: 'generation-user', threadId: 'generation-thread' };
+      const run = controlledOutput('run-1');
+      const next = controlledOutput('run-1');
+      let lost = false;
+      let runEnded = false;
+      const flush = async (count = 10) => {
+        for (let tick = 0; tick < count; tick++) await vi.advanceTimersByTimeAsync(0);
+      };
+      try {
+        await runtime.registerRun(durable, run.output, options, pubsub, {
+          strict: true,
+          generation: 1,
+          ownershipLost: () => lost,
+        });
+        run.push(start);
+        await flush();
+        const signal = { id: `shutdown-follow-up-${delayMs}`, type: 'user-message' as const, contents: 'follow-up' };
+        await runtime.sendSignal(durable, signal, target, pubsub).accepted;
+        await flush();
+
+        lost = true;
+        await vi.advanceTimersByTimeAsync(delayMs);
+        const stopping = runtime.shutdown(pubsub, owner, { abortGraceMs: 200 });
+        await flush(5);
+        run.end('failed');
+        runEnded = true;
+        await stopping;
+        await flush(20);
+
+        // Recovery begins only after the old runtime has completed shutdown. The input must still be delivered once.
+        pubsub.owners.clear();
+        await successor.registerRun(agent, next.output, options, pubsub, { strict: true, generation: 2 });
+        next.push(start);
+        await flush(60);
+        expect(successor.drainPendingSignals('run-1', pubsub).map(item => item.contents)).toEqual(['follow-up']);
+        expect(successor.drainPendingSignals('run-1', pubsub)).toEqual([]);
+      } finally {
+        if (!runEnded) run.end('failed');
+        next.end('failed');
+        runtime.resetForTests(pubsub);
+        if (successor !== runtime) successor.resetForTests(pubsub);
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('can receive the winning owner’s handoff after discarding its competing parked copy', async () => {
     const pubsub = new LeasePubSub();
     const runtime = new AgentThreadStreamRuntime();
@@ -172,9 +236,9 @@ describe('thread stream: runs taken over by a later claim generation', () => {
       await nextTicks(20);
       const topic = pubsub.deliveries.find(({ event }) => event.data?.type === 'run-registered')!.topic;
       const signal = createSignal({ type: 'user-message', contents: 'follow-up' });
-      const enqueue = (sourceId: string) =>
+      const enqueue = (sourceId: string, handoff = false) =>
         pubsub.publish(topic, {
-          data: { type: 'signal-enqueued', runId: 'run-1', signal: signal.toDataPart().data, sourceId },
+          data: { type: 'signal-enqueued', runId: 'run-1', signal: signal.toDataPart().data, sourceId, handoff },
         });
       await enqueue('sender');
       await nextTicks(10);
@@ -196,7 +260,10 @@ describe('thread stream: runs taken over by a later claim generation', () => {
       await nextTicks(10);
       expect(runtime.drainPendingSignals('run-1', pubsub)).toEqual([]);
       await enqueue('live-owner');
-      await enqueue('live-owner');
+      await nextTicks(10);
+      expect(runtime.drainPendingSignals('run-1', pubsub)).toEqual([]);
+      await enqueue('live-owner', true);
+      await enqueue('live-owner', true);
       await nextTicks(10);
       expect(runtime.drainPendingSignals('run-1', pubsub).map(entry => entry.contents)).toEqual(['follow-up']);
     } finally {
@@ -205,13 +272,153 @@ describe('thread stream: runs taken over by a later claim generation', () => {
     }
   });
 
-  it.each(['observer', 'prior host', 'sender', 'sender missing the admission'])(
+  it.each(['parked owner', 'observer'])(
+    'does not answer input relayed by the %s again when the former owner retries it',
+    async role => {
+      const pubsub = new LeasePubSub();
+      const target = { resourceId: 'generation-user', threadId: 'generation-thread' };
+      const owner = new AgentThreadStreamRuntime();
+      const parkedOwner = new AgentThreadStreamRuntime();
+      const sender = role === 'parked owner' ? parkedOwner : new AgentThreadStreamRuntime();
+      const ownerSubscription = await owner.subscribeToThread(agent, target, pubsub);
+      const senderSubscription = await sender.subscribeToThread(agent, target, pubsub);
+      const parked = controlledOutput('run-B');
+      const running = controlledOutput('run-A');
+      const resumed = controlledOutput('run-B');
+      const signal = { id: 'caller-id', type: 'user-message' as const, contents: 'follow-up' };
+      try {
+        // B is parked on a suspension while A takes the thread for the next turn.
+        await registerNonStrict(parkedOwner, parked.output, pubsub, { generation: 1 });
+        parked.push(start);
+        parked.push({ type: 'tool-call-suspended', payload: { toolCallId: 'question', toolName: 'askUser' } });
+        parked.end('suspended');
+        await nextTicks(30);
+        lapseSupersededLease(pubsub);
+        await owner.registerRun(agent, running.output, options, pubsub, { strict: true, generation: 1 });
+        running.push(start);
+        await nextTicks(30);
+
+        // A admits and consumes the forwarded message once.
+        await sender.sendSignal(agent, signal, target, pubsub).accepted;
+        await nextTicks(30);
+        expect(owner.drainPendingSignals('run-A', pubsub).map(item => item.contents)).toEqual(['follow-up']);
+
+        running.end();
+        await nextTicks(60);
+        lapseSupersededLease(pubsub);
+        await parkedOwner.registerRun(agent, resumed.output, options, pubsub, { strict: true, generation: 2 });
+        resumed.push(start);
+        await nextTicks(30);
+
+        // The same ID reaches A again while B is running.
+        await owner.sendSignal(agent, signal, target, pubsub).accepted;
+        await nextTicks(30);
+        expect(parkedOwner.drainPendingSignals('run-B', pubsub)).toEqual([]);
+      } finally {
+        ownerSubscription.unsubscribe();
+        senderSubscription.unsubscribe();
+        resumed.end();
+        parkedOwner.resetForTests(pubsub);
+        owner.resetForTests(pubsub);
+        if (sender !== parkedOwner) sender.resetForTests(pubsub);
+      }
+    },
+  );
+
+  it.each([
+    { firstRunId: 'run-1', sender: 'remote' },
+    { firstRunId: 'prior-run', sender: 'remote' },
+    { firstRunId: 'prior-run', sender: 'local' },
+  ])(
+    'hands a queued signal back to the earlier runtime ($firstRunId, $sender sender)',
+    async ({ firstRunId, sender }) => {
+      const pubsub = new LeasePubSub();
+      const original = new AgentThreadStreamRuntime();
+      const recovering = new AgentThreadStreamRuntime();
+      const target = { resourceId: 'generation-user', threadId: 'generation-thread' };
+      const first = controlledOutput(firstRunId);
+      const second = controlledOutput('run-1');
+      const third = controlledOutput('run-1');
+      let firstLost = false;
+      let secondLost = false;
+      // Both workers stay subscribed while the thread changes hands twice.
+      const recoveringSubscription = await recovering.subscribeToThread(agent, target, pubsub);
+      const originalSubscription = await original.subscribeToThread(agent, target, pubsub);
+      try {
+        await original.registerRun(agent, first.output, options, pubsub, {
+          strict: true,
+          generation: 1,
+          ownershipLost: () => firstLost,
+        });
+        first.push(start);
+        await nextTicks(20);
+
+        const signal = { id: 'returning-queue-id', type: 'user-message' as const, contents: 'follow-up' };
+        const source = sender === 'local' ? original : recovering;
+        await expect(source.sendSignal(agent, signal, target, pubsub).accepted).resolves.toMatchObject({
+          action: 'deliver',
+          runId: firstRunId,
+        });
+        await nextTicks(20);
+        // Exercise both the first message and the tail of the queue.
+        await source.sendSignal(agent, { ...signal, id: 'later', contents: 'later' }, target, pubsub).accepted;
+        await nextTicks(20);
+        const beforeHandoff = pubsub.deliveries.length;
+
+        // The first worker either loses its claim mid-run or finishes as a different run takes the lease.
+        firstLost = firstRunId === second.output.runId;
+        lapseSupersededLease(pubsub);
+        await recovering.registerRun(agent, second.output, options, pubsub, {
+          strict: true,
+          generation: 2,
+          ownershipLost: () => secondLost,
+        });
+        second.push(start);
+        first.end(firstLost ? 'failed' : 'success');
+        await nextTicks(60);
+
+        expect(
+          pubsub.deliveries
+            .slice(beforeHandoff)
+            .some(
+              ({ event }) =>
+                event.data?.type === 'user-message-admitted' &&
+                event.data.signalId === signal.id &&
+                event.data.admittedRunId === second.output.runId,
+            ),
+        ).toBe(true);
+        // The first execution handed its queue to the second. Leave it queued so
+        // the second execution must hand the same item to the earlier runtime.
+        secondLost = true;
+        lapseSupersededLease(pubsub);
+        await original.registerRun(agent, third.output, options, pubsub, { strict: true, generation: 3 });
+        third.push(start);
+        second.end('failed');
+        await nextTicks(60);
+
+        expect(original.drainPendingSignals('run-1', pubsub).map(entry => entry.contents)).toEqual([
+          'follow-up',
+          'later',
+        ]);
+        expect(original.drainPendingSignals('run-1', pubsub)).toEqual([]);
+      } finally {
+        recoveringSubscription.unsubscribe();
+        originalSubscription.unsubscribe();
+        third.end();
+        original.resetForTests(pubsub);
+        recovering.resetForTests(pubsub);
+      }
+    },
+  );
+
+  it.each(['observer', 'prior host', 'prior host (local)', 'sender', 'sender missing the admission'])(
     'keeps one forwarded input when the %s recovers the run',
     async role => {
       const pubsub = new LeasePubSub();
       const owner = new AgentThreadStreamRuntime();
       const successor = new AgentThreadStreamRuntime();
-      const sender = role.startsWith('sender') ? successor : new AgentThreadStreamRuntime();
+      const sentAtOwner = role === 'prior host (local)';
+      const sender = sentAtOwner ? owner : role.startsWith('sender') ? successor : new AgentThreadStreamRuntime();
       let missedSource: string | undefined;
       if (role === 'sender missing the admission') {
         const publish = pubsub.publish.bind(pubsub);
@@ -230,7 +437,7 @@ describe('thread stream: runs taken over by a later claim generation', () => {
       const observer = await successor.subscribeToThread(agent, target, pubsub);
       let lost = false;
       try {
-        if (role === 'prior host') {
+        if (role.startsWith('prior host')) {
           await registerNonStrict(successor, previous.output, pubsub, { generation: 1 });
           previous.push(start);
           previous.push({ type: 'tool-call-suspended', payload: { toolCallId: 'question', toolName: 'askUser' } });
@@ -251,7 +458,14 @@ describe('thread stream: runs taken over by a later claim generation', () => {
         const admission = pubsub.deliveries.find(
           ({ event }) => event.data?.type === 'user-message-admitted' && event.data.signalId === signal.id,
         );
-        if (role === 'sender missing the admission') expect(missedSource).toBeDefined();
+        if (sentAtOwner)
+          expect(
+            pubsub.deliveries.some(
+              ({ event }) =>
+                event.data?.type === 'signal-enqueued' && event.data.signal.id === signal.id && event.data.ownerQueued,
+            ),
+          ).toBe(true);
+        else if (role === 'sender missing the admission') expect(missedSource).toBeDefined();
         else expect(admission?.event.data.admittedRunId).toBe('run-1');
         if (role.startsWith('sender')) {
           expect(() => sender.sendSignal(agent, { ...signal, contents: 'conflict' }, target, pubsub)).toThrow(
@@ -269,7 +483,8 @@ describe('thread stream: runs taken over by a later claim generation', () => {
           ({ event }) =>
             event.data?.type === 'signal-enqueued' &&
             event.data.signal.id === signal.id &&
-            event.data.sourceId === (missedSource ?? admission?.event.data.sourceId),
+            event.data.handoff &&
+            (sentAtOwner || event.data.sourceId === (missedSource ?? admission?.event.data.sourceId)),
         );
         expect(forward).toBeDefined();
         await pubsub.redeliver(forward!.topic, forward!.event);
@@ -281,7 +496,7 @@ describe('thread stream: runs taken over by a later claim generation', () => {
         next.end();
         owner.resetForTests(pubsub);
         successor.resetForTests(pubsub);
-        if (sender !== successor) sender.resetForTests(pubsub);
+        if (sender !== successor && sender !== owner) sender.resetForTests(pubsub);
       }
     },
   );

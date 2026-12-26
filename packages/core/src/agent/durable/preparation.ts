@@ -45,6 +45,8 @@ import type { VersionOverrides } from '../../request-context';
 import { getRequestContextInputValues } from '../../request-context/input-source';
 import { jsonSchemaValidatorLoading, jsonSchemaValidatorReady } from '../../schema';
 import { assertObservationalMemorySourceWriteGuardSupported } from '../../storage';
+import type { EmptyThreadRollbackCondition, MemoryStorage } from '../../storage';
+import type { RunFence } from '../../storage/run-fencing';
 import { getToolDefinitionsForTracing } from '../../stream/aisdk/v5/compat/prepare-tools';
 import { sendsNativeResponseFormat, structuredOutputSourceDecision } from '../../stream/aisdk/v5/execute';
 import { getSemanticJsonSchema } from '../../stream/base/schema';
@@ -94,7 +96,10 @@ import {
   applyClientToolModelOutput,
   fireClientToolOutputHooks,
 } from '../workflows/prepare-stream/client-tool-output-hooks';
+import { isExecutionFenceError, supportsRunFencing } from './execution-fence';
+import type { ExecutionFence } from './execution-fence';
 import { authorizeDurableMemory } from './memory-fga';
+import { runInRunFenceScope } from './run-fence-scope';
 import { recordRunSavedMessages } from './run-message-refs';
 import { setRunScorerInstances } from './run-registry';
 import { needsNullToUndefined, toLiveStructuredOutputSchema } from './structured-output-null-transform';
@@ -492,8 +497,19 @@ export interface PreparationResult<_OUTPUT = undefined> {
   threadId?: string;
   /** Resource ID if using memory */
   resourceId?: string;
+  /** The memory options the run executes with, naming its thread and resource. */
+  memoryOptions?: AgentExecutionOptions<any>['memory'];
   /** The agent defaults this run was prepared with. Callbacks on them apply to the call that starts the run. */
   defaultOptions?: AgentExecutionOptions<_OUTPUT>;
+}
+
+/** The thread and memory options a run executes with, from the call and the agent defaults. */
+export interface PreparationThreadTarget {
+  runId: string;
+  threadId?: string;
+  resourceId?: string;
+  memory: AgentExecutionOptions<any>['memory'];
+  requestContext: RequestContext;
 }
 
 /**
@@ -556,7 +572,31 @@ export interface PreparationOptions<OUTPUT = undefined> {
    * Falls back to `agent` if not provided.
    */
   signalAgent?: SignalBusAgent;
+  /** Whether the run holds its thread and keeps the signals sent to it in memory storage. */
   signalsStored?: boolean;
+  /**
+   * Takes the thread for a run that starts once it is prepared, and answers `signalsStored` for it. Called once the
+   * thread and memory options the run executes with are final, and before the run reads or writes anything.
+   */
+  reserveThread?: (target: PreparationThreadTarget) => Promise<{ signalsStored: boolean }>;
+  /** Hold the reservation during a marker write or rollback. An undefined return means ownership was lost. */
+  beginPreparationWrite?: () => (() => void) | undefined;
+  /** Registers an exact-owner cleanup that runs immediately if preparation is aborted before release. */
+  onPreparationAbortCleanup?: (cleanup: () => Promise<void>) => void;
+  /**
+   * Runs right before `openRunSignalsStore` writes `setSignalRun` on the exact resolved
+   * memory store so the caller raises the execution's memory fence against that exact store
+   * instance before opening the marker (no second lookup, no swallowed resolution errors).
+   */
+  beforeSetSignalRun?: (store: MemoryStorage) => Promise<void>;
+  /**
+   * Execution fence for this starting run. Captured by preparation abort/failure cleanup so
+   * a delayed `closeSignalRun` outliving its lease carries A's exact RunFence and is rejected
+   * atomically by storage if a successor execution has already raised the memory fence.
+   */
+  executionFence?: ExecutionFence;
+  /** Whether the run was aborted while it was prepared. It then never becomes the run its thread's signals go to. */
+  isAborted?: () => boolean;
   resumedSignalsStored?: boolean;
   resumedRuntimeBindingId?: string;
   disallowProcessorsForColdResume?: boolean;
@@ -647,6 +687,115 @@ export async function prepareForDurableExecution<OUTPUT = undefined>(
 }
 
 /**
+ * Run a memory-storage signal mutation carrying the originating execution's exact `RunFence`,
+ * even if `executionFence` has already settled/disarmed (e.g. a delayed preparation opening or
+ * abort cleanup that outlives its lease). Storage atomically rejects stale mutations via
+ * `RunFenceConflictError` if a successor execution has already raised the memory fence.
+ */
+function runWithCapturedExecutionFence<T>(
+  store: MemoryStorage,
+  executionFence: ExecutionFence | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!executionFence || executionFence.generation === undefined) return fn();
+  const capturedFence: RunFence = {
+    runId: executionFence.runId,
+    generation: executionFence.generation,
+    ownerId: executionFence.executionId,
+  };
+  return runInRunFenceScope(
+    {
+      fenceFor: candidate => (candidate === store ? capturedFence : undefined),
+      onConflict: fence => executionFence.onConflict(fence),
+    },
+    fn,
+  );
+}
+
+/**
+ * Where a run that takes its thread keeps the signals sent to it: the storage of its memory, once the run is named the
+ * one the thread's signals go to. `undefined` when that storage keeps none, or for a read-only run, which leaves the
+ * thread's signals alone; they then stay in the thread runtime's queues.
+ */
+export async function openRunSignalsStore(run: {
+  runId: string;
+  threadId?: string;
+  resourceId?: string;
+  memory?: MastraMemory;
+  memoryOptions: AgentExecutionOptions<any>['memory'];
+  beginPreparationWrite?: () => (() => void) | undefined;
+  onPreparationAbortCleanup?: (cleanup: () => Promise<void>) => void;
+  beforeSetSignalRun?: (store: MemoryStorage) => Promise<void>;
+  executionFence?: ExecutionFence;
+  isAborted?: () => boolean;
+  logger?: IMastraLogger;
+  mastra?: Mastra;
+}): Promise<ThreadSignalsStore | undefined> {
+  const { runId, threadId, resourceId, memory, mastra } = run;
+  if (run.memoryOptions?.options?.readOnly) return undefined;
+  const hasThread = memory && threadId && resourceId;
+  const store = hasThread ? await pendingSignalsStoreOf(memory) : undefined;
+  let opened: ThreadSignalsStore | undefined;
+  if (store) {
+    // Resolution can outlast an abort. Raise the memory fence on this exact resolved store BEFORE
+    // writing `setSignalRun`, and hold the reservation around the marker write and its cleanup.
+    if (run.isAborted?.()) return undefined;
+    await run.beforeSetSignalRun?.(store);
+    if (run.isAborted?.()) return undefined;
+    const finishOpening = run.beginPreparationWrite?.();
+    if (run.beginPreparationWrite && !finishOpening) {
+      throw new Error(`Agent thread run id "${runId}" lost its reservation before opening the signal store`);
+    }
+    try {
+      await runWithCapturedExecutionFence(store, run.executionFence, () =>
+        store.setSignalRun({ threadId: threadId!, runId }),
+      );
+      opened = { store, threadId: threadId!, resourceId: resourceId! };
+      let markerClosed = false;
+      const closeMarker = () => {
+        if (markerClosed) return Promise.resolve();
+        markerClosed = true;
+        return closeUnstartedSignalRun(opened, runId, run.logger, run.executionFence);
+      };
+      if (run.isAborted?.()) {
+        await closeMarker();
+        return undefined;
+      }
+      run.onPreparationAbortCleanup?.(closeMarker);
+    } finally {
+      finishOpening?.();
+    }
+  }
+  if (mastra && !store?.pendingSignalsSharedAcrossProcesses) {
+    warnUnsharedAgentSignals(
+      mastra,
+      store ? 'unshared-memory-storage' : hasThread ? 'unsupported-memory-storage' : 'no-memory-thread',
+    );
+  }
+  return opened;
+}
+
+/**
+ * Stop naming a run that never started the one its thread's signals go to. Only this run is unnamed: a later run that
+ * took the thread stays. Best effort, as the thread's next run replaces it anyway.
+ */
+export async function closeUnstartedSignalRun(
+  signalsStore: ThreadSignalsStore | undefined,
+  runId: string,
+  logger?: IMastraLogger,
+  executionFence?: ExecutionFence,
+): Promise<void> {
+  if (!signalsStore) return;
+  try {
+    await runWithCapturedExecutionFence(signalsStore.store, executionFence, () =>
+      signalsStore.store.closeSignalRun({ threadId: signalsStore.threadId, runId, consumedIds: [] }),
+    );
+  } catch (error) {
+    logger?.warn?.('A run that never started stays the signal run of its thread until the next run', { runId, error });
+  }
+}
+
+/**
  * The body of `prepareForDurableExecution`. Calls `openScope` once, as soon as the request
  * context every resolver receives is final.
  */
@@ -661,7 +810,6 @@ async function prepareInScope<OUTPUT>(
     optionsAreResolved = false,
     scopesResolved = false,
     resumedSpanData,
-    signalsStored: signalsStoredOption = false,
     resumedSignalsStored,
     requestContext: providedRequestContext,
     logger,
@@ -795,6 +943,36 @@ async function prepareInScope<OUTPUT>(
     durableAgentName: publicAgentName,
   });
   const { runId, mergedVersions } = preflight;
+  // 4. Resolve the run's thread, and take it before anything else of the run happens.
+  const requestedThread =
+    typeof execOptions?.memory?.thread === 'string'
+      ? { id: execOptions.memory.thread }
+      : execOptions?.memory?.thread
+        ? withoutApprovalMetadata(execOptions.memory.thread)
+        : undefined;
+  const contextThreadId = requestContext.get(MASTRA_THREAD_ID_KEY);
+  const contextResourceId = requestContext.get(MASTRA_RESOURCE_ID_KEY);
+  const hasFga = Boolean(mastra?.getServer()?.fga);
+  if (hasFga && requestedThread?.id && typeof contextThreadId !== 'string') {
+    throw new Error('DurableAgent requires a verified request-context thread id when FGA is enabled.');
+  }
+  const threadId = typeof contextThreadId === 'string' ? contextThreadId : requestedThread?.id;
+  const resourceId = typeof contextResourceId === 'string' ? contextResourceId : execOptions?.memory?.resource;
+  const thread = requestedThread
+    ? {
+        ...requestedThread,
+        id: threadId ?? requestedThread.id,
+      }
+    : threadId
+      ? { id: threadId }
+      : undefined;
+  const memoryOptions = threadId
+    ? { ...execOptions.memory, thread: threadId, ...(resourceId ? { resource: resourceId } : {}) }
+    : execOptions.memory;
+  const signalsStoredOption = options.reserveThread
+    ? (await options.reserveThread({ runId, threadId, resourceId, memory: memoryOptions, requestContext }))
+        .signalsStored
+    : (options.signalsStored ?? false);
   openScope(requestContext);
   clearRunEnded(runId, mastra);
   const messageId = crypto.randomUUID();
@@ -824,33 +1002,12 @@ async function prepareInScope<OUTPUT>(
     }
     return executionModels;
   };
-  // 4. Resolve thread/memory context
-  const requestedThread =
-    typeof execOptions?.memory?.thread === 'string'
-      ? { id: execOptions.memory.thread }
-      : execOptions?.memory?.thread
-        ? withoutApprovalMetadata(execOptions.memory.thread)
-        : undefined;
-  const contextThreadId = requestContext.get(MASTRA_THREAD_ID_KEY);
-  const contextResourceId = requestContext.get(MASTRA_RESOURCE_ID_KEY);
-  const hasFga = Boolean(mastra?.getServer()?.fga);
-  if (hasFga && requestedThread?.id && typeof contextThreadId !== 'string') {
-    throw new Error('DurableAgent requires a verified request-context thread id when FGA is enabled.');
-  }
-  const threadId = typeof contextThreadId === 'string' ? contextThreadId : requestedThread?.id;
-  const resourceId = typeof contextResourceId === 'string' ? contextResourceId : execOptions?.memory?.resource;
-  const thread = requestedThread
-    ? {
-        ...requestedThread,
-        id: threadId ?? requestedThread.id,
-      }
-    : threadId
-      ? { id: threadId }
-      : undefined;
   let threadObject: StorageThreadType | undefined;
   let threadExists = false;
   let processorMemory: MastraMemory | undefined;
   let createdThreadDuringPreparation = false;
+  let createdThreadRollbackCondition: EmptyThreadRollbackCondition | undefined;
+  let openedSignalsStore: ThreadSignalsStore | undefined;
   const inheritedMastraMemory = requestContext.get('MastraMemory');
   let agentSpan: RunRegistryEntry['agentSpan'];
   let toolSurfaceFenceOwnerId: string | undefined;
@@ -979,24 +1136,60 @@ async function prepareInScope<OUTPUT>(
       execOptions.observationalMemorySourceWriteGuard = observationalMemorySourceWriteGuard;
     }
     if (memory && threadId && resourceId) {
-      // Another writer may have created the thread while the group resolved, so read it again
-      // right before deciding to create it.
+      // Raise the memory run fence BEFORE reading or creating the thread so a live successor
+      // cannot observe a thread created by an older generation before fencing out its rollback.
+      const prepMemoryStore = await memory.storage?.getStore?.('memory');
+      if (options.executionFence?.generation !== undefined && prepMemoryStore) {
+        if (options.beforeSetSignalRun) {
+          await options.beforeSetSignalRun(prepMemoryStore);
+        } else {
+          await options.executionFence.coverMemory(prepMemoryStore);
+        }
+        // Discard any pre-fence thread lookup: an older generation's rollback could have deleted
+        // the thread between `resolveMemoryAndThread` and raising this generation's memory fence.
+        existingThread = undefined;
+      }
+      // Another writer may have created (or rolled back) the thread while the group resolved, so
+      // read it post-fence before deciding whether to create it.
       existingThread ??= (await memory.getThreadById({ threadId })) ?? undefined;
       if (existingThread) {
         assertThreadOwnedByResource({ thread: existingThread, resourceId, agentName: publicAgentName });
         threadObject = existingThread;
       } else {
         await authorizeMemory(MastraFGAPermissions.MEMORY_WRITE);
-        threadObject = await memory.createThread({
-          threadId,
-          metadata: thread?.metadata,
-          title: thread?.title,
-          memoryConfig,
-          resourceId,
-          saveThread: true,
-          observationalMemorySourceWriteGuard,
-        });
-        createdThreadDuringPreparation = true;
+        const creationReceipt = { created: false };
+        const createThreadCall = () =>
+          memory.createThread({
+            threadId,
+            metadata: thread?.metadata,
+            title: thread?.title,
+            memoryConfig,
+            resourceId,
+            saveThread: true,
+            observationalMemorySourceWriteGuard,
+            ifNotExists: true,
+            creationReceipt,
+          });
+        threadObject =
+          prepMemoryStore && options.executionFence
+            ? await runWithCapturedExecutionFence(prepMemoryStore, options.executionFence, createThreadCall)
+            : await createThreadCall();
+        assertThreadOwnedByResource({ thread: threadObject, resourceId, agentName: publicAgentName });
+        createdThreadDuringPreparation = creationReceipt.created;
+        if (createdThreadDuringPreparation) {
+          const createdAt = threadObject.createdAt ? new Date(threadObject.createdAt) : undefined;
+          const updatedAt = threadObject.updatedAt ? new Date(threadObject.updatedAt) : undefined;
+          // Capture an immutable rollback condition immediately after insertion, BEFORE exposing
+          // `threadObject` in `requestContext` where processors can mutate it in-place.
+          createdThreadRollbackCondition = {
+            runId,
+            resourceId,
+            ...(createdAt && Number.isFinite(createdAt.getTime()) ? { createdAt } : {}),
+            ...(updatedAt && Number.isFinite(updatedAt.getTime()) ? { updatedAt } : {}),
+            title: threadObject.title ?? '',
+            metadata: threadObject.metadata ? structuredClone(threadObject.metadata) : {},
+          };
+        }
       }
       threadExists = true;
       requestContext.set('MastraMemory', {
@@ -1017,35 +1210,27 @@ async function prepareInScope<OUTPUT>(
 
     // Resolve input processors now that the memory context is in place.
     let signalsStore: ThreadSignalsStore | undefined;
-    if (
-      memory &&
-      threadId &&
-      resourceId &&
-      (resumedSignalsStored ?? (signalsStoredOption && !memoryConfig?.readOnly))
-    ) {
+    if (resumedSignalsStored && memory && threadId && resourceId) {
       const store = await pendingSignalsStoreOf(memory);
-      if (store) {
-        signalsStore = { store, threadId, resourceId };
-        if (resumedSignalsStored === undefined) await store.setSignalRun({ threadId, runId });
-      }
+      if (store) signalsStore = { store, threadId, resourceId };
+    } else if (signalsStoredOption && resumedSignalsStored === undefined && !options.isAborted?.()) {
+      signalsStore = await openRunSignalsStore({
+        runId,
+        threadId,
+        resourceId,
+        memory,
+        memoryOptions,
+        mastra,
+        logger,
+        isAborted: options.isAborted,
+        beginPreparationWrite: options.beginPreparationWrite,
+        onPreparationAbortCleanup: options.onPreparationAbortCleanup,
+        beforeSetSignalRun: options.beforeSetSignalRun,
+        executionFence: options.executionFence,
+      });
+      openedSignalsStore = signalsStore;
     }
     const signalsStored = resumedSignalsStored ?? signalsStore !== undefined;
-    if (
-      signalsStoredOption &&
-      resumedSignalsStored === undefined &&
-      !memoryConfig?.readOnly &&
-      mastra &&
-      !signalsStore?.store.pendingSignalsSharedAcrossProcesses
-    ) {
-      warnUnsharedAgentSignals(
-        mastra,
-        signalsStore
-          ? 'unshared-memory-storage'
-          : memory && threadId && resourceId
-            ? 'unsupported-memory-storage'
-            : 'no-memory-thread',
-      );
-    }
     if (resumedSignalsStored && !signalsStore) {
       logger?.error?.('This run keeps its signals in memory storage that this process cannot resolve', { runId });
     }
@@ -1407,7 +1592,7 @@ async function prepareInScope<OUTPUT>(
       ? new SaveQueueManager({
           logger,
           memory,
-          onSaved: recordRunSavedMessages(runId),
+          onSaved: recordRunSavedMessages(runId, runtimeBindingId),
         })
       : undefined;
 
@@ -1605,7 +1790,13 @@ async function prepareInScope<OUTPUT>(
         backgroundTaskPolicy: execOptions?.backgroundTaskPolicy,
         tracingOptions: execOptions?.tracingOptions,
         actor: execOptions?.actor,
-        transform: toolPayloadTransform?.targets ? { targets: toolPayloadTransform.targets } : undefined,
+        // Serialize transform presence even when `targets` is omitted (omitted targets apply
+        // to all targets), so cold workers without the live policy closure still fail closed.
+        transform: toolPayloadTransform
+          ? toolPayloadTransform.targets
+            ? { targets: toolPayloadTransform.targets }
+            : {}
+          : undefined,
         isTaskComplete: execOptions?.isTaskComplete
           ? {
               fromAgentDefaults: (() => {
@@ -1791,17 +1982,89 @@ async function prepareInScope<OUTPUT>(
       messageList,
       threadId,
       resourceId,
+      memoryOptions,
       defaultOptions,
     };
   } catch (error) {
     if (toolSurfaceFenceOwnerId) {
       clearToolSurfaceFence(requestContext, runId, toolSurfaceFenceOwnerId);
     }
-    if (createdThreadDuringPreparation && processorMemory && threadId) {
+    const isFenceLost = (): boolean => {
+      if (isExecutionFenceError(error)) return true;
+      if (options.isAborted?.()) return true;
+      if (!options.executionFence) return false;
+      if (!options.executionFence.ownsRunTopics()) return true;
       try {
-        await processorMemory.deleteThread(threadId);
-      } catch (rollbackError) {
-        logger?.warn?.(`[DurableAgent] Error rolling back preparation thread: ${rollbackError}`);
+        options.executionFence.throwIfLost();
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    if (openedSignalsStore && !isFenceLost()) {
+      // Only close while this attempt still owns the reservation; an aborted attempt that already
+      // released its reservation must not close a successor reusing the same public run id.
+      const finishSignalClose = options.beginPreparationWrite?.();
+      if (!options.beginPreparationWrite || finishSignalClose) {
+        try {
+          await closeUnstartedSignalRun(openedSignalsStore, runId, logger, options.executionFence);
+        } finally {
+          finishSignalClose?.();
+        }
+      }
+    }
+    if (
+      createdThreadDuringPreparation &&
+      createdThreadRollbackCondition &&
+      processorMemory &&
+      threadId &&
+      resourceId &&
+      !isFenceLost()
+    ) {
+      // A new run can already be using this thread if the failed start was aborted or lost its fence.
+      // Keep the reservation through the delete, skip rollback after fence loss, verify execution
+      // ownership before touching memory, and require atomic conditional empty-thread deletion so
+      // another writer's messages, queued signals, signal-run claim, or metadata can never be wiped.
+      const finishRollback = options.beginPreparationWrite?.();
+      if (!options.beginPreparationWrite || finishRollback) {
+        try {
+          const rollbackStore = await processorMemory.storage?.getStore?.('memory');
+          const onlyIfEmptyForRun = createdThreadRollbackCondition;
+          if (options.executionFence) {
+            const needsMemoryFence = options.executionFence.generation !== undefined;
+            const canRollbackAtomically =
+              rollbackStore !== undefined &&
+              rollbackStore.supportsConditionalEmptyThreadDelete === true &&
+              (!needsMemoryFence || (await supportsRunFencing(rollbackStore)));
+            if (canRollbackAtomically && rollbackStore) {
+              // Prove this execution still holds its workflows/lease claim BEFORE raising or
+              // reaffirming `memory_run_fences`, and reverify immediately BEFORE the conditional
+              // delete so ownership loss during asynchronous coverage cannot delete a live thread.
+              await options.executionFence.verify();
+              if (!isFenceLost()) {
+                if (needsMemoryFence) {
+                  if (options.beforeSetSignalRun) {
+                    await options.beforeSetSignalRun(rollbackStore);
+                  } else {
+                    await options.executionFence.coverMemory(rollbackStore);
+                  }
+                  await options.executionFence.verify();
+                }
+                if (!isFenceLost()) {
+                  await runWithCapturedExecutionFence(rollbackStore, options.executionFence, () =>
+                    rollbackStore.deleteThread({ threadId, onlyIfEmptyForRun }),
+                  );
+                }
+              }
+            }
+          } else if (rollbackStore?.supportsConditionalEmptyThreadDelete === true) {
+            await rollbackStore.deleteThread({ threadId, onlyIfEmptyForRun });
+          }
+        } catch (rollbackError) {
+          logger?.warn?.(`[DurableAgent] Error rolling back preparation thread: ${rollbackError}`);
+        } finally {
+          finishRollback?.();
+        }
       }
     }
     if (inheritedMastraMemory === undefined) {

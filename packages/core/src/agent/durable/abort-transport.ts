@@ -20,6 +20,7 @@ import { AGENT_CONTROL_TOPIC, AgentControlEventTypes } from './constants';
 import {
   getBoundRunRegistryEntry,
   getRunRegistryEntry,
+  isLegacyUnboundPlaceholderForBoundRun,
   isRuntimeBindingRetired,
   setRunRegistryEntry,
 } from './run-registry';
@@ -130,6 +131,7 @@ export async function requestBoundAcknowledgedAbort(
   });
   const exchange = (async () => {
     await subscribed;
+    if (timedOut) return false;
     await pubsub.publish(AGENT_CONTROL_TOPIC(runId, runtimeBindingId), {
       type: AgentControlEventTypes.ABORT_REQUEST,
       runId,
@@ -184,10 +186,43 @@ export async function ensureRemoteAbortListener(
   runtimeBindingId?: string,
   mastra?: Mastra,
   deadline?: RunDeadline,
+  agentId?: string,
 ): Promise<void> {
   let entry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
-  if (entry?.isPlaceholder && runtimeBindingId) entry.runtimeBindingId = runtimeBindingId;
   if (!entry && runtimeBindingId && isRuntimeBindingRetired(runtimeBindingId)) return;
+  if (!entry) {
+    const rawEntry = getRunRegistryEntry(runId, mastra);
+    if (isLegacyUnboundPlaceholderForBoundRun(rawEntry, runtimeBindingId)) {
+      // Rebinding a populated legacy unbound placeholder to a bound execution: never inherit the
+      // prior unbound placeholder object, its AbortController, or its unbound remoteAbortListener.
+      // Install a fresh bound placeholder entry so delayed cleanup or controller aborts from the
+      // superseded unbound execution cannot abort or detach this bound execution.
+      const freshEntry = {
+        isPlaceholder: true,
+        runtimeBindingId,
+        ...(agentId ? { agentId } : {}),
+      } as RunRegistryEntry;
+      abortListenerSeeds.add(freshEntry);
+      if (!setRunRegistryEntry(runId, freshEntry, mastra)) return;
+      if (rawEntry) {
+        const previousListener = rawEntry.remoteAbortListener;
+        const previousCleanup = rawEntry.cleanup;
+        rawEntry.remoteAbortListener = undefined;
+        rawEntry.cleanup = undefined;
+        try {
+          previousCleanup?.();
+        } catch {
+          // Best-effort teardown of superseded unbound placeholder wiring.
+        }
+        if (previousListener) void previousListener.detach().catch(() => {});
+      }
+      entry = freshEntry;
+    }
+  }
+  if (entry?.isPlaceholder) {
+    if (runtimeBindingId && entry.runtimeBindingId === undefined) entry.runtimeBindingId = runtimeBindingId;
+    if (agentId && !entry.agentId) entry.agentId = agentId;
+  }
 
   if (!entry) {
     // A worker can reach its first step before anything has populated the
@@ -195,7 +230,7 @@ export async function ensureRemoteAbortListener(
     // permanently deaf to remote aborts, so seed a minimal entry instead. It is
     // marked as a placeholder (and carries no model) so `resolveRuntimeDependencies`
     // still rebuilds the real runtime state into it rather than trusting it.
-    entry = { isPlaceholder: true, runtimeBindingId } as RunRegistryEntry;
+    entry = { isPlaceholder: true, runtimeBindingId, ...(agentId ? { agentId } : {}) } as RunRegistryEntry;
     abortListenerSeeds.add(entry);
     if (!setRunRegistryEntry(runId, entry, mastra)) return;
   }
@@ -235,8 +270,11 @@ export async function ensureRemoteAbortListener(
   try {
     await listener.ready;
   } catch (error) {
-    // Clear it so the next step retries a transient subscription failure.
+    // Clear it on both the original object and any replacement placeholder that inherited it so
+    // the next step retries a transient subscription failure instead of seeing a dead listener.
     if (entry.remoteAbortListener === listener) entry.remoteAbortListener = undefined;
+    const current = getRunRegistryEntry(runId, mastra);
+    if (current && current.remoteAbortListener === listener) current.remoteAbortListener = undefined;
     await listener.detach();
     throw error;
   }
@@ -255,10 +293,15 @@ export async function ensureRemoteAbortListener(
  * and its run record stay until cleanupTimeoutMs. Must not be called for a
  * suspended run, which still needs to hear aborts once resumed. See #30479.
  */
-export async function releaseRemoteAbortListener(runId: string, mastra?: Mastra): Promise<void> {
-  const entry = getRunRegistryEntry(runId, mastra);
+export async function releaseRemoteAbortListener(
+  runId: string,
+  mastra?: Mastra,
+  expected?: { entry?: RunRegistryEntry; listener?: RunRegistryEntry['remoteAbortListener'] },
+): Promise<void> {
+  const entry = expected?.entry ?? getRunRegistryEntry(runId, mastra);
   const listener = entry?.remoteAbortListener;
   if (!entry || !listener) return;
+  if (expected && 'listener' in expected && listener !== expected.listener) return;
   entry.remoteAbortListener = undefined;
   await listener.detach();
 }
@@ -319,6 +362,28 @@ const armedDeadlines = new WeakMap<
   { at: number; controller?: AbortController; timer?: ReturnType<typeof setTimeout> }
 >();
 
+/** Tracks which entry currently owns the deadline cleanup hook so placeholder swaps preserve timer teardown. */
+const deadlineCleanupOwners = new WeakMap<RunRegistryEntry, { current: RunRegistryEntry }>();
+
+/**
+ * Transfer any armed run-deadline timer and its cleanup ownership when an unbound worker
+ * placeholder object is replaced in `globalRunRegistry`.
+ */
+export function transferArmedRunDeadline(from: RunRegistryEntry, to: RunRegistryEntry): void {
+  if (from === to) return;
+  const armed = armedDeadlines.get(from);
+  if (armed) {
+    armedDeadlines.set(to, armed);
+    armedDeadlines.delete(from);
+  }
+  const owner = deadlineCleanupOwners.get(from);
+  if (owner) {
+    owner.current = to;
+    deadlineCleanupOwners.set(to, owner);
+    deadlineCleanupOwners.delete(from);
+  }
+}
+
 /** Arm the entry's deadline, replacing a timer armed for a different deadline. */
 function syncRunDeadline(entry: RunRegistryEntry, deadline: RunDeadline | undefined): void {
   const armed = armedDeadlines.get(entry);
@@ -335,14 +400,16 @@ function syncRunDeadline(entry: RunRegistryEntry, deadline: RunDeadline | undefi
   if (armed?.at === deadline.at && armed.controller === entry.abortController) return;
   if (armed) {
     clearTimeout(armed.timer);
-  } else {
+  } else if (!deadlineCleanupOwners.has(entry)) {
+    const owner = { current: entry };
+    deadlineCleanupOwners.set(entry, owner);
     const previousCleanup = entry.cleanup;
     entry.cleanup = () => {
       try {
         previousCleanup?.();
       } finally {
-        clearTimeout(armedDeadlines.get(entry)?.timer);
-        armedDeadlines.delete(entry);
+        clearTimeout(armedDeadlines.get(owner.current)?.timer);
+        armedDeadlines.delete(owner.current);
       }
     };
   }

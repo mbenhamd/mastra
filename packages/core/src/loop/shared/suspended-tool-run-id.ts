@@ -10,17 +10,34 @@ type SuspendedToolCandidate = {
   type: 'approval' | 'suspension';
 };
 
+type InternalSuspendedToolCandidate = SuspendedToolCandidate & {
+  originRunId?: string;
+  hasDelegatedRunId: boolean;
+};
+
 export type ResolveSuspendedToolRunIdOptions = {
   toolCallId: string;
   toolName: string;
   resumeSource: ResumeSource;
   modelSuppliedSuspendedToolCallId?: unknown;
   modelSuppliedSuspendedToolRunId?: unknown;
+  expectedOriginRunId?: string;
+  expectedType?: 'approval' | 'suspension';
+  requireDelegatedRunId?: boolean;
   suspendData?: unknown;
   messages: ReadonlyArray<MastraDBMessage>;
 };
 
 export type ResolvedSuspendedToolIdentity = SuspendedToolCandidate;
+
+function toPublicIdentity(candidate: InternalSuspendedToolCandidate): ResolvedSuspendedToolIdentity {
+  return {
+    toolCallId: candidate.toolCallId,
+    toolName: candidate.toolName,
+    runId: candidate.runId,
+    type: candidate.type,
+  };
+}
 
 /**
  * The suspend data a tool-call step received, when it belongs to that tool call; otherwise
@@ -46,7 +63,8 @@ function candidateFromEntry(
   entry: unknown,
   fallbackToolCallId: string | undefined,
   fallbackType: SuspendedToolCandidate['type'],
-): SuspendedToolCandidate | undefined {
+  fromMetadata: boolean,
+): InternalSuspendedToolCandidate | undefined {
   if (!entry || typeof entry !== 'object') return undefined;
 
   const value = entry as Record<string, unknown>;
@@ -66,16 +84,36 @@ function candidateFromEntry(
   );
   if (!runId) return undefined;
 
+  const originRunId =
+    typeof value.originRunId === 'string'
+      ? value.originRunId
+      : (fromMetadata || type === 'approval' || typeof value.delegatedRunId === 'string') &&
+          typeof value.runId === 'string'
+        ? value.runId
+        : undefined;
+
+  const hasDelegatedRunId =
+    (typeof value.delegatedRunId === 'string' && value.delegatedRunId.length > 0) ||
+    (!fromMetadata &&
+      type === 'suspension' &&
+      typeof value.originRunId === 'string' &&
+      value.originRunId.length > 0 &&
+      typeof value.runId === 'string' &&
+      value.runId.length > 0 &&
+      value.runId !== value.originRunId);
+
   return {
     toolCallId: typeof value.toolCallId === 'string' ? value.toolCallId : fallbackToolCallId,
     toolName,
     runId,
     type,
+    ...(originRunId ? { originRunId } : {}),
+    hasDelegatedRunId,
   };
 }
 
-function collectCandidates(messages: ReadonlyArray<MastraDBMessage>): SuspendedToolCandidate[] {
-  const candidates: SuspendedToolCandidate[] = [];
+function collectCandidates(messages: ReadonlyArray<MastraDBMessage>): InternalSuspendedToolCandidate[] {
+  const candidates: InternalSuspendedToolCandidate[] = [];
 
   for (const message of [...messages].reverse()) {
     if (message.role !== 'assistant') continue;
@@ -88,11 +126,11 @@ function collectCandidates(messages: ReadonlyArray<MastraDBMessage>): SuspendedT
       | undefined;
 
     for (const [key, entry] of Object.entries(metadata?.suspendedTools ?? {})) {
-      const candidate = candidateFromEntry(entry, key, 'suspension');
+      const candidate = candidateFromEntry(entry, key, 'suspension', true);
       if (candidate) candidates.push(candidate);
     }
     for (const [key, entry] of Object.entries(metadata?.pendingToolApprovals ?? {})) {
-      const candidate = candidateFromEntry(entry, key, 'approval');
+      const candidate = candidateFromEntry(entry, key, 'approval', true);
       if (candidate) candidates.push(candidate);
     }
 
@@ -107,11 +145,16 @@ function collectCandidates(messages: ReadonlyArray<MastraDBMessage>): SuspendedT
         part.data,
         undefined,
         part.type === 'data-tool-call-approval' ? 'approval' : 'suspension',
+        false,
       );
       if (candidate) candidates.push(candidate);
     }
   }
 
+  return candidates;
+}
+
+function deduplicateCandidates(candidates: InternalSuspendedToolCandidate[]): InternalSuspendedToolCandidate[] {
   return candidates.filter(
     (candidate, index) =>
       candidates.findIndex(
@@ -124,7 +167,7 @@ function collectCandidates(messages: ReadonlyArray<MastraDBMessage>): SuspendedT
   );
 }
 
-function uniqueCandidate(candidates: SuspendedToolCandidate[]): SuspendedToolCandidate | undefined {
+function uniqueCandidate<T>(candidates: T[]): T | undefined {
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
@@ -139,6 +182,9 @@ export function resolveFrameworkSuspendedToolIdentity({
   resumeSource,
   modelSuppliedSuspendedToolCallId,
   modelSuppliedSuspendedToolRunId,
+  expectedOriginRunId,
+  expectedType,
+  requireDelegatedRunId,
   suspendData,
   messages,
 }: ResolveSuspendedToolRunIdOptions): ResolvedSuspendedToolIdentity | undefined {
@@ -151,6 +197,7 @@ export function resolveFrameworkSuspendedToolIdentity({
     const suspendPayload = suspendData as { type?: unknown; requireToolApproval?: unknown };
     // Legacy delegated approvals omitted `type`, but their framework-owned approval marker was persisted.
     const type = suspendPayload.type === 'approval' || suspendPayload.requireToolApproval ? 'approval' : 'suspension';
+    if (expectedType && type !== expectedType) return undefined;
     return {
       toolCallId,
       toolName,
@@ -159,28 +206,41 @@ export function resolveFrameworkSuspendedToolIdentity({
     };
   }
 
-  const candidates = collectCandidates(messages).filter(candidate => candidate.toolName === toolName);
+  const candidates = deduplicateCandidates(
+    collectCandidates(messages).filter(
+      candidate =>
+        candidate.toolName === toolName &&
+        (!expectedType || candidate.type === expectedType) &&
+        (!requireDelegatedRunId ||
+          (candidate.hasDelegatedRunId && (!expectedOriginRunId || candidate.runId !== expectedOriginRunId))) &&
+        (!expectedOriginRunId || !candidate.originRunId || candidate.originRunId === expectedOriginRunId),
+    ),
+  );
 
   if (resumeSource === 'framework') {
     // Single-target routing: only the framework-targeted call may resolve. Never fall back to a
     // unique same-tool sibling — validating one entry while routing another retires the wrong
     // metadata and resumes the wrong run. Envelope-free legacy fallback is removed; callers must
     // authenticate the exact entry before routing.
-    return uniqueCandidate(candidates.filter(candidate => candidate.toolCallId === toolCallId));
+    const matched = uniqueCandidate(candidates.filter(candidate => candidate.toolCallId === toolCallId));
+    return matched ? toPublicIdentity(matched) : undefined;
   }
 
   const suspendedToolCallId = resolveSuspendedToolRunId(modelSuppliedSuspendedToolCallId)?.trim();
   if (!suspendedToolCallId) return undefined;
 
+  const modelRunIdClaim = resolveSuspendedToolRunId(modelSuppliedSuspendedToolRunId);
   const matchingSuspension = uniqueCandidate(
-    candidates.filter(candidate => candidate.type === 'suspension' && candidate.toolCallId === suspendedToolCallId),
+    candidates.filter(
+      candidate =>
+        candidate.type === 'suspension' &&
+        candidate.toolCallId === suspendedToolCallId &&
+        (!modelRunIdClaim || candidate.runId === modelRunIdClaim),
+    ),
   );
   if (!matchingSuspension) return undefined;
 
-  const modelRunIdClaim = resolveSuspendedToolRunId(modelSuppliedSuspendedToolRunId);
-  if (modelRunIdClaim && modelRunIdClaim !== matchingSuspension.runId) return undefined;
-
-  return matchingSuspension;
+  return toPublicIdentity(matchingSuspension);
 }
 
 export function resolveFrameworkSuspendedToolRunId(options: ResolveSuspendedToolRunIdOptions): string | undefined {

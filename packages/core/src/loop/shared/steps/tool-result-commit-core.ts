@@ -189,6 +189,8 @@ export async function resolveModelOutputAfterToolResultProcessors(deps: {
   tool: { toModelOutput?: (output: unknown) => unknown } | undefined;
   toolName: string;
   toolCallId: string;
+  /** Optional assistant message ID scoping processor readback when call IDs are reused. */
+  messageId?: string;
   /** The result the processors were given. */
   resultBeforeProcessors: unknown;
   /** `snapshotToolResult(resultBeforeProcessors)`, taken before the processors ran. */
@@ -202,7 +204,7 @@ export async function resolveModelOutputAfterToolResultProcessors(deps: {
   validationError?: ModelFacingValidationError;
   parentSpan?: ToolMappingParentSpan;
 }): Promise<Record<string, unknown> | undefined> {
-  const part = findCommittedToolInvocationPart(deps.messageList, deps.toolCallId);
+  const part = findCommittedToolInvocationPart(deps.messageList, deps.toolCallId, deps.messageId);
 
   const processorMastra = (part?.providerMetadata as { mastra?: Record<string, unknown> } | undefined)?.mastra;
   const { mastra: previousMastra, ...otherNamespaces } = deps.providerMetadata ?? {};
@@ -243,19 +245,20 @@ export async function resolveModelOutputAfterToolResultProcessors(deps: {
   });
 }
 
-function findCommittedToolInvocationPart(messageList: MessageList, toolCallId: string) {
+function findCommittedToolInvocationPart(messageList: MessageList, toolCallId: string, messageId?: string) {
   const messages = messageList.get.all.db();
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (!msg || msg.role !== 'assistant' || !msg.content?.parts) continue;
+    if (messageId !== undefined && msg.id !== messageId) continue;
     for (const part of msg.content.parts) {
-      if (
-        part?.type === 'tool-invocation' &&
-        part.toolInvocation?.toolCallId === toolCallId &&
-        part.toolInvocation.state === 'result'
-      ) {
+      if (part?.type !== 'tool-invocation' || part.toolInvocation?.toolCallId !== toolCallId) continue;
+      if (part.toolInvocation.state === 'result') {
         return part as typeof part & { toolInvocation: { result?: unknown } };
       }
+      // Stop at the newest matching invocation so a pending current call never
+      // reads back an older turn's committed result with a reused toolCallId.
+      return undefined;
     }
   }
   return undefined;
@@ -333,6 +336,8 @@ export function commitToolResult(deps: {
   messageList: MessageList;
   outcome: ToolResultCommitOutcome;
   toolCallId: string;
+  /** Optional assistant message ID to scope the update when a call ID is reused across turns. */
+  messageId?: string;
   toolName: string;
   toolArgs: unknown;
   /** Approval decision for an approved approval-gated tool, preserved so it
@@ -346,9 +351,10 @@ export function commitToolResult(deps: {
 }): boolean {
   const { messageList, outcome } = deps;
   const toolName = sanitizeToolName(deps.toolName);
+  const updateOptions = deps.messageId !== undefined ? { messageId: deps.messageId } : undefined;
 
   if (outcome.kind === 'denied') {
-    return messageList.updateToolInvocation({
+    const deniedPart = {
       type: 'tool-invocation' as const,
       toolInvocation: {
         state: 'output-denied' as const,
@@ -357,13 +363,37 @@ export function commitToolResult(deps: {
         args: deps.toolArgs,
         approval: outcome.approval,
       },
-    });
+      ...(deps.providerMetadata ? { providerMetadata: deps.providerMetadata } : {}),
+    };
+    const updatedDenied = updateOptions
+      ? messageList.updateToolInvocation(deniedPart, undefined, updateOptions)
+      : messageList.updateToolInvocation(deniedPart);
+    if (!updatedDenied && deps.fallbackAppend && deps.messageId !== undefined) {
+      // Preserve an authenticated denial when its scoped message is absent from
+      // history without merging onto a newer unrelated invocation sharing toolCallId.
+      messageList.add(
+        [
+          {
+            id: globalThis.crypto.randomUUID(),
+            role: 'assistant' as const,
+            createdAt: new Date(),
+            content: {
+              format: 2 as const,
+              parts: [deniedPart],
+            },
+          },
+        ],
+        'response',
+        { merge: false },
+      );
+    }
+    return updatedDenied;
   }
 
   // Nullish, not truthy: a failure-hook may deliberately replace the error
   // text with an empty string, and that replacement must survive the commit.
   const errorText = outcome.kind === 'error' ? (outcome.errorText ?? 'Tool execution failed') : undefined;
-  const updated = messageList.updateToolInvocation({
+  const resolvedPart = {
     type: 'tool-invocation' as const,
     toolInvocation: {
       ...(outcome.kind === 'error'
@@ -379,26 +409,50 @@ export function commitToolResult(deps: {
       ...(deps.approval ? { approval: deps.approval } : {}),
     },
     ...(deps.providerMetadata ? { providerMetadata: deps.providerMetadata } : {}),
-  });
+  };
+  const updated = updateOptions
+    ? messageList.updateToolInvocation(resolvedPart, undefined, updateOptions)
+    : messageList.updateToolInvocation(resolvedPart);
 
   if (!updated && deps.fallbackAppend) {
-    messageList.add(
-      [
-        {
-          role: 'tool' as const,
-          content: [
-            {
-              type: 'tool-result' as const,
-              toolCallId: deps.toolCallId,
-              toolName,
-              result: outcome.kind === 'error' ? errorText : outcome.result,
-              isError: outcome.kind === 'error',
+    if (deps.messageId !== undefined) {
+      // A scoped messageId update missed (e.g. trimmed history): append an unmerged
+      // assistant invocation preserving providerMetadata so MessageList.add cannot
+      // merge a role:'tool' result onto an unrelated latest invocation sharing toolCallId.
+      messageList.add(
+        [
+          {
+            id: globalThis.crypto.randomUUID(),
+            role: 'assistant' as const,
+            createdAt: new Date(),
+            content: {
+              format: 2 as const,
+              parts: [resolvedPart],
             },
-          ],
-        },
-      ],
-      'response',
-    );
+          },
+        ],
+        'response',
+        { merge: false },
+      );
+    } else {
+      messageList.add(
+        [
+          {
+            role: 'tool' as const,
+            content: [
+              {
+                type: 'tool-result' as const,
+                toolCallId: deps.toolCallId,
+                toolName,
+                result: outcome.kind === 'error' ? errorText : outcome.result,
+                isError: outcome.kind === 'error',
+              },
+            ],
+          },
+        ],
+        'response',
+      );
+    }
   }
 
   return updated;

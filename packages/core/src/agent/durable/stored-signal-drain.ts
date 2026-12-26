@@ -5,13 +5,16 @@ import type { MessageList } from '../message-list';
 import type { CreatedAgentSignal } from '../signals';
 import { pendingSignalsStoreOf, storedRowsToSignals } from '../stored-signals';
 import type { ThreadSignalsStore } from '../stored-signals';
+import { supportsRunFencing } from './execution-fence';
+import type { ExecutionFence } from './execution-fence';
 import { getRunRegistryEntry } from './run-registry';
 import type { DurableAgenticWorkflowInput } from './types';
 import { resolveRunMemory } from './utils/resolve-runtime';
 
 /**
  * Workflow-state key of the ids of every signal a storage-backed run took into
- * its transcript, saved in the same state write as that transcript. A claim
+ * its transcript, saved in the same state write as that transcript, and of the
+ * ones it dropped because they expired with an earlier run. A claim
  * skips them, and the run's close deletes the ones that never reached memory.
  */
 export const CONSUMED_SIGNAL_IDS_KEY = 'consumedSignalIds';
@@ -31,7 +34,10 @@ export function inputSignalIds(messageList: MessageList): string[] {
 }
 
 type DurableRunInput = Partial<
-  Pick<DurableAgenticWorkflowInput, 'agentId' | 'agentVersionId' | 'requestContextEntries' | 'signalsStored'>
+  Pick<
+    DurableAgenticWorkflowInput,
+    'agentId' | 'agentVersionId' | 'requestContextEntries' | 'signalsStored' | 'runtimeBindingId'
+  >
 > & {
   state?: Partial<Pick<DurableAgenticWorkflowInput['state'], 'threadId' | 'resourceId' | 'scopeGrant'>>;
 };
@@ -74,8 +80,20 @@ export function durableRunSignalsStore({
   requestContext?: RequestContext;
 }): Promise<ThreadSignalsStore | undefined> | undefined {
   if (!input?.signalsStored) return undefined;
-  const entry = getRunRegistryEntry(runId, mastra);
-  if (entry?.pendingSignalsStore) return Promise.resolve(entry.pendingSignalsStore);
+  const rawEntry = getRunRegistryEntry(runId, mastra);
+  const entryAgentId = rawEntry?.agentId ?? rawEntry?.agent?.id;
+  // A later execution reusing `runId` owns its own store and thread; never read or mutate it from a
+  // stale or unbound execution, and never reuse an unbound worker placeholder across executions.
+  const entry =
+    rawEntry &&
+    rawEntry.runtimeBindingId === input.runtimeBindingId &&
+    (input.runtimeBindingId !== undefined ||
+      (rawEntry.isPlaceholder !== true && input.agentId !== undefined && entryAgentId === input.agentId))
+      ? rawEntry
+      : undefined;
+  if (entry?.pendingSignalsStore && entry.pendingSignalsStore.threadId === input.state?.threadId) {
+    return Promise.resolve(entry.pendingSignalsStore);
+  }
   const logger = mastra?.getLogger?.();
   const { threadId, resourceId } = input.state ?? {};
   const { agentId } = input;
@@ -97,7 +115,19 @@ export function durableRunSignalsStore({
       });
     }
     const resolved = { store, threadId, resourceId };
-    if (entry) entry.pendingSignalsStore = resolved;
+    if (entry) {
+      // Revalidate registry identity, binding, and agent ownership after async resolution so a
+      // placeholder rebound or replaced during the awaits never inherits this stale store cache.
+      const currentEntry = getRunRegistryEntry(runId, mastra);
+      const currentAgentId = currentEntry?.agentId ?? currentEntry?.agent?.id;
+      if (
+        currentEntry === entry &&
+        entry.runtimeBindingId === input.runtimeBindingId &&
+        (input.runtimeBindingId !== undefined || (entry.isPlaceholder !== true && currentAgentId === agentId))
+      ) {
+        entry.pendingSignalsStore = resolved;
+      }
+    }
     return resolved;
   })().catch(error => {
     reportRunOnce(logger, runId, 'Could not resolve the memory storage that keeps the signals of this run', {
@@ -126,6 +156,9 @@ export function closeStoredSignalRun({
   requestContext,
   state,
   deadline,
+  beforeClose,
+  fence,
+  requireFencedMemory,
 }: {
   mastra: Mastra | undefined;
   runId: string;
@@ -135,13 +168,28 @@ export function closeStoredSignalRun({
   state: unknown | (() => unknown);
   /** Set by the close of the run's total deadline. */
   deadline?: boolean;
+  /** Optional final identity check immediately before mutating the signal store. */
+  beforeClose?: () => Promise<boolean>;
+  /** Execution fence to cover the memory store and atomically guard `closeSignalRun`. */
+  fence?: ExecutionFence;
+  /** When true, fail closed without mutating if the resolved memory store cannot enforce a run fence. */
+  requireFencedMemory?: boolean;
 }): Promise<boolean> | undefined {
   const resolving = durableRunSignalsStore({ mastra, runId, input, requestContext });
   if (!resolving) return undefined;
   // A step the deadline cut off took signals its saved state doesn't list, and the deadline saves them to memory.
   // Only the deadline's close knows that set, so when this process's deadline is going to close the run, the run's
   // other endings leave the close to it.
-  if (!deadline && getRunRegistryEntry(runId, mastra)?.deadlineClosesStoredSignals) return undefined;
+  const rawEntry = getRunRegistryEntry(runId, mastra);
+  const entryAgentId = rawEntry?.agentId ?? rawEntry?.agent?.id;
+  const boundEntry =
+    rawEntry &&
+    rawEntry.runtimeBindingId === input?.runtimeBindingId &&
+    (input?.runtimeBindingId !== undefined ||
+      (rawEntry.isPlaceholder !== true && input?.agentId !== undefined && entryAgentId === input.agentId))
+      ? rawEntry
+      : undefined;
+  if (!deadline && boundEntry?.deadlineClosesStoredSignals) return undefined;
   return (async () => {
     try {
       const queue = await resolving;
@@ -157,6 +205,24 @@ export function closeStoredSignalRun({
         return false;
       }
       const saved = typeof state === 'function' ? await state() : state;
+      if (fence) {
+        const memoryFenced = fence.generation !== undefined && (await supportsRunFencing(queue.store));
+        if (!memoryFenced && requireFencedMemory) return false;
+        if (memoryFenced) await fence.coverMemory(queue.store);
+        let closed = false;
+        await fence.run(async () => {
+          if (beforeClose && !(await beforeClose())) return;
+          await queue.store.closeSignalRun({
+            threadId: queue.threadId,
+            runId,
+            consumedIds: readConsumedSignalIds(saved),
+          });
+          closed = true;
+        });
+        return closed;
+      }
+      if (requireFencedMemory) return false;
+      if (beforeClose && !(await beforeClose())) return false;
       await queue.store.closeSignalRun({ threadId: queue.threadId, runId, consumedIds: readConsumedSignalIds(saved) });
       return true;
     } catch (error) {
@@ -170,6 +236,11 @@ export type StoredSignalDrain = {
   signals: CreatedAgentSignal[];
   /** Workflow state to save together with the transcript that holds `signals`. */
   state: { [CONSUMED_SIGNAL_IDS_KEY]: string[] };
+  /**
+   * Workflow state containing only previously consumed IDs plus newly retired expired run-scoped IDs
+   * (never undelivered deliverable `signals`). Defined only when at least one expired row was retired.
+   */
+  retiredState: { [CONSUMED_SIGNAL_IDS_KEY]: string[] } | undefined;
 };
 
 /**
@@ -177,26 +248,36 @@ export type StoredSignalDrain = {
  * back every taken row of the thread that the run's saved state doesn't list
  * as consumed. A step that fails before saving its result gets the same rows
  * again from its retry, except a row saved into the thread inside that step,
- * and a step that saved its result never gets them again.
+ * and a step that saved its result never gets them again. A row that expired
+ * with another run is not delivered: this run counts it as consumed, so its
+ * close deletes it.
  */
 export async function claimStoredSignals({
   queue: { store, threadId },
   runId,
+  runtimeBindingId,
   consumed,
   logger,
 }: {
   queue: ThreadSignalsStore;
   runId: string;
+  runtimeBindingId: string | undefined;
   consumed: readonly string[];
   logger?: IMastraLogger;
 }): Promise<StoredSignalDrain> {
   const rows = await store.claimPendingSignals({ threadId, runId, consumedIds: [...consumed] });
-  const signals = storedRowsToSignals(rows, (id, error) =>
-    logger?.warn?.('Skipped a stored agent signal this version cannot read', { runId, signalId: id, error }),
+  const retiredIds = new Set(consumed);
+  const initialSize = retiredIds.size;
+  const signals = storedRowsToSignals(
+    rows,
+    (id, error) =>
+      logger?.warn?.('Skipped a stored agent signal this version cannot read', { runId, signalId: id, error }),
+    { runId, runtimeBindingId, onExpired: id => retiredIds.add(id) },
   );
-  const ids = new Set(consumed);
-  for (const signal of signals) ids.add(signal.id);
-  return { signals, state: { [CONSUMED_SIGNAL_IDS_KEY]: [...ids] } };
+  const allIds = new Set(retiredIds);
+  for (const signal of signals) allIds.add(signal.id);
+  const retiredState = retiredIds.size > initialSize ? { [CONSUMED_SIGNAL_IDS_KEY]: [...retiredIds] } : undefined;
+  return { signals, state: { [CONSUMED_SIGNAL_IDS_KEY]: [...allIds] }, retiredState };
 }
 
 /**
@@ -233,6 +314,7 @@ export function storedSignalDrain({
       return await claimStoredSignals({
         queue,
         runId,
+        runtimeBindingId: input?.runtimeBindingId,
         consumed: readConsumedSignalIds(await getState([CONSUMED_SIGNAL_IDS_KEY])),
         logger,
       });

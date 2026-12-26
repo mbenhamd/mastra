@@ -265,9 +265,10 @@ describe('Agent signals: per-message scopes', () => {
     let releaseAcquire!: () => void;
     pubsub.acquireLeaseWait = new Promise<void>(resolve => (releaseAcquire = resolve));
 
+    const wakeSignalId = 'scoped-wake-lease-loss-stable-id';
     const wake = runtime.sendSignal(
       agent,
-      { type: 'user-message', contents: 'first' },
+      { id: wakeSignalId, type: 'user-message', contents: 'first' },
       { ...ids, scopes: ['request:r1'], ifIdle: { streamOptions: {} } },
       pubsub,
     );
@@ -289,6 +290,27 @@ describe('Agent signals: per-message scopes', () => {
       runId: 'winner-run',
     });
     expect(pubsub.publishedData.some(event => event?.type === 'signal-enqueued')).toBe(false);
+
+    // Once the winner releases its lease, retrying the refused scoped wake with the SAME stable ID
+    // must NOT falsely replay `{ action: 'deliver', runId: wake.runId }` from the abandoned reservation.
+    pubsub.owners.delete(`${ids.resourceId}\u0000${ids.threadId}`);
+    const retryDiscard = runtime.sendSignal(
+      agent,
+      { id: wakeSignalId, type: 'user-message', contents: 'first' },
+      { ...ids, scopes: ['request:r1'], ifIdle: { behavior: 'discard' } },
+      pubsub,
+    );
+    await expect(retryDiscard.accepted).resolves.toEqual({ action: 'discard' });
+
+    const retryWake = runtime.sendSignal(
+      agent,
+      { id: wakeSignalId, type: 'user-message', contents: 'first' },
+      { ...ids, scopes: ['request:r1'], ifIdle: { streamOptions: {} } },
+      pubsub,
+    );
+    const retryAccepted = await retryWake.accepted;
+    expect(retryAccepted.action).toBe('wake');
+    expect(retryAccepted.runId).not.toBe(wake.runId);
   });
 
   it("never puts a scoped message from another process into a busy claimed owner's run", async () => {

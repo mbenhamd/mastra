@@ -2406,6 +2406,14 @@ export class Workflow<
     this.executionEngine.clearRunPersistenceOverride(runId);
   }
 
+  /**
+   * Drops this process's instance of a run whose stored rows were removed, so a later run may take its id.
+   * @internal
+   */
+  __forgetRun(runId: string) {
+    this.forgetRun(runId);
+  }
+
   #schedules: WorkflowScheduleConfig[];
 
   constructor({

@@ -10,10 +10,22 @@ import { restoreRequestContext } from '../../request-context-snapshot';
 import { emitChunkEvent } from '../../streams/events';
 import { isDurableAgentLike } from '../../types';
 import { DurableStepIds } from '../constants';
-import { getBoundRunRegistryEntry, getLiveRunRequestContext, setRunRegistryEntry } from '../run-registry';
+import {
+  getBoundRunRegistryEntry,
+  getLiveRunRequestContext,
+  getReusableRunRegistryEntry,
+  getRunRegistryEntry,
+  isLegacyUnboundPlaceholderForBoundRun,
+  setRunRegistryEntry,
+} from '../run-registry';
 import type { DurableAgenticWorkflowInput, RunRegistryEntry } from '../types';
 import { leavesOutputProcessorsToCaller } from './call-output-processors';
-import { DurableAgentNotFoundError, DurableProcessorRebuildError, resolveRunAgent } from './resolve-runtime';
+import {
+  DurableAgentNotFoundError,
+  DurableProcessorRebuildError,
+  replaceUnboundPlaceholderEntry,
+  resolveRunAgent,
+} from './resolve-runtime';
 
 /**
  * The output processors a process runs for a run's chunks, and whether what it publishes is final.
@@ -92,8 +104,10 @@ export async function installOutputProcessors(options: {
   const processorAgent = isDurableAgentLike(agent) && agent.agent !== agent ? agent.agent : agent;
   const entry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
   if (!entry) {
+    const raw = getRunRegistryEntry(runId, mastra);
+    const rebinding = isLegacyUnboundPlaceholderForBoundRun(raw, input.runtimeBindingId);
     // Not hydrated: the next step in this process that needs the run's tools or model still rebuilds them.
-    setRunRegistryEntry(
+    const installed = setRunRegistryEntry(
       runId,
       {
         isPlaceholder: true,
@@ -107,7 +121,41 @@ export async function installOutputProcessors(options: {
       } as unknown as RunRegistryEntry,
       mastra,
     );
+    if (installed && rebinding && raw) {
+      const previousListener = raw.remoteAbortListener;
+      const previousCleanup = raw.cleanup;
+      raw.remoteAbortListener = undefined;
+      raw.cleanup = undefined;
+      try {
+        previousCleanup?.();
+      } catch {
+        // Best-effort teardown of superseded unbound placeholder wiring.
+      }
+      if (previousListener) void previousListener.detach().catch(() => {});
+    }
     return getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
+  }
+  if (input.runtimeBindingId !== undefined && entry.runtimeBindingId === undefined) {
+    entry.runtimeBindingId = input.runtimeBindingId;
+  }
+  const reuseEntry = input.runtimeBindingId !== undefined || entry.isPlaceholder !== true;
+  if (!reuseEntry) {
+    // An unbound worker placeholder may hold state and derived caches (`outputProcessorRunner`,
+    // `pendingSignalsStore`, etc.) from a prior unbound execution reusing `runId`.
+    return replaceUnboundPlaceholderEntry(
+      runId,
+      entry,
+      {
+        ...(input.agentId ? { agentId: input.agentId } : {}),
+        tools: {},
+        outputProcessors,
+        processorStates: new Map<string, ProcessorState>(),
+        agent: processorAgent,
+        requestContext,
+        requestContextRebuilt: true,
+      },
+      mastra,
+    );
   }
   // Only fill what the entry lacks: a step of this run in this process may hold live processors.
   entry.outputProcessors ??= outputProcessors;
@@ -140,7 +188,7 @@ export async function resolveOutputPipeline(options: {
 }): Promise<DurableOutputPipeline> {
   const { mastra, runId, input, requestContext, logger } = options;
   const agentName = input.agentName ?? input.agentId;
-  let entry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
+  let entry = getReusableRunRegistryEntry(runId, input.runtimeBindingId, mastra);
   if (leavesOutputProcessorsToCaller(input.options, entry, requestContext, runId)) return { final: false };
   if (!entry?.outputProcessors || !entry.processorStates) {
     // No Mastra, or an agent this process cannot resolve: its processors are unknown here.

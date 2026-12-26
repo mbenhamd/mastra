@@ -4,14 +4,13 @@ import {
 } from '@internal/storage-test-utils';
 import { createClient } from '@libsql/client';
 import { Mastra } from '@mastra/core/mastra';
-import { InMemoryDB, TABLE_SCHEMAS, TABLE_WORKFLOW_SNAPSHOT, WorkflowsInMemory } from '@mastra/core/storage';
+import { InMemoryDB, WorkflowsInMemory } from '@mastra/core/storage';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import type { WorkflowRunState } from '@mastra/core/workflows';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod/v4';
-import { LibSQLStore } from '../..';
-import { LibSQLDB } from '../../db';
-import { WorkflowsLibSQL } from '.';
+import { LibSQLStore } from '../../index';
+import { WorkflowsLibSQL } from './index';
 
 describe('atomic workflow resume storage contract', () => {
   it('retains an immediate cancellation and refuses a retargeted marker guard', async () => {
@@ -88,11 +87,7 @@ describe('atomic workflow resume storage contract', () => {
     const primary = new WorkflowsLibSQL({ client, maxRetries: 5, initialBackoffMs: 1 });
     const concurrent = new WorkflowsLibSQL({ client: concurrentClient, maxRetries: 5, initialBackoffMs: 1 });
     try {
-      const db = new LibSQLDB({ client, maxRetries: 1, initialBackoffMs: 1 });
-      await db.createTable({
-        tableName: TABLE_WORKFLOW_SNAPSHOT,
-        schema: TABLE_SCHEMAS[TABLE_WORKFLOW_SNAPSHOT],
-      });
+      await primary.init();
       await expectAtomicWorkflowResumeStorageContract({
         primary,
         concurrent,
@@ -253,7 +248,12 @@ describe('restart() continues an accepted resume on libSQL (PF-7806)', () => {
 
   function createHost(store: LibSQLStore, behaviour: { apply: Behaviour; publish: Behaviour }) {
     const probe = createCheckpointWorkflow(behaviour);
-    const mastra = new Mastra({ storage: store, workflows: { [WORKFLOW_ID]: probe.workflow }, logger: false });
+    const mastra = new Mastra({
+      storage: store,
+      workflows: { [WORKFLOW_ID]: probe.workflow },
+      logger: false,
+      recovery: { workflowGraceMs: 0 },
+    });
     return { mastra, ...probe };
   }
 

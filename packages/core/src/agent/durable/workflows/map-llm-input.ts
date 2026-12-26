@@ -14,6 +14,8 @@ export function mapDurableIterationToLLMInput(
     initialUntaggedSystemMessages?: unknown[];
     lastStepResult?: { signalPreempted?: boolean };
     completionStartTime?: Date;
+    deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
+    runAborted?: boolean;
   },
 ) {
   return {
@@ -49,5 +51,7 @@ export function mapDurableIterationToLLMInput(
     // iteration payload when its in-process registry has no entry.
     inputTripwire: state.inputTripwire,
     requiredRequestContextCapabilities: state.requiredRequestContextCapabilities,
+    ...(state.deadlineTimeout ? { deadlineTimeout: state.deadlineTimeout } : {}),
+    ...(state.runAborted ? { runAborted: true } : {}),
   };
 }

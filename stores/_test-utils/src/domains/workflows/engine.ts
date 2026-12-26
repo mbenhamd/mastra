@@ -24,14 +24,14 @@ function addOne(id: string, onRun?: (ctx: { setState: (state: z.infer<typeof mar
 
 const TIMESTAMP_KEYS = new Set(['startedAt', 'endedAt', 'suspendedAt', 'resumedAt', 'timestamp']);
 
-/** Drops timestamps and replaces the run id, the only values that differ between a v1 and a v2 run. */
+/** Normalize run-specific values and omit properties dropped by JSON serialization. */
 function normalize(value: unknown, runId: string): unknown {
   if (typeof value === 'string') return value.replaceAll(runId, '<runId>');
   if (Array.isArray(value)) return value.map(v => normalize(v, runId));
   if (!value || typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) return value;
   return Object.fromEntries(
     Object.entries(value)
-      .filter(([key]) => !TIMESTAMP_KEYS.has(key))
+      .filter(([key, entry]) => !TIMESTAMP_KEYS.has(key) && entry !== undefined)
       .map(([key, v]) => [key, normalize(v, runId)]),
   );
 }
@@ -198,12 +198,27 @@ export function createWorkflowEngineTests({
           const workflowName = id(name);
           const listed = await store.listWorkflowRuns({ workflowName, perPage: false });
           for (const run of listed.runs.filter(r => (r.storageVersion ?? 1) === storageVersion)) {
-            const loaded = normalize(
-              await store.loadWorkflowSnapshot({ workflowName, runId: run.runId, storageVersion }),
+            const loaded = await store.loadWorkflowSnapshot({ workflowName, runId: run.runId, storageVersion });
+            expect(loaded).toBeDefined();
+            expect(normalize(parsed(run), runId)).toEqual(normalize(loaded, runId));
+
+            // V1 stores an event outbox. V2 uses the journal entries themselves as evidence.
+            // Compare the same execution coordinates and attempts, with fresh IDs for each run.
+            const { lifecycleOutbox, executionGeneration, lifecycleStepStates, ...snapshot } = loaded!;
+            if (storageVersion === 2) expect(lifecycleOutbox).toBeUndefined();
+            expect(executionGeneration).toEqual(expect.stringMatching(/.+/));
+            for (const step of Object.values(lifecycleStepStates ?? {})) {
+              expect(step.stepCallId).toEqual(expect.stringMatching(/.+/));
+            }
+            runs[`${name}/${normalize(run.runId, runId)}`] = normalize(
+              {
+                ...snapshot,
+                lifecycleStepStates: Object.fromEntries(
+                  Object.entries(lifecycleStepStates ?? {}).map(([key, step]) => [key, { ...step, stepCallId: key }]),
+                ),
+              },
               runId,
             );
-            expect(normalize(parsed(run), runId)).toEqual(loaded);
-            runs[`${name}/${normalize(run.runId, runId)}`] = loaded;
           }
         }
         return runs;
@@ -351,6 +366,7 @@ export function createWorkflowEngineTests({
     it('sends only the changed steps on each v2 write', async () => {
       const STEPS = 10;
       const writes: { checkpoint: boolean; status?: string; stepIds: string[]; state: boolean }[] = [];
+      const transitions: [string, string][] = [];
       const { writeWorkflowRunCheckpoint, appendWorkflowRunEntries, persistWorkflowSnapshot } = store;
       store.writeWorkflowRunCheckpoint = function (args) {
         writes.push({
@@ -362,6 +378,7 @@ export function createWorkflowEngineTests({
         return writeWorkflowRunCheckpoint.call(this, args);
       };
       store.appendWorkflowRunEntries = function (args) {
+        for (const [stepId, step] of Object.entries(args.steps)) transitions.push([stepId, step.status]);
         writes.push({
           checkpoint: false,
           status: args.header?.status,
@@ -397,8 +414,16 @@ export function createWorkflowEngineTests({
         expect(appends.length).toBeGreaterThan(STEPS);
         for (const { checkpoint, status, stepIds } of appends) {
           expect(checkpoint).toBe(false);
-          expect(stepIds).toHaveLength(status === 'running' ? 1 : 0);
+          expect(stepIds.length).toBeLessThanOrEqual(1);
+          if (status !== 'running') expect(stepIds).toHaveLength(0);
         }
+        // Progress writes can carry only a header. Each step must still be written on start and completion.
+        expect(transitions).toEqual(
+          Array.from({ length: STEPS }, (_, i) => [
+            [`s${i}`, 'running'],
+            [`s${i}`, 'success'],
+          ]).flat(),
+        );
         // Only the write after s5 changes the state, so only it carries any.
         expect(appends.filter(w => w.state)).toEqual([
           { checkpoint: false, status: 'running', stepIds: ['s5'], state: true },

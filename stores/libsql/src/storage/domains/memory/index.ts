@@ -40,6 +40,7 @@ import type {
   PruneOptions,
   PruneResult,
   RetentionTablesDescriptor,
+  EmptyThreadRollbackCondition,
   RunFence,
   StorageColumn,
   TableRetentionPolicy,
@@ -49,6 +50,7 @@ import {
   assertNotQueueThreadId,
   createStorageErrorId,
   isRunFenceConflictError,
+  jsonValueEquals,
   MemoryStorage,
   normalizePerPage,
   calculatePagination,
@@ -178,6 +180,7 @@ export class MemoryLibSQL extends MemoryStorage {
   readonly supportsObservationalMemory = true;
   readonly supportsObservationalMemoryHistorySearch = true;
   override readonly supportsPendingSignals: boolean = true;
+  override readonly supportsConditionalEmptyThreadDelete = true;
 
   override get pendingSignalsSharedAcrossProcesses(): boolean {
     return this.#sharedAcrossProcesses;
@@ -1628,9 +1631,65 @@ export class MemoryLibSQL extends MemoryStorage {
     }
   }
 
-  async saveThread({ thread, fence }: { thread: StorageThreadType; fence?: RunFence }): Promise<StorageThreadType> {
+  async saveThread({
+    thread,
+    fence,
+    ifNotExists,
+    creationReceipt,
+  }: {
+    thread: StorageThreadType;
+    fence?: RunFence;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
+  }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     try {
+      if (ifNotExists) {
+        const check = this.#runFenceCheck(fence, 'saveThread');
+        const createdThread = await this.#db.executeWriteOperationWithRetry(
+          () =>
+            inWriteTransaction(this.#client, async tx => {
+              if (check) await assertRunFence(tx, check);
+              const existing = await this.#readThreadInTransaction(tx, thread.id);
+              if (existing) {
+                if (creationReceipt) {
+                  creationReceipt.created = false;
+                  creationReceipt.status = 'existing';
+                }
+                return existing;
+              }
+              const metadataJson = thread.metadata === undefined ? null : JSON.stringify(thread.metadata);
+              const createdAtIso = new Date(thread.createdAt).toISOString();
+              const updatedAtIso = new Date(thread.updatedAt).toISOString();
+              const insertResult = await tx.execute({
+                sql: `INSERT INTO "${TABLE_THREADS}" (id, "resourceId", title, metadata, "createdAt", "updatedAt")
+                      VALUES (?, ?, ?, jsonb(?), ?, ?)
+                      ON CONFLICT(id) DO NOTHING`,
+                args: [thread.id, thread.resourceId, thread.title ?? '', metadataJson, createdAtIso, updatedAtIso],
+              });
+              if ((insertResult.rowsAffected ?? 0) > 0) {
+                if (creationReceipt) {
+                  creationReceipt.created = true;
+                  creationReceipt.status = 'created';
+                }
+                return {
+                  ...thread,
+                  title: thread.title ?? '',
+                  metadata: metadataJson === null ? undefined : JSON.parse(metadataJson),
+                  createdAt: new Date(createdAtIso),
+                  updatedAt: new Date(updatedAtIso),
+                };
+              }
+              if (creationReceipt) {
+                creationReceipt.created = false;
+                creationReceipt.status = 'existing';
+              }
+              return (await this.#readThreadInTransaction(tx, thread.id)) ?? thread;
+            }),
+          'saveThread',
+        );
+        return createdThread;
+      }
       // The thread's signal run is not part of the thread, so saving the thread keeps it.
       await this.#db.insertPreserving({
         tableName: TABLE_THREADS,
@@ -1842,32 +1901,85 @@ export class MemoryLibSQL extends MemoryStorage {
     };
   }
 
-  async deleteThread({ threadId }: { threadId: string }): Promise<void> {
+  async deleteThread({
+    threadId,
+    fence,
+    onlyIfEmptyForRun,
+  }: {
+    threadId: string;
+    fence?: RunFence;
+    onlyIfEmptyForRun?: EmptyThreadRollbackCondition;
+  }): Promise<void> {
     // No thread has a reserved id; deleting by it would remove another thread's queued signals.
     if (isQueueThreadId(threadId)) return;
+    const fenceCheck = this.#runFenceCheck(fence, 'deleteThread');
     try {
+      if (onlyIfEmptyForRun) {
+        const createdAtIso = onlyIfEmptyForRun.createdAt?.toISOString() ?? null;
+        const updatedAtIso = onlyIfEmptyForRun.updatedAt?.toISOString() ?? null;
+        await this.#db.executeWriteOperationWithRetry(
+          () =>
+            inWriteTransaction(this.#client, async tx => {
+              if (fenceCheck) await assertRunFence(tx, fenceCheck);
+              const rowResult = await tx.execute({
+                sql: `SELECT "resourceId", "signalRunId", title, json(metadata) AS metadata, "createdAt", "updatedAt"
+                      FROM "${TABLE_THREADS}" WHERE id = ?`,
+                args: [threadId],
+              });
+              const row = rowResult.rows[0];
+              if (!row) return;
+              if (String(row.resourceId) !== onlyIfEmptyForRun.resourceId) return;
+              const signalRunId = typeof row.signalRunId === 'string' ? row.signalRunId : null;
+              if (signalRunId !== null && signalRunId !== onlyIfEmptyForRun.runId) return;
+              if (createdAtIso !== null && String(row.createdAt) !== createdAtIso) return;
+              if (updatedAtIso !== null && String(row.updatedAt) !== updatedAtIso) return;
+              if (onlyIfEmptyForRun.title !== undefined && String(row.title ?? '') !== onlyIfEmptyForRun.title) {
+                return;
+              }
+              if (onlyIfEmptyForRun.metadata !== undefined) {
+                const rowMeta =
+                  typeof row.metadata === 'string' ? JSON.parse(row.metadata) : (row.metadata ?? undefined);
+                if (!jsonValueEquals(rowMeta ?? {}, onlyIfEmptyForRun.metadata)) return;
+              }
+              const msgResult = await tx.execute({
+                sql: `SELECT 1 FROM "${TABLE_MESSAGES}" WHERE thread_id IN (?, ?, ?, ?) LIMIT 1`,
+                args: [
+                  threadId,
+                  pendingQueueThreadId(threadId),
+                  takenQueueThreadId(threadId),
+                  queuedQueueThreadId(threadId),
+                ],
+              });
+              if (msgResult.rows.length > 0) return;
+              await tx.execute({
+                sql: `DELETE FROM "${TABLE_THREADS}" WHERE id = ?`,
+                args: [threadId],
+              });
+            }),
+          'deleteThread',
+        );
+        return;
+      }
       // Delete messages and pending signals first (child records), then thread, in one write batch: a
       // single request and transaction, not an interactive one held across awaits. A run-scoped
       // pending signal checks the thread row in its own write transaction, so it cannot land between
       // the two deletes and be left behind for a deleted thread.
-      await this.#write('deleteThread', () =>
-        this.#client.batch(
-          [
-            {
-              sql: `DELETE FROM ${TABLE_MESSAGES} WHERE thread_id IN (?, ?, ?, ?)`,
-              args: [
-                threadId,
-                pendingQueueThreadId(threadId),
-                takenQueueThreadId(threadId),
-                queuedQueueThreadId(threadId),
-              ],
-            },
-            { sql: `DELETE FROM ${TABLE_THREADS} WHERE id = ?`, args: [threadId] },
-          ],
-          'write',
-        ),
+      await this.#fencedWrite('deleteThread', fenceCheck, writer =>
+        writer.batch([
+          {
+            sql: `DELETE FROM ${TABLE_MESSAGES} WHERE thread_id IN (?, ?, ?, ?)`,
+            args: [
+              threadId,
+              pendingQueueThreadId(threadId),
+              takenQueueThreadId(threadId),
+              queuedQueueThreadId(threadId),
+            ],
+          },
+          { sql: `DELETE FROM ${TABLE_THREADS} WHERE id = ?`, args: [threadId] },
+        ]),
       );
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw new MastraError(
         {
           id: createStorageErrorId('LIBSQL', 'DELETE_THREAD', 'FAILED'),
@@ -2058,24 +2170,24 @@ export class MemoryLibSQL extends MemoryStorage {
 
   async setSignalRun({ threadId, runId }: { threadId: string; runId: string }): Promise<void> {
     assertNotQueueThreadId(threadId, 'setSignalRun');
+    const check = this.#runFenceCheck(undefined, 'setSignalRun');
+    const fence = check?.fence.runId === runId ? check : undefined;
     try {
       // Any change of the recorded run releases the queued rows, also from none: a store that
       // predates queued rows clears the run on close without releasing them. The move reads the
       // previous run before the second statement replaces it.
-      await this.#write('setSignalRun', () =>
-        this.#client.batch(
-          [
-            {
-              sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
-                    WHERE thread_id = ? AND EXISTS (SELECT 1 FROM "${TABLE_THREADS}" WHERE id = ? AND "signalRunId" IS NOT ?)`,
-              args: [pendingQueueThreadId(threadId), queuedQueueThreadId(threadId), threadId, runId],
-            },
-            { sql: `UPDATE "${TABLE_THREADS}" SET "signalRunId" = ? WHERE id = ?`, args: [runId, threadId] },
-          ],
-          'write',
-        ),
+      await this.#fencedWrite('setSignalRun', fence, writer =>
+        writer.batch([
+          {
+            sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
+                  WHERE thread_id = ? AND EXISTS (SELECT 1 FROM "${TABLE_THREADS}" WHERE id = ? AND "signalRunId" IS NOT ?)`,
+            args: [pendingQueueThreadId(threadId), queuedQueueThreadId(threadId), threadId, runId],
+          },
+          { sql: `UPDATE "${TABLE_THREADS}" SET "signalRunId" = ? WHERE id = ?`, args: [runId, threadId] },
+        ]),
       );
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw this.#pendingSignalError('SET_SIGNAL_RUN', error, { threadId, runId });
     }
   }
@@ -2223,38 +2335,38 @@ export class MemoryLibSQL extends MemoryStorage {
   }): Promise<void> {
     assertNotQueueThreadId(threadId, 'closeSignalRun');
     const takenThreadId = takenQueueThreadId(threadId);
+    const check = this.#runFenceCheck(undefined, 'closeSignalRun');
+    const fence = check?.fence.runId === runId ? check : undefined;
     try {
       // Taken rows belong to the thread. Only its signal run gives them back to pending; a later
       // close of an earlier run deletes what that run consumed. A second live run taking on this
       // thread is a bug outside storage; this does not guard against it. The delete goes by id;
       // ids are assumed unique.
       // The move reads the signal run before the last statement clears it.
-      await this.#write('closeSignalRun', () =>
-        this.#client.batch(
-          [
-            {
-              sql: `DELETE FROM "${TABLE_MESSAGES}" WHERE thread_id = ? AND id IN (SELECT value FROM json_each(?))`,
-              args: [takenThreadId, JSON.stringify(consumedIds)],
-            },
-            {
-              sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
+      await this.#fencedWrite('closeSignalRun', fence, writer =>
+        writer.batch([
+          {
+            sql: `DELETE FROM "${TABLE_MESSAGES}" WHERE thread_id = ? AND id IN (SELECT value FROM json_each(?))`,
+            args: [takenThreadId, JSON.stringify(consumedIds)],
+          },
+          {
+            sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
                     WHERE thread_id = ? AND EXISTS (SELECT 1 FROM "${TABLE_THREADS}" WHERE id = ? AND "signalRunId" = ?)`,
-              args: [pendingQueueThreadId(threadId), takenThreadId, threadId, runId],
-            },
-            {
-              sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
+            args: [pendingQueueThreadId(threadId), takenThreadId, threadId, runId],
+          },
+          {
+            sql: `UPDATE "${TABLE_MESSAGES}" SET thread_id = ?
                     WHERE thread_id = ? AND EXISTS (SELECT 1 FROM "${TABLE_THREADS}" WHERE id = ? AND "signalRunId" = ?)`,
-              args: [pendingQueueThreadId(threadId), queuedQueueThreadId(threadId), threadId, runId],
-            },
-            {
-              sql: `UPDATE "${TABLE_THREADS}" SET "signalRunId" = NULL WHERE id = ? AND "signalRunId" = ?`,
-              args: [threadId, runId],
-            },
-          ],
-          'write',
-        ),
+            args: [pendingQueueThreadId(threadId), queuedQueueThreadId(threadId), threadId, runId],
+          },
+          {
+            sql: `UPDATE "${TABLE_THREADS}" SET "signalRunId" = NULL WHERE id = ? AND "signalRunId" = ?`,
+            args: [threadId, runId],
+          },
+        ]),
       );
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw this.#pendingSignalError('CLOSE_SIGNAL_RUN', error, { threadId, runId });
     }
   }

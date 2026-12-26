@@ -141,20 +141,20 @@ describe('stored run signals', () => {
 
   it("a waiter settles when the run's waiters are settled", async () => {
     const signals = createStoredRunSignals<never>();
-    const waiter = signals.preRunInsertWaiter('run', 'signal');
+    const waiter = signals.preRunInsertWaiter('run', message('signal'));
 
     expect(await isSettled(waiter)).toBe(false);
     signals.settlePreRunWaiters('run');
 
     expect(await isSettled(waiter)).toBe(true);
-    await expect(waiter).resolves.toBeUndefined();
+    await expect(waiter).resolves.toBe('deliver');
   });
 
   it('a taken waiter is settled only by its taker, and the rest are released together', async () => {
     const signals = createStoredRunSignals<never>();
     const settled: string[] = [];
-    const taken = signals.preRunInsertWaiter('run', 'taken').then(() => settled.push('taken'));
-    const rest = signals.preRunInsertWaiter('run', 'rest').then(() => settled.push('rest'));
+    const taken = signals.preRunInsertWaiter('run', message('taken')).then(() => settled.push('taken'));
+    const rest = signals.preRunInsertWaiter('run', message('rest')).then(() => settled.push('rest'));
 
     const waiters = signals.takePreRunWaiters('run');
     signals.settlePreRunWaiters('run');
@@ -170,8 +170,8 @@ describe('stored run signals', () => {
 
   it("a sender repeating a signal id gets the first sender's waiter, so the first copy's insert answers both", async () => {
     const signals = createStoredRunSignals<never>();
-    const first = signals.preRunInsertWaiter('run', 'signal');
-    const retry = signals.preRunInsertWaiter('run', 'signal');
+    const first = signals.preRunInsertWaiter('run', message('signal'));
+    const retry = signals.preRunInsertWaiter('run', message('signal'));
 
     const waiters = signals.takePreRunWaiters('run');
     waiters.take('signal')?.reject(new Error('not stored'));
@@ -184,10 +184,10 @@ describe('stored run signals', () => {
 
   it('settling a run removes its waiters: a later waiter for the same run is a new one', async () => {
     const signals = createStoredRunSignals<never>();
-    void signals.preRunInsertWaiter('run', 'first');
+    void signals.preRunInsertWaiter('run', message('first'));
     signals.settlePreRunWaiters('run');
 
-    const later = signals.preRunInsertWaiter('run', 'later');
+    const later = signals.preRunInsertWaiter('run', message('later'));
 
     expect(await isSettled(later)).toBe(false);
     const waiters = signals.takePreRunWaiters('run');
@@ -198,7 +198,9 @@ describe('stored run signals', () => {
   it("the run's remaining waiters are released in the order they were created", async () => {
     const signals = createStoredRunSignals<never>();
     const settled: string[] = [];
-    const waiting = ['a', 'b', 'c'].map(id => signals.preRunInsertWaiter('run', id).then(() => settled.push(id)));
+    const waiting = ['a', 'b', 'c'].map(id =>
+      signals.preRunInsertWaiter('run', message(id)).then(() => settled.push(id)),
+    );
 
     signals.takePreRunWaiters('run').resolveRest();
     await Promise.all(waiting);
@@ -206,11 +208,31 @@ describe('stored run signals', () => {
     expect(settled).toEqual(['a', 'b', 'c']);
   });
 
-  it('clear releases waiting senders and forgets everything else', async () => {
+  it('a run that ends before it took its input fails those senders, and releases the ones whose signal is kept', async () => {
+    const signals = createStoredRunSignals<never>();
+    const kept = message('kept');
+    const keptWaiter = signals.preRunInsertWaiter('run', kept);
+    const droppedWaiter = signals.preRunInsertWaiter('run', message('dropped'));
+    const otherWaiter = signals.preRunInsertWaiter('other', message('dropped'));
+
+    signals.failPreRunWaiters('run', new Error('the run never started'), signal => signal === kept);
+
+    await expect(keptWaiter).resolves.toBe('deliver');
+    await expect(droppedWaiter).rejects.toThrow('the run never started');
+    expect(await isSettled(otherWaiter)).toBe(false);
+
+    // Decided once: a later sender of the same id waits for the run's next decision.
+    const later = signals.preRunInsertWaiter('run', message('dropped'));
+    expect(await isSettled(later)).toBe(false);
+    signals.settlePreRunWaiters('run');
+    await expect(later).resolves.toBe('deliver');
+  });
+
+  it('clear fails waiting senders and forgets everything else', async () => {
     const signals = createStoredRunSignals<{ runId: string }>();
     const at = new Date('2026-01-01T00:00:00.000Z').getTime();
     const release = gate();
-    const waiter = signals.preRunInsertWaiter('run', 'signal');
+    const waiter = signals.preRunInsertWaiter('run', message('signal'));
     signals.rememberEndedRun(key, { runId: 'ended' }, 'owner');
     signals.noteRemoteRun('remote', true);
     const write = signals.runWrite(key, () => release.opened);
@@ -221,7 +243,7 @@ describe('stored run signals', () => {
     signals.clear();
 
     expect(await isSettled(waiter)).toBe(true);
-    await expect(waiter).resolves.toBeUndefined();
+    await expect(waiter).rejects.toThrow('cleared before the run took this signal');
     expect(signals.endedRun(key)).toBeUndefined();
     expect(signals.writesSettled(key)).toBeUndefined();
     expect(signals.isRemoteRunStored('remote')).toBe(false);
@@ -247,6 +269,30 @@ describe('stored run signals', () => {
 
     signals.returnFollowUpInput(key, 'a');
     expect(signals.takeFollowUpInput(key, [a, b], [a, b])?.id).toBe('a');
+  });
+
+  it('retries failed expiry and announces only rows that storage actually canceled', async () => {
+    const signals = createStoredRunSignals<never>();
+    signals.noteRunScoped(key, 'pending', 'ended');
+    signals.noteRunScoped(key, 'taken', 'ended');
+    signals.noteRunScoped(key, 'fresh', 'active');
+
+    const attempts: string[][] = [];
+    const expire = () =>
+      signals.cancelExpired(key, 'ended', 'active', async ids => {
+        attempts.push(ids);
+        if (attempts.length === 1) throw new Error('storage unavailable');
+        return ['pending'];
+      });
+
+    await expect(expire()).rejects.toThrow('storage unavailable');
+    await expect(expire()).resolves.toEqual(['pending']);
+    await expect(expire()).resolves.toEqual([]);
+    expect(attempts).toEqual([
+      ['pending', 'taken'],
+      ['pending', 'taken'],
+    ]);
+    await expect(signals.cancelExpired(key, 'active', undefined, async ids => ids)).resolves.toEqual(['fresh']);
   });
 
   it("a thread's end-of-run checks run one after another, and a failed one goes to its handler", async () => {

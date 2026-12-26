@@ -63,7 +63,12 @@ import {
   withExecutionFence,
 } from '../execution-fence';
 import { withExecutionStreamProducer } from '../execution-stream-publisher';
-import { getBoundRunRegistryEntry, getRunRegistryEntry, takeRunScorerInstances } from '../run-registry';
+import {
+  getBoundRunRegistryEntry,
+  getReusableRunRegistryEntry,
+  getRunRegistryEntry,
+  takeRunScorerInstances,
+} from '../run-registry';
 import { liveOrRebuiltAgentSpan, liveSegmentSpan, segmentSpanData } from '../segment-spans';
 import {
   CONSUMED_SIGNAL_IDS_KEY,
@@ -424,7 +429,8 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
     const initData = predicateParams.getInitData() as DurableAgenticWorkflowInput;
     const mastra = predicateParams.mastra as Mastra | undefined;
     const runId = state.runId ?? initData.runId;
-    const registryEntry = getBoundRunRegistryEntry(runId, initData.runtimeBindingId, mastra as Mastra | undefined);
+    const abortEntry = getBoundRunRegistryEntry(runId, initData.runtimeBindingId, mastra as Mastra | undefined);
+    const registryEntry = getReusableRunRegistryEntry(runId, initData.runtimeBindingId, mastra as Mastra | undefined);
     const agentId = state.agentId ?? initData.agentId;
     const pubsub = predicateParams[PUBSUB_SYMBOL] as PubSub | undefined;
     return {
@@ -436,7 +442,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       maxSteps: state.options?.maxSteps ?? initData.options?.maxSteps ?? this.#maxSteps,
       mastra,
       logger: mastra?.getLogger?.(),
-      abortSignal: registryEntry?.abortSignal,
+      abortSignal: abortEntry?.abortSignal,
       stopWhen: registryEntry?.stopWhen,
       onIterationComplete: registryEntry?.onIterationComplete,
       // runId is pre-bound at registry-entry creation; scope defaults to
@@ -472,6 +478,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       getState: keys => params.getState(keys),
     });
     if (!claim) return undefined;
+    const initBindingId = (params.getInitData() as { runtimeBindingId?: string } | undefined)?.runtimeBindingId;
     let drained: StoredSignalDrain | undefined;
     return {
       drain: async (): Promise<CreatedAgentSignal[]> => {
@@ -480,13 +487,16 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         return drained?.signals ?? [];
       },
       state: () => drained?.state,
+      retiredState: () => drained?.retiredState,
       /**
        * Call with the transcript holding what the drain took, before its state is saved, so a total deadline this
        * process runs from then on saves those signals with the transcript.
        */
       captureForDeadline: (messageListState: SerializedMessageListState) => {
         const entry = getRunRegistryEntry(rt.runId, rt.mastra);
-        if (entry?.timeoutTotalMs) entry.completedStepsState = JSON.parse(JSON.stringify(messageListState));
+        if (entry?.timeoutTotalMs && entry.isPlaceholder !== true && entry.runtimeBindingId === initBindingId) {
+          entry.completedStepsState = JSON.parse(JSON.stringify(messageListState));
+        }
       },
     };
   }
@@ -514,9 +524,10 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
   ): void | Promise<void> {
     if (!runtime.pubsub) return;
     // A process without the call's own outputProcessors leaves every chunk to the reader, unmarked.
+    const initData = params.getInitData() as DurableAgenticWorkflowInput;
     const leaves = leavesOutputProcessorsToCaller(
-      (params.getInitData() as DurableAgenticWorkflowInput).options,
-      getRunRegistryEntry(runtime.runId, runtime.mastra),
+      initData.options,
+      getReusableRunRegistryEntry(runtime.runId, initData.runtimeBindingId, runtime.mastra),
       params.requestContext,
       runtime.runId,
     );
@@ -563,10 +574,16 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       execute: async stepParams => {
         const execOutput = stepParams.inputData as Record<string, any>;
         if (execOutput.stepResult?.signalPreempted && !execOutput.stepResult.isContinued) return execOutput;
+        if (execOutput.runAborted === true || execOutput.deadlineTimeout !== undefined) return execOutput;
         // Never drain queued signals into a run whose initial input was rejected by
-        // processInput: doing so would forward the rejected transcript to the model
-        // and then drop the follow-up at finalize-run's inputTripwire guard.
-        if (stepParams.getInitData<{ inputTripwire?: unknown }>()?.inputTripwire) {
+        // processInput or whose execution already stopped on another worker: doing so
+        // would forward the stopped transcript to the model or drop follow-up signals.
+        const iterInit = stepParams.getInitData<{
+          inputTripwire?: unknown;
+          runAborted?: boolean;
+          deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
+        }>();
+        if (iterInit?.inputTripwire || iterInit?.runAborted === true || iterInit?.deadlineTimeout !== undefined) {
           return execOutput;
         }
         const rt = this.resolveRuntime(stepParams);
@@ -588,7 +605,15 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
             errorPolicy: 'best-effort',
             logger: rt.logger,
           });
-          if (!outcome.drained || !drainList) return execOutput;
+          if (!outcome.drained || !drainList) {
+            // Only persist newly retired expired run-scoped rows — never deliverable signals whose
+            // transcript append or chunk publish failed (they must stay unconsumed for redelivery).
+            const retired = stored?.retiredState();
+            if (retired) {
+              await stepParams.setState(retired);
+            }
+            return execOutput;
+          }
           const drainedState = drainList.serialize();
           stored?.captureForDeadline(drainedState);
           return {
@@ -1012,23 +1037,31 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       };
 
       // ── Abort check ────────────────────────────────────────────────
-      // If the abort signal has fired, stop the loop immediately.
-      // The llm-execution step may have already emitted the ABORT event
-      // and returned a clean output, but the signal may also have fired
-      // between steps (e.g. inside a tool). Override the stepResult
-      // reason so the FINISH event carries 'abort' and the client sees
-      // the correct finishReason.
-      if (rt.abortSignal?.aborted) {
+      // If the abort signal has fired — either locally or serialized from a
+      // tool step on another worker (`state.runAborted` / `state.deadlineTimeout`)
+      // — stop the loop immediately. The llm-execution step may have already
+      // emitted the ABORT event and returned a clean output, but the signal may
+      // also have fired between steps (e.g. inside a tool). Override the
+      // stepResult reason so the FINISH event carries 'abort' (or 'error' for
+      // total deadlines) and the client sees the correct finishReason.
+      const localAborted = rt.abortSignal?.aborted === true;
+      const abortReason = localAborted ? getAbortReason(rt.abortSignal) : undefined;
+      const isLocalTotalTimeout = isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
+      const isTotalTimeout = isLocalTotalTimeout || state.deadlineTimeout !== undefined;
+      const isRunAborted =
+        (localAborted && !isLocalTotalTimeout) || state.runAborted === true || state.lastStepResult?.reason === 'abort';
+      if (isTotalTimeout || isRunAborted) {
         // A run-level budget expiry (`modelSettings.timeout.totalMs`, #21724)
         // is a failure, not a cancellation. If the budget expired between
-        // steps (e.g. inside a tool call), run one more llm-execution
-        // iteration: its early abort guard routes total timeouts through the
-        // fatal error path (error chunk + stepResult.reason 'error'), after
-        // which this guard sees reason 'error' and stops the loop keeping
-        // that reason intact.
-        const abortReason = getAbortReason(rt.abortSignal);
-        const isTotalTimeout = isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
+        // steps (e.g. inside a tool call, possibly on another worker), run one
+        // more llm-execution iteration: its early abort guard routes total
+        // timeouts through the fatal error path (error chunk + stepResult.reason
+        // 'error'), after which this guard sees reason 'error' and stops the
+        // loop keeping that reason intact.
         if (isTotalTimeout && state.lastStepResult?.reason !== 'error' && !initData.inputTripwire) {
+          if (isLocalTotalTimeout && !state.deadlineTimeout) {
+            state.deadlineTimeout = { timeoutType: 'total', timeoutMs: abortReason.timeoutMs };
+          }
           await emitStepFinish(true);
           return true;
         }
@@ -1059,6 +1092,12 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         const tracingRegistry = getRunRegistryEntry(state.runId, rt.mastra);
         if (tracingRegistry) tracingRegistry.tracingStopCause = 'model_finished';
         await emitStepFinish(false);
+        return false;
+      }
+
+      // A terminal preemption (`isContinued: false`, e.g. fatal bail or abort during preemption)
+      // must stop before draining queued signals so new signals cannot resurrect the stopped run.
+      if (state.lastStepResult?.signalPreempted && state.lastStepResult.isContinued !== true) {
         return false;
       }
 
@@ -1115,6 +1154,13 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
               state.lastStepResult.isContinued = true;
             }
             drainForcedContinue = true;
+          } else {
+            // Only persist newly retired expired run-scoped rows — never deliverable signals whose
+            // transcript append or chunk publish failed (they must stay unconsumed for redelivery).
+            const retired = stored?.retiredState();
+            if (retired) {
+              transcript.writeState(retired);
+            }
           }
         } catch {
           // serialize() is best-effort too; state keeps the pre-drain
@@ -1376,13 +1422,28 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       // check. Re-check before any deferred terminal chunk can be committed:
       // a terminal answer and its step-finish are dropped (fork), while an
       // ordinary completed step still reports its boundary (upstream #26348).
+      // Preserve total-deadline vs cancellation classification across workers.
       const abortedAfterDecision = rt.abortSignal?.aborted === true;
+      const postDecisionAbortReason = abortedAfterDecision ? getAbortReason(rt.abortSignal) : undefined;
+      const postDecisionTotalTimeout =
+        isMastraTimeoutError(postDecisionAbortReason) && postDecisionAbortReason.timeoutType === 'total'
+          ? postDecisionAbortReason
+          : undefined;
       if (abortedAfterDecision) {
         if (state.terminalToolResult) {
           state.terminalToolResult = undefined;
           state.deferredStepFinishChunk = undefined;
         }
         state.responseRecovery = undefined;
+        if (postDecisionTotalTimeout && !state.deadlineTimeout) {
+          state.deadlineTimeout = { timeoutType: 'total', timeoutMs: postDecisionTotalTimeout.timeoutMs };
+        } else if (!postDecisionTotalTimeout) {
+          state.runAborted = true;
+        }
+        if (postDecisionTotalTimeout && state.lastStepResult?.reason !== 'error' && !initData.inputTripwire) {
+          await emitStepFinish(true);
+          return true;
+        }
         isFinal = true;
       }
 
@@ -1395,7 +1456,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       await emitStepFinish(!isFinal);
 
       if (abortedAfterDecision && state.lastStepResult) {
-        state.lastStepResult.reason = 'abort';
+        state.lastStepResult.reason = postDecisionTotalTimeout ? 'error' : 'abort';
       }
       if (isFinal && state.lastStepResult) {
         state.lastStepResult.isContinued = false;
@@ -1611,13 +1672,23 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
                 details: { agentId: state.agentId, runId: state.runId },
               });
             }
-            if (registryEntry?.abortSignal?.aborted) {
+            if (
+              registryEntry?.abortSignal?.aborted ||
+              state.runAborted === true ||
+              state.deadlineTimeout !== undefined
+            ) {
+              const localReason = registryEntry?.abortSignal?.aborted
+                ? getAbortReason(registryEntry.abortSignal)
+                : undefined;
+              const isTotalTimeout =
+                (isMastraTimeoutError(localReason) && localReason.timeoutType === 'total') ||
+                state.deadlineTimeout !== undefined;
               state.terminalToolResult = undefined;
               state.deferredStepFinishChunk = undefined;
-              // A run-level budget expiry already settled as a failure
-              // ('error', #21724); only a cancellation is reported as abort.
+              // A run-level budget expiry settles as a failure ('error', #21724);
+              // only a cancellation is reported as abort.
               if (state.lastStepResult && state.lastStepResult.reason !== 'error') {
-                state.lastStepResult.reason = 'abort';
+                state.lastStepResult.reason = isTotalTimeout ? 'error' : 'abort';
                 state.lastStepResult.isContinued = false;
               }
             }
@@ -1696,7 +1767,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
             // A process without the call's own outputProcessors leaves every chunk to the reader, unmarked.
             const finalMark = leavesOutputProcessorsToCaller(
               initData.options,
-              getRunRegistryEntry(state.runId, mastra as Mastra | undefined),
+              getReusableRunRegistryEntry(state.runId, initData.runtimeBindingId, mastra as Mastra | undefined),
               requestContext,
               state.runId,
             )
@@ -1782,9 +1853,12 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
             // the stream ends with an outcome for every call; its result, already saved, is then not
             // published. Publishes in another process are not seen here (COR-1710).
             if (
-              !(await awaitCompletionPublishes(getRunRegistryEntry(state.runId, mastra as Mastra | undefined), {
-                abandonAtLimit: true,
-              }))
+              !(await awaitCompletionPublishes(
+                getReusableRunRegistryEntry(state.runId, initData.runtimeBindingId, mastra as Mastra | undefined),
+                {
+                  abandonAtLimit: true,
+                },
+              ))
             ) {
               logger?.warn?.('[DurableAgent] Background task results are still being processed at the end of the run', {
                 runId: state.runId,

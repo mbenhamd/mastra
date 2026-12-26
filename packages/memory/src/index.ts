@@ -2241,10 +2241,14 @@ export class Memory extends MastraMemory {
     thread,
     memoryConfig,
     observationalMemorySourceWriteGuard,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     memoryConfig?: MemoryConfigInternal;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     const config = this.getMergedThreadConfig(memoryConfig || {});
     const managedWorkingMemory = this.getManagedWorkingMemoryFromMetadata({
@@ -2258,14 +2262,24 @@ export class Memory extends MastraMemory {
         await this.getBranchMutationThreadLockKeys(memoryStore, [thread.id]),
         async () => {
           const existing = await memoryStore.getThreadById({ threadId: thread.id });
-          assertNoReservedThreadBranchMetadata(thread.metadata, existing?.metadata);
           const existingBranch = existing ? parseThreadBranchMetadata(existing) : null;
           if (existingBranch?.state === 'pending') {
             throw createThreadBranchError('BRANCH_NOT_FOUND', 'The requested thread branch is unavailable.');
           }
+          if (ifNotExists && existing) {
+            if (creationReceipt) {
+              creationReceipt.created = false;
+              creationReceipt.status = 'existing';
+            }
+            return sanitizeThread(existing);
+          }
+          assertNoReservedThreadBranchMetadata(thread.metadata, existing?.metadata);
           const hasDescendants = existing ? await hasChildThread(memoryStore, existing, 'ready') : false;
           if ((existingBranch || hasDescendants) && existing?.resourceId !== thread.resourceId) {
-            throw createThreadBranchError('BRANCH_MUTATION_CONFLICT', 'A branch lineage member cannot change resources.');
+            throw createThreadBranchError(
+              'BRANCH_MUTATION_CONFLICT',
+              'A branch lineage member cannot change resources.',
+            );
           }
 
           const persistedThread = existingBranch
@@ -2277,12 +2291,21 @@ export class Memory extends MastraMemory {
                 },
               }
             : thread;
+          const effectiveReceipt = ifNotExists ? (creationReceipt ?? { created: false }) : creationReceipt;
           const saved = await this.saveThreadUnderLock({
             thread: persistedThread,
             memoryConfig,
             observationalMemorySourceWriteGuard,
             holdsResourceMetadataMutex: requiresResourceMetadataMutex,
+            ifNotExists,
+            creationReceipt: effectiveReceipt,
           });
+          if (ifNotExists && effectiveReceipt && !effectiveReceipt.created) {
+            const savedBranch = parseThreadBranchMetadata(saved);
+            if (savedBranch?.state === 'pending') {
+              throw createThreadBranchError('BRANCH_NOT_FOUND', 'The requested thread branch is unavailable.');
+            }
+          }
           return sanitizeThread(saved);
         },
       );
@@ -2295,11 +2318,15 @@ export class Memory extends MastraMemory {
     memoryConfig,
     observationalMemorySourceWriteGuard,
     holdsResourceMetadataMutex = false,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     memoryConfig?: MemoryConfigInternal;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     holdsResourceMetadataMutex?: boolean;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     const config = this.getMergedThreadConfig(memoryConfig || {});
     if (observationalMemorySourceWriteGuard) {
@@ -2333,29 +2360,66 @@ export class Memory extends MastraMemory {
                 value: managedWorkingMemory.workingMemory,
                 preparation,
                 observationalMemorySourceWriteGuard,
+                ...(ifNotExists ? { ifNotExists } : {}),
+                ...(creationReceipt ? { creationReceipt } : {}),
                 ...(config.workingMemory?.maxDataBytes === undefined
                   ? {}
                   : { maxDataBytes: config.workingMemory.maxDataBytes }),
               });
               return transitioned.thread;
             }
+            // Track whether the underlying store actively wrote to `creationReceipt` so we can
+            // distinguish (a) confirmed conflicts (`status === 'existing'` OR a legacy boolean-only
+            // adapter explicitly writing `created = false`) from (b) unsupported adapters that
+            // ignore `ifNotExists`/`creationReceipt` altogether and still need initial working
+            // memory persisted (while keeping `created === false` so preparation does not roll back).
+            let receiptTouched = false;
+            let receiptCreated = creationReceipt?.created ?? false;
+            // Start fresh rather than seeding from a potentially reused caller receipt object.
+            let receiptStatus: 'created' | 'existing' | undefined;
+            const probeReceipt: { created: boolean; status?: 'created' | 'existing' } | undefined = ifNotExists
+              ? {
+                  get created() {
+                    return receiptCreated;
+                  },
+                  set created(value: boolean) {
+                    receiptTouched = true;
+                    receiptCreated = value;
+                    if (creationReceipt) creationReceipt.created = value;
+                  },
+                  get status() {
+                    return receiptStatus;
+                  },
+                  set status(value: 'created' | 'existing' | undefined) {
+                    receiptTouched = true;
+                    receiptStatus = value;
+                    if (creationReceipt) creationReceipt.status = value;
+                  },
+                }
+              : creationReceipt;
             const savedThread = await memoryStore.saveThread({
               thread: threadForStorage,
               observationalMemorySourceWriteGuard,
+              ...(ifNotExists ? { ifNotExists } : {}),
+              ...(probeReceipt ? { creationReceipt: probeReceipt } : {}),
             });
-            await this.writeObserverWorkingMemory({
-              memoryStore,
-              coordinates: { scope: 'resource', resourceId: thread.resourceId, threadId: thread.id },
-              workingMemory: managedWorkingMemory.workingMemory,
-              observationalMemoryGuard: await this.resolveWorkingMemoryGuardForSourceWrite(
+            const confirmedExisting =
+              ifNotExists && (receiptStatus === 'existing' || (receiptTouched && !receiptCreated));
+            if (!confirmedExisting) {
+              await this.writeObserverWorkingMemory({
                 memoryStore,
-                observationalMemorySourceWriteGuard,
-                thread.id,
-              ),
-              ...(config.workingMemory?.maxDataBytes !== undefined
-                ? { maxDataBytes: config.workingMemory.maxDataBytes }
-                : {}),
-            });
+                coordinates: { scope: 'resource', resourceId: thread.resourceId, threadId: thread.id },
+                workingMemory: managedWorkingMemory.workingMemory,
+                observationalMemoryGuard: await this.resolveWorkingMemoryGuardForSourceWrite(
+                  memoryStore,
+                  observationalMemorySourceWriteGuard,
+                  thread.id,
+                ),
+                ...(config.workingMemory?.maxDataBytes !== undefined
+                  ? { maxDataBytes: config.workingMemory.maxDataBytes }
+                  : {}),
+              });
+            }
             return savedThread;
           });
         });
@@ -2372,6 +2436,13 @@ export class Memory extends MastraMemory {
       return this.withWorkingMemoryMutex(`thread-${thread.id}`, async () => {
         const memoryStore = await this.getMemoryStore();
         const existingThread = await memoryStore.getThreadById({ threadId: thread.id });
+        if (ifNotExists && existingThread) {
+          if (creationReceipt) {
+            creationReceipt.created = false;
+            creationReceipt.status = 'existing';
+          }
+          return existingThread;
+        }
         if (memoryStore.supportsRevisionedWorkingMemory) {
           const expectedRevision = existingThread
             ? (
@@ -2400,9 +2471,34 @@ export class Memory extends MastraMemory {
                 : { maxDataBytes: config.workingMemory.maxDataBytes }),
             },
             observationalMemorySourceWriteGuard,
+            ...(ifNotExists ? { ifNotExists } : {}),
+            ...(creationReceipt ? { creationReceipt } : {}),
           });
           return result.thread;
         }
+        let receiptTouched = false;
+        let receiptCreated = creationReceipt?.created ?? false;
+        let receiptStatus: 'created' | 'existing' | undefined;
+        const probeReceipt: { created: boolean; status?: 'created' | 'existing' } | undefined = ifNotExists
+          ? {
+              get created() {
+                return receiptCreated;
+              },
+              set created(value: boolean) {
+                receiptTouched = true;
+                receiptCreated = value;
+                if (creationReceipt) creationReceipt.created = value;
+              },
+              get status() {
+                return receiptStatus;
+              },
+              set status(value: 'created' | 'existing' | undefined) {
+                receiptTouched = true;
+                receiptStatus = value;
+                if (creationReceipt) creationReceipt.status = value;
+              },
+            }
+          : creationReceipt;
         const savedThread = await memoryStore.saveThread({
           thread: {
             ...thread,
@@ -2412,27 +2508,38 @@ export class Memory extends MastraMemory {
             ),
           },
           observationalMemorySourceWriteGuard,
+          ...(ifNotExists ? { ifNotExists } : {}),
+          ...(probeReceipt ? { creationReceipt: probeReceipt } : {}),
         });
-        await this.writeObserverWorkingMemory({
-          memoryStore,
-          coordinates: { scope: 'thread', resourceId: thread.resourceId, threadId: thread.id },
-          workingMemory: managedWorkingMemory.workingMemory,
-          observationalMemoryGuard: await this.resolveWorkingMemoryGuardForSourceWrite(
+        const confirmedExisting = ifNotExists && (receiptStatus === 'existing' || (receiptTouched && !receiptCreated));
+        if (!confirmedExisting) {
+          await this.writeObserverWorkingMemory({
             memoryStore,
-            observationalMemorySourceWriteGuard,
-            thread.id,
-          ),
-          ...(config.workingMemory?.maxDataBytes !== undefined
-            ? { maxDataBytes: config.workingMemory.maxDataBytes }
-            : {}),
-        });
-        return (await memoryStore.getThreadById({ threadId: thread.id })) ?? savedThread;
+            coordinates: { scope: 'thread', resourceId: thread.resourceId, threadId: thread.id },
+            workingMemory: managedWorkingMemory.workingMemory,
+            observationalMemoryGuard: await this.resolveWorkingMemoryGuardForSourceWrite(
+              memoryStore,
+              observationalMemorySourceWriteGuard,
+              thread.id,
+            ),
+            ...(config.workingMemory?.maxDataBytes !== undefined
+              ? { maxDataBytes: config.workingMemory.maxDataBytes }
+              : {}),
+          });
+          // Multi-operation fallback (saveThread + writeObserverWorkingMemory + reread) is not
+          // atomic against concurrent updates between patch and reread: disable rollback
+          // ownership so preparation never captures another writer's update as its delete target
+          // (an orphaned empty thread left by a failed preparation is adopted safely on retry).
+          if (creationReceipt) creationReceipt.created = false;
+          return (await memoryStore.getThreadById({ threadId: thread.id })) ?? savedThread;
+        }
+        return savedThread;
       });
     }
 
     return this.withWorkingMemoryMutex(`thread-${thread.id}`, async () => {
       const memoryStore = await this.getMemoryStore();
-      if (resourceScopedWorkingMemory && memoryStore.supportsRevisionedWorkingMemory) {
+      if (resourceScopedWorkingMemory && memoryStore.supportsRevisionedWorkingMemory && !ifNotExists) {
         const result = await memoryStore.mutateThreadWithWorkingMemory({
           mutation: { type: 'save', thread: threadForStorage },
           workingMemory: { type: 'require-ungoverned' },
@@ -2440,7 +2547,12 @@ export class Memory extends MastraMemory {
         });
         return result.thread;
       }
-      return memoryStore.saveThread({ thread: threadForStorage, observationalMemorySourceWriteGuard });
+      return memoryStore.saveThread({
+        thread: threadForStorage,
+        observationalMemorySourceWriteGuard,
+        ...(ifNotExists ? { ifNotExists } : {}),
+        ...(creationReceipt ? { creationReceipt } : {}),
+      });
     });
   }
 
@@ -2512,7 +2624,9 @@ export class Memory extends MastraMemory {
       memoryConfig: config,
     });
     const requiresResourceMetadataMutex = Boolean(
-      config.workingMemory?.enabled && (config.workingMemory.scope || 'resource') === 'resource' && managedWorkingMemory,
+      config.workingMemory?.enabled &&
+      (config.workingMemory.scope || 'resource') === 'resource' &&
+      managedWorkingMemory,
     );
     const run = async () => {
       const memoryStore = await this.getMemoryStore();

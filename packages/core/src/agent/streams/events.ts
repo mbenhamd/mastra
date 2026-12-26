@@ -246,12 +246,17 @@ export async function emitSuspendedEvent(pubsub: PubSub, runId: string, data: Ag
 /**
  * Helper to emit an abort event to pubsub
  */
-export async function emitAbortEvent(pubsub: PubSub, runId: string, data: AgentAbortEventData): Promise<void> {
+export async function emitAbortEvent(
+  pubsub: PubSub,
+  runId: string,
+  data: AgentAbortEventData,
+  generation?: number,
+): Promise<void> {
   await pubsub.publish(AGENT_STREAM_TOPIC(runId), {
     type: AgentStreamEventTypes.ABORT,
     runId,
     data,
-    ...generationTag(runId),
+    ...(generation !== undefined ? { generation } : generationTag(runId)),
   });
 }
 

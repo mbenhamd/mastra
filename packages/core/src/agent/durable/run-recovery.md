@@ -113,9 +113,19 @@ The evented engine stores each loop iteration as a nested run with its own run i
 
 ## Resume fence (fork divergence from upstream)
 
-Durable agents have no resume fence until PF-6995. Upstream #27617/#27619/#27923 fence a run id after an abort: a later approval, decline or resume is refused (`AGENT_RESUME_ABORTED_RUN`), the suspended rows are deleted, and an abort terminal is published on the run-id topic. The fork does not apply this to `DurableAgent.resume()` (durable and evented engines). An approval or resume after an abort of a parked durable run is accepted and the run continues, as in fork main before the PF-6640 sync.
+Upstream #27617/#27619/#27923 fence a run id after an abort: a later approval, decline or resume is refused (`AGENT_RESUME_ABORTED_RUN`), the suspended rows are deleted, and an abort terminal is published on the run-id topic. The plain `Agent`, `DurableAgent` and `EventedAgent` all do this.
 
-The plain `Agent` keeps upstream's fence unchanged (`agentThreadStreamRuntime.isResumeFenced`). PF-6995 tracks a durable fence that names the stopped execution, so it can never refuse, delete or close a replacement execution that reuses the run id.
+The fork's fence names the stopped execution (its runtime binding), not only the run id (PF-6995). A caller can supply a run id again, so a later execution under the same id runs and stays resumable. An abort that names no known execution fences nothing.
+
+The fence lives in the process that aborted. The other servers learn of the abort from storage: the abort sets the parked run's row from `suspended` to `canceled`, only while the row still carries the stopped execution's binding and execution generation. A resume elsewhere that claimed the run first wins, and the write then changes nothing. A server that holds a `canceled` run refuses its resume with the same error. One that never held it proves that the run is its own first (PF-1875).
+
+The canceled row is what stops the other servers, so it can outlive the abort. The abort of a run on a thread deletes it, except when the abort came through the server's abort route on `DurableAgent` or `EventedAgent`. A run without a thread keeps the row until the aborting process refuses an answer to it. Outside the abort itself, a row is only deleted on a store with guarded deletes (`supportsGuardedRunDeletes()`), and only while it is still `canceled` with the stopped execution's binding. A run id can be reused once no row is stored under it.
+
+The evented engine on storage version 1 is the exception. A store that recovers terminal runs (`getWorkflowTerminalizationCapabilities().recoveryVersion`, in-memory and PostgreSQL) remembers that the run was canceled after its rows are gone, and never admits an iteration under its id again. Starting a run with that id fails with `DURABLE_AGENT_RUN_ID_CONFLICT`.
+
+A worker that takes over steps of a `DurableAgent` or `EventedAgent` run must have prepared, resumed or recovered that run. The run is marked `registry-required`: without its registry entry a step fails with `DURABLE_AGENT_RUNTIME_REGISTRY_MISSING` instead of rebuilding the run from storage. The workers of an `Agent` with `durable.executionEngine: 'evented'` do rebuild it.
+
+The Inngest agent (`@mastra/inngest`) has its own `resume()` and no fence: an approval after an abort of a parked run is still accepted there.
 
 ## Lease-lost run stopped at a step boundary (fork divergence from upstream)
 

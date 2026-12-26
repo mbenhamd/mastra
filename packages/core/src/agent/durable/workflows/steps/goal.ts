@@ -4,7 +4,7 @@ import { evaluateGoal } from '../../../../loop/shared/steps/goal-core';
 import type { ChunkType } from '../../../../stream/types';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { createStep } from '../../../../workflows/workflow';
-import { getBoundRunRegistryEntry, getLiveRunRequestContext } from '../../run-registry';
+import { getLiveRunRequestContext, getReusableRunRegistryEntry } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
 import type { DurableAgenticWorkflowInput } from '../../types';
 import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
@@ -52,8 +52,11 @@ export function createDurableGoalStep() {
         state?: { scopeGrant?: unknown };
         backgroundTaskPending?: boolean;
         terminalToolResult?: unknown;
+        runAborted?: boolean;
+        deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
       };
       if (state.lastStepResult?.signalPreempted) return state;
+      if (state.runAborted === true || state.deadlineTimeout !== undefined) return state;
       const pubsub = (params as any)[PUBSUB_SYMBOL] as PubSub | undefined;
       const initData = getInitData() as {
         agentId?: string;
@@ -66,7 +69,7 @@ export function createDurableGoalStep() {
       if (state.terminalToolResult) return state;
       if (initData.inputTripwire) return state;
 
-      const registryEntry = getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
+      const registryEntry = getReusableRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
       // This is shared agent configuration (judge, scorer, tools, defaults), not per-goal state.
       // The objective and its progress are isolated by thread and loaded from storage in the core.
       let goalConfig = registryEntry?.goal;
@@ -134,7 +137,7 @@ export function createDurableGoalStep() {
               });
               await publishProcessedChunk(pubsub, state.runId, data as ChunkType, pipeline, {
                 requestContext: pipelineRequestContext(
-                  getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
+                  getReusableRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
                   state.runId,
                   params.requestContext,
                 ),
@@ -151,7 +154,7 @@ export function createDurableGoalStep() {
           if (!pubsub) return;
           const leaves = leavesOutputProcessorsToCaller(
             (getInitData() as DurableAgenticWorkflowInput).options,
-            getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
+            getReusableRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
             params.requestContext,
             state.runId,
           );

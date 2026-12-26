@@ -38,12 +38,14 @@ import type { SerializedMessageListState } from '../../message-list/state';
 import { isTerminalToolInvocationState } from '../../message-list/utils/tool-invocation-state';
 import { undoSavedResponseMessages } from '../../save-queue/undo-saved-response-messages';
 import { restoreRunAgentScopes } from '../../scopes';
+import { isTransientSignalMessage } from '../../signals';
+import { pendingSignalsStoreOf } from '../../stored-signals';
 import { TripWire } from '../../trip-wire';
 import type { StructuredOutputOptions } from '../../types';
 import { isDurableAgentLike } from '../../types';
 import { assertExecutionOwned, isExecutionFenceError } from '../execution-fence';
 import { authorizeDurableMemory, getDurableMemoryAuthorizationChecks } from '../memory-fga';
-import { getBoundRunRegistryEntry, getLiveRunRequestContext } from '../run-registry';
+import { getLiveRunRequestContext, getReusableRunRegistryEntry } from '../run-registry';
 import { assertTerminalToolResultRetained } from '../stream-adapter';
 import { toLiveStructuredOutputSchema } from '../structured-output-null-transform';
 import type { AgentFinishEventData, DurableAgenticWorkflowInput, RunRegistryEntry } from '../types';
@@ -183,7 +185,7 @@ export async function runDurableFinishSideEffects({
   // A connect() worker has a separate process-local registry. Rebuild the
   // agent's runtime dependencies when the terminal step cannot see the
   // processor pipeline or the memory save queue prepared by stream().
-  let registryEntry = getBoundRunRegistryEntry(runId, initData.runtimeBindingId, mastra);
+  let registryEntry = getReusableRunRegistryEntry(runId, initData.runtimeBindingId, mastra);
   // resolveRuntimeDependencies only writes its rebuild back into the registry when it
   // rehydrated from Mastra, so an already-hydrated entry that was seeded without a save
   // queue would still be missing one afterwards. Keep what it returns and prefer that.
@@ -215,7 +217,7 @@ export async function runDurableFinishSideEffects({
       });
       rebuiltSaveQueueManager = resolved.saveQueueManager;
       rebuiltMemory = resolved.memory;
-      registryEntry = getBoundRunRegistryEntry(runId, initData.runtimeBindingId, mastra);
+      registryEntry = getReusableRunRegistryEntry(runId, initData.runtimeBindingId, mastra);
       if (!registryEntry) {
         registryEntry = {
           runtimeBindingId: initData.runtimeBindingId,
@@ -228,6 +230,7 @@ export async function runDurableFinishSideEffects({
           outputProcessors: resolved.outputProcessors,
           errorProcessors: resolved.errorProcessors,
           processorStates: resolved.processorStates,
+          agent: resolved.agent,
         } as RunRegistryEntry;
       }
     } catch (error) {
@@ -737,22 +740,10 @@ export function deadlineMessageListState(
 }
 
 /**
- * The ids of the signals a transcript holds: a signal's message id is its signal id. A total deadline closes a run
- * that stores its signals with the ids of the transcript it saves, so exactly the signals that reach memory are
- * deleted and the run's other rows are left to the thread's next run.
- */
-export function transcriptSignalIds(messageListState: SerializedMessageListState): string[] {
-  return new MessageList()
-    .deserialize(messageListState)
-    .get.all.db()
-    .filter(message => message.role === 'signal')
-    .map(message => message.id);
-}
-
-/**
  * Give the output processors (and with them memory) their one pass when a total deadline ends a
  * durable run. The run never reaches its finish step, so this runs over what the deadline saves
  * (see `deadlineMessageListState`), as the default loop's deadline pass does.
+ * Returns only the stored signal ids that the deadline can retire. A skipped save consumes none.
  */
 export async function runDurableDeadlineOutputPass({
   runId,
@@ -768,7 +759,15 @@ export async function runDurableDeadlineOutputPass({
   runId: string;
   initData: Pick<
     DurableAgenticWorkflowInput,
-    'runId' | 'agentId' | 'agentName' | 'messageId' | 'state' | 'options' | 'requestContextEntries' | 'inputTripwire'
+    | 'runId'
+    | 'agentId'
+    | 'agentName'
+    | 'messageId'
+    | 'state'
+    | 'options'
+    | 'requestContextEntries'
+    | 'inputTripwire'
+    | 'signalsStored'
   >;
   messageListState: SerializedMessageListState;
   cutOffText?: string;
@@ -778,10 +777,10 @@ export async function runDurableDeadlineOutputPass({
   /** The run's agent span, so the deadline pass shows in the run's trace as the finish pass does. */
   tracingContext?: TracingContext;
   logger: IMastraLogger;
-}): Promise<void> {
+}): Promise<string[]> {
   // As at finish: input an input processor rejected is never saved. The registry's own tripwire may already be
   // cleared when the deadline fires.
-  if (initData.inputTripwire) return;
+  if (initData.inputTripwire) return [];
   const durableState = initData.state;
   const requestContext = mergeRequestContextForFinalization(
     initData.requestContextEntries,
@@ -800,7 +799,7 @@ export async function runDurableDeadlineOutputPass({
     | { thread?: { id?: string }; resourceId?: string; memoryConfig?: { readOnly?: boolean } }
     | undefined;
   // A read-only run writes nothing to memory, at the deadline either.
-  if (durableState?.memoryConfig?.readOnly || memoryContext?.memoryConfig?.readOnly) return;
+  if (durableState?.memoryConfig?.readOnly || memoryContext?.memoryConfig?.readOnly) return [];
 
   // The output processors save the turn (MessageHistory) to the thread the run or its request context
   // names, so the caller needs write access to each first. A denial skips the whole save.
@@ -827,7 +826,7 @@ export async function runDurableDeadlineOutputPass({
         runId,
         error: authError,
       });
-      return;
+      return [];
     }
   }
 
@@ -851,6 +850,7 @@ export async function runDurableDeadlineOutputPass({
   }
 
   // A call that replaced the output processors keeps them in the preparing process only; none run elsewhere.
+  let outputProcessorsRan = false;
   if (
     !leavesOutputProcessorsToCaller(initData.options, entry, requestContext, runId) &&
     entry.outputProcessors?.length
@@ -944,6 +944,7 @@ export async function runDurableDeadlineOutputPass({
           steps: [],
         },
       );
+      outputProcessorsRan = true;
     } catch (processorError) {
       // A tripwire rejects the turn, as it does at finish: remove response messages already saved.
       if (processorError instanceof TripWire) {
@@ -956,28 +957,42 @@ export async function runDurableDeadlineOutputPass({
           logger,
           runId,
         });
-        return;
+        return [];
       }
       logger.warn('[DurableAgent] Error running output processors at the total deadline', {
         runId,
         error: processorError,
       });
-      if (durableState?.observationalMemory) return;
+      if (durableState?.observationalMemory) return [];
     }
   }
 
-  if (
-    !entry.saveQueueManager ||
-    !entry.memory ||
-    !durableState?.threadId ||
-    !durableState.resourceId ||
-    durableState.observationalMemory
-  ) {
-    return;
+  const signals = initData.signalsStored ? messageList.get.all.db().filter(message => message.role === 'signal') : [];
+  if (durableState?.observationalMemory) {
+    // A custom output processor can finish without persisting the turn. Verify the destination as well as
+    // the id: pending rows have the same ids as their eventual transcript messages.
+    if (!outputProcessorsRan || !signals.length || !durableState.threadId || !durableState.resourceId) return [];
+    const store = entry.pendingSignalsStore?.store ?? (await pendingSignalsStoreOf(entry.memory));
+    if (!store) return [];
+    const messageIds = signals.filter(message => !isTransientSignalMessage(message)).map(message => message.id);
+    const persisted = new Set<string>();
+    if (messageIds.length) {
+      const { messages } = await store.listMessagesById({ messageIds });
+      for (const message of messages) {
+        if (message.threadId === durableState.threadId && message.resourceId === durableState.resourceId) {
+          persisted.add(message.id);
+        }
+      }
+    }
+    return signals
+      .filter(message => isTransientSignalMessage(message) || persisted.has(message.id))
+      .map(message => message.id);
   }
+  if (!entry.saveQueueManager || !entry.memory || !durableState?.threadId || !durableState.resourceId) return [];
   await entry.saveQueueManager.flushMessages(messageList, durableState.threadId, durableState.memoryConfig, {
     throwOnError: true,
   });
+  return signals.map(message => message.id);
 }
 
 class StructuringPassError extends Error {

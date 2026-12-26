@@ -3945,6 +3945,10 @@ export class WorkflowsPG extends WorkflowsStorage {
     return true;
   }
 
+  supportsExecutionGenerationSnapshotWrites(): boolean {
+    return true;
+  }
+
   private parseWorkflowRun(row: Record<string, any>): WorkflowRun {
     let parsedSnapshot: WorkflowRunState | string = row.snapshot as string;
     if (typeof parsedSnapshot === 'string') {
@@ -8172,9 +8176,17 @@ export class WorkflowsPG extends WorkflowsStorage {
     t: Queryable,
     sql: string | undefined,
     { workflowName, runId }: { workflowName: string; runId: string },
-  ): Promise<{ status: string | null; guardedOnlySnapshotId: string | null } | null> {
+  ): Promise<{
+    status: string | null;
+    guardedOnlySnapshotId: string | null;
+    executionGeneration: string | null;
+  } | null> {
     if (!sql) return Promise.resolve(null);
-    return t.oneOrNone<{ status: string | null; guardedOnlySnapshotId: string | null }>(sql, [runId, workflowName]);
+    return t.oneOrNone<{
+      status: string | null;
+      guardedOnlySnapshotId: string | null;
+      executionGeneration: string | null;
+    }>(sql, [runId, workflowName]);
   }
 
   /** The run's state entries, and the state references other runs hold to them, for dropping unused ones. */
@@ -9794,6 +9806,10 @@ export class WorkflowsPG extends WorkflowsStorage {
     return true;
   }
 
+  supportsExecutionGenerationDeletes(): boolean {
+    return true;
+  }
+
   async deleteWorkflowRunById({
     runId,
     workflowName,
@@ -9801,6 +9817,7 @@ export class WorkflowsPG extends WorkflowsStorage {
     fence,
     expectedStatus,
     expectedGuardedOnlySnapshotId,
+    expectedExecutionGeneration,
   }: {
     runId: string;
     workflowName: string;
@@ -9808,13 +9825,22 @@ export class WorkflowsPG extends WorkflowsStorage {
     fence?: RunFence;
     expectedStatus?: WorkflowRunStatus | WorkflowRunStatus[];
     expectedGuardedOnlySnapshotId?: string;
+    expectedExecutionGeneration?: string;
   }): Promise<void> {
     const resolvedFence = resolveRunFence(this, fence, runId);
     const expected = expectedStatus === undefined ? undefined : [expectedStatus].flat();
-    const guarded = expected !== undefined || expectedGuardedOnlySnapshotId !== undefined;
-    const matches = (record: { status: string | null; guardedOnlySnapshotId: string | null }) =>
+    const guarded =
+      expected !== undefined ||
+      expectedGuardedOnlySnapshotId !== undefined ||
+      expectedExecutionGeneration !== undefined;
+    const matches = (record: {
+      status: string | null;
+      guardedOnlySnapshotId: string | null;
+      executionGeneration: string | null;
+    }) =>
       (!expected || expected.includes(record.status as WorkflowRunStatus)) &&
-      (expectedGuardedOnlySnapshotId === undefined || record.guardedOnlySnapshotId === expectedGuardedOnlySnapshotId);
+      (expectedGuardedOnlySnapshotId === undefined || record.guardedOnlySnapshotId === expectedGuardedOnlySnapshotId) &&
+      (expectedExecutionGeneration === undefined || record.executionGeneration === expectedExecutionGeneration);
     const snapshotTable = getTableName({ indexName: TABLE_WORKFLOW_SNAPSHOT, schemaName: getSchemaName(this.#schema) });
     try {
       await this.#db.client.tx(async t => {
@@ -9828,8 +9854,10 @@ export class WorkflowsPG extends WorkflowsStorage {
                 stateShared: boolean;
                 status: WorkflowRunStatus;
                 guardedOnlySnapshotId: string | null;
+                executionGeneration: string | null;
               }>(
-                `SELECT "stateShared", status, header ->> 'guardedOnlySnapshotId' AS "guardedOnlySnapshotId"
+                `SELECT "stateShared", status, header ->> 'guardedOnlySnapshotId' AS "guardedOnlySnapshotId",
+                  header ->> 'executionGeneration' AS "executionGeneration"
            FROM ${this.#runsTable()} WHERE workflow_name = $1 AND run_id = $2 FOR UPDATE`,
                 [workflowName, runId],
               );
@@ -9844,7 +9872,8 @@ export class WorkflowsPG extends WorkflowsStorage {
             );
             const snapshot = await this.#lockSnapshot(
               t,
-              `SELECT ${json} ->> 'status' AS status, ${json} ->> 'guardedOnlySnapshotId' AS "guardedOnlySnapshotId"
+              `SELECT ${json} ->> 'status' AS status, ${json} ->> 'guardedOnlySnapshotId' AS "guardedOnlySnapshotId",
+                ${json} ->> 'executionGeneration' AS "executionGeneration"
                FROM ${snapshotTable} WHERE run_id = $1 AND workflow_name = $2 FOR UPDATE`,
               { workflowName, runId },
             );

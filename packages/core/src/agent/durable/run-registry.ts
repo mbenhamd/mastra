@@ -696,6 +696,46 @@ export function endRunSpansWithError(
 }
 
 /**
+ * True when `entry` is an unbound placeholder that already holds state from a prior legacy
+ * execution (e.g. abort controller/listener, memory, save queue, processors, tools, model, or
+ * agent attribution) and is now being read/superseded by a bound execution.
+ *
+ * Minimal caller-seeded placeholders (`{ isPlaceholder: true, tools: {}, requestContext? }`,
+ * such as cross-process resume seeds created before loading the persisted binding) carry none
+ * of these execution-owned fields and can safely adopt the incoming run's binding.
+ */
+export function isLegacyUnboundPlaceholderForBoundRun(
+  entry: RunRegistryEntry | undefined,
+  runtimeBindingId: string | undefined,
+): boolean {
+  if (entry?.isPlaceholder !== true || entry.runtimeBindingId !== undefined || runtimeBindingId === undefined) {
+    return false;
+  }
+  return (
+    entry.abortController !== undefined ||
+    entry.remoteAbortListener !== undefined ||
+    entry.memory !== undefined ||
+    entry.saveQueueManager !== undefined ||
+    entry.messageList !== undefined ||
+    entry.model !== undefined ||
+    entry.modelList !== undefined ||
+    entry.workspace !== undefined ||
+    entry.agent !== undefined ||
+    entry.agentId !== undefined ||
+    entry.pendingSignalsStore !== undefined ||
+    entry.inputProcessors !== undefined ||
+    entry.llmRequestInputProcessors !== undefined ||
+    entry.outputProcessors !== undefined ||
+    entry.errorProcessors !== undefined ||
+    entry.processorStates !== undefined ||
+    entry.toolsSegment !== undefined ||
+    entry.toolsRequestContext !== undefined ||
+    entry.requestContextRebuilt === true ||
+    Object.keys(entry.tools ?? {}).length > 0
+  );
+}
+
+/**
  * Read a run entry only when it is the exact entry captured by the durable
  * workflow input. A caller-reused runId must never rebind an older workflow to
  * a newer run's tools, processors, model, memory, or request context.
@@ -715,6 +755,29 @@ export function getBoundRunRegistryEntry(
       `Durable run ${runId} no longer matches its registered runtime dependencies. Refusing to execute a rebound run identifier.`,
     );
   }
+  // Treat a populated unbound placeholder from a prior legacy execution as unavailable when read
+  // by a bound execution so cached dependencies (memory, saveQueueManager, messageList, tools,
+  // rebuilt requestContext, or processorStates) never bleed across executions during reconstruction.
+  if (isLegacyUnboundPlaceholderForBoundRun(entry, runtimeBindingId)) {
+    return undefined;
+  }
+  return entry;
+}
+
+/**
+ * Like {@link getBoundRunRegistryEntry}, but excludes untrusted unbound worker placeholders
+ * (`runtimeBindingId === undefined && entry.isPlaceholder === true`), which carry no authoritative
+ * execution identity and may hold tools, memory, save queues, or processors from a prior unbound
+ * execution reusing `runId`.
+ */
+export function getReusableRunRegistryEntry(
+  runId: string,
+  runtimeBindingId?: string,
+  mastra?: Mastra,
+): RunRegistryEntry | undefined {
+  const entry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
+  if (!entry) return undefined;
+  if (runtimeBindingId === undefined && entry.isPlaceholder === true) return undefined;
   return entry;
 }
 
@@ -761,6 +824,20 @@ function retireRuntimeBindingUntilSettled(runtimeBindingId: string, execution: P
     if (retiredRuntimeBindings.get(runtimeBindingId) === execution) retiredRuntimeBindings.delete(runtimeBindingId);
   };
   void execution.then(prune, prune);
+}
+
+/**
+ * The latest segment of the execution `runtimeBindingId` that this process ran, settled or not, also after its registry
+ * entry was released. @internal
+ */
+export function getExecutionSegment(
+  runId: string,
+  runtimeBindingId: string,
+  mastra: Mastra | undefined,
+): Promise<unknown> | undefined {
+  const entry = getRunRegistryEntry(runId, mastra);
+  const held = entry?.runtimeBindingId === runtimeBindingId ? entry.workflowExecution : undefined;
+  return held ?? retiredRuntimeBindings.get(runtimeBindingId);
 }
 
 /** Whether this process released `runtimeBindingId` while its execution still runs. @internal */

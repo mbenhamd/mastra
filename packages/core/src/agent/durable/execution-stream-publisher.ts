@@ -75,9 +75,11 @@ function resolveExecutionPublisher({
 
   let createdPlaceholder = false;
   if (!entry) {
-    entry = { isPlaceholder: true } as RunRegistryEntry;
+    entry = { isPlaceholder: true, ...(agentId ? { agentId } : {}) } as RunRegistryEntry;
     setRunRegistryEntry(runId, entry, mastra);
     createdPlaceholder = true;
+  } else if (entry.isPlaceholder && agentId && !entry.agentId) {
+    entry.agentId = agentId;
   }
 
   const scope = (entry.runScope ??= createRunScope());

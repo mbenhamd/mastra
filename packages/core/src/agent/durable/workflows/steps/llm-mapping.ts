@@ -13,7 +13,7 @@ import {
   resolveTerminalToolResult,
 } from '../../../../loop/shared/terminal-tool-result';
 import { takeEndRunAfterStep } from '../../../../loop/shared/tool-ended-run';
-import { getAbortReason, isMastraTimeoutError } from '../../../../loop/timeout';
+import { getAbortReason, isMastraTimeoutError, MastraTimeoutError } from '../../../../loop/timeout';
 import type { Mastra } from '../../../../mastra';
 import type { SpanType, ExportedSpan, SpanTermination } from '../../../../observability';
 import { getSpanErrorOrigin, setSpanErrorOrigin } from '../../../../observability/error-count';
@@ -21,6 +21,7 @@ import { extractUsageMetrics } from '../../../../observability/usage';
 import { persistProcessorDataChunk } from '../../../../stream/base/output';
 import { ChunkFrom } from '../../../../stream/types';
 import {
+  resolveRunToolPayloadTransform,
   toolPayloadTransformAllowsTerminalToolResult,
   withToolPayloadTransformProviderMetadata,
 } from '../../../../tools/payload-transform';
@@ -31,7 +32,7 @@ import { ensureRemoteAbortListener } from '../../abort-transport';
 import { DurableStepIds } from '../../constants';
 import { assertExecutionOwned, isExecutionFenceError } from '../../execution-fence';
 import { authorizeDurableMemory, getDurableMemoryAuthorizationChecks } from '../../memory-fga';
-import { getBoundRunRegistryEntry, getRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getReusableRunRegistryEntry, getRunRegistryEntry } from '../../run-registry';
 import { liveSegmentSpan, segmentAgentSpan, segmentOwnsStep, segmentSpanData } from '../../segment-spans';
 import { emitChunkEvent } from '../../stream-adapter';
 import type {
@@ -41,8 +42,10 @@ import type {
   DurableAgenticExecutionOutput,
   SerializableDurableState,
 } from '../../types';
+import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
 import { rebuildRunToolsFromMastra, resolveRuntimeDependencies } from '../../utils/resolve-runtime';
 import { readMessageListState, storeMessageListState } from '../shared/message-list-state';
+import { retireToolMetadataEntries } from '../shared/retire-tool-metadata';
 import { loadRunConstants } from '../shared/run-constants';
 import { responseRecordSchema } from '../shared/schemas';
 import { toolCallsRunSideBySide } from '../shared/tool-call-concurrency';
@@ -132,7 +135,7 @@ export function createDurableLLMMappingStep() {
         state: SerializableDurableState;
       };
       const durableInitData = getInitData() as DurableAgenticWorkflowInput;
-      let registryEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+      let registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
 
       // 1. Deserialize message list.
       // Reuse the run's existing MessageList when the in-process registry has
@@ -147,6 +150,8 @@ export function createDurableLLMMappingStep() {
             _runId,
             durableInitData.runtimeBindingId,
             mastra as Mastra | undefined,
+            undefined,
+            durableInitData.agentId,
           );
         } catch (error) {
           (mastra as Mastra | undefined)?.getLogger?.()?.warn?.('Failed to subscribe to cross-process abort requests', {
@@ -154,9 +159,17 @@ export function createDurableLLMMappingStep() {
             error: error instanceof Error ? error.message : String(error),
           });
         }
-        registryEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+        registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
       }
-      const terminalBackgroundParts = new Map<string, { restore: (list: MessageList) => void; taskId: string }>();
+      type CapturedTerminalBackgroundPart = {
+        messageId?: string;
+        restore: (list: MessageList) => boolean;
+        restoreAs: (list: MessageList, targetToolCallId: string, targetMessageId?: string) => boolean;
+        appendStandalone: (list: MessageList, targetToolCallId: string) => void;
+        taskId: string;
+      };
+      const terminalBackgroundKey = (callId: string, taskId: string) => `${callId}\0${taskId}`;
+      const terminalBackgroundParts = new Map<string, CapturedTerminalBackgroundPart[]>();
       const captureTerminalBackgroundParts = () => {
         for (const message of registryEntry?.messageList?.get.all.db() ?? []) {
           for (const part of message.content.parts) {
@@ -166,10 +179,12 @@ export function createDurableLLMMappingStep() {
               backgroundTask &&
               typeof backgroundTask === 'object' &&
               'taskId' in backgroundTask &&
+              typeof backgroundTask.taskId === 'string' &&
               (backgroundTask.status === 'completed' || backgroundTask.status === 'failed') &&
               toolResults.some(
                 result =>
-                  result.toolCallId === part.toolInvocation.toolCallId &&
+                  (result.toolCallId === part.toolInvocation.toolCallId ||
+                    result.resumeTargetToolCallId === part.toolInvocation.toolCallId) &&
                   (
                     result.providerMetadata as
                       | { mastra?: { backgroundTask?: { taskId?: string; status?: string } } }
@@ -179,19 +194,82 @@ export function createDurableLLMMappingStep() {
                     ?.backgroundTask?.status === 'running',
               )
             ) {
-              const toolCallId = part.toolInvocation.toolCallId;
+              const capturedToolCallId = part.toolInvocation.toolCallId;
+              const capturedMessageId = message.id;
+              const capturedTaskId = backgroundTask.taskId;
               const backgroundTaskEntry = (
                 message.content.metadata?.backgroundTasks as Record<string, unknown> | undefined
-              )?.[toolCallId];
-              terminalBackgroundParts.set(toolCallId, {
-                restore: list => {
-                  list.updateToolInvocation(part, {
-                    mode: 'stream',
-                    ...(backgroundTaskEntry ? { backgroundTasks: { [toolCallId]: backgroundTaskEntry } } : {}),
-                  });
+              )?.[capturedToolCallId];
+              const entry: CapturedTerminalBackgroundPart = {
+                messageId: capturedMessageId,
+                restore: list =>
+                  list.updateToolInvocation(
+                    part,
+                    {
+                      mode: 'stream',
+                      ...(backgroundTaskEntry
+                        ? { backgroundTasks: { [capturedToolCallId]: backgroundTaskEntry } }
+                        : {}),
+                    },
+                    capturedMessageId !== undefined ? { messageId: capturedMessageId } : undefined,
+                  ),
+                restoreAs: (list, targetToolCallId, targetMessageId) =>
+                  list.updateToolInvocation(
+                    {
+                      ...part,
+                      toolInvocation: {
+                        ...part.toolInvocation,
+                        toolCallId: targetToolCallId,
+                      },
+                    },
+                    {
+                      mode: 'stream',
+                      ...(backgroundTaskEntry ? { backgroundTasks: { [targetToolCallId]: backgroundTaskEntry } } : {}),
+                    },
+                    targetMessageId !== undefined ? { messageId: targetMessageId } : undefined,
+                  ),
+                appendStandalone: (list, targetToolCallId) => {
+                  list.add(
+                    [
+                      {
+                        id: crypto.randomUUID(),
+                        role: 'assistant' as const,
+                        createdAt: new Date(),
+                        content: {
+                          format: 2 as const,
+                          parts: [
+                            {
+                              ...part,
+                              toolInvocation: {
+                                ...part.toolInvocation,
+                                toolCallId: targetToolCallId,
+                              },
+                            },
+                          ],
+                          metadata: {
+                            mode: 'stream',
+                            ...(backgroundTaskEntry
+                              ? { backgroundTasks: { [targetToolCallId]: backgroundTaskEntry } }
+                              : {}),
+                          },
+                        },
+                      },
+                    ],
+                    'response',
+                    { merge: false },
+                  );
                 },
-                taskId: backgroundTask.taskId as string,
-              });
+                taskId: capturedTaskId,
+              };
+              const key = terminalBackgroundKey(capturedToolCallId, capturedTaskId);
+              const existing = terminalBackgroundParts.get(key) ?? [];
+              const existingIndex = existing.findIndex(item => item.messageId === capturedMessageId);
+              if (existingIndex >= 0) {
+                existing[existingIndex] = entry;
+              } else {
+                existing.push(entry);
+              }
+              terminalBackgroundParts.set(key, existing);
             }
           }
         }
@@ -208,11 +286,26 @@ export function createDurableLLMMappingStep() {
           resourceId: state.resourceId,
         })
       ).deserialize(snapshot);
-      for (const { restore } of terminalBackgroundParts.values()) {
-        restore(messageList);
+      // Deserializing the pre-tool snapshot can resurrect suspendedTools / pendingToolApprovals
+      // that an authenticated tool-call resume/decline already retired. Re-apply those retirements
+      // before restoring terminal background results or committing step outputs.
+      for (const toolResult of toolResults) {
+        for (const retired of toolResult.retiredToolMetadata ?? []) {
+          const { changedMessages } = retireToolMetadataEntries(messageList, retired);
+          for (const changed of changedMessages) {
+            messageList.markForResave(changed);
+          }
+        }
+      }
+      for (const entries of terminalBackgroundParts.values()) {
+        for (const { restore } of entries) {
+          restore(messageList);
+        }
       }
 
       if (llmOutput.stepResult.signalPreempted) {
+        const preemptedDeadlineTimeout = llmOutput.deadlineTimeout;
+        const preemptedRunAborted = llmOutput.stepResult.reason === 'abort';
         return {
           ...(await storeMessageListState(params, messageList.serialize())),
           messageId,
@@ -225,6 +318,14 @@ export function createDurableLLMMappingStep() {
             steps: [],
           },
           state,
+          ...(llmOutput.modelSpanData !== undefined ? { modelSpanData: llmOutput.modelSpanData } : {}),
+          ...(llmOutput.responseRecoveryConsumed ? { responseRecoveryConsumed: true } : {}),
+          ...(llmOutput.recoveryToolCeiling ? { recoveryToolCeiling: llmOutput.recoveryToolCeiling } : {}),
+          ...(llmOutput.tracingTermination ? { tracingTermination: llmOutput.tracingTermination } : {}),
+          ...(preemptedDeadlineTimeout ? { deadlineTimeout: preemptedDeadlineTimeout } : {}),
+          ...(preemptedRunAborted ? { runAborted: true } : {}),
+          ...(llmOutput.completionStartTime ? { completionStartTime: llmOutput.completionStartTime } : {}),
+          ...(llmOutput.timeToFirstTokenMs !== undefined ? { timeToFirstTokenMs: llmOutput.timeToFirstTokenMs } : {}),
         } satisfies DurableAgenticExecutionOutput;
       }
 
@@ -233,17 +334,26 @@ export function createDurableLLMMappingStep() {
       // recall. Mirrors the non-durable llm-mapping-step.
       const isDeniedApproval = (toolResult: { approval?: { approved?: boolean } }) =>
         toolResult?.approval?.approved === false;
-      const persistInvocation = (part: Parameters<typeof messageList.updateToolInvocation>[0]) => {
-        if (messageList.updateToolInvocation(part)) return;
-        messageList.add(
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            content: { format: 2, parts: [part] },
-            createdAt: new Date(),
-          },
-          'response',
-        );
+      const persistInvocation = (
+        part: Parameters<typeof messageList.updateToolInvocation>[0],
+        targetMessageId?: string,
+      ) => {
+        const updated =
+          targetMessageId !== undefined
+            ? messageList.updateToolInvocation(part, undefined, { messageId: targetMessageId })
+            : messageList.updateToolInvocation(part);
+        if (updated) return;
+        const msg = {
+          id: crypto.randomUUID(),
+          role: 'assistant' as const,
+          content: { format: 2 as const, parts: [part] },
+          createdAt: new Date(),
+        };
+        if (targetMessageId !== undefined) {
+          messageList.add(msg, 'response', { merge: false });
+        } else {
+          messageList.add(msg, 'response');
+        }
       };
 
       // A pending client-side / HITL call: no result, no error, not provider-executed and
@@ -276,8 +386,9 @@ export function createDurableLLMMappingStep() {
       // Fork (PF-11637): only tool results need the run's tools here (toModelOutput, terminal delivery).
       // A step without them hydrates nothing, so a worker that cannot list the input processors still
       // finishes, and the goal step rebuilds the output processors itself (upstream).
+      let resolvedRuntime: Awaited<ReturnType<typeof resolveRuntimeDependencies>> | undefined;
       if (toolResults.length > 0 && needsRuntimeHydration && mastra) {
-        await resolveRuntimeDependencies({
+        resolvedRuntime = await resolveRuntimeDependencies({
           mastra: mastra as Mastra,
           runId: _runId,
           agentId: _agentId,
@@ -289,9 +400,13 @@ export function createDurableLLMMappingStep() {
           requestContext,
           logger: (mastra as Mastra).getLogger?.(),
         });
-        registryEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+        registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
       }
-      const registryTools = registryEntry?.tools;
+      const registryTools = registryEntry?.tools ?? resolvedRuntime?.tools;
+      const effectiveOutputProcessors = registryEntry?.outputProcessors ?? resolvedRuntime?.outputProcessors;
+      const runAbortSignal =
+        getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra)?.abortSignal ??
+        registryEntry?.abortSignal;
 
       // Rebuild the MODEL_STEP span early so MAPPING child spans can nest under it
       let stepSpan:
@@ -324,6 +439,67 @@ export function createDurableLLMMappingStep() {
         }
       }
 
+      const restoreTerminalBackgroundResult = (
+        toolResult: DurableToolCallOutput,
+        backgroundTask: { taskId?: string; status?: string } | undefined,
+      ): boolean => {
+        if (backgroundTask?.status !== 'running' || !backgroundTask.taskId) return false;
+        captureTerminalBackgroundParts();
+        const taskId = backgroundTask.taskId;
+        const primaryEntries = terminalBackgroundParts.get(terminalBackgroundKey(toolResult.toolCallId, taskId)) ?? [];
+        const targetId =
+          toolResult.resumeTargetToolCallId &&
+          (toolResult.resumeTargetToolCallId !== toolResult.toolCallId ||
+            (toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId))
+            ? toolResult.resumeTargetToolCallId
+            : undefined;
+        const targetEntries =
+          targetId !== undefined ? (terminalBackgroundParts.get(terminalBackgroundKey(targetId, taskId)) ?? []) : [];
+        const allCaptured = [...primaryEntries, ...targetEntries];
+        if (allCaptured.length === 0) return false;
+
+        const restoredEntries = new Set<CapturedTerminalBackgroundPart>();
+        for (const entry of allCaptured) {
+          if (entry.restore(messageList)) {
+            restoredEntries.add(entry);
+          }
+        }
+        const representative = allCaptured[0]!;
+        const primaryRestoredOnCurrent = primaryEntries.some(
+          entry => restoredEntries.has(entry) && entry.messageId === messageId,
+        );
+        if (!primaryRestoredOnCurrent) {
+          const updatedCurrent = representative.restoreAs(messageList, toolResult.toolCallId, messageId);
+          // When primary and target share the same toolCallId, a restored entry on
+          // `resumeTargetMessageId` must not suppress recording the missing current call.
+          const primaryRestoredElsewhere = primaryEntries.some(
+            entry =>
+              restoredEntries.has(entry) &&
+              (toolResult.resumeTargetMessageId === undefined || entry.messageId !== toolResult.resumeTargetMessageId),
+          );
+          if (!updatedCurrent && !primaryRestoredElsewhere) {
+            // The live fallback message UUID wasn't in the pre-tool snapshot and the current
+            // message didn't match either: append an unmerged standalone assistant message so
+            // the completed result is never dropped or merged onto an unrelated turn.
+            representative.appendStandalone(messageList, toolResult.toolCallId);
+          }
+        }
+        if (targetId !== undefined) {
+          const targetRestored = targetEntries.some(
+            entry =>
+              restoredEntries.has(entry) &&
+              (toolResult.resumeTargetMessageId === undefined || entry.messageId === toolResult.resumeTargetMessageId),
+          );
+          if (!targetRestored) {
+            const updatedTarget = representative.restoreAs(messageList, targetId, toolResult.resumeTargetMessageId);
+            if (!updatedTarget && toolResult.resumeTargetMessageId !== undefined) {
+              representative.appendStandalone(messageList, targetId);
+            }
+          }
+        }
+        return true;
+      };
+
       if (toolResults.length > 0) {
         const runStopped = toolResults.some(result => result.deadlineTimeout || result.runAborted);
         for (const toolResult of toolResults) {
@@ -332,10 +508,7 @@ export function createDurableLLMMappingStep() {
               | { mastra?: { backgroundTask?: { taskId?: string; status?: string } } }
               | undefined
           )?.mastra?.backgroundTask;
-          captureTerminalBackgroundParts();
-          const terminalPart = terminalBackgroundParts.get(toolResult.toolCallId);
-          if (backgroundTask?.status === 'running' && terminalPart && terminalPart.taskId === backgroundTask.taskId) {
-            terminalPart.restore(messageList);
+          if (restoreTerminalBackgroundResult(toolResult, backgroundTask)) {
             continue;
           }
           if (toolResult.mappingError) {
@@ -376,6 +549,9 @@ export function createDurableLLMMappingStep() {
 
           if (isDeniedApproval(toolResult)) {
             const deniedToolCallId = toolResult.resumeTargetToolCallId ?? toolResult.toolCallId;
+            const hasDistinctDeniedTarget =
+              deniedToolCallId !== toolResult.toolCallId ||
+              (toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId);
             commitToolResult({
               messageList,
               outcome: {
@@ -387,20 +563,27 @@ export function createDurableLLMMappingStep() {
                 },
               },
               toolCallId: deniedToolCallId,
+              messageId: toolResult.resumeTargetMessageId,
               toolName: toolResult.toolName,
               toolArgs: toolResult.args,
+              fallbackAppend: true,
             });
-            if (deniedToolCallId !== toolResult.toolCallId) {
-              persistInvocation({
-                type: 'tool-invocation' as const,
-                toolInvocation: {
-                  state: 'result' as const,
-                  toolCallId: toolResult.toolCallId,
-                  toolName: toolResult.toolName,
-                  args: toolResult.args,
-                  result: toolResult.approval?.reason ?? 'Tool call was not approved by the user',
+            if (hasDistinctDeniedTarget) {
+              persistInvocation(
+                {
+                  type: 'tool-invocation' as const,
+                  toolInvocation: {
+                    state: 'result' as const,
+                    toolCallId: toolResult.toolCallId,
+                    toolName: toolResult.toolName,
+                    args: toolResult.args,
+                    result: toolResult.approval?.reason ?? 'Tool call was not approved by the user',
+                  },
                 },
-              });
+                toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId
+                  ? messageId
+                  : undefined,
+              );
             }
             continue;
           }
@@ -424,6 +607,7 @@ export function createDurableLLMMappingStep() {
           if (
             !toolResult.error &&
             !toolResult.aborted &&
+            toolResult.disposition !== 'denied' &&
             toolResult.result != null &&
             !toolResult.providerExecuted &&
             !toolResult.modelOutputComputed
@@ -456,10 +640,7 @@ export function createDurableLLMMappingStep() {
           }
 
           // A mapper may have yielded while a background result settled.
-          captureTerminalBackgroundParts();
-          const settledPart = terminalBackgroundParts.get(toolResult.toolCallId);
-          if (backgroundTask?.status === 'running' && settledPart && settledPart.taskId === backgroundTask.taskId) {
-            settledPart.restore(messageList);
+          if (restoreTerminalBackgroundResult(toolResult, backgroundTask)) {
             continue;
           }
 
@@ -468,31 +649,40 @@ export function createDurableLLMMappingStep() {
           // a normal result. Successful results keep `state: 'result'` + `result`.
           // The approval decision for an approved approval-gated tool is preserved
           // so it round-trips on recall as `approval: { approved: true }`.
+          const hasDistinctCommitTarget =
+            resolvedToolCallId !== toolResult.toolCallId ||
+            (toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId);
           commitToolResult({
             messageList,
             outcome: toolResult.error
               ? { kind: 'error', errorText: toolResult.error.message }
               : { kind: 'result', result: toolResult.result },
             toolCallId: resolvedToolCallId,
+            messageId: toolResult.resumeTargetMessageId,
             toolName: toolResult.toolName,
             toolArgs: toolResult.args,
             approval: toolResult.approval,
             providerMetadata: providerMetadata as any,
             fallbackAppend: true,
           });
-          if (resolvedToolCallId !== toolResult.toolCallId) {
-            persistInvocation({
-              type: 'tool-invocation' as const,
-              toolInvocation: {
-                ...(toolResult.error
-                  ? { state: 'output-error' as const, errorText: toolResult.error.message }
-                  : { state: 'result' as const, result: toolResult.result }),
-                toolCallId: toolResult.toolCallId,
-                toolName: toolResult.toolName,
-                args: toolResult.args,
+          if (hasDistinctCommitTarget) {
+            persistInvocation(
+              {
+                type: 'tool-invocation' as const,
+                toolInvocation: {
+                  ...(toolResult.error
+                    ? { state: 'output-error' as const, errorText: toolResult.error.message }
+                    : { state: 'result' as const, result: toolResult.result }),
+                  toolCallId: toolResult.toolCallId,
+                  toolName: toolResult.toolName,
+                  args: toolResult.args,
+                },
+                ...(providerMetadata ? { providerMetadata: providerMetadata as any } : {}),
               },
-              ...(providerMetadata ? { providerMetadata: providerMetadata as any } : {}),
-            });
+              toolResult.resumeTargetMessageId !== undefined && toolResult.resumeTargetMessageId !== messageId
+                ? messageId
+                : undefined,
+            );
           }
         }
       }
@@ -539,6 +729,12 @@ export function createDurableLLMMappingStep() {
       const recoverFromToolErrors =
         toolResults.some(r => r.error !== undefined) &&
         !TOOL_CALL_TERMINAL_FINISH_REASONS.has(llmOutput.stepResult.reason);
+      // A total deadline or abort from either the model step or a tool call, possibly on another
+      // worker, stops the run without draining signals or starting another model call.
+      const deadlineTimeout = llmOutput.deadlineTimeout ?? toolResults.find(r => r?.deadlineTimeout)?.deadlineTimeout;
+      const runAborted = llmOutput.stepResult.reason === 'abort' || toolResults.some(r => r?.runAborted === true);
+      const runStopped = runAborted || deadlineTimeout !== undefined;
+
       // A pending client call ends the turn so the client can answer it. Without this the
       // loop re-invoked the model on a result nobody produced.
       const hasPendingHITL = toolResults.some(isPendingClientCall);
@@ -549,7 +745,11 @@ export function createDurableLLMMappingStep() {
       const endedHere = takeEndRunAfterStep(requestContext);
       const toolEndedRun = endedHere || toolResults.some(r => r?.endsRun === true);
       const isContinued =
-        hasPendingHITL || toolEndedRun ? false : recoverFromToolErrors ? true : llmOutput.stepResult.isContinued;
+        runStopped || hasPendingHITL || toolEndedRun
+          ? false
+          : recoverFromToolErrors
+            ? true
+            : llmOutput.stepResult.isContinued;
 
       // Check if any delegation hook called ctx.bail(). The primary channel
       // is the tool-call step's serializable output: the hook writes the flag
@@ -567,18 +767,35 @@ export function createDurableLLMMappingStep() {
       // Keep the first failure, so a later bail with no failure can't hide it.
       const tracingDelegationFailure = toolResults.find(r => r?.tracingDelegationFailure)?.tracingDelegationFailure;
 
-      // A tool the total deadline aborted, possibly on another worker, ends the run as the deadline.
-      const deadlineTimeout = toolResults.find(r => r?.deadlineTimeout)?.deadlineTimeout;
-      // abort() stopped a tool, possibly on a worker the next step never hears from.
-      const runAborted = toolResults.some(r => r?.runAborted === true);
+      // When the live registry policy is absent and the serialized shadow is also absent
+      // (e.g. a legacy snapshot predating `options.transform`), still check agent/Mastra-level
+      // transforms so cold workers cannot bypass a redacting policy. Never consult fallbacks
+      // when `options.transform` is defined: a per-call redacting policy must fail closed.
+      const fallbackToolPayloadTransform =
+        !registryEntry?.toolPayloadTransform && durableInitData.options?.transform === undefined && mastra
+          ? resolveRunToolPayloadTransform({
+              agentTransform: (() => {
+                try {
+                  return (mastra.getAgentById?.(_agentId) as any)?.getToolPayloadTransform?.();
+                } catch {
+                  return undefined;
+                }
+              })(),
+              mastra: mastra as any,
+            })
+          : undefined;
 
-      // Terminal delivery bypasses the model, so fail closed whenever a
-      // processor or payload transform could otherwise redact/block the tool
-      // result. Those policies retain the ordinary model continuation path.
+      // Terminal delivery bypasses the model, so fail closed whenever the run
+      // stopped, any call aborted, or a processor/payload transform could
+      // otherwise redact/block the tool result. Those policies retain the
+      // ordinary model continuation path.
       const terminalDeliveryIsSafe =
-        outputProcessorsAllowTerminalToolResult(registryEntry?.outputProcessors) &&
+        !runStopped &&
+        !toolResults.some(r => r?.aborted === true) &&
+        !leavesOutputProcessorsToCaller(durableInitData.options, registryEntry, requestContext, _runId) &&
+        outputProcessorsAllowTerminalToolResult(effectiveOutputProcessors) &&
         toolPayloadTransformAllowsTerminalToolResult(
-          registryEntry?.toolPayloadTransform,
+          registryEntry?.toolPayloadTransform ?? fallbackToolPayloadTransform,
           durableInitData.options?.transform !== undefined,
         ) &&
         llmOutput.stepResult.reason !== 'tripwire' &&
@@ -591,7 +808,7 @@ export function createDurableLLMMappingStep() {
             calls: toolResults,
             tools: registryTools as any,
             runId: _runId,
-            abortSignal: registryEntry?.abortSignal,
+            abortSignal: runAbortSignal,
             onPolicyFailure: error =>
               (mastra as Mastra | undefined)
                 ?.getLogger?.()
@@ -691,15 +908,28 @@ export function createDurableLLMMappingStep() {
       if (stepSpan) {
         try {
           const pendingPayload = llmOutput.stepFinishPayload as any;
-          const signal = getRunRegistryEntry(_runId, mastra as Mastra | undefined)?.abortSignal ?? params.abortSignal;
+          const signal = runAbortSignal ?? params.abortSignal;
           const abortReason = getAbortReason(signal);
           // A late run abort does not change completed tool work. Only calls
-          // that actually observed cancellation interrupt this logical step.
-          const interrupted = toolResults.some(result => result.aborted);
+          // that actually observed cancellation (or failed pre-dispatch due to
+          // cancellation/deadline) interrupt this logical step.
+          const interrupted = toolResults.some(
+            result =>
+              result.aborted ||
+              (result.mappingError !== undefined && runStopped) ||
+              (result.error !== undefined && (result.runAborted === true || result.deadlineTimeout !== undefined)),
+          );
           const termination = interrupted
             ? isMastraTimeoutError(abortReason)
               ? executionFailureTermination(abortReason)
-              : agentLoopTermination({ finishReason: 'abort' })
+              : deadlineTimeout
+                ? executionFailureTermination(
+                    new MastraTimeoutError({
+                      timeoutType: deadlineTimeout.timeoutType,
+                      timeoutMs: deadlineTimeout.timeoutMs,
+                    }),
+                  )
+                : agentLoopTermination({ finishReason: 'abort' })
             : agentLoopTermination({
                 stopCause: 'model_finished',
                 finishReason: tripwire ? 'tripwire' : llmOutput.stepResult.reason,
@@ -735,8 +965,9 @@ export function createDurableLLMMappingStep() {
         state.threadId &&
         state.resourceId
       ) {
-        // Bound read (fork): authorization must use this execution's own entry.
-        const authorizationEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+        // Reusable bound read (fork): authorization must use this execution's own entry, never an
+        // untrusted unbound worker placeholder.
+        const authorizationEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
         const authorizationRequestContext = authorizationEntry?.requestContext ?? requestContext;
         const authorizeMemory = (permission: Parameters<typeof authorizeDurableMemory>[1]['permission']) =>
           authorizeDurableMemory(getDurableMemoryAuthorizationChecks(authorizationEntry), {
@@ -755,7 +986,7 @@ export function createDurableLLMMappingStep() {
           // Re-read the entry: tool-call may have rebuilt the save queue into it. A connect()
           // worker in another process has none until something rebuilds it.
           // Bound read: a reused caller runId must not borrow another execution's queue.
-          const boundEntry = getBoundRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
+          const boundEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
           let saveQueueManager = boundEntry?.saveQueueManager;
           let memory = boundEntry?.memory;
           if (!saveQueueManager && mastra) {

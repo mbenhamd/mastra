@@ -16,10 +16,12 @@
  * but are resolved outcomes, not pending calls, and must keep their existing behaviour.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitterPubSub } from '../../../../events/event-emitter';
 import { captureOutcomeEvents } from '../../../../loop/test-utils/aimock/outcome-test-utils';
 import { MastraTimeoutError } from '../../../../loop/timeout';
 import { Mastra } from '../../../../mastra';
 import { SpanType } from '../../../../observability';
+import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import type { MastraDBMessage } from '../../../message-list';
 import { MessageList } from '../../../message-list';
 import { globalRunRegistry } from '../../run-registry';
@@ -353,5 +355,457 @@ describe('durable mapping step when the run stopped while a call settled', () =>
     await expect(
       runMappingStep([{ toolCallId: TOOL_CALL_ID, toolName: TOOL_NAME, args: TOOL_ARGS, mappingError }]),
     ).rejects.toThrow('tool output mapping failed');
+  });
+
+  it.each([
+    ['runAborted', { runAborted: true as const }],
+    ['deadlineTimeout', { deadlineTimeout: { timeoutType: 'total' as const, timeoutMs: 100 } }],
+  ])(
+    'refuses terminal delivery and forces isContinued: false on serialized %s even with permissive terminal policy',
+    async (_label, stop) => {
+      const { z } = await import('zod');
+      globalRunRegistry.set(RUN_ID, {
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        tools: {
+          [SERVER_TOOL]: {
+            id: SERVER_TOOL,
+            terminalResult: {
+              outputSchema: z.any(),
+              isSuccess: () => true,
+              project: (r: unknown) => r,
+            },
+          },
+        },
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as any);
+      const { output } = await runMappingStep(
+        [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            args: SERVER_ARGS,
+            result: 'Tool execution was aborted',
+            aborted: true,
+            ...stop,
+          },
+        ],
+        [{ toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS }],
+      );
+      expect(output.terminalToolResult).toBeUndefined();
+      expect(output.stepResult.isContinued).toBe(false);
+      expect(output).toMatchObject(stop);
+    },
+  );
+
+  it('rejects aborted calls directly inside resolveTerminalToolResult', async () => {
+    const { z } = await import('zod');
+    const { resolveTerminalToolResult } = await import('../../../../loop/shared/terminal-tool-result');
+    const tools = {
+      [SERVER_TOOL]: {
+        id: SERVER_TOOL,
+        terminalResult: {
+          outputSchema: z.any(),
+          isSuccess: () => true,
+          project: (r: unknown) => r,
+        },
+      },
+    } as any;
+    await expect(
+      resolveTerminalToolResult({
+        calls: [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            result: 'Tool execution was aborted',
+            aborted: true,
+          },
+        ],
+        tools,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      resolveTerminalToolResult({
+        calls: [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            result: 'Tool execution was aborted',
+            runAborted: true,
+          },
+        ],
+        tools,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      resolveTerminalToolResult({
+        calls: [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            result: 'Tool execution was aborted',
+            deadlineTimeout: { timeoutType: 'total', timeoutMs: 100 },
+          },
+        ],
+        tools,
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('stops cross-worker continuation on serialized runAborted and preserves total-deadline error bail without calling the model', async () => {
+    const { DurableAgenticLoopBuilder } = await import('../durable-loop-builder');
+    const { createDurableLLMExecutionStep } = await import('./llm-execution');
+
+    class ExposedBuilder extends DurableAgenticLoopBuilder {
+      getPredicate() {
+        return this.buildContinuationPredicate();
+      }
+    }
+    const builder = new ExposedBuilder();
+    const predicate = builder.getPredicate();
+    const baseState = {
+      runId: RUN_ID,
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      agentId: AGENT_ID,
+      messageId: 'msg-1',
+      iterationCount: 1,
+      messageListState: seedMessageListState([
+        { toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS },
+      ]),
+      accumulatedSteps: [],
+      accumulatedUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      lastStepResult: { reason: 'tool-calls', warnings: [], isContinued: true },
+      terminalToolResult: {
+        status: 'success' as const,
+        items: [{ toolName: SERVER_TOOL, toolCallId: SERVER_CALL_ID, status: 'success' as const, value: 'stale' }],
+      },
+      state: { threadId: THREAD_ID, resourceId: RESOURCE_ID, threadExists: true },
+      options: {},
+      modelConfig: { provider: 'mock', modelId: 'mock-model' },
+    };
+
+    // 1. Serialized runAborted on a worker without a local abortSignal stops immediately as 'abort'.
+    const abortState = structuredClone({ ...baseState, runAborted: true });
+    const shouldContinueAbort = await predicate({
+      inputData: abortState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(shouldContinueAbort).toBe(false);
+    expect(abortState.lastStepResult.reason).toBe('abort');
+    expect(abortState.lastStepResult.isContinued).toBe(false);
+    expect(abortState.terminalToolResult).toBeUndefined();
+
+    // 2. Serialized deadlineTimeout routes one pass into llm-execution, which bails with fatal 'error'
+    //    without invoking the model, and then stops the loop keeping reason 'error'.
+    const timeoutState = structuredClone({
+      ...baseState,
+      deadlineTimeout: { timeoutType: 'total' as const, timeoutMs: 100 },
+    });
+    const shouldRunFatalBail = await predicate({
+      inputData: timeoutState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(shouldRunFatalBail).toBe(true);
+
+    const doStream = vi.fn(() => {
+      throw new Error('model must not be called after serialized deadlineTimeout');
+    });
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      model: { doStream, modelId: 'mock-model', provider: 'mock', specificationVersion: 'v2' },
+      tools: {},
+      outputProcessors: [],
+      inputProcessors: [],
+      processorStates: new Map(),
+    } as any);
+    const llmStep = createDurableLLMExecutionStep();
+    const bailOut = await (llmStep as any).execute({
+      inputData: {
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        messageListState: baseState.messageListState,
+        modelConfig: { provider: 'mock', modelId: 'mock-model' },
+        options: {},
+        state: baseState.state,
+        deadlineTimeout: { timeoutType: 'total', timeoutMs: 100 },
+      },
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(doStream).not.toHaveBeenCalled();
+    expect(bailOut.stepResult.reason).toBe('error');
+    expect(bailOut.stepResult.isContinued).toBe(false);
+
+    timeoutState.lastStepResult = { ...bailOut.stepResult };
+    const shouldContinueAfterBail = await predicate({
+      inputData: timeoutState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(shouldContinueAfterBail).toBe(false);
+    expect(timeoutState.lastStepResult.reason).toBe('error');
+
+    // 3. llm-execution fatal timeout bail stamps `deadlineTimeout` so mapping carries it cross-worker;
+    //    and llm-execution abort (`stepResult.reason === 'abort'`) sets `runAborted: true` in mapping
+    //    and stops a cold continuation predicate without draining stored signals.
+    expect(bailOut.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 100 });
+    const mappingStep = createDurableLLMMappingStep();
+    const mappedTimeout = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
+      inputData: {
+        llmOutput: {
+          ...bailOut,
+          messageListState: baseState.messageListState,
+        },
+        toolResults: [],
+        runId: RUN_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        state: baseState.state,
+      },
+      requestContext: new Map(),
+    });
+    expect(mappedTimeout.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 100 });
+
+    const mappedLlmAbort = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
+      inputData: {
+        llmOutput: {
+          messageListState: baseState.messageListState,
+          stepResult: { reason: 'abort', warnings: [], isContinued: false },
+          text: '',
+          toolCalls: [],
+        },
+        toolResults: [],
+        runId: RUN_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        state: baseState.state,
+      },
+      requestContext: new Map(),
+    });
+    expect(mappedLlmAbort.runAborted).toBe(true);
+
+    // 4. Local total-deadline firing at the predicate stamps `state.deadlineTimeout` before
+    //    returning `true` so a cold worker running the next llm-execution still bails.
+    const localTimeoutCtrl = new AbortController();
+    localTimeoutCtrl.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 250 }));
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      abortSignal: localTimeoutCtrl.signal,
+    } as any);
+    const localTimeoutState = structuredClone(baseState);
+    const continueForLocalBail = await predicate({
+      inputData: localTimeoutState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(continueForLocalBail).toBe(true);
+    expect((localTimeoutState as any).deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 250 });
+
+    // 5. signalPreempted early return in llm-mapping preserves deadlineTimeout & runAborted, and
+    //    cold continuation predicate stops without draining queued signals.
+    const preemptedTimeoutMap = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
+      inputData: {
+        llmOutput: {
+          messageListState: baseState.messageListState,
+          stepResult: { reason: 'error', warnings: [], isContinued: false, signalPreempted: true },
+          text: '',
+          toolCalls: [],
+          deadlineTimeout: { timeoutType: 'total', timeoutMs: 300 },
+        },
+        toolResults: [],
+        runId: RUN_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        state: baseState.state,
+      },
+      requestContext: new Map(),
+    });
+    expect(preemptedTimeoutMap.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 300 });
+
+    const preemptedAbortMap = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
+      inputData: {
+        llmOutput: {
+          messageListState: baseState.messageListState,
+          stepResult: { reason: 'abort', warnings: [], isContinued: false, signalPreempted: true },
+          text: '',
+          toolCalls: [],
+        },
+        toolResults: [],
+        runId: RUN_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        state: baseState.state,
+      },
+      requestContext: new Map(),
+    });
+    expect(preemptedAbortMap.runAborted).toBe(true);
+
+    // Cold worker with pubsub + queued signal must stop on terminal signalPreempted without draining.
+    const drainSpy = vi.fn(async () => [{ id: 'sig-1', text: 'late signal' }]);
+    const predicatePubsub = new EventEmitterPubSub();
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      drainPendingSignals: drainSpy,
+    } as any);
+    const coldPreemptedState = structuredClone({
+      ...baseState,
+      lastStepResult: { reason: 'other', warnings: [], isContinued: false, signalPreempted: true },
+    });
+    const shouldContinuePreempted = await predicate({
+      inputData: coldPreemptedState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+      [PUBSUB_SYMBOL]: predicatePubsub,
+    });
+    await predicatePubsub.close();
+    expect(shouldContinuePreempted).toBe(false);
+    expect(drainSpy).not.toHaveBeenCalled();
+
+    // 6. Total deadline firing during async `stopWhen` stamps `state.deadlineTimeout` and routes
+    //    the fatal timeout bail instead of collapsing into an ordinary 'abort'.
+    const hookTimeoutCtrl = new AbortController();
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      abortSignal: hookTimeoutCtrl.signal,
+      stopWhen: async () => {
+        hookTimeoutCtrl.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 450 }));
+        return false;
+      },
+    } as any);
+    const hookTimeoutState = structuredClone({
+      ...baseState,
+      terminalToolResult: undefined,
+      accumulatedSteps: [{ text: '', toolCalls: [], toolResults: [], finishReason: 'tool-calls' }],
+    });
+    const hookContinue = await predicate({
+      inputData: hookTimeoutState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(hookContinue).toBe(true);
+    expect((hookTimeoutState as any).deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 450 });
+
+    // 7. Policy-denied synthetic result skips `toModelOutput` so a strict mapper cannot mask stop flags.
+    const throwingMapper = vi.fn(() => {
+      throw new Error('toModelOutput must not run on policy-denied synthetic string');
+    });
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      tools: { [SERVER_TOOL]: { id: SERVER_TOOL, toModelOutput: throwingMapper } },
+      outputProcessors: [],
+      processorStates: new Map(),
+    } as any);
+    const { output: deniedOut } = await runMappingStep(
+      [
+        {
+          toolCallId: SERVER_CALL_ID,
+          toolName: SERVER_TOOL,
+          args: SERVER_ARGS,
+          disposition: 'denied',
+          result: 'Tool "serverTool" was denied by the session permission policy.',
+          runAborted: true,
+        },
+      ],
+      [{ toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS }],
+    );
+    expect(throwingMapper).not.toHaveBeenCalled();
+    expect(deniedOut.runAborted).toBe(true);
+    expect(deniedOut.stepResult.isContinued).toBe(false);
+
+    // 8. MODEL_STEP span marks interrupted when mappingError occurs under a run abort.
+    const { observability: mappingObs, ended: mappingEnded } = captureOutcomeEvents();
+    const mappingSpanMastra = new Mastra({ observability: mappingObs });
+    const mappingObsInstance = mappingSpanMastra.observability!.getSelectedInstance({})!;
+    const mappingStepSpan = mappingObsInstance.startSpan({
+      type: SpanType.MODEL_STEP,
+      name: 'model-step-mapping-error',
+      outcome: null,
+    });
+    const mappingAbortCtrl = new AbortController();
+    mappingAbortCtrl.abort(new Error('aborted during mapping'));
+    globalRunRegistry.set(RUN_ID, { runtimeBindingId: RUNTIME_BINDING_ID, model: {} } as any, mappingSpanMastra);
+    try {
+      await runMappingStep(
+        [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            args: SERVER_ARGS,
+            mappingError: { name: 'Error', message: 'mapper failed' },
+            runAborted: true,
+          },
+        ],
+        [{ toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS }],
+        {
+          mastra: mappingSpanMastra,
+          stepSpanData: mappingStepSpan.snapshot(),
+          abortSignal: mappingAbortCtrl.signal,
+        },
+      );
+      expect(mappingEnded(SpanType.MODEL_STEP)).toMatchObject([{ outcome: 'interrupted' }]);
+    } finally {
+      globalRunRegistry.delete(RUN_ID, mappingSpanMastra);
+    }
   });
 });

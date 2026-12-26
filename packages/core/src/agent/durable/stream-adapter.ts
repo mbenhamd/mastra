@@ -485,9 +485,11 @@ export interface DurableStreamAdapterResult<OUTPUT = undefined> {
   /**
    * End only this reader's stream with `error` (rejecting or as an error
    * chunk, like a published ERROR event) and unsubscribe. Nothing is published,
-   * so other readers of the run are unaffected.
+   * so other readers of the run are unaffected. Optional `afterTerminate` runs
+   * right after closing/unsubscribing this reader and before awaiting user `onError`,
+   * so cancellation teardown cannot deadlock on a user `onError` waiting on another stream.
    */
-  fail: (error: Error) => Promise<void>;
+  fail: (error: Error, options?: { afterTerminate?: () => void }) => Promise<void>;
   /**
    * Wait until this adapter has received every event the run's log held when
    * called (bounded), then for those deliveries to finish processing.
@@ -949,9 +951,9 @@ export function createDurableAgentStream<OUTPUT = undefined>(
   }
 
   let pendingRejection: Error | undefined;
-  // Ends this reader's stream with an error, then fires onError once.
-  const deliverError = async (error: Error, delivery?: AgentErrorEventData['delivery'], index?: number) => {
-    if (!controller || terminated) return;
+  // Closes/errors this reader's stream synchronously and marks it terminated without awaiting user callbacks.
+  const terminateWithError = (error: Error, delivery?: AgentErrorEventData['delivery'], index?: number): boolean => {
+    if (!controller || terminated) return false;
     if (delivery === 'reject') {
       // Erroring a ReadableStream discards chunks still queued for the reader, so with
       // chunks queued, hold the rejection until `pull` finds the queue drained.
@@ -974,11 +976,19 @@ export function createDurableAgentStream<OUTPUT = undefined>(
       safeClose(controller);
     }
     markTerminated();
+    return true;
+  };
+  const invokeOnError = async (error: Error) => {
     try {
       await onError?.({ error });
     } catch (callbackError) {
       logError(`[DurableAgentStream] onError callback error:`, callbackError);
     }
+  };
+  // Ends this reader's stream with an error, then fires onError once.
+  const deliverError = async (error: Error, delivery?: AgentErrorEventData['delivery'], index?: number) => {
+    if (!terminateWithError(error, delivery, index)) return;
+    await invokeOnError(error);
   };
   let onChunkDelivery = Promise.resolve();
   let activityVersion = 0;
@@ -1764,10 +1774,20 @@ export function createDurableAgentStream<OUTPUT = undefined>(
 
   // Fail only this reader, without publishing to the run's topic, which other
   // executions and their followers share. Waits for events already delivered.
-  const fail = async (error: Error) => {
+  const fail = async (error: Error, options?: { afterTerminate?: () => void }) => {
     await waitForEventDelivery();
-    await deliverError(error, shouldRejectStream(error) ? 'reject' : undefined);
+    const terminatedHere = terminateWithError(error, shouldRejectStream(error) ? 'reject' : undefined);
     cleanup();
+    try {
+      options?.afterTerminate?.();
+    } catch (afterTerminateError) {
+      logError?.('afterTerminate hook failed during durable stream failure cleanup', {
+        runId,
+        error: afterTerminateError,
+      });
+    } finally {
+      if (terminatedHere) await invokeOnError(error);
+    }
   };
 
   return {

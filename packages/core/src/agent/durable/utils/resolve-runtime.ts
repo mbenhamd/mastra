@@ -42,12 +42,14 @@ import { formatToolName, rawToolNamesOf, recordRawToolNames } from '../../tool-n
 import { createToolSurfaceFence } from '../../tool-surface-fence';
 import type { ToolsInput, ToolsetsInput } from '../../types';
 import { isDurableAgentLike } from '../../types';
-import { isAbortListenerSeed } from '../abort-transport';
+import { isAbortListenerSeed, transferArmedRunDeadline } from '../abort-transport';
 import { recordRunSavedMessages } from '../run-message-refs';
 import {
   getBoundRunRegistryEntry,
+  getReusableRunRegistryEntry,
   getRunRegistryEntry,
   getStepSegment,
+  isLegacyUnboundPlaceholderForBoundRun,
   setRunRegistryEntry,
   shareColdBuild,
 } from '../run-registry';
@@ -341,6 +343,59 @@ export interface ResolvedRuntimeDependencies {
   errorProcessors?: ErrorProcessorOrWorkflow[];
   /** Processor state map */
   processorStates?: Map<string, ProcessorState>;
+  /** Resolved inner agent instance */
+  agent?: Agent<any, any, any, any>;
+  /** Restored RequestContext used to resolve tools/processors */
+  requestContext?: RequestContext;
+  /** Resolved background task manager (if configured) */
+  backgroundTaskManager?: RunRegistryEntry['backgroundTaskManager'];
+  /** Resolved background task configuration (if configured) */
+  backgroundTasksConfig?: RunRegistryEntry['backgroundTasksConfig'];
+}
+
+/**
+ * Replace an untrusted unbound worker placeholder with a fresh object that preserves ONLY abort,
+ * signal-hint, cleanup, and run-scope wiring, discarding every execution-specific cache
+ * (`outputProcessorRunner`, `outputProcessorWriter`, `pendingSignalsStore`, `baseTools`,
+ * `requestTools`, `messageList`, `memoryAuthorizationChecks`, tools, memory, saveQueueManager,
+ * processors, requestContext).
+ */
+export function buildFreshUnboundPlaceholderEntry(
+  previous: RunRegistryEntry,
+  patch: Partial<RunRegistryEntry>,
+): RunRegistryEntry {
+  return {
+    isPlaceholder: true,
+    ...(previous.abortController ? { abortController: previous.abortController } : {}),
+    ...(previous.abortSignal ? { abortSignal: previous.abortSignal } : {}),
+    ...(previous.remoteAbortListener ? { remoteAbortListener: previous.remoteAbortListener } : {}),
+    ...(previous.cleanup ? { cleanup: previous.cleanup } : {}),
+    ...(previous.onSignalAvailable ? { onSignalAvailable: previous.onSignalAvailable } : {}),
+    ...(previous.interruptStepForSignals ? { interruptStepForSignals: previous.interruptStepForSignals } : {}),
+    ...(previous.stopStepSignalListener ? { stopStepSignalListener: previous.stopStepSignalListener } : {}),
+    ...(previous.runScope ? { runScope: previous.runScope } : {}),
+    ...(previous.mastra ? { mastra: previous.mastra } : {}),
+    ...patch,
+  } as RunRegistryEntry;
+}
+
+/**
+ * Publish a fresh unbound placeholder and, ONLY if installation succeeds, transfer armed deadline
+ * ownership and clear cleanup/listener pointers on `previous` so only the installed entry owns teardown.
+ */
+export function replaceUnboundPlaceholderEntry(
+  runId: string,
+  previous: RunRegistryEntry,
+  patch: Partial<RunRegistryEntry>,
+  mastra?: Mastra,
+): RunRegistryEntry {
+  const next = buildFreshUnboundPlaceholderEntry(previous, patch);
+  if (setRunRegistryEntry(runId, next, mastra)) {
+    transferArmedRunDeadline(previous, next);
+    previous.cleanup = undefined;
+    previous.remoteAbortListener = undefined;
+  }
+  return next;
 }
 
 /**
@@ -352,9 +407,14 @@ function makeSaveQueueManager(
   memory: MastraMemory | undefined,
   runId: string,
   mastra?: Mastra,
+  runtimeBindingId?: string,
 ): SaveQueueManager | undefined {
   if (!memory) return undefined;
-  return new SaveQueueManager({ logger: mastra?.getLogger?.(), memory, onSaved: recordRunSavedMessages(runId) });
+  return new SaveQueueManager({
+    logger: mastra?.getLogger?.(),
+    memory,
+    onSaved: recordRunSavedMessages(runId, runtimeBindingId),
+  });
 }
 
 /**
@@ -686,13 +746,24 @@ async function rebuildProcessorPipeline(options: {
 export async function resolveRunMemory(options: {
   mastra: Mastra;
   runId: string;
-  input: Pick<DurableAgenticWorkflowInput, 'agentId' | 'agentVersionId' | 'requestContextEntries'> & {
+  input: Pick<
+    DurableAgenticWorkflowInput,
+    'agentId' | 'agentVersionId' | 'requestContextEntries' | 'runtimeBindingId'
+  > & {
     state?: Pick<SerializableDurableState, 'scopeGrant'>;
   };
   requestContext?: RequestContext;
 }): Promise<MastraMemory | undefined> {
   const { mastra, runId, input } = options;
-  const entry = getRunRegistryEntry(runId, mastra);
+  const rawEntry = getRunRegistryEntry(runId, mastra);
+  const entryAgentId = rawEntry?.agentId ?? rawEntry?.agent?.id;
+  const entry =
+    rawEntry &&
+    rawEntry.runtimeBindingId === input.runtimeBindingId &&
+    (input.runtimeBindingId !== undefined ||
+      (rawEntry.isPlaceholder !== true && input.agentId !== undefined && entryAgentId === input.agentId))
+      ? rawEntry
+      : undefined;
   if (entry?.memory) return entry.memory;
   const agent = await resolveRunAgent(mastra, input.agentId, runId, input.agentVersionId);
   return agent.getMemory({
@@ -824,6 +895,9 @@ function toolsBuildKey(options: RebuildRunToolsOptions): string {
   return JSON.stringify([
     {
       binding: options.runtimeBindingId,
+      // Without an authoritative runtimeBindingId, never coalesce concurrent cold builds across
+      // potentially distinct unbound executions sharing `runId` with different request contexts.
+      ...(options.runtimeBindingId === undefined ? { unbound: crypto.randomUUID() } : {}),
       segment: getStepSegment(options.runId, options.requestContext),
       scopes: readDurableRunScopeGrant(options.state?.scopeGrant),
     },
@@ -865,11 +939,18 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
   // runId can never rebind an older workflow to a newer run's runtime
   // dependencies (or clobber its MessageList) — it throws on binding mismatch.
   const globalEntry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
+  const initialRawEntry = getRunRegistryEntry(runId, mastra);
+  const rebindingUnboundPlaceholder = isLegacyUnboundPlaceholderForBoundRun(initialRawEntry, input.runtimeBindingId);
   assertDurableToolHookPolicyAvailable({
     serialized: input.options?.toolHookPolicy,
     registryEntry: globalEntry,
   });
   const hasHydratedEntry = isHydratedRegistryEntry(globalEntry);
+  // An unbound worker placeholder (`runtimeBindingId === undefined && isPlaceholder === true`)
+  // carries no authoritative execution identity and may belong to a previous unbound execution
+  // targeting a different memory backend or processor pipeline; never reuse its cached runtime state.
+  const canReuseEntry =
+    globalEntry !== undefined && (input.runtimeBindingId !== undefined || globalEntry.isPlaceholder !== true);
   if (globalEntry && hasHydratedEntry && input.options?.toolSurfaceFence !== undefined) {
     // This also rejects stale persisted name ceilings whose concrete tool was
     // omitted or replaced with an accessor/undefined registry value. Validate
@@ -894,29 +975,36 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
   // see the updated state.  Creating a new instance each iteration would
   // orphan those references (their newResponseMessages Set would point at
   // stale objects).
-  const messageList = globalEntry?.messageList
-    ? globalEntry.messageList.deserialize(input.messageListState)
-    : createRunMessageList({
-        mastra,
-        threadId: input.state.threadId,
-        resourceId: input.state.resourceId,
-      }).deserialize(input.messageListState);
+  const messageList =
+    canReuseEntry && globalEntry.messageList
+      ? globalEntry.messageList.deserialize(input.messageListState)
+      : createRunMessageList({
+          mastra,
+          threadId: input.state.threadId,
+          resourceId: input.state.resourceId,
+        }).deserialize(input.messageListState);
 
   // Prefer the full toolset over `tools`: after the first step `tools` holds the
   // per-step snapshot the model was shown (possibly narrowed by processors such
   // as ToolSearchProcessor), and seeding from it would drop every tool the
   // processors withheld on the previous step (issue #22933).
-  let tools: Record<string, CoreTool> = globalEntry?.baseTools ?? globalEntry?.tools ?? {};
-  let model = globalEntry?.model as MastraLanguageModel;
-  let modelList: RegistryModelListEntry[] | undefined = globalEntry?.modelList;
-  let workspace: Workspace | undefined = globalEntry?.workspace;
-  let memory: MastraMemory | undefined = globalEntry?.memory;
-  let saveQueueManager = globalEntry?.saveQueueManager;
-  let inputProcessors: InputProcessorOrWorkflow[] | undefined = globalEntry?.inputProcessors;
-  let llmRequestInputProcessors: LLMRequestProcessorOrWorkflow[] | undefined = globalEntry?.llmRequestInputProcessors;
-  let outputProcessors: OutputProcessorOrWorkflow[] | undefined = globalEntry?.outputProcessors;
-  let errorProcessors: ErrorProcessorOrWorkflow[] | undefined = globalEntry?.errorProcessors;
-  let processorStates: Map<string, ProcessorState> | undefined = globalEntry?.processorStates;
+  let tools: Record<string, CoreTool> = canReuseEntry ? (globalEntry.baseTools ?? globalEntry.tools ?? {}) : {};
+  let model = (canReuseEntry ? globalEntry.model : undefined) as MastraLanguageModel;
+  let modelList: RegistryModelListEntry[] | undefined = canReuseEntry ? globalEntry.modelList : undefined;
+  let workspace: Workspace | undefined = canReuseEntry ? globalEntry.workspace : undefined;
+  let memory: MastraMemory | undefined = canReuseEntry ? globalEntry.memory : undefined;
+  let saveQueueManager = canReuseEntry ? globalEntry.saveQueueManager : undefined;
+  let inputProcessors: InputProcessorOrWorkflow[] | undefined = canReuseEntry ? globalEntry.inputProcessors : undefined;
+  let llmRequestInputProcessors: LLMRequestProcessorOrWorkflow[] | undefined = canReuseEntry
+    ? globalEntry.llmRequestInputProcessors
+    : undefined;
+  let outputProcessors: OutputProcessorOrWorkflow[] | undefined = canReuseEntry
+    ? globalEntry.outputProcessors
+    : undefined;
+  let errorProcessors: ErrorProcessorOrWorkflow[] | undefined = canReuseEntry ? globalEntry.errorProcessors : undefined;
+  let processorStates: Map<string, ProcessorState> | undefined = canReuseEntry
+    ? globalEntry.processorStates
+    : undefined;
   let rehydratedFromMastra = false;
   let toolsSegment: string | undefined;
   let rebuiltAgent: Agent<any, any, any, any> | undefined;
@@ -1046,10 +1134,15 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
         agentId,
         requestContext: resolveRequestContext,
         emptyErrorProcessorOverride: input.options?.emptyErrorProcessorOverride,
-        processorStates: globalEntry?.processorStates,
+        processorStates: canReuseEntry ? globalEntry.processorStates : undefined,
         // A run whose call replaced the output processors runs none here, so a failure to list the
         // agent's own must not fail it (the tool-call step skips them the same way).
-        skipOutputProcessors: leavesOutputProcessorsToCaller(input.options, globalEntry, options.requestContext, runId),
+        skipOutputProcessors: leavesOutputProcessorsToCaller(
+          input.options,
+          canReuseEntry ? globalEntry : undefined,
+          options.requestContext,
+          runId,
+        ),
         logger,
         phase: restore.phase,
       });
@@ -1069,11 +1162,16 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
       // A run whose call replaced the output processors runs none here, so losing the agent's own costs
       // nothing. An entry an earlier step in this process filled with the processors and their states
       // (the tool-call step's rebuild) still hands them to this step, so nothing is lost either.
-      const processorsKept = !!globalEntry?.outputProcessors && !!globalEntry.processorStates;
+      const processorsKept = Boolean(canReuseEntry && globalEntry.outputProcessors && globalEntry.processorStates);
       if (
         rebuiltAgent &&
         !processorsKept &&
-        !leavesOutputProcessorsToCaller(input.options, globalEntry, options.requestContext, runId)
+        !leavesOutputProcessorsToCaller(
+          input.options,
+          canReuseEntry ? globalEntry : undefined,
+          options.requestContext,
+          runId,
+        )
       )
         await restore.phase('outputProcessorCheck', () =>
           assertNoOutputProcessorsLost(rebuiltAgent!, agentId, input, options.requestContext, error),
@@ -1096,7 +1194,13 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
     logger?.debug?.(`[DurableAgent:${agentId}] No tools resolved for run ${runId}`);
   }
 
-  saveQueueManager ??= makeSaveQueueManager(memory, runId, mastra);
+  if (rehydratedFromMastra) {
+    // Always bind a fresh SaveQueueManager to the rebuilt memory instance so an unbound placeholder's
+    // prior queue (which closes over the earlier execution's memory) is never reused.
+    saveQueueManager = makeSaveQueueManager(memory, runId, mastra, input.runtimeBindingId);
+  } else {
+    saveQueueManager ??= makeSaveQueueManager(memory, runId, mastra, input.runtimeBindingId);
+  }
 
   // Write the rebuilt state back into the per-process registry so sibling
   // durable steps in THIS process (e.g. the tool-call step that runs after the
@@ -1112,6 +1216,7 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
       // runtime bindings existed stay marked as untrusted carriers.
       isPlaceholder: input.runtimeBindingId === undefined,
       ...(input.runtimeBindingId !== undefined ? { runtimeBindingId: input.runtimeBindingId } : {}),
+      ...(agentId ? { agentId } : {}),
       tools,
       // The tools write to the context they were built on (the delegation bail flag), so later steps read
       // the flag there.
@@ -1130,12 +1235,32 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
       agent: rebuiltAgent,
       ...backgroundTasks,
     };
-    const currentEntry = getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
-    if (currentEntry !== globalEntry) {
+    // Validate binding first (throws on mismatch), then verify the underlying registry slot did
+    // not change while this step was rebuilding dependencies.
+    getBoundRunRegistryEntry(runId, input.runtimeBindingId, mastra);
+    const currentRawEntry = getRunRegistryEntry(runId, mastra);
+    if (currentRawEntry !== initialRawEntry) {
       throw new Error('Durable runtime changed while resolving run ' + runId);
     }
-    if (globalEntry) {
-      Object.assign(globalEntry, rebuilt);
+    if (initialRawEntry) {
+      if (rebindingUnboundPlaceholder) {
+        if (setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra)) {
+          const previousListener = initialRawEntry.remoteAbortListener;
+          const previousCleanup = initialRawEntry.cleanup;
+          initialRawEntry.remoteAbortListener = undefined;
+          initialRawEntry.cleanup = undefined;
+          try {
+            previousCleanup?.();
+          } catch {
+            // Best-effort teardown of superseded unbound placeholder wiring.
+          }
+          if (previousListener) void previousListener.detach().catch(() => {});
+        }
+      } else if (!canReuseEntry) {
+        replaceUnboundPlaceholderEntry(runId, initialRawEntry, rebuilt, mastra);
+      } else {
+        Object.assign(initialRawEntry, rebuilt);
+      }
     } else {
       setRunRegistryEntry(runId, rebuilt as RunRegistryEntry, mastra);
     }
@@ -1163,6 +1288,12 @@ export async function resolveRuntimeDependencies(options: ResolveRuntimeOptions)
     outputProcessors,
     errorProcessors,
     processorStates,
+    agent: rebuiltAgent ?? (canReuseEntry ? globalEntry.agent : undefined),
+    requestContext: toolsRequestContext ?? (canReuseEntry ? globalEntry.requestContext : undefined),
+    backgroundTaskManager:
+      backgroundTasks?.backgroundTaskManager ?? (canReuseEntry ? globalEntry.backgroundTaskManager : undefined),
+    backgroundTasksConfig:
+      backgroundTasks?.backgroundTasksConfig ?? (canReuseEntry ? globalEntry.backgroundTasksConfig : undefined),
   };
 }
 
@@ -1179,6 +1310,9 @@ export interface RebuiltRunTools {
   outputProcessors?: OutputProcessorOrWorkflow[];
   errorProcessors?: ErrorProcessorOrWorkflow[];
   processorStates?: Map<string, ProcessorState>;
+  agent?: Agent<any, any, any, any>;
+  backgroundTaskManager?: RunRegistryEntry['backgroundTaskManager'];
+  backgroundTasksConfig?: RunRegistryEntry['backgroundTasksConfig'];
   /**
    * The restored RequestContext the rebuilt tools were BUILT with (their
    * closures capture this instance, not the step's own). Exposed so the
@@ -1290,7 +1424,7 @@ function decideOnToolsBuildFailure(
 ): ToolsBuildFailureDecision {
   if (isRuntimeToolBindingMismatch(error)) return { action: 'throw', error };
   if (error instanceof DurableProcessorRebuildError) return { action: 'throw', error };
-  const entry = getBoundRunRegistryEntry(options.runId, options.runtimeBindingId, options.mastra);
+  const entry = getReusableRunRegistryEntry(options.runId, options.runtimeBindingId, options.mastra);
   // Falling back would silently drop call-time toolsets, so surface the failure.
   if ((options.options?.toolsetToolNames?.length ?? 0) > 0 && !isHydratedRegistryEntry(entry)) {
     return { action: 'throw', error };
@@ -1428,25 +1562,27 @@ async function buildRunTools(
     const workspace: Workspace | undefined = await restore.phase('workspace', () =>
       (agent as any).getWorkspace?.({ requestContext: resolveRequestContext }),
     );
-    const saveQueueManager = makeSaveQueueManager(memory, runId, mastra);
+    const saveQueueManager = makeSaveQueueManager(memory, runId, mastra, options.runtimeBindingId);
     let existing = getBoundRunRegistryEntry(runId, options.runtimeBindingId, mastra);
+    const reusableExisting =
+      existing && (options.runtimeBindingId !== undefined || existing.isPlaceholder !== true) ? existing : undefined;
     const rebuiltProcessors: Partial<Awaited<ReturnType<typeof rebuildProcessorPipeline>>> =
       !options.rehydrateProcessors
         ? {}
-        : existing?.outputProcessors && existing.processorStates
+        : reusableExisting?.outputProcessors && reusableExisting.processorStates
           ? {
-              inputProcessors: existing.inputProcessors,
-              llmRequestInputProcessors: existing.llmRequestInputProcessors,
-              outputProcessors: existing.outputProcessors,
-              errorProcessors: existing.errorProcessors,
-              processorStates: existing.processorStates,
+              inputProcessors: reusableExisting.inputProcessors,
+              llmRequestInputProcessors: reusableExisting.llmRequestInputProcessors,
+              outputProcessors: reusableExisting.outputProcessors,
+              errorProcessors: reusableExisting.errorProcessors,
+              processorStates: reusableExisting.processorStates,
             }
           : await rebuildProcessorPipeline({
               agent,
               agentId,
               requestContext: resolveRequestContext,
               emptyErrorProcessorOverride: execOptions?.emptyErrorProcessorOverride,
-              processorStates: existing?.processorStates,
+              processorStates: reusableExisting?.processorStates,
               logger,
               phase: restore.phase,
             });
@@ -1464,6 +1600,7 @@ async function buildRunTools(
     // The segment label goes with the tools, so a step of a later segment rebuilds them for its caller.
     const toolsSegment = getStepSegment(runId, requestContext);
     const patch: Partial<RunRegistryEntry> = {
+      ...(agentId ? { agentId } : {}),
       tools,
       toolsRequestContext: resolveRequestContext,
       toolsSegment,
@@ -1477,37 +1614,74 @@ async function buildRunTools(
     };
     // A sibling may have published during construction. Keep lookup, merge and return synchronous.
     existing = getBoundRunRegistryEntry(runId, options.runtimeBindingId, mastra);
-    if (existing) {
-      if (options.rehydrateProcessors && !existing.requestContext) {
-        existing.requestContext = resolveRequestContext;
-        existing.requestContextRebuilt = true;
+    const rawExisting = existing ?? getRunRegistryEntry(runId, mastra);
+    const preserveReusableFields =
+      existing !== undefined && (options.runtimeBindingId !== undefined || existing.isPlaceholder !== true);
+    if (!existing && isLegacyUnboundPlaceholderForBoundRun(rawExisting, options.runtimeBindingId)) {
+      existing = {
+        isPlaceholder: true,
+        runtimeBindingId: options.runtimeBindingId,
+        ...patch,
+      } as RunRegistryEntry;
+      if (setRunRegistryEntry(runId, existing, mastra)) {
+        const previousListener = rawExisting!.remoteAbortListener;
+        const previousCleanup = rawExisting!.cleanup;
+        rawExisting!.remoteAbortListener = undefined;
+        rawExisting!.cleanup = undefined;
+        try {
+          previousCleanup?.();
+        } catch {
+          // Best-effort teardown of superseded unbound placeholder wiring.
+        }
+        if (previousListener) void previousListener.detach().catch(() => {});
       }
-      // Only fill fields the entry is missing — never clobber a populated
-      // entry, and never replace an authoritative in-process tool snapshot.
-      const hasAuthoritativeToolSnapshot =
-        isHydratedRegistryEntry(existing) && (existing.baseTools !== undefined || existing.tools !== undefined);
-      if (!hasAuthoritativeToolSnapshot && Object.keys(existing.tools ?? {}).length === 0) {
-        // The tools write to the context they were built with (the delegation bail flag), so later steps
-        // read the flag from this build's context, never another build's.
-        existing.tools = tools;
-        existing.toolsRequestContext = resolveRequestContext;
-        existing.toolsSegment = toolsSegment;
+    } else if (existing) {
+      if (options.runtimeBindingId !== undefined && existing.runtimeBindingId === undefined) {
+        existing.runtimeBindingId = options.runtimeBindingId;
       }
-      // The step seeded this entry only to hear aborts while it waited; without that seed the build would
-      // have created the entry, unmarked. Readers of the mark must see the same. It is still not
-      // hydrated: that needs a model, which only a model step adds.
-      if (isAbortListenerSeed(existing)) existing.isPlaceholder = undefined;
-      existing.workspace ??= workspace;
-      existing.memory ??= memory;
-      existing.saveQueueManager ??= saveQueueManager;
-      existing.inputProcessors ??= rebuiltProcessors.inputProcessors;
-      existing.llmRequestInputProcessors ??= rebuiltProcessors.llmRequestInputProcessors;
-      existing.outputProcessors ??= rebuiltProcessors.outputProcessors;
-      existing.errorProcessors ??= rebuiltProcessors.errorProcessors;
-      existing.processorStates ??= rebuiltProcessors.processorStates;
-      existing.agent ??= processorAgent;
-      existing.backgroundTaskManager ??= backgroundTasks.backgroundTaskManager;
-      existing.backgroundTasksConfig ??= backgroundTasks.backgroundTasksConfig;
+      if (!preserveReusableFields) {
+        // An unbound worker placeholder may hold state and derived caches (`outputProcessorRunner`,
+        // `pendingSignalsStore`, etc.) from a prior unbound execution reusing `runId`: replace with
+        // a fresh placeholder preserving only abort wiring.
+        existing = replaceUnboundPlaceholderEntry(runId, existing, patch, mastra);
+      } else {
+        if (options.rehydrateProcessors && !existing.requestContext) {
+          existing.requestContext = resolveRequestContext;
+          existing.requestContextRebuilt = true;
+        }
+        // Only fill fields the entry is missing — never clobber a populated
+        // entry, and never replace an authoritative in-process tool snapshot.
+        const hasAuthoritativeToolSnapshot =
+          isHydratedRegistryEntry(existing) && (existing.baseTools !== undefined || existing.tools !== undefined);
+        if (!hasAuthoritativeToolSnapshot && Object.keys(existing.tools ?? {}).length === 0) {
+          // The tools write to the context they were built with (the delegation bail flag), so later steps
+          // read the flag from this build's context, never another build's.
+          existing.tools = tools;
+          existing.toolsRequestContext = resolveRequestContext;
+          existing.toolsSegment = toolsSegment;
+        }
+        // The step seeded this entry only to hear aborts while it waited; without that seed the build would
+        // have created the entry, unmarked. Readers of the mark must see the same. It is still not
+        // hydrated: that needs a model, which only a model step adds.
+        // Only clear `isPlaceholder` for bound executions: an unbound legacy execution's worker
+        // placeholder must remain classified as a placeholder so a later bound successor reusing `runId`
+        // can supersede it instead of tripping the rebound-entry rejection.
+        if (isAbortListenerSeed(existing) && options.runtimeBindingId !== undefined) {
+          existing.isPlaceholder = undefined;
+        }
+        if (agentId) existing.agentId ??= agentId;
+        existing.workspace ??= workspace;
+        existing.memory ??= memory;
+        existing.saveQueueManager ??= saveQueueManager;
+        existing.inputProcessors ??= rebuiltProcessors.inputProcessors;
+        existing.llmRequestInputProcessors ??= rebuiltProcessors.llmRequestInputProcessors;
+        existing.outputProcessors ??= rebuiltProcessors.outputProcessors;
+        existing.errorProcessors ??= rebuiltProcessors.errorProcessors;
+        existing.processorStates ??= rebuiltProcessors.processorStates;
+        existing.agent ??= processorAgent;
+        existing.backgroundTaskManager ??= backgroundTasks.backgroundTaskManager;
+        existing.backgroundTasksConfig ??= backgroundTasks.backgroundTasksConfig;
+      }
     } else {
       // The patch has no model and no runtime binding — register it as an
       // untrusted placeholder carrier so bound reads never mistake it for the
@@ -1525,11 +1699,20 @@ async function buildRunTools(
       workspace,
       memory,
       saveQueueManager,
-      inputProcessors: existing.inputProcessors,
-      llmRequestInputProcessors: existing.llmRequestInputProcessors,
-      outputProcessors: existing.outputProcessors,
-      errorProcessors: existing.errorProcessors,
-      processorStates: existing.processorStates,
+      inputProcessors: preserveReusableFields ? existing.inputProcessors : rebuiltProcessors.inputProcessors,
+      llmRequestInputProcessors: preserveReusableFields
+        ? existing.llmRequestInputProcessors
+        : rebuiltProcessors.llmRequestInputProcessors,
+      outputProcessors: preserveReusableFields ? existing.outputProcessors : rebuiltProcessors.outputProcessors,
+      errorProcessors: preserveReusableFields ? existing.errorProcessors : rebuiltProcessors.errorProcessors,
+      processorStates: preserveReusableFields ? existing.processorStates : rebuiltProcessors.processorStates,
+      agent: preserveReusableFields ? existing.agent : processorAgent,
+      backgroundTaskManager: preserveReusableFields
+        ? existing.backgroundTaskManager
+        : backgroundTasks.backgroundTaskManager,
+      backgroundTasksConfig: preserveReusableFields
+        ? existing.backgroundTasksConfig
+        : backgroundTasks.backgroundTasksConfig,
       requestContext: resolveRequestContext,
     };
     return { restore, result };

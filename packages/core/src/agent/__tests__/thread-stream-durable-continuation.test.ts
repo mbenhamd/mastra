@@ -47,6 +47,21 @@ function setup() {
     void completion?.catch(() => {});
     await vi.waitFor(() => expect(registrations().length).toBeGreaterThan(published));
   };
+  /** A new turn of the same agent that waits for the thread, as a direct `stream()` does. */
+  const contend = (contenderRunId: string) => {
+    const giveUp = new AbortController();
+    const contender = { started: false, giveUp: () => giveUp.abort(), settled: Promise.resolve() };
+    contender.settled = runtime
+      .waitForThreadRunReservation(
+        { ...options, runId: contenderRunId, abortSignal: giveUp.signal },
+        pubsub,
+        'continuation-agent',
+      )
+      .then(() => {
+        contender.started = true;
+      });
+    return contender;
+  };
   return {
     runtime,
     pubsub,
@@ -61,6 +76,7 @@ function setup() {
     registrations,
     suspensions,
     register,
+    contend,
   };
 }
 
@@ -267,14 +283,12 @@ describe('durable thread continuation', () => {
     // status remains suspended. Same-agent work must still wait its turn; in
     // this fork same-agent turns serialize on the thread reservation
     // (waitForCrossAgentThreadRun only orders cross-agent work).
-    let contenderStarted = false;
-    const contender = h.runtime
-      .waitForThreadRunReservation({ ...h.options, runId: 'next-run' }, h.pubsub, h.agent.id)
-      .then(() => {
-        contenderStarted = true;
-      });
+    const contender = h.contend('next-run');
     await new Promise(resolve => setTimeout(resolve, 20));
-    expect(contenderStarted).toBe(false);
+    expect(contender.started).toBe(false);
+    // Still waiting when the run parks again, it would take the thread over (see the next test).
+    contender.giveUp();
+    await expect(contender.settled).rejects.toThrow();
 
     await h.chunk('tool-call-approval', { toolCallId: 'call-2', toolName: 'read_page', args: {} });
     await vi.waitFor(() => expect(resumed.output.status).toBe('suspended'));
@@ -295,6 +309,9 @@ describe('durable thread continuation', () => {
     ).toBe(true);
     expect(h.registrations()).toHaveLength(1);
     if (!delayed) expect(subscription.__getCurrentRunRequestContext!()).toBe(resumedAgainContext);
+    const followUp = h.contend('follow-up-run');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(followUp.started).toBe(false);
 
     await h.chunk('text-delta', { text: 'answer' });
     await h.finish();
@@ -306,9 +323,41 @@ describe('durable thread continuation', () => {
       'prefix',
       'answer',
     ]);
-    await contender;
+    await followUp.settled;
     subscription.unsubscribe();
     await reading;
+    first.cleanup();
+    resumed.cleanup();
+    resumedAgain.cleanup();
+    await h.pubsub.close();
+  });
+
+  it('hands the thread to a start that waited for a resumed run once the run parks again', async () => {
+    const h = setup();
+    const first = h.makeStream();
+    await first.ready;
+    await h.register(first.output, h.options, { continuation: 'across-suspension' });
+    await h.chunk('tool-call-approval', { toolCallId: 'call-1', toolName: 'read_page', args: {} });
+    await vi.waitFor(() => expect(h.suspensions()).toHaveLength(1));
+    const resumed = h.makeStream();
+    await resumed.ready;
+    expect(
+      h.runtime.continueRun(h.agent, resumed.output, { ...h.options, toolCallId: 'call-1' } as any, h.pubsub),
+    ).toBe(true);
+    const contender = h.contend('next-run');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(contender.started).toBe(false);
+
+    await h.chunk('tool-call-approval', { toolCallId: 'call-2', toolName: 'read_page', args: {} });
+    await contender.settled;
+
+    // The thread is the contender's now, so a resume of the parked run registers a stream of its own instead.
+    const resumedAgain = h.makeStream();
+    await resumedAgain.ready;
+    expect(
+      h.runtime.continueRun(h.agent, resumedAgain.output, { ...h.options, toolCallId: 'call-2' } as any, h.pubsub),
+    ).toBe(false);
+    h.runtime.releaseThreadRunReservation('next-run', h.pubsub);
     first.cleanup();
     resumed.cleanup();
     resumedAgain.cleanup();

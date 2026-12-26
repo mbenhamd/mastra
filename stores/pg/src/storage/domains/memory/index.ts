@@ -31,6 +31,7 @@ import {
   TABLE_SCHEMAS,
   createStorageErrorId,
   isRunFenceConflictError,
+  jsonValueEquals,
   resolveRunFence,
   RunFenceConflictError,
   storageMessageMatchesMetadataFilter,
@@ -259,6 +260,7 @@ import type {
   ConditionalThreadErasureInput,
   ConditionalThreadErasureResult,
   UpdateObservationalMemoryConfigInput,
+  EmptyThreadRollbackCondition,
   PendingSignalEnqueueResult,
   PruneOptions,
   PruneResult,
@@ -658,6 +660,7 @@ export class MemoryPG extends MemoryStorage {
   readonly supportsAtomicObservationalMemoryRetraction = true;
   readonly supportsConditionalThreadErasure = true;
   readonly supportsFencedThreadLifecycle = true;
+  override readonly supportsConditionalEmptyThreadDelete = true;
   readonly supportsSessionLeaseFencedMessageDeletion = true;
   readonly supportsRevisionedWorkingMemory = true;
   readonly supportsThreadUpdatedBeforeFilter = true;
@@ -1415,10 +1418,14 @@ export class MemoryPG extends MemoryStorage {
     thread,
     observationalMemorySourceWriteGuard,
     fence,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
     fence?: RunFence;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     assertNotQueueThreadId(thread.id, 'saveThread');
     const tableName = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
@@ -1444,10 +1451,23 @@ export class MemoryPG extends MemoryStorage {
           await this.assertObservationalMemorySourceRecordExists(t, observationalMemorySourceWriteGuard);
         }
         await this.lockWorkingMemoryTarget(t, 'thread', thread.id);
-        const currentRow = await t.oneOrNone<{ resourceId: string; metadata: unknown }>(
-          `SELECT "resourceId", metadata FROM ${tableName} WHERE id = $1 FOR UPDATE`,
-          [thread.id],
-        );
+        const currentRow = await t.oneOrNone<
+          StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }
+        >(`SELECT * FROM ${tableName} WHERE id = $1 FOR UPDATE`, [thread.id]);
+        if (ifNotExists && currentRow) {
+          if (creationReceipt) {
+            creationReceipt.created = false;
+            creationReceipt.status = 'existing';
+          }
+          return {
+            id: currentRow.id,
+            resourceId: currentRow.resourceId,
+            title: currentRow.title,
+            metadata: currentRow.metadata == null ? undefined : parseMetadata(currentRow.metadata),
+            createdAt: new Date(currentRow.createdAtZ || currentRow.createdAt),
+            updatedAt: new Date(currentRow.updatedAtZ || currentRow.updatedAt),
+          };
+        }
         if (
           observationalMemorySourceWriteGuard &&
           currentRow &&
@@ -1472,29 +1492,66 @@ export class MemoryPG extends MemoryStorage {
           currentMetadata && hasWorkingMemorySnapshotControls(currentMetadata)
             ? proposedMetadata
             : (reincarnateWorkingMemorySnapshotMetadata(proposedMetadata) ?? {});
-        const row = await t.oneOrNone<StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }>(
-          `INSERT INTO ${tableName} AS t (
-            id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-          ON CONFLICT (id) DO UPDATE SET
-            title = EXCLUDED.title,
-            metadata = EXCLUDED.metadata,
-            "updatedAt" = EXCLUDED."updatedAt",
-            "updatedAtZ" = EXCLUDED."updatedAtZ"
-          WHERE t."resourceId" = EXCLUDED."resourceId"
-          RETURNING *`,
-          [
-            thread.id,
-            thread.resourceId,
-            thread.title,
-            thread.metadata === undefined && !Object.keys(metadata).length ? null : toPgJson(metadata),
-            createdAt,
-            createdAt,
-            updatedAt,
-            updatedAt,
-          ],
-        );
+        const row = ifNotExists
+          ? await t.oneOrNone<StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }>(
+              `INSERT INTO ${tableName} (
+                id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              ON CONFLICT (id) DO NOTHING
+              RETURNING *`,
+              [
+                thread.id,
+                thread.resourceId,
+                thread.title,
+                thread.metadata === undefined && !Object.keys(metadata).length ? null : toPgJson(metadata),
+                createdAt,
+                createdAt,
+                updatedAt,
+                updatedAt,
+              ],
+            )
+          : await t.oneOrNone<StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }>(
+              `INSERT INTO ${tableName} AS t (
+                id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              ON CONFLICT (id) DO UPDATE SET
+                title = EXCLUDED.title,
+                metadata = EXCLUDED.metadata,
+                "updatedAt" = EXCLUDED."updatedAt",
+                "updatedAtZ" = EXCLUDED."updatedAtZ"
+              WHERE t."resourceId" = EXCLUDED."resourceId"
+              RETURNING *`,
+              [
+                thread.id,
+                thread.resourceId,
+                thread.title,
+                thread.metadata === undefined && !Object.keys(metadata).length ? null : toPgJson(metadata),
+                createdAt,
+                createdAt,
+                updatedAt,
+                updatedAt,
+              ],
+            );
         if (!row) {
+          if (ifNotExists) {
+            if (creationReceipt) {
+              creationReceipt.created = false;
+              creationReceipt.status = 'existing';
+            }
+            const existing = await t.oneOrNone<
+              StorageThreadType & { createdAtZ: Date | string; updatedAtZ: Date | string }
+            >(`SELECT * FROM ${tableName} WHERE id = $1`, [thread.id]);
+            if (existing) {
+              return {
+                id: existing.id,
+                resourceId: existing.resourceId,
+                title: existing.title,
+                metadata: existing.metadata == null ? undefined : parseMetadata(existing.metadata),
+                createdAt: new Date(existing.createdAtZ || existing.createdAt),
+                updatedAt: new Date(existing.updatedAtZ || existing.updatedAt),
+              };
+            }
+          }
           throw new MastraError({
             id: createStorageErrorId('PG', 'SAVE_THREAD', 'RESOURCE_ID_MISMATCH'),
             domain: ErrorDomain.STORAGE,
@@ -1502,6 +1559,10 @@ export class MemoryPG extends MemoryStorage {
             text: `Thread ${thread.id} already exists and belongs to a different resource. Use updateThreadResourceId to move a thread and its messages to another resource.`,
             details: { threadId: thread.id, resourceId: thread.resourceId },
           });
+        }
+        if (creationReceipt) {
+          creationReceipt.created = !currentRow;
+          creationReceipt.status = !currentRow ? 'created' : 'existing';
         }
         return {
           id: row.id,
@@ -1787,11 +1848,13 @@ export class MemoryPG extends MemoryStorage {
     managedWorkingMemoryScope,
     observationalMemoryRetractions,
     fence,
+    onlyIfEmptyForRun,
   }: {
     threadId: string;
     managedWorkingMemoryScope?: 'thread' | 'resource';
     observationalMemoryRetractions?: ObservationalMemoryRetractionReceipt[];
     fence?: RunFence;
+    onlyIfEmptyForRun?: EmptyThreadRollbackCondition;
   }): Promise<void> {
     // No thread has a reserved id; deleting by it would remove another thread's queued signals
     // without that thread's lock.
@@ -1805,6 +1868,47 @@ export class MemoryPG extends MemoryStorage {
       await this.#db.client.tx(async t => {
         if (resolvedFence) await assertRunFence(t, this.#runFencesTable(), resolvedFence, 'deleteThread');
         await this.lockThreadLifecycles(t, [threadId]);
+        if (onlyIfEmptyForRun) {
+          const row = await t.oneOrNone<{
+            resourceId: string;
+            signalRunId: string | null;
+            title: string | null;
+            metadata: unknown;
+            createdAt: Date | string;
+            createdAtZ: Date | string | null;
+            updatedAt: Date | string;
+            updatedAtZ: Date | string | null;
+          }>(
+            `SELECT "resourceId", "signalRunId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ"
+             FROM ${threadTableName} WHERE id = $1 FOR UPDATE`,
+            [threadId],
+          );
+          if (!row) return;
+          if (row.resourceId !== onlyIfEmptyForRun.resourceId) return;
+          if (row.signalRunId !== null && row.signalRunId !== onlyIfEmptyForRun.runId) return;
+          const rowCreatedAt = new Date(row.createdAtZ || row.createdAt).getTime();
+          const rowUpdatedAt = new Date(row.updatedAtZ || row.updatedAt).getTime();
+          if (onlyIfEmptyForRun.createdAt !== undefined && rowCreatedAt !== onlyIfEmptyForRun.createdAt.getTime()) {
+            return;
+          }
+          if (onlyIfEmptyForRun.updatedAt !== undefined && rowUpdatedAt !== onlyIfEmptyForRun.updatedAt.getTime()) {
+            return;
+          }
+          if (onlyIfEmptyForRun.title !== undefined && (row.title ?? '') !== onlyIfEmptyForRun.title) {
+            return;
+          }
+          if (onlyIfEmptyForRun.metadata !== undefined) {
+            const rowMetadata = row.metadata == null ? {} : (parseMetadata(row.metadata) ?? {});
+            if (!jsonValueEquals(rowMetadata, onlyIfEmptyForRun.metadata)) return;
+          }
+          const existingMessage = await t.oneOrNone<{ id: string }>(
+            `SELECT id FROM ${tableName} WHERE thread_id = ANY($1::text[]) LIMIT 1 FOR UPDATE`,
+            [[threadId, pendingQueueThreadId(threadId), takenQueueThreadId(threadId), queuedQueueThreadId(threadId)]],
+          );
+          if (existingMessage) return;
+          await t.none(`DELETE FROM ${threadTableName} WHERE id = $1`, [threadId]);
+          return;
+        }
         const threadSnapshot = await t.oneOrNone<{ resourceId: string }>(
           `SELECT "resourceId" FROM ${threadTableName} WHERE id = $1`,
           [threadId],
@@ -4009,9 +4113,13 @@ export class MemoryPG extends MemoryStorage {
   async setSignalRun({ threadId, runId }: { threadId: string; runId: string }): Promise<void> {
     assertNotQueueThreadId(threadId, 'setSignalRun');
     const threadsTable = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
+    const fence = snapshotRunFence(resolveRunFence(this, undefined));
     try {
       const messagesTable = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
       await this.#db.client.tx(async t => {
+        if (fence?.runId === runId) {
+          await assertRunFence(t, this.#runFencesTable(), fence, 'setSignalRun');
+        }
         // Exclusive like a close, so a queued send sees either the run it replaces or this one.
         const thread = await t.oneOrNone<{ signalRunId: string | null }>(
           `SELECT "signalRunId" FROM ${threadsTable} WHERE id = $1 FOR UPDATE`,
@@ -4026,6 +4134,7 @@ export class MemoryPG extends MemoryStorage {
         });
       }, READ_COMMITTED_READ_ONLY_UNTIL_BEGIN);
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw this.#signalError('SET_SIGNAL_RUN', error, { threadId, runId });
     }
   }
@@ -4094,7 +4203,13 @@ export class MemoryPG extends MemoryStorage {
 
     try {
       if (toRunId === undefined && !queued) {
-        await insert(this.#db.client);
+        // Share-lock the thread row when it exists so an unscoped enqueue serializes cleanly
+        // with `deleteThread({ onlyIfEmptyForRun })`'s `FOR UPDATE` check while still permitting
+        // enqueues targeting an absent thread.
+        await this.#db.client.tx(async t => {
+          await t.oneOrNone(`SELECT 1 FROM ${threadsTable} WHERE id = $1 FOR SHARE`, [threadId]);
+          await insert(t);
+        }, READ_COMMITTED);
         return 'accepted';
       }
       return await this.#db.client.tx(async t => {
@@ -4198,8 +4313,12 @@ export class MemoryPG extends MemoryStorage {
     assertNotQueueThreadId(threadId, 'closeSignalRun');
     const threadsTable = getTableName({ indexName: TABLE_THREADS, schemaName: getSchemaName(this.#schema) });
     const messagesTable = getTableName({ indexName: TABLE_MESSAGES, schemaName: getSchemaName(this.#schema) });
+    const fence = snapshotRunFence(resolveRunFence(this, undefined));
     try {
       await this.#db.client.tx(async t => {
+        if (fence?.runId === runId) {
+          await assertRunFence(t, this.#runFencesTable(), fence, 'closeSignalRun');
+        }
         // Before any message row: a claim holding the shared lock commits first and its rows are
         // settled below. If this run is the signal run, a claim that comes later finds it cleared.
         const thread = await t.oneOrNone<{ signalRunId: string | null }>(
@@ -4218,6 +4337,7 @@ export class MemoryPG extends MemoryStorage {
         );
       }, READ_COMMITTED_READ_ONLY_UNTIL_BEGIN);
     } catch (error) {
+      if (isRunFenceConflictError(error)) throw error;
       throw this.#signalError('CLOSE_SIGNAL_RUN', error, { threadId, runId });
     }
   }
@@ -4924,6 +5044,22 @@ export class MemoryPG extends MemoryStorage {
         }
 
         const currentMetadata = currentThread ? parseMetadata(currentThread.metadata) : undefined;
+        if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
+          if (input.creationReceipt) {
+            input.creationReceipt.created = false;
+            input.creationReceipt.status = 'existing';
+          }
+          return {
+            thread: {
+              id: currentThread.id,
+              resourceId: currentThread.resourceId,
+              title: currentThread.title,
+              metadata: currentMetadata,
+              createdAt: new Date(currentThread.createdAtZ || currentThread.createdAt),
+              updatedAt: new Date(currentThread.updatedAtZ || currentThread.updatedAt),
+            },
+          };
+        }
         const proposedMetadata =
           input.mutation.type === 'save' ? input.mutation.thread.metadata : input.mutation.metadata;
         assertThreadWorkingMemoryRemoved(proposedMetadata);
@@ -4994,33 +5130,81 @@ export class MemoryPG extends MemoryStorage {
         }
 
         let row: StorageThreadType & { createdAtZ?: Date | string; updatedAtZ?: Date | string };
+        let insertedNewRow = false;
         if (input.mutation.type === 'save') {
           const createdAt = toUtcISOString(input.mutation.thread.createdAt);
           const updatedAt = toUtcISOString(input.mutation.thread.updatedAt);
-          row = await t.one(
-            `INSERT INTO ${threadTableName}
-               (id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ")
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (id) DO UPDATE SET
-               "resourceId" = EXCLUDED."resourceId",
-               title = EXCLUDED.title,
-               metadata = EXCLUDED.metadata,
-               "createdAt" = EXCLUDED."createdAt",
-               "createdAtZ" = EXCLUDED."createdAtZ",
-               "updatedAt" = EXCLUDED."updatedAt",
-               "updatedAtZ" = EXCLUDED."updatedAtZ"
-             RETURNING *`,
-            [
-              threadId,
-              resourceId,
-              input.mutation.thread.title,
-              JSON.stringify(metadata),
-              createdAt,
-              createdAt,
-              updatedAt,
-              updatedAt,
-            ],
-          );
+          if (input.ifNotExists) {
+            const inserted = await t.oneOrNone<
+              StorageThreadType & { createdAtZ?: Date | string; updatedAtZ?: Date | string }
+            >(
+              `INSERT INTO ${threadTableName}
+                 (id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ")
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               ON CONFLICT (id) DO NOTHING
+               RETURNING *`,
+              [
+                threadId,
+                resourceId,
+                input.mutation.thread.title,
+                JSON.stringify(metadata),
+                createdAt,
+                createdAt,
+                updatedAt,
+                updatedAt,
+              ],
+            );
+            if (inserted) {
+              insertedNewRow = true;
+              row = inserted;
+            } else {
+              row = await t.one(`SELECT * FROM ${threadTableName} WHERE id = $1`, [threadId]);
+              if (input.creationReceipt) {
+                input.creationReceipt.created = false;
+                input.creationReceipt.status = 'existing';
+              }
+              return {
+                thread: {
+                  id: row.id,
+                  resourceId: row.resourceId,
+                  title: row.title,
+                  metadata: parseMetadata(row.metadata),
+                  createdAt: new Date(row.createdAtZ || row.createdAt),
+                  updatedAt: new Date(row.updatedAtZ || row.updatedAt),
+                },
+              };
+            }
+          } else {
+            insertedNewRow = !currentThread;
+            row = await t.one(
+              `INSERT INTO ${threadTableName}
+                 (id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ")
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               ON CONFLICT (id) DO UPDATE SET
+                 "resourceId" = EXCLUDED."resourceId",
+                 title = EXCLUDED.title,
+                 metadata = EXCLUDED.metadata,
+                 "createdAt" = EXCLUDED."createdAt",
+                 "createdAtZ" = EXCLUDED."createdAtZ",
+                 "updatedAt" = EXCLUDED."updatedAt",
+                 "updatedAtZ" = EXCLUDED."updatedAtZ"
+               RETURNING *`,
+              [
+                threadId,
+                resourceId,
+                input.mutation.thread.title,
+                JSON.stringify(metadata),
+                createdAt,
+                createdAt,
+                updatedAt,
+                updatedAt,
+              ],
+            );
+          }
+          if (input.creationReceipt) {
+            input.creationReceipt.created = insertedNewRow;
+            input.creationReceipt.status = insertedNewRow ? 'created' : 'existing';
+          }
         } else {
           const now = toUtcISOString(new Date());
           row = await t.one(
@@ -5169,6 +5353,23 @@ export class MemoryPG extends MemoryStorage {
             details: { threadId, title: input.mutation.title ?? null },
           });
         }
+        if (input.mutation.type === 'save' && input.ifNotExists && currentThread) {
+          if (input.creationReceipt) {
+            input.creationReceipt.created = false;
+            input.creationReceipt.status = 'existing';
+          }
+          return {
+            thread: {
+              id: currentThread.id,
+              resourceId: currentThread.resourceId,
+              title: currentThread.title,
+              metadata: parseMetadata(currentThread.metadata),
+              createdAt: new Date(currentThread.createdAtZ || currentThread.createdAt),
+              updatedAt: new Date(currentThread.updatedAtZ || currentThread.updatedAt),
+            },
+            workingMemory: structuredClone(input.preparation.destinationResource.snapshot),
+          };
+        }
         if (currentThread && currentThread.resourceId !== resourceId) {
           throw new WorkingMemoryValidationError('Working-memory thread does not belong to the requested resource.');
         }
@@ -5199,6 +5400,54 @@ export class MemoryPG extends MemoryStorage {
           readWorkingMemoryIncarnation(currentMetadata),
           input.preparation.destinationResource,
         );
+        let preInsertedThread:
+          | (StorageThreadType & { createdAtZ?: Date | string; updatedAtZ?: Date | string })
+          | undefined;
+        if (input.mutation.type === 'save' && input.ifNotExists) {
+          const createdAt = toUtcISOString(input.mutation.thread.createdAt);
+          const updatedAt = toUtcISOString(input.mutation.thread.updatedAt);
+          const inserted = await t.oneOrNone<
+            StorageThreadType & { createdAtZ?: Date | string; updatedAtZ?: Date | string }
+          >(
+            `INSERT INTO ${threadTableName}
+               (id, "resourceId", title, metadata, "createdAt", "createdAtZ", "updatedAt", "updatedAtZ")
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (id) DO NOTHING
+             RETURNING *`,
+            [
+              threadId,
+              resourceId,
+              input.mutation.thread.title,
+              JSON.stringify(input.mutation.thread.metadata ?? {}),
+              createdAt,
+              createdAt,
+              updatedAt,
+              updatedAt,
+            ],
+          );
+          if (!inserted) {
+            const existingRow = await t.one<
+              StorageThreadType & { createdAtZ?: Date | string; updatedAtZ?: Date | string }
+            >(`SELECT * FROM ${threadTableName} WHERE id = $1`, [threadId]);
+            if (input.creationReceipt) {
+              input.creationReceipt.created = false;
+              input.creationReceipt.status = 'existing';
+            }
+            return {
+              thread: {
+                id: existingRow.id,
+                resourceId: existingRow.resourceId,
+                title: existingRow.title,
+                metadata: parseMetadata(existingRow.metadata),
+                createdAt: new Date(existingRow.createdAtZ || existingRow.createdAt),
+                updatedAt: new Date(existingRow.updatedAtZ || existingRow.updatedAt),
+              },
+              workingMemory: structuredClone(input.preparation.destinationResource.snapshot),
+            };
+          }
+          preInsertedThread = inserted;
+        }
+
         const now = new Date();
         const nowString = now.toISOString();
         const next = applyWorkingMemorySnapshotUpdate(
@@ -5229,7 +5478,13 @@ export class MemoryPG extends MemoryStorage {
         }
 
         let thread: StorageThreadType & { createdAtZ?: Date | string; updatedAtZ?: Date | string };
-        if (input.mutation.type === 'save') {
+        if (preInsertedThread) {
+          thread = preInsertedThread;
+          if (input.creationReceipt) {
+            input.creationReceipt.created = true;
+            input.creationReceipt.status = 'created';
+          }
+        } else if (input.mutation.type === 'save') {
           const createdAt = toUtcISOString(input.mutation.thread.createdAt);
           const updatedAt = toUtcISOString(input.mutation.thread.updatedAt);
           thread = await t.one(
@@ -5256,6 +5511,10 @@ export class MemoryPG extends MemoryStorage {
               updatedAt,
             ],
           );
+          if (input.creationReceipt) {
+            input.creationReceipt.created = !currentThread;
+            input.creationReceipt.status = !currentThread ? 'created' : 'existing';
+          }
         } else {
           const metadata =
             mergeThreadMetadataForWorkingMemoryTransition(

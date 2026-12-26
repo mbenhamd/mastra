@@ -8,7 +8,7 @@ import type { DehydratedMessageListState, StoredMessageLoader } from '../../../m
 import { createStoredMessageLoader, isMemoryMessageRef } from '../../../message-list/memory-message-refs';
 import type { SerializedMessageListState } from '../../../message-list/state';
 import { getRunMessageRefs, peekRunMessageRefs, releaseRunMessageRefs } from '../../run-message-refs';
-import { getLiveRunRequestContext, getRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getLiveRunRequestContext, getRunRegistryEntry } from '../../run-registry';
 import type { SerializableDurableState } from '../../types';
 import { restoreRequestContext } from '../../utils/resolve-runtime';
 
@@ -53,7 +53,7 @@ export async function readMessageListState(
     ((await params.getState(['messageListState'])) as StoredMessageListStateCarrier | undefined)?.messageListState ??
     (stepPayload as StoredMessageListStateCarrier | undefined)?.messageListState;
   if (!stored?.messages?.some(isMemoryMessageRef)) return stored as SerializedMessageListState;
-  return hydrateMidRun(runTranscriptRefs(params), stored, params.abortSignal);
+  return hydrateMidRun(runTranscriptRefs(params, stepPayload as RunIdentity | undefined), stored, params.abortSignal);
 }
 
 /**
@@ -90,6 +90,8 @@ export async function openMessageListState(
   read(): SerializedMessageListState;
   /** `extraState` lands in workflow state with the transcript, as in {@link storeMessageListState}. */
   write(next: SerializedMessageListState, extraState?: Record<string, unknown>): void;
+  /** Persists workflow-state fields (such as retired consumed signal IDs) without rewriting the transcript. */
+  writeState(extraState: Record<string, unknown> | undefined): void;
 }> {
   // The predicate can't call setState, so `write` edits the state object itself:
   // only the whole state is that object, a picked key would be a copy.
@@ -105,6 +107,7 @@ export async function openMessageListState(
         stepPayload.messageListState = next;
         writeState(extraState);
       },
+      writeState,
     };
   }
   const run = runTranscriptRefs(params);
@@ -120,6 +123,7 @@ export async function openMessageListState(
       workflowState.messageListState = state?.fixedMemory ? run.refs.dehydrate(storable) : storable;
       writeState(extraState);
     },
+    writeState,
   };
 }
 
@@ -261,8 +265,8 @@ export async function hydrateMessageListState(
  */
 export function dehydrateSnapshotTranscripts(snapshot: WorkflowRunState): WorkflowRunState {
   const context = snapshot.context as Record<string, unknown> | undefined;
-  const input = context?.input as { state?: SerializableDurableState } | undefined;
-  const refs = input?.state?.fixedMemory ? peekRunMessageRefs(snapshot.runId) : undefined;
+  const input = context?.input as { runtimeBindingId?: string; state?: SerializableDurableState } | undefined;
+  const refs = input?.state?.fixedMemory ? peekRunMessageRefs(snapshot.runId, input.runtimeBindingId) : undefined;
   if (!context || !refs) return snapshot;
   const withRefs = (carrier: unknown) => {
     const state = (carrier as MessageListStateCarrier | undefined)?.messageListState;
@@ -298,31 +302,57 @@ export function loadRunStoredMessages(params: RunParams): StoredMessageLoader {
 
 /** Frees this process's verified rows once the run has read its transcript for the last time. */
 export function releaseMessageListState(params: RunParams): void {
-  const { runId } = (params.getInitData() ?? {}) as RunIdentity;
-  releaseRunMessageRefs(runId);
+  const { runId, runtimeBindingId } = (params.getInitData() ?? {}) as RunIdentity;
+  releaseRunMessageRefs(runId, runtimeBindingId);
 }
 
 type RunIdentity = {
   runId?: string;
   agentId?: string;
+  runtimeBindingId?: string;
   requestContextEntries?: Record<string, unknown>;
   state?: SerializableDurableState;
 };
 
-function runTranscriptRefs(params: RunParams) {
+function runTranscriptRefs(params: RunParams, fallback?: RunIdentity) {
   // Both the outer loop's and the iteration workflow's init data carry the
-  // run identity.
-  const run = (params.getInitData() ?? {}) as RunIdentity;
-  const refs = getRunMessageRefs(run.runId);
+  // run identity; fall back to step payload fields when init data omits them.
+  const initData = (params.getInitData() ?? {}) as RunIdentity;
+  const run: RunIdentity = fallback
+    ? {
+        runId: initData.runId ?? fallback.runId,
+        agentId: initData.agentId ?? fallback.agentId,
+        runtimeBindingId: initData.runtimeBindingId ?? fallback.runtimeBindingId,
+        requestContextEntries: initData.requestContextEntries ?? fallback.requestContextEntries,
+        state: initData.state ?? fallback.state,
+      }
+    : initData;
+  const refs = getRunMessageRefs(run.runId, run.runtimeBindingId);
   let memory: Promise<MastraMemory | undefined> | undefined;
   const load: StoredMessageLoader = async ids =>
     createStoredMessageLoader(await (memory ??= runMemory(params, run)))(ids);
   return { refs, load, runId: run.runId, logger: params.mastra?.getLogger?.() };
 }
 
-/** The run's memory: the live instance in this process, else re-resolved from the agent. */
+/** The run's memory: the matching live instance in this process, else re-resolved from the agent. */
 async function runMemory(params: RunParams, run: RunIdentity): Promise<MastraMemory | undefined> {
-  const entry = run.runId ? getRunRegistryEntry(run.runId, params.mastra) : undefined;
+  let entry;
+  if (run.runId) {
+    if (run.runtimeBindingId !== undefined) {
+      entry = getBoundRunRegistryEntry(run.runId, run.runtimeBindingId, params.mastra);
+    } else {
+      const rawEntry = getRunRegistryEntry(run.runId, params.mastra);
+      const entryAgentId = rawEntry?.agentId ?? rawEntry?.agent?.id;
+      if (
+        rawEntry &&
+        rawEntry.runtimeBindingId === undefined &&
+        !rawEntry.isPlaceholder &&
+        (run.agentId === undefined || entryAgentId === run.agentId)
+      ) {
+        entry = rawEntry;
+      }
+    }
+  }
   if (entry?.memory || !params.mastra || !run.agentId) return entry?.memory;
   const agent = params.mastra.getAgentById(run.agentId);
   return agent.getMemory({

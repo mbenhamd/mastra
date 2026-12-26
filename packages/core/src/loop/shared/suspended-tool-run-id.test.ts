@@ -450,4 +450,218 @@ describe('resolveFrameworkSuspendedToolIdentity', () => {
       type: 'approval',
     });
   });
+
+  it('scopes framework lookup by expectedOriginRunId and expectedType to avoid cross-run hijacking', () => {
+    const messages = [
+      assistantMessage({
+        pendingToolApprovals: {
+          'call-shared': {
+            version: 1,
+            originRunId: 'foreign-run',
+            stepId: 'toolCallStep',
+            toolCallId: 'call-shared',
+            parentToolName: 'agent-researcher',
+            runId: 'foreign-run',
+            delegatedRunId: 'foreign-inner-run',
+            type: 'approval',
+          },
+        },
+        suspendedTools: {
+          'call-shared': {
+            version: 1,
+            originRunId: 'current-run',
+            stepId: 'toolCallStep',
+            toolCallId: 'call-shared',
+            toolName: 'agent-researcher',
+            runId: 'current-run',
+            delegatedRunId: 'current-inner-susp',
+            type: 'suspension',
+          },
+        },
+      }),
+    ];
+
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-shared',
+        toolName: 'agent-researcher',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'current-run',
+        expectedType: 'approval',
+        messages,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-shared',
+        toolName: 'agent-researcher',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'current-run',
+        expectedType: 'suspension',
+        messages,
+      }),
+    ).toEqual({
+      toolCallId: 'call-shared',
+      toolName: 'agent-researcher',
+      runId: 'current-inner-susp',
+      type: 'suspension',
+    });
+  });
+
+  it('disambiguates reused call IDs across runs on model resume using runId and expectedOriginRunId', () => {
+    const messages = [
+      assistantMessage({
+        suspendedTools: {
+          'shared-call': {
+            version: 1,
+            originRunId: 'run-1',
+            stepId: 'toolCallStep',
+            toolCallId: 'shared-call',
+            toolName: 'plainTool',
+            runId: 'run-1',
+            type: 'suspension',
+          },
+        },
+      }),
+      assistantMessage({
+        suspendedTools: {
+          'shared-call': {
+            version: 1,
+            originRunId: 'run-2',
+            stepId: 'toolCallStep',
+            toolCallId: 'shared-call',
+            toolName: 'plainTool',
+            runId: 'run-2',
+            type: 'suspension',
+          },
+        },
+      }),
+    ];
+
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'fresh-call',
+        toolName: 'plainTool',
+        resumeSource: 'model',
+        modelSuppliedSuspendedToolCallId: 'shared-call',
+        modelSuppliedSuspendedToolRunId: 'run-2',
+        messages,
+      }),
+    ).toEqual({
+      toolCallId: 'shared-call',
+      toolName: 'plainTool',
+      runId: 'run-2',
+      type: 'suspension',
+    });
+
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'fresh-call',
+        toolName: 'plainTool',
+        resumeSource: 'model',
+        modelSuppliedSuspendedToolCallId: 'shared-call',
+        expectedOriginRunId: 'run-2',
+        messages,
+      }),
+    ).toEqual({
+      toolCallId: 'shared-call',
+      toolName: 'plainTool',
+      runId: 'run-2',
+      type: 'suspension',
+    });
+  });
+
+  it('rejects origin-less or outer-only data-tool-call-suspended parts when requireDelegatedRunId is set', () => {
+    const originLessPart = [
+      assistantMessage({
+        parts: [
+          {
+            type: 'data-tool-call-suspended',
+            data: {
+              version: 1,
+              stepId: 'durable-tool-call',
+              type: 'suspension',
+              toolCallId: 'call-deleg',
+              toolName: 'workflow-child',
+              runId: 'unanchored-run',
+            },
+          },
+        ],
+      }),
+    ];
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-deleg',
+        toolName: 'workflow-child',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'outer-run',
+        requireDelegatedRunId: true,
+        messages: originLessPart,
+      }),
+    ).toBeUndefined();
+
+    const outerOnlyPart = [
+      assistantMessage({
+        parts: [
+          {
+            type: 'data-tool-call-suspended',
+            data: {
+              version: 1,
+              originRunId: 'outer-run',
+              stepId: 'durable-tool-call',
+              type: 'suspension',
+              toolCallId: 'call-deleg',
+              toolName: 'workflow-child',
+              runId: 'outer-run',
+            },
+          },
+        ],
+      }),
+    ];
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-deleg',
+        toolName: 'workflow-child',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'outer-run',
+        requireDelegatedRunId: true,
+        messages: outerOnlyPart,
+      }),
+    ).toBeUndefined();
+
+    const delegatedPart = [
+      assistantMessage({
+        parts: [
+          {
+            type: 'data-tool-call-suspended',
+            data: {
+              version: 1,
+              originRunId: 'outer-run',
+              stepId: 'durable-tool-call',
+              type: 'suspension',
+              toolCallId: 'call-deleg',
+              toolName: 'workflow-child',
+              runId: 'inner-child-run',
+            },
+          },
+        ],
+      }),
+    ];
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-deleg',
+        toolName: 'workflow-child',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'outer-run',
+        requireDelegatedRunId: true,
+        messages: delegatedPart,
+      }),
+    ).toEqual({
+      toolCallId: 'call-deleg',
+      toolName: 'workflow-child',
+      runId: 'inner-child-run',
+      type: 'suspension',
+    });
+  });
 });

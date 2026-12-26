@@ -10,6 +10,27 @@
  */
 export const BACKGROUND_TASK_WORKFLOW_ID = '__background-task';
 
+/** Non-retryable abort error raised when an awaited background tool's foreground run cancels mid-suspend. */
+export const BACKGROUND_TASK_ABORTED_ERROR_NAME = 'BackgroundTaskAbortedError';
+
+/** Find an error name anywhere in `error` or its `.cause` chain (e.g. wrapped by CoreToolBuilder). */
+export function findErrorNameInCauseChain(error: unknown, names: ReadonlySet<string>): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current && typeof current === 'object'; depth++) {
+    const name = (current as { name?: unknown }).name;
+    if (typeof name === 'string' && names.has(name)) return name;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+const BACKGROUND_TASK_ABORTED_NAMES = new Set([BACKGROUND_TASK_ABORTED_ERROR_NAME]);
+
+/** Whether `error`, or anything in its `.cause` chain, is a foreground awaited-suspend abort marker. */
+export function isBackgroundTaskAbortedError(error: unknown): boolean {
+  return findErrorNameInCauseChain(error, BACKGROUND_TASK_ABORTED_NAMES) !== undefined;
+}
+
 /** Path of the attempt step (inside the attempt loop) in a stored run's steps. */
 export const RUN_ATTEMPT_STEP_PATH = `${BACKGROUND_TASK_WORKFLOW_ID}__attempt.run-attempt`;
 
@@ -36,6 +57,11 @@ interface SuspendEnvelope {
   /** The attempt that saved the suspension. */
   attempt: TaskAttempt;
   data: unknown;
+  /**
+   * Delegated sub-agent or workflow run ID bridged separately from `data` so
+   * primitive and array suspension payloads survive resume and crash recovery verbatim.
+   */
+  suspendedToolRunId?: string;
 }
 
 function isSuspendEnvelope(suspendData: unknown): suspendData is SuspendEnvelope {
@@ -56,8 +82,13 @@ function isTaskAttempt(value: unknown): value is TaskAttempt {
   );
 }
 
-export function suspendEnvelope(data: unknown, attempt: TaskAttempt): SuspendEnvelope {
-  return { [SUSPEND_ENVELOPE_KEY]: 1, attempt, data };
+export function suspendEnvelope(data: unknown, attempt: TaskAttempt, suspendedToolRunId?: string): SuspendEnvelope {
+  return {
+    [SUSPEND_ENVELOPE_KEY]: 1,
+    attempt,
+    data,
+    ...(suspendedToolRunId ? { suspendedToolRunId } : {}),
+  };
 }
 
 /** The attempt step's suspend data as the run saved it, out of its envelope if it has one. */
@@ -66,13 +97,32 @@ export function unwrapSuspendData(suspendData: unknown): unknown {
 }
 
 /**
- * What the tool suspended with, from the attempt step's suspend data. That
- * data may carry the internal `suspendedToolRunId` bridge for a delegated
- * sub-agent (see `workflow.ts`); it is stripped back off.
+ * Delegated child run ID carried in the background suspension snapshot.
+ * Envelopes carrying the dedicated top-level `suspendedToolRunId` bridge read
+ * that property directly (preserving primitive, array, and user-keyed payloads
+ * verbatim); envelopes without a top-level bridge and un-enveloped legacy
+ * snapshots fall back to `data.suspendedToolRunId`.
+ */
+export function suspendedToolRunIdFromSuspendData(suspendData: unknown): unknown {
+  if (isSuspendEnvelope(suspendData) && suspendData.suspendedToolRunId !== undefined) {
+    return suspendData.suspendedToolRunId;
+  }
+  const data = unwrapSuspendData(suspendData);
+  return data && typeof data === 'object' ? (data as { suspendedToolRunId?: unknown }).suspendedToolRunId : undefined;
+}
+
+/**
+ * What the tool suspended with, from the attempt step's suspend data.
+ * Envelopes with a top-level `suspendedToolRunId` bridge keep `data` untouched;
+ * legacy snapshots without the top-level bridge embedded `suspendedToolRunId`
+ * inside an object payload, which is still stripped back off.
  */
 export function toolSuspendPayload(suspendData: unknown): unknown {
+  if (isSuspendEnvelope(suspendData) && suspendData.suspendedToolRunId !== undefined) {
+    return suspendData.data;
+  }
   const data = unwrapSuspendData(suspendData);
-  if (!data || typeof data !== 'object' || !('suspendedToolRunId' in data)) return data;
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !('suspendedToolRunId' in data)) return data;
   const { suspendedToolRunId: _bridge, ...rest } = data as Record<string, unknown>;
   return Object.keys(rest).length > 0 ? rest : undefined;
 }

@@ -1,8 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { createSampleMessageV2, createSampleThread } from '@internal/storage-test-utils';
 import { createSignal } from '@mastra/core/agent';
 import type { MastraDBMessage, StorageThreadType } from '@mastra/core/memory';
-import type { MemoryStorage } from '@mastra/core/storage';
+import type { MemoryStorage, RunFence, RunFenceScope } from '@mastra/core/storage';
+import { setRunFenceContext } from '@mastra/core/storage';
 import { Pool } from 'pg';
 import type { PoolConfig } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -16,6 +18,13 @@ import { connectionString } from '../../test-utils';
 const ITERATIONS = 30;
 const RACE_TIMEOUT = 30_000;
 const REPEATABLE_READ: PoolConfig = { options: '-c default_transaction_isolation=repeatable\\ read' };
+const scopes = new AsyncLocalStorage<RunFenceScope | undefined>();
+const fenceContext = setRunFenceContext({
+  current: () => scopes.getStore(),
+  run: (scope, fn) => scopes.run(scope, fn),
+});
+const inFence = <T>(store: object, fence: RunFence, fn: () => T): T =>
+  fenceContext.run({ fenceFor: target => (target === store ? fence : undefined) }, fn);
 
 const newRun = () => `run-${randomUUID()}`;
 // Short enough that schema-prefixed index names stay under Postgres's 63-byte identifier limit.
@@ -45,6 +54,14 @@ function codesOf(error: unknown): string[] {
     if (typeof code === 'string') codes.push(code);
   }
   return codes;
+}
+
+// A claim, close or save may move a row after the mutation reads it. Only a
+// conflict on one of the requested rows is a valid refusal, never a DB error.
+function expectMutationConflict(error: unknown, requested: string[]) {
+  const conflict = error instanceof Error && error.cause ? error.cause : error;
+  expect(conflict).toMatchObject({ name: 'MessageMutationConflictError' });
+  expect(requested).toContain((conflict as { messageId: string }).messageId);
 }
 
 /** Runs `calls` at once, starting them in an order that shifts with `iteration`. Results are in the order of `calls`. */
@@ -143,7 +160,8 @@ function helpers(ctx: Ctx) {
 
 /** Races across two processes; run on pools with the default isolation level and with REPEATABLE READ. */
 function raceTests(ctx: Ctx) {
-  const { newThread, startRun, signalFor, sendMany, claim, pendingIds, rowsOf, takenIds, existing } = helpers(ctx);
+  const { newThread, startRun, signalFor, send, sendMany, claim, pendingIds, rowsOf, takenIds, existing } =
+    helpers(ctx);
 
   /**
    * A thread whose signal run claimed four rows, two of which were then saved as messages, and
@@ -201,11 +219,40 @@ function raceTests(ctx: Ctx) {
     RACE_TIMEOUT,
   );
 
+  it('rejects a late close from an earlier fence when a reused run id is current', async () => {
+    const thread = await newThread();
+    const runId = 'reused-' + randomUUID();
+    const first = { runId, generation: 1, ownerId: 'owner-' + randomUUID() };
+    const current = { runId, generation: 2, ownerId: 'owner-' + randomUUID() };
+    await ctx.memory.raiseRunFence(first);
+    await ctx.memory.setSignalRun({ threadId: thread.id, runId });
+    const firstSignal = await send(thread);
+    await claim(thread, runId, [], ctx.memory);
+
+    await ctx.peer.raiseRunFence(current);
+    await ctx.peer.setSignalRun({ threadId: thread.id, runId });
+    const successorSignal = await send(thread);
+    await claim(thread, runId, [], ctx.peer);
+
+    await expect(
+      inFence(ctx.peer, first, () =>
+        ctx.peer.closeSignalRun({ threadId: thread.id, runId, consumedIds: [firstSignal.id] }),
+      ),
+    ).rejects.toMatchObject({ id: 'STORAGE_RUN_FENCE_CONFLICT' });
+    expect(await ctx.memory.getSignalRun({ threadId: thread.id })).toBe(runId);
+    expect(await takenIds(thread)).toEqual(sorted([firstSignal.id, successorSignal.id]));
+
+    await ctx.peer.closeSignalRun({ threadId: thread.id, runId, consumedIds: [successorSignal.id] });
+    expect(await ctx.memory.getSignalRun({ threadId: thread.id })).toBeNull();
+    expect(await pendingIds(thread)).toEqual([firstSignal.id]);
+  });
+
   it(
     'settles claims, a close, a cancel, saves, updates, deletes and a transfer of the same rows without a deadlock',
     async () => {
       for (let iteration = 0; iteration < ITERATIONS; iteration++) {
         const { thread, runId, claimed, pending, all } = await threadWithSignals();
+        const toDelete = reversed([claimed[3]!.id, pending[1]!.id, pending[2]!.id]);
 
         // Overlapping rows, each call naming them in an order other than the lock order.
         const results = await startShifted<unknown>(
@@ -218,15 +265,19 @@ function raceTests(ctx: Ctx) {
               ctx.peer.updateMessages({
                 messages: reversed(all).map(message => ({ id: message.id, content: { metadata: { updated: true } } })),
               }),
-            () => ctx.memory.deleteMessages(reversed([claimed[3]!.id, pending[1]!.id, pending[2]!.id])),
+            () => ctx.memory.deleteMessages(toDelete),
             () => ctx.peer.updateThreadResourceId({ threadId: thread.id, resourceId: `resource-${randomUUID()}` }),
           ],
           iteration,
         );
 
-        expect(results.filter(result => result.status === 'rejected').map(result => codesOf(result.reason))).toEqual(
-          [],
-        );
+        const update = 4;
+        const remove = 5;
+        results.forEach((result, index) => {
+          if (result.status === 'fulfilled') return;
+          expect([update, remove], String(result.reason)).toContain(index);
+          expectMutationConflict(result.reason, index === update ? ids(all) : toDelete);
+        });
         expect(await ctx.memory.getSignalRun({ threadId: thread.id })).toBeNull();
         // No row is left taken, and none under the pending id carries a resource.
         expect(await takenIds(thread)).toEqual([]);
@@ -281,6 +332,7 @@ function raceTests(ctx: Ctx) {
     async () => {
       for (let iteration = 0; iteration < ITERATIONS; iteration++) {
         const { thread, runId, claimed, pending, all } = await threadWithSignals();
+        const toDelete = reversed([claimed[3]!.id, pending[1]!.id, pending[2]!.id]);
 
         const results = await startShifted<unknown>(
           [
@@ -295,20 +347,25 @@ function raceTests(ctx: Ctx) {
               ctx.peer.updateMessages({
                 messages: reversed(all).map(message => ({ id: message.id, content: { metadata: { updated: true } } })),
               }),
-            () => ctx.memory.deleteMessages(reversed([claimed[3]!.id, pending[1]!.id, pending[2]!.id])),
+            () => ctx.memory.deleteMessages(toDelete),
             () => ctx.peer.deleteThread({ threadId: thread.id }),
           ],
           iteration,
         );
 
-        // A save that finds the thread already deleted is refused; nothing else may fail. A send
-        // after the close or the deletion is refused.
+        // Saves into a deleted thread and sends after close or deletion are refused.
         const save = 5;
+        const update = 6;
+        const remove = 7;
         results.forEach((result, index) => {
           if (result.status === 'fulfilled') {
             if (typeof result.value === 'string') {
               expect(['accepted', 'run-closed', 'thread-not-found']).toContain(result.value);
             }
+            return;
+          }
+          if (index === update || index === remove) {
+            expectMutationConflict(result.reason, index === update ? ids(all) : toDelete);
             return;
           }
           expect(index, String(result.reason)).toBe(save);
@@ -348,6 +405,7 @@ function raceTests(ctx: Ctx) {
         const all = [...sent, ...late];
         // Saved and taken rows, named out of lock order.
         const toOther = [sent[5]!, sent[0]!, sent[3]!, sent[4]!, sent[1]!, sent[2]!];
+        const toDelete = reversed(ids(all.slice(4, 10)));
 
         const results = await startShifted<unknown>(
           [
@@ -357,16 +415,20 @@ function raceTests(ctx: Ctx) {
               }),
             () => ctx.peer.saveMessages({ messages: toOther.map(message => ({ ...message, threadId: other.id })) }),
             () => ctx.peer.closeSignalRun({ threadId: thread.id, runId, consumedIds: ids(sent.slice(0, 3)) }),
-            () => ctx.memory.deleteMessages(reversed(ids(all.slice(4, 10)))),
+            () => ctx.memory.deleteMessages(toDelete),
             () => ctx.peer.deleteThread({ threadId: thread.id }),
           ],
           iteration,
         );
 
-        // A save into the thread that finds it deleted is refused; nothing else may fail.
         const saveIntoThread = 0;
+        const remove = 3;
         results.forEach((result, index) => {
           if (result.status === 'fulfilled') return;
+          if (index === remove) {
+            expectMutationConflict(result.reason, toDelete);
+            return;
+          }
           expect(index, String(result.reason)).toBe(saveIntoThread);
           expect(codesOf(result.reason)).toEqual([]);
           expect(String(result.reason)).toContain(`Thread ${thread.id} not found`);
@@ -734,7 +796,8 @@ describe('Pending-signal schema', () => {
     (
       await admin.query<{ table_name: string; column_name: string; data_type: string; is_nullable: string }>(
         `SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns
-         WHERE table_schema = $1 AND column_name LIKE 'signal%' ORDER BY table_name, column_name`,
+         WHERE table_schema = $1 AND table_name IN ('mastra_threads', 'mastra_messages')
+           AND column_name LIKE 'signal%' ORDER BY table_name, column_name`,
         [schemaName],
       )
     ).rows;

@@ -227,6 +227,8 @@ export const toolCallOutputSchema = toolCallInputSchema.extend({
   // A model-driven resume has its own provider tool-call ID. When it resolves an older
   // approval, retain that original call ID separately so both invocations can be completed.
   resumeTargetToolCallId: z.string().optional(),
+  // Assistant message ID holding the authenticated `resumeTargetToolCallId` invocation.
+  resumeTargetMessageId: z.string().optional(),
   // Set when execution was interrupted by request abort (not a model-visible tool error).
   // `abortError` is terminal-only metadata: downstream emits it to stream consumers while
   // leaving the invocation incomplete in persisted model history. Declared for schema

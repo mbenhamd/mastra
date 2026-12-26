@@ -260,7 +260,7 @@ export class PlainAgentExecutionEngine extends AgentExecutionEngine {
 
   /** Throws when the run was aborted: an aborted run can never be resumed. */
   assertNotAborted(pubsub: PubSub | undefined, { agentName, runId }: { agentName: string; runId: string }): void {
-    if (agentThreadStreamRuntime.isResumeFenced(runId, pubsub)) {
+    if (agentThreadStreamRuntime.isPlainRunResumeFenced(runId, pubsub)) {
       throw new MastraError({
         id: 'AGENT_RESUME_ABORTED_RUN',
         domain: ErrorDomain.AGENT,

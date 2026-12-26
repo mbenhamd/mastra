@@ -3,7 +3,7 @@ import type { Mastra } from '../../mastra';
 import { assertExecutionOwned } from './execution-fence';
 import { authorizeDurableMemory, getDurableMemoryAuthorizationChecks } from './memory-fga';
 import { getRunMessageRefs, releaseRunMessageRefs } from './run-message-refs';
-import { getRunRegistryEntry } from './run-registry';
+import { getBoundRunRegistryEntry } from './run-registry';
 import type { DurableAgenticWorkflowInput } from './types';
 
 /**
@@ -15,11 +15,11 @@ import type { DurableAgenticWorkflowInput } from './types';
  */
 export async function persistDurableRunInput(
   runId: string,
-  workflowInput: Pick<DurableAgenticWorkflowInput, 'agentId' | 'state' | 'options'>,
+  workflowInput: Pick<DurableAgenticWorkflowInput, 'agentId' | 'runtimeBindingId' | 'state' | 'options'>,
   mastra: Mastra | undefined,
   beforeSave?: () => Promise<void>,
 ): Promise<void> {
-  const entry = getRunRegistryEntry(runId, mastra);
+  const entry = getBoundRunRegistryEntry(runId, workflowInput.runtimeBindingId, mastra);
   const state = workflowInput.state;
   if (
     !entry?.saveQueueManager ||
@@ -54,7 +54,7 @@ export async function persistDurableRunInput(
   const inputCopy = entry.messageList.clone();
   // Runs that store refs record this save so their snapshots reference the input; no step has
   // created the run's entry yet (#31237).
-  if (state.fixedMemory) getRunMessageRefs(runId);
+  if (state.fixedMemory) getRunMessageRefs(runId, workflowInput.runtimeBindingId);
   try {
     await entry.saveQueueManager.flushMessages(inputCopy, state.threadId, state.memoryConfig, {
       throwOnError: true,
@@ -68,7 +68,7 @@ export async function persistDurableRunInput(
     });
   } catch (error) {
     // The run does not start, so nothing else releases the entry.
-    if (state.fixedMemory) releaseRunMessageRefs(runId);
+    if (state.fixedMemory) releaseRunMessageRefs(runId, workflowInput.runtimeBindingId);
     throw error;
   }
   // The save embedded the input on the copy. Carry that onto the live list so the finalize step

@@ -7264,7 +7264,7 @@ describe('Agent signals', () => {
       const successor = { sourceId: 'second', admittedRunId: 'successor', fromParked: false };
       const parked = { sourceId: 'stale', fromParked: true };
       const otherParked = { sourceId: 'other', fromParked: true };
-      for (const { runId, sourceId, preRun, expected, admissions = [live], handoffs = 0 } of [
+      for (const { runId, sourceId, preRun, expected, admissions = [live], handoffs = 0, handoff = true } of [
         // A later owner can be parked, even when its predecessor was live or had a higher source ID.
         {
           runId: 'previous',
@@ -7304,6 +7304,8 @@ describe('Agent signals', () => {
         { runId: 'previous', sourceId: 'owner', preRun: true, expected: 'pre-run' },
         { runId: 'previous', sourceId: 'owner', preRun: false, expected: 'pending' },
         { runId: 'successor', sourceId: 'owner', preRun: false, expected: 'pending' },
+        { runId: 'successor', sourceId: 'owner', preRun: false, handoff: false, expected: 'dropped' },
+        { runId: 'previous', sourceId: 'owner', preRun: false, handoff: false, expected: 'dropped' },
         { runId: 'successor', sourceId: 'sender', preRun: false, expected: 'dropped' },
         // The recovering execution may keep the same run ID. A duplicate acknowledgment from
         // the first owner must not displace the replica that now holds the queue.
@@ -7361,6 +7363,7 @@ describe('Agent signals', () => {
                   type: 'signal-enqueued',
                   runId,
                   sourceId: admissions[index - 1]!.sourceId,
+                  handoff: true,
                   signal: signal.toDataPart().data,
                 },
               });
@@ -7382,6 +7385,7 @@ describe('Agent signals', () => {
                 runId,
                 sourceId,
                 preRun: preRun && input === signal,
+                handoff: handoff && input === signal,
                 signal: input.toDataPart().data,
               },
             });

@@ -6,6 +6,8 @@ import type { Mastra } from '../../mastra';
 import type { ObservabilityContext } from '../../observability';
 import type { RequestContext } from '../../request-context';
 import type { MemoryStorage, WorkflowsStorage } from '../../storage';
+import { captureWorkflowRunIdentity } from '../../storage/domains/workflows/terminalization';
+import { WorkflowStaleSnapshotPersistError } from '../../storage/workflow-snapshot-handoff';
 import { isUndispatched } from '../../workflows/evented/helpers';
 import { warnProcessLocalServerCache, warnUnsupportedEventedSetup } from '../../workflows/evented/setup-warning';
 import type { ShouldPersistSnapshotFn, WorkflowRunState, WorkflowRunStatus } from '../../workflows/types';
@@ -32,6 +34,7 @@ import {
 import type { UntrackedRunLiveness } from './execution-fence';
 import {
   DurableExecutionFenceError,
+  EXECUTION_CONFLICT_ERROR_ID,
   EXECUTION_UNVERIFIED_ERROR_ID,
   ExecutionFence,
   fencePubSub,
@@ -46,6 +49,7 @@ import { withExecutionStreamProducer } from './execution-stream-publisher';
 import type { ExtendedRunRegistry } from './run-registry';
 import { getRunRegistryEntry } from './run-registry';
 import { openStepsOfCrashedSegment } from './segment-spans';
+import { getDurableWorkflowInput, resolveNestedExecutionRunId } from './snapshot-pair';
 import { closeStoredSignalRun } from './stored-signal-drain';
 import { createSupersededEventFilter, newestLogIndex } from './stream-adapter';
 import type {
@@ -105,6 +109,9 @@ const unfencedStoresWarned = new WeakSet<WorkflowsStorage | MemoryStorage>();
 
 // Bound hydrated snapshots independently of the caller's filtered result page (#21501).
 const ACTIVE_RUNS_STORAGE_BATCH_SIZE = 100;
+
+/** Reads of a parked run that keeps moving on before its cancel gives up; each one lost to a resume that parked again. */
+const MAX_CANCEL_PARKED_RUN_ATTEMPTS = 3;
 
 /**
  * Whether a run's snapshot counts as active for recovery: `running`, or `pending` and marked `startRequested`. A start
@@ -575,31 +582,147 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
    * which every store supports. Resolves whether this call canceled the parked run.
    * Storage errors propagate: an abort acknowledged without this write would not stop
    * another server from resuming the run.
+   * @param runtimeBindingId - The execution the abort stops. A later run that reuses the id has another binding and
+   * is left alone, also when it takes the id between the read and the write: the write is bound to the execution
+   * generation it read. Without a binding the abort named only the id, so it cancels the run parked under it now.
    */
-  async cancelParkedRun(runId: string): Promise<boolean> {
+  async cancelParkedRun(
+    runId: string,
+    runtimeBindingId?: string,
+    strictIdentity?: StrictCancelIdentity,
+    onCanceledSnapshot?: (canceled: {
+      snapshot: WorkflowRunState;
+      preCancelOwnershipGen?: number;
+      workflowsFenced: boolean;
+    }) => void,
+  ): Promise<boolean> {
     const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
     if (!workflowsStore) return false;
-    const workflowName = DurableStepIds.AGENTIC_LOOP;
-    if (workflowsStore.supportsConcurrentUpdates()) {
-      if ((await workflowsStore.loadWorkflowRunStatus({ workflowName, runId })) !== 'suspended') return false;
+    return this.#cancelParkedRow(
+      workflowsStore,
+      DurableStepIds.AGENTIC_LOOP,
+      runId,
+      runtimeBindingId,
+      strictIdentity,
+      onCanceledSnapshot,
+    );
+  }
+
+  async #cancelParkedRow(
+    workflowsStore: WorkflowsStorage,
+    workflowName: string,
+    runId: string,
+    runtimeBindingId: string | undefined,
+    strictIdentity?: StrictCancelIdentity,
+    onCanceledSnapshot?: (canceled: {
+      snapshot: WorkflowRunState;
+      preCancelOwnershipGen?: number;
+      workflowsFenced: boolean;
+    }) => void,
+  ): Promise<boolean> {
+    const concurrent = workflowsStore.supportsConcurrentUpdates();
+    for (let attempt = 0; attempt < MAX_CANCEL_PARKED_RUN_ATTEMPTS; attempt++) {
+      // Most aborts stop a run that isn't parked, so the full snapshot is only read for one that is.
+      if (concurrent && (await workflowsStore.loadWorkflowRunStatus({ workflowName, runId })) !== 'suspended') {
+        return false;
+      }
+      const run = await this.#loadRow(workflowsStore, workflowName, runId);
+      const snapshot = run?.snapshot;
+      if (snapshot?.status !== 'suspended') return false;
+      const snapshotInput = getDurableWorkflowInput(snapshot);
+      if (strictIdentity?.expectedAgentId !== undefined) {
+        if (snapshotInput?.runId !== runId || snapshotInput?.agentId !== strictIdentity.expectedAgentId) {
+          return false;
+        }
+      }
+      const snapshotBindingId = snapshotInput?.runtimeBindingId;
+      if (strictIdentity?.requireUnbound) {
+        if (snapshotBindingId !== undefined) return false;
+        // Strict unbound cancellation must carry the original stored execution's generation;
+        // without one, a generation-bearing replacement could be adopted on reread.
+        if (!strictIdentity.expectedExecutionGeneration) return false;
+      }
+      if (runtimeBindingId !== undefined && snapshotBindingId !== runtimeBindingId) {
+        return false;
+      }
+      if (
+        strictIdentity?.expectedExecutionGeneration !== undefined &&
+        snapshot.executionGeneration !== strictIdentity.expectedExecutionGeneration
+      ) {
+        return false;
+      }
+      if (!concurrent) {
+        // Without atomic concurrent updates, canceling via snapshot upsert is only safe when the
+        // store explicitly guarantees atomic BOTH status and execution-generation guards on
+        // `persistWorkflowSnapshot` and the snapshot carries an executionGeneration; otherwise a
+        // replacement suspended run reusing `runId` could be overwritten. Enforce this whenever
+        // EITHER the caller supplied a binding, the stored snapshot itself is bound, OR strict
+        // identity cancellation (`strictIdentity`) is requested (including legacy unbound
+        // snapshots, so a foreign or newly bound replacement cannot be overwritten).
+        if (runtimeBindingId !== undefined || snapshotBindingId !== undefined || strictIdentity !== undefined) {
+          if (
+            !workflowsStore.supportsGuardedSnapshotWrites() ||
+            !workflowsStore.supportsExecutionGenerationSnapshotWrites() ||
+            !snapshot.executionGeneration
+          ) {
+            return false;
+          }
+        }
+        const workflowsFenced = onCanceledSnapshot
+          ? await supportsRunFencing(workflowsStore).catch(() => false)
+          : false;
+        const preCancelOwnershipGen =
+          onCanceledSnapshot && workflowsFenced
+            ? (await workflowsStore.getRunOwnership({ runId }).catch(() => undefined))?.generation
+            : undefined;
+        try {
+          const canceledSnapshot: WorkflowRunState = { ...snapshot, status: 'canceled' };
+          const written = await workflowsStore.persistWorkflowSnapshot({
+            workflowName,
+            runId,
+            resourceId: run?.persisted.resourceId,
+            snapshot: canceledSnapshot,
+            expectedStatus: 'suspended',
+            ...(snapshot.executionGeneration !== undefined
+              ? { expectedExecutionGeneration: snapshot.executionGeneration }
+              : {}),
+          });
+          if (written !== false) {
+            onCanceledSnapshot?.({ snapshot: canceledSnapshot, preCancelOwnershipGen, workflowsFenced });
+            return true;
+          }
+          return false;
+        } catch (error) {
+          if (error instanceof WorkflowStaleSnapshotPersistError) return false;
+          throw error;
+        }
+      }
+      if (strictIdentity !== undefined && !snapshot.executionGeneration) {
+        // Strict identity cancellation requires an atomic execution-generation identity so a
+        // foreign unbound replacement landing between read and update cannot be overwritten.
+        return false;
+      }
+      const workflowsFenced = onCanceledSnapshot ? await supportsRunFencing(workflowsStore).catch(() => false) : false;
+      const preCancelOwnershipGen =
+        onCanceledSnapshot && workflowsFenced
+          ? (await workflowsStore.getRunOwnership({ runId }).catch(() => undefined))?.generation
+          : undefined;
       const updated = await workflowsStore.updateWorkflowState({
         workflowName,
         runId,
-        opts: { status: 'canceled', expectedStatus: 'suspended' },
+        opts: {
+          status: 'canceled',
+          expectedStatus: 'suspended',
+          expectedExecutionGeneration: snapshot.executionGeneration ?? null,
+        },
       });
-      return updated !== undefined;
+      if (updated !== undefined) {
+        onCanceledSnapshot?.({ snapshot: updated, preCancelOwnershipGen, workflowsFenced });
+        return true;
+      }
+      // The run moved on since the read. It is read again: a resume may have parked it once more.
     }
-    const run = await workflowsStore.getWorkflowRunById({ runId, workflowName });
-    const snapshot = typeof run?.snapshot === 'string' ? (JSON.parse(run.snapshot) as WorkflowRunState) : run?.snapshot;
-    if (snapshot?.status !== 'suspended') return false;
-    const written = await workflowsStore.persistWorkflowSnapshot({
-      workflowName,
-      runId,
-      resourceId: run?.resourceId,
-      snapshot: { ...snapshot, status: 'canceled' },
-      expectedStatus: 'suspended',
-    });
-    return written !== false;
+    return false;
   }
 
   /**
@@ -609,8 +732,138 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
    * Resolves `false` when the run was left open: its committed state could not
    * be determined yet, or the close did not commit.
    */
-  closeParkedRunSignals(_runId: string): Promise<boolean> | undefined {
+  closeParkedRunSignals(
+    _runId: string,
+    _runtimeBindingId?: string,
+    _options?: CloseParkedSignalsOptions,
+  ): Promise<boolean> | undefined {
     return undefined;
+  }
+
+  /**
+   * Delete the rows of a parked execution an abort stopped. The run is canceled first, so a resume elsewhere either won
+   * before or finds nothing to resume. Rows of a later run that reuses the id carry another binding and stay.
+   * @param options.guardedOnly - Leave rows that can't be deleted under a guard, canceled: a later run may have taken
+   * the id since they were read. For a caller that isn't the one stopping the run.
+   */
+  async deleteStoppedRun(
+    runId: string,
+    runtimeBindingId: string,
+    {
+      guardedOnly = false,
+      aroundDelete,
+    }: { guardedOnly?: boolean; aroundDelete?: (performDelete: () => Promise<void>) => Promise<boolean> } = {},
+  ): Promise<boolean> {
+    const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
+    if (!workflowsStore) return false;
+    const guarded = workflowsStore.supportsGuardedRunDeletes();
+    const checksGeneration = workflowsStore.supportsExecutionGenerationDeletes();
+    const canceledLoop = await this.cancelParkedRun(runId, runtimeBindingId);
+    const loop = await this.#loadRow(workflowsStore, DurableStepIds.AGENTIC_LOOP, runId);
+    const loopBindingId = getDurableWorkflowInput(loop?.snapshot)?.runtimeBindingId;
+    // Only delete rows of an execution that was actually canceled. If another worker resumed
+    // the parked run first (`status === 'running'`), or a newer execution reused `runId`,
+    // leave all workflow rows intact.
+    if (!loop?.snapshot) {
+      return canceledLoop;
+    }
+    if (loopBindingId !== runtimeBindingId) return false;
+    if (!canceledLoop && loop.snapshot.status !== 'canceled') return false;
+    // Destructive cleanup requires atomic status and execution-generation guards so a delayed
+    // delete can never remove a replacement execution that reused `runId`. Retain the canceled
+    // row on adapters that cannot enforce both guards atomically.
+    if (!guarded || !checksGeneration) return false;
+    const nestedRunId = resolveNestedExecutionRunId(runId, loop.snapshot);
+    const rows = [
+      // An evented iteration runs under an id of its own, which only the loop's row names. It is the same for every run
+      // that reuses `runId`, so a row left behind here would answer for the iteration of the next one.
+      {
+        workflowName: DurableStepIds.AGENTIC_EXECUTION,
+        rowRunId: nestedRunId ?? runId,
+      },
+      { workflowName: DurableStepIds.AGENTIC_LOOP, rowRunId: runId },
+    ];
+    for (const { workflowName, rowRunId } of rows) {
+      if (workflowName !== DurableStepIds.AGENTIC_LOOP) {
+        await this.#cancelParkedRow(workflowsStore, workflowName, rowRunId, runtimeBindingId);
+      }
+      const snapshot = (await this.#loadRow(workflowsStore, workflowName, rowRunId))?.snapshot;
+      if (!snapshot || getDurableWorkflowInput(snapshot)?.runtimeBindingId !== runtimeBindingId) continue;
+      // Never delete a live or still-parked workflow row: a concurrent resume may have moved it to running.
+      if (workflowName === DurableStepIds.AGENTIC_LOOP) {
+        if (snapshot.status !== 'canceled') return false;
+      } else if (
+        snapshot.status === 'running' ||
+        snapshot.status === 'suspended' ||
+        snapshot.status === 'waiting' ||
+        snapshot.status === 'pending' ||
+        snapshot.status === 'paused'
+      ) {
+        continue;
+      }
+      // A replacement may itself be canceled between this read and the delete. Match the generation
+      // under the store's write lock. A legacy row without a generation cannot be identified safely.
+      const generation = snapshot.executionGeneration;
+      if (!generation) {
+        if (workflowName === DurableStepIds.AGENTIC_LOOP) return false;
+        continue;
+      }
+      if (guardedOnly && snapshot.status !== 'canceled') continue;
+      const performDelete = () =>
+        workflowsStore.deleteWorkflowRunById({
+          runId: rowRunId,
+          workflowName,
+          expectedStatus: snapshot.status,
+          expectedExecutionGeneration: generation,
+        });
+      if (aroundDelete) {
+        if (!(await aroundDelete(performDelete))) return false;
+      } else {
+        await performDelete();
+      }
+    }
+    return true;
+  }
+
+  /**
+   * An evented iteration interrupted by the total deadline never cleans up its own row.
+   * Its id is derived from the loop id and iteration number, so the next run could load
+   * the old step instead of calling its model. Only the loop names the row.
+   */
+  async deleteTimedOutIteration(runId: string, runtimeBindingId: string): Promise<void> {
+    try {
+      const store = await this.mastra?.getStorage()?.getStore('workflows');
+      if (!store?.supportsExecutionGenerationDeletes()) return;
+      const loop = (await this.#loadRow(store, DurableStepIds.AGENTIC_LOOP, runId))?.snapshot;
+      if (getDurableWorkflowInput(loop)?.runtimeBindingId !== runtimeBindingId) return;
+      const nestedId = resolveNestedExecutionRunId(runId, loop);
+      if (!nestedId) return;
+      const workflowName = DurableStepIds.AGENTIC_EXECUTION;
+      const iteration = (await this.#loadRow(store, workflowName, nestedId))?.snapshot;
+      if (
+        !iteration?.executionGeneration ||
+        getDurableWorkflowInput(iteration)?.runtimeBindingId !== runtimeBindingId
+      ) {
+        return;
+      }
+      await store.deleteWorkflowRunById({
+        workflowName,
+        runId: nestedId,
+        expectedExecutionGeneration: iteration.executionGeneration,
+      });
+    } catch (error) {
+      this.mastra?.getLogger?.()?.warn?.('Failed to clean up a timed-out agent iteration', { runId, error });
+    }
+  }
+
+  /** Drop this engine's instance of a run that was canceled while it was parked: nothing settles it anymore. */
+  forgetStoppedRun(runId: string): void {
+    this.#workflow?.__forgetRun(runId);
+  }
+
+  /** Whether the store refuses another run under this id for good, although it may hold no row of it anymore. */
+  async isRunIdSpent(_runId: string): Promise<boolean> {
+    return false;
   }
 
   async isRunCanceledInStorage(runId: string): Promise<boolean> {
@@ -1132,8 +1385,12 @@ export class DefaultAgentExecutionEngine extends AgentExecutionEngine {
     return workflowInput.requestContextEntries?.[key];
   }
 
-  async loadPersistedRunSnapshot(workflowsStore: WorkflowsStorage, runId: string) {
-    const persisted = await workflowsStore.getWorkflowRunById({ runId, workflowName: DurableStepIds.AGENTIC_LOOP });
+  loadPersistedRunSnapshot(workflowsStore: WorkflowsStorage, runId: string) {
+    return this.#loadRow(workflowsStore, DurableStepIds.AGENTIC_LOOP, runId);
+  }
+
+  async #loadRow(workflowsStore: WorkflowsStorage, workflowName: string, runId: string) {
+    const persisted = await workflowsStore.getWorkflowRunById({ runId, workflowName });
     if (!persisted) return undefined;
     const snapshot =
       typeof persisted.snapshot === 'string'
@@ -1244,8 +1501,34 @@ export class EventedAgentExecutionEngine extends DefaultAgentExecutionEngine {
     return this.#resolvedWorkflowEngine === 'default';
   }
 
-  override closeParkedRunSignals(runId: string): Promise<boolean> | undefined {
-    return this.#closeParkedRunSignals(runId);
+  /**
+   * A store that recovers terminal runs remembers that a run ended after its rows are deleted, and never admits an
+   * iteration under it again: a run that reused the id would wait for its first iteration forever.
+   */
+  override async isRunIdSpent(runId: string): Promise<boolean> {
+    const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
+    if (workflowsStore?.getWorkflowTerminalizationCapabilities().recoveryVersion !== 1) return false;
+    let identity: { workflowName: string; runId: string };
+    try {
+      identity = captureWorkflowRunIdentity({
+        workflowName: DurableStepIds.AGENTIC_LOOP,
+        runId,
+      });
+    } catch {
+      // Malformed runIds (e.g. NUL bytes or overlong strings) are never admitted to
+      // terminalization storage; let workflow start validation report the exact error.
+      return false;
+    }
+    const stored = await workflowsStore.getWorkflowRunTerminalStatus(identity);
+    return stored.status === 'terminal';
+  }
+
+  override closeParkedRunSignals(
+    runId: string,
+    runtimeBindingId?: string,
+    options?: CloseParkedSignalsOptions,
+  ): Promise<boolean> | undefined {
+    return this.#closeParkedRunSignals(runId, runtimeBindingId, options);
   }
 
   /**
@@ -1255,51 +1538,12 @@ export class EventedAgentExecutionEngine extends DefaultAgentExecutionEngine {
    * give one it delivered to the next run again. Its taken rows then go to the
    * thread's next signal run, with the thread's pending rows.
    */
-  async #closeParkedRunSignals(runId: string): Promise<boolean> {
-    const workflowsStore = await this.mastra?.getStorage()?.getStore('workflows');
-    const snapshot = await workflowsStore
-      ?.loadWorkflowSnapshot({ workflowName: DurableStepIds.AGENTIC_LOOP, runId })
-      .catch(() => null);
-    if (!snapshot) return false;
-    const context = snapshot.context as Record<string, any> | undefined;
-    if (!context?.input?.signalsStored) return true;
-    const committed = await this.#parkedRunState(workflowsStore!, snapshot);
-    if (!committed) return false;
-    // `undefined`: the run's deadline closes it, or its store can't be named; either way it is still open.
-    return (
-      (await closeStoredSignalRun({
-        mastra: this.mastra,
-        runId,
-        input: context.input,
-        state: committed.state,
-      })) ?? false
-    );
-  }
-
-  /**
-   * The latest committed workflow state of a parked run, or `undefined` when
-   * it can't be determined. Until the loop's snapshot is saved as suspended
-   * (or canceled from there), the suspended iteration's state may not have
-   * reached it. While the run parks inside an iteration, the state is that
-   * iteration's own run: the same run a resume continues.
-   */
-  async #parkedRunState(
-    workflowsStore: WorkflowsStorage,
-    snapshot: WorkflowRunState,
-  ): Promise<{ state: unknown } | undefined> {
-    if (snapshot.status !== 'suspended' && snapshot.status !== 'canceled') return undefined;
-    const context = snapshot.context as Record<string, any>;
-    const suspended = Object.entries(context).find(
-      ([, result]) => result?.status === 'suspended' && result.suspendPayload?.__workflow_meta?.runId,
-    );
-    if (!suspended) return { state: context.__state ?? snapshot.value };
-    const [workflowName, result] = suspended;
-    const nested = await workflowsStore
-      .loadWorkflowSnapshot({ workflowName, runId: result.suspendPayload.__workflow_meta.runId })
-      .catch(() => null);
-    if (!nested) return undefined;
-    const nestedContext = nested.context as Record<string, any> | undefined;
-    return { state: nestedContext?.__state ?? nested.value };
+  async #closeParkedRunSignals(
+    runId: string,
+    runtimeBindingId: string | undefined,
+    options?: CloseParkedSignalsOptions,
+  ): Promise<boolean> {
+    return closeParkedStoredSignalRun(this.mastra, runId, runtimeBindingId, options);
   }
 
   // Workers elsewhere run the steps when this instance runs none (e.g. `MASTRA_WORKERS=false`).
@@ -1531,4 +1775,195 @@ export class EventedAgentExecutionEngine extends DefaultAgentExecutionEngine {
 /** The engine class for an execution engine selection. */
 export function executionEngineClass(engine: 'default' | 'evented'): typeof DefaultAgentExecutionEngine {
   return engine === 'evented' ? EventedAgentExecutionEngine : DefaultAgentExecutionEngine;
+}
+
+/**
+ * The latest committed workflow state of a parked run, or `undefined` when
+ * it can't be determined. Until the loop's snapshot is saved as suspended
+ * (or canceled from there), the suspended iteration's state may not have
+ * reached it. While the run parks inside an iteration, the state is that
+ * iteration's own run: the same run a resume continues.
+ */
+async function parkedRunState(
+  workflowsStore: WorkflowsStorage,
+  snapshot: WorkflowRunState,
+): Promise<{ state: unknown } | undefined> {
+  if (snapshot.status !== 'suspended' && snapshot.status !== 'canceled') return undefined;
+  const context = snapshot.context as Record<string, any>;
+  const suspended = Object.entries(context).find(
+    ([, result]) => result?.status === 'suspended' && result.suspendPayload?.__workflow_meta?.runId,
+  );
+  if (!suspended) return { state: context.__state ?? snapshot.value };
+  const [workflowName, result] = suspended;
+  const nested = await workflowsStore
+    .loadWorkflowSnapshot({ workflowName, runId: result.suspendPayload.__workflow_meta.runId })
+    .catch(() => null);
+  if (!nested) return undefined;
+  const nestedContext = nested.context as Record<string, any> | undefined;
+  return { state: nestedContext?.__state ?? nested.value };
+}
+
+/** Strict execution identity enforced during parked cancellation and stored-signal closure. */
+export type StrictCancelIdentity = {
+  expectedAgentId?: string;
+  expectedExecutionGeneration?: string;
+  requireUnbound?: boolean;
+};
+
+/** Options for closing stored signals of a parked/canceled run under strict identity and execution fencing. */
+export type CloseParkedSignalsOptions = {
+  strictIdentity?: StrictCancelIdentity;
+  /** Caller-owned live execution fence covering this close (skips claiming a nested fence). */
+  activeFence?: ExecutionFence;
+  /** Called with the fence claim generation ONLY after under-fence snapshot identity is verified. */
+  onClaimGeneration?: (generation: number) => void;
+  /** Called when storage establishes that `runId` no longer matches the target execution (replaced/deleted). */
+  onIdentityMismatch?: () => void;
+};
+
+function matchesParkedSnapshotIdentity(
+  snapshot: WorkflowRunState | null | undefined,
+  runId: string,
+  runtimeBindingId: string | undefined,
+  strictIdentity: StrictCancelIdentity | undefined,
+): snapshot is WorkflowRunState {
+  if (!snapshot) return false;
+  const snapshotInput = getDurableWorkflowInput(snapshot);
+  if (runtimeBindingId !== undefined && snapshotInput?.runtimeBindingId !== runtimeBindingId) {
+    return false;
+  }
+  if (strictIdentity !== undefined) {
+    if (
+      !snapshotInput ||
+      snapshotInput.runId !== runId ||
+      (strictIdentity.expectedAgentId !== undefined && snapshotInput.agentId !== strictIdentity.expectedAgentId) ||
+      (strictIdentity.requireUnbound &&
+        (snapshotInput.runtimeBindingId !== undefined || !strictIdentity.expectedExecutionGeneration)) ||
+      (strictIdentity.expectedExecutionGeneration !== undefined &&
+        snapshot.executionGeneration !== strictIdentity.expectedExecutionGeneration)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Closes a parked run's stored signals with what its latest committed state consumed (see {@link parkedRunState}). */
+export async function closeParkedStoredSignalRun(
+  mastra: Mastra | undefined,
+  runId: string,
+  runtimeBindingId?: string,
+  options?: CloseParkedSignalsOptions,
+): Promise<boolean> {
+  const strictIdentity = options?.strictIdentity;
+  const workflowsStore = await mastra?.getStorage()?.getStore('workflows');
+  const loadSnapshotStrict = async (): Promise<
+    { ok: true; snapshot: WorkflowRunState | null | undefined } | { ok: false }
+  > => {
+    if (!workflowsStore) return { ok: true, snapshot: null };
+    try {
+      const snap = await workflowsStore.loadWorkflowSnapshot({
+        workflowName: DurableStepIds.AGENTIC_LOOP,
+        runId,
+      });
+      return { ok: true, snapshot: snap };
+    } catch {
+      return { ok: false };
+    }
+  };
+  let initialRead = await loadSnapshotStrict();
+  if (!initialRead.ok) initialRead = await loadSnapshotStrict();
+  // Distinguish transient storage unavailability from a confirmed replacement: never call
+  // `onIdentityMismatch` on a read error, which would wrongly suppress terminal delivery.
+  if (!initialRead.ok) return false;
+  const snapshot = initialRead.snapshot;
+  // The id was reused or removed: these are no longer the target execution's signals.
+  if (!matchesParkedSnapshotIdentity(snapshot, runId, runtimeBindingId, strictIdentity)) {
+    options?.onIdentityMismatch?.();
+    return false;
+  }
+  const initialContext = snapshot.context as Record<string, any> | undefined;
+  if (!initialContext?.input?.signalsStored) return true;
+
+  // Claim an execution fence (unless caller already holds one) so `closeSignalRun` executes
+  // under an atomic storage run fence. If a replacement execution claims `runId` after
+  // `beforeClose` succeeds, the memory store atomically rejects A's stale fence instead of
+  // clearing B's active signal marker or returning B's taken signals to pending.
+  let claimedFence: ExecutionFence | undefined;
+  let fence = options?.activeFence;
+  if (!fence && (strictIdentity !== undefined || runtimeBindingId !== undefined)) {
+    const workflowsFenced = await supportsRunFencing(workflowsStore);
+    if (!workflowsFenced) {
+      if (strictIdentity !== undefined) return false;
+    } else {
+      const snapshotInput = getDurableWorkflowInput(snapshot);
+      try {
+        claimedFence = await ExecutionFence.claim({
+          leaseProvider: resolveLeaseProvider(mastra?.pubsub),
+          workflowsStore,
+          agentId: snapshotInput?.agentId ?? strictIdentity?.expectedAgentId ?? '',
+          runId,
+          mode: 'acquire',
+        });
+        fence = claimedFence;
+      } catch (error) {
+        if (error instanceof MastraError && error.id === EXECUTION_CONFLICT_ERROR_ID) return false;
+        if (strictIdentity !== undefined) return false;
+        throw error;
+      }
+    }
+  }
+
+  try {
+    let currentSnapshot: WorkflowRunState | null | undefined = snapshot;
+    if (claimedFence) {
+      let underFenceRead = await loadSnapshotStrict();
+      if (!underFenceRead.ok) underFenceRead = await loadSnapshotStrict();
+      // On a transient storage read error under the claim, refuse the close without leaking
+      // `claimedFence.generation` AND without falsely asserting replacement via `onIdentityMismatch`.
+      if (!underFenceRead.ok) return false;
+      currentSnapshot = underFenceRead.snapshot;
+    }
+    if (!matchesParkedSnapshotIdentity(currentSnapshot, runId, runtimeBindingId, strictIdentity)) {
+      options?.onIdentityMismatch?.();
+      return false;
+    }
+    if (claimedFence?.generation !== undefined) {
+      options?.onClaimGeneration?.(claimedFence.generation);
+    }
+    const context = currentSnapshot.context as Record<string, any> | undefined;
+    if (!context?.input?.signalsStored) return true;
+    const committed = await parkedRunState(workflowsStore!, currentSnapshot);
+    if (!committed) return false;
+    const revalidateBeforeClose =
+      runtimeBindingId !== undefined || strictIdentity !== undefined
+        ? async () => {
+            let currentRead = await loadSnapshotStrict();
+            if (!currentRead.ok) currentRead = await loadSnapshotStrict();
+            if (!currentRead.ok) return false;
+            const current = currentRead.snapshot;
+            if (!matchesParkedSnapshotIdentity(current, runId, runtimeBindingId, strictIdentity)) {
+              options?.onIdentityMismatch?.();
+              return false;
+            }
+            return current.status === 'suspended' || current.status === 'canceled';
+          }
+        : undefined;
+    // `undefined`: the run's deadline closes it, or its store can't be named; either way it is still open.
+    return (
+      (await closeStoredSignalRun({
+        mastra,
+        runId,
+        input: context.input,
+        state: committed.state,
+        beforeClose: revalidateBeforeClose,
+        fence,
+        requireFencedMemory: strictIdentity !== undefined,
+      })) ?? false
+    );
+  } finally {
+    if (claimedFence) {
+      await claimedFence.settle(async () => {}).catch(() => {});
+    }
+  }
 }

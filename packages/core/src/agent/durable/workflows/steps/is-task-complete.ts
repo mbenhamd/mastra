@@ -5,7 +5,7 @@ import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { createStep } from '../../../../workflows/workflow';
 import { MessageList } from '../../../message-list';
 import { DurableAgentDefaults, DurableStepIds } from '../../constants';
-import { getBoundRunRegistryEntry, getLiveRunRequestContext } from '../../run-registry';
+import { getBoundRunRegistryEntry, getLiveRunRequestContext, getReusableRunRegistryEntry } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
 import type { SerializableDurableOptions } from '../../types';
 import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
@@ -55,8 +55,11 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
         state?: { scopeGrant?: unknown };
         backgroundTaskPending?: boolean;
         terminalToolResult?: unknown;
+        runAborted?: boolean;
+        deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
       };
       if (state.lastStepResult?.signalPreempted) return state;
+      if (state.runAborted === true || state.deadlineTimeout !== undefined) return state;
       const pubsub = (params as any)[PUBSUB_SYMBOL] as PubSub | undefined;
       const initData = getInitData() as {
         agentId?: string;
@@ -70,7 +73,10 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
       if (state.terminalToolResult) return state;
       if (initData.inputTripwire) return state;
 
-      const registryEntry = getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
+      // Validate binding first (throws on mismatch), then exclude untrusted unbound placeholders
+      // so two legacy unbound executions sharing `runId` never share cached completion policies.
+      getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
+      const registryEntry = getReusableRunRegistryEntry(state.runId, state.runtimeBindingId, mastra);
       let policy = registryEntry?.isTaskComplete;
       // Preparation and recovery always set the key. Without it this process
       // never saw the run's policy, so rebuild it from the persisted shadow.
@@ -147,7 +153,7 @@ export function createDurableIsTaskCompleteStep(defaultMaxSteps: number = Durabl
           if (!pubsub) return;
           const leaves = leavesOutputProcessorsToCaller(
             initData.options,
-            getBoundRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
+            getReusableRunRegistryEntry(state.runId, state.runtimeBindingId, mastra),
             params.requestContext,
             state.runId,
           );

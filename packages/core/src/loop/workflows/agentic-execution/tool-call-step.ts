@@ -2,7 +2,7 @@ import type { ToolSet } from '@internal/ai-sdk-v5';
 import { z } from 'zod/v4';
 import { stopGoalActivity } from '../../../agent/goal/activity';
 import { MemoryMessageRefs } from '../../../agent/message-list/memory-message-refs';
-import { startRunStep } from '../../../agent/run-lease-fence';
+import { RUN_LEASE_FENCE_SCOPE, startRunStep } from '../../../agent/run-lease-fence';
 import { resolveDeclineReason } from '../../../agent/tool-approval';
 import {
   createToolCallIdentityDigest,
@@ -562,7 +562,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       };
 
       const removeToolMetadata = async (
-        target: { toolCallId?: string; toolName: string; runId?: string },
+        target: { toolCallId?: string; toolName: string; runId?: string; messageId?: string },
         type: 'suspension' | 'approval',
       ): Promise<Record<string, any> | undefined> => {
         const { saveQueueManager, memoryConfig, threadId } = _internal || {};
@@ -586,6 +586,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         let matchedEntry: Record<string, any> | undefined;
         for (const message of messageList.get.all.db()) {
           if (message.role !== 'assistant') continue;
+          if (target.messageId !== undefined && message.id !== target.messageId) continue;
 
           let messageChanged = false;
           const metadata =
@@ -760,6 +761,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             settled as z.infer<typeof toolCallOutputSchema>,
             providerMetadata as ProviderMetadata | undefined,
             () => _internal?.generateId?.() ?? crypto.randomUUID(),
+            readScoped(scopeCtx, STEP_RESPONSE_MESSAGE_ID_KEY, 'stepResponseMessageId') as string | undefined,
           );
         if (processed) {
           try {
@@ -960,6 +962,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       let approvalGrant: { approval: ToolApprovalGrant } | undefined;
       let verifiedApprovedArgs: Record<string, unknown> | undefined;
       let resumeTargetToolCallId: string | undefined;
+      let resumeTargetMessageId: string | undefined;
       // Fork: the authenticated resume retires its metadata before execution, so the later
       // upstream #25491 ack sites read the entry cleared here.
       let retiredResumeEntry: Record<string, any> | undefined;
@@ -1171,6 +1174,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           const identityMatch = getStoredResumeIdentityMatch(stored, type);
           return {
             type,
+            messageId: message.id,
             // Delegated entries persist the OUTER resumable run under `runId` and
             // the delegate's inner suspended run under `delegatedRunId`. Resume
             // validation and the wrapper handoff both need the inner run, so
@@ -1565,9 +1569,37 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           // turn this provenance marker into resume authorization or a new approval envelope.
           verifiedApprovedArgs = structuredClone(args);
         }
-        const resumeTarget =
-          metadataToolCallId !== inputData.toolCallId ? { resumeTargetToolCallId: metadataToolCallId } : {};
+        const currentStepMessageId = readScoped(scopeCtx, STEP_RESPONSE_MESSAGE_ID_KEY, 'stepResponseMessageId') as
+          | string
+          | undefined;
+        const storedTargetMessageId = storedResumeMetadata?.messageId;
+        // Never bind `resumeTargetMessageId` to the current turn's own assistant message
+        // (including when a same-callId model resume suspended a second time and resumed via
+        // the workflow boundary, where `currentStepMessageId` is absent because llmExecutionStep
+        // was skipped): otherwise `applyBackgroundToolResult` would reserve the current message
+        // exclusively for `isTarget` and `persistDeniedApproval` would overwrite its denial.
+        const isFreshTurnSameCallIdResume =
+          !hasAuthoritativeWorkflowResumeData && isResumeToolCall && storedResumeMetadata?.originRunId !== runId;
+        const authenticatedTargetMessageId =
+          (isFreshTurnSameCallIdResume || metadataToolCallId !== inputData.toolCallId) &&
+          storedTargetMessageId !== undefined &&
+          storedTargetMessageId !== currentStepMessageId
+            ? storedTargetMessageId
+            : undefined;
+        const hasDistinctResumeTarget =
+          metadataToolCallId !== inputData.toolCallId ||
+          (isFreshTurnSameCallIdResume && authenticatedTargetMessageId !== undefined);
+        const resumeTarget: {
+          resumeTargetToolCallId?: string;
+          resumeTargetMessageId?: string;
+        } = hasDistinctResumeTarget
+          ? {
+              resumeTargetToolCallId: metadataToolCallId,
+              ...(authenticatedTargetMessageId ? { resumeTargetMessageId: authenticatedTargetMessageId } : {}),
+            }
+          : {};
         resumeTargetToolCallId = resumeTarget.resumeTargetToolCallId;
+        resumeTargetMessageId = resumeTarget.resumeTargetMessageId;
 
         // Check if approval is required
         // requireApproval can be:
@@ -1575,7 +1607,14 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         // - undefined (no approval needed)
         // If needsApprovalFn exists, evaluate it with the tool args and context
         if (isApprovalResumeData && approvalDecision.approved === false) {
-          await removeToolMetadata({ toolCallId: metadataToolCallId, toolName: inputData.toolName }, 'approval');
+          await removeToolMetadata(
+            {
+              toolCallId: metadataToolCallId,
+              toolName: inputData.toolName,
+              ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+            },
+            'approval',
+          );
 
           return publishDeclinedApproval({
             ...inputData,
@@ -1618,7 +1657,14 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           try {
             validation = await validateInput(editedArgs, { backgroundRemoval: 'truthy' });
           } finally {
-            await removeToolMetadata({ toolCallId: metadataToolCallId, toolName: inputData.toolName }, 'approval');
+            await removeToolMetadata(
+              {
+                toolCallId: metadataToolCallId,
+                toolName: inputData.toolName,
+                ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+              },
+              'approval',
+            );
           }
           if (validation.error !== undefined) {
             return {
@@ -1651,12 +1697,20 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
 
         if (isApprovalResumeData) {
           retiredResumeEntry = await removeToolMetadata(
-            { toolCallId: metadataToolCallId, toolName: inputData.toolName },
+            {
+              toolCallId: metadataToolCallId,
+              toolName: inputData.toolName,
+              ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+            },
             'approval',
           );
         } else if (isKnownSuspensionResume) {
           retiredResumeEntry = await removeToolMetadata(
-            { toolCallId: metadataToolCallId, toolName: inputData.toolName },
+            {
+              toolCallId: metadataToolCallId,
+              toolName: inputData.toolName,
+              ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+            },
             'suspension',
           );
         }
@@ -2308,7 +2362,11 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           } else if (!isAnyResume) {
             // Remove approval metadata since we're resuming (either approved or declined)
             const clearedApproval = await removeToolMetadata(
-              { toolCallId: metadataToolCallId, toolName: inputData.toolName },
+              {
+                toolCallId: metadataToolCallId,
+                toolName: inputData.toolName,
+                ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+              },
               'approval',
             );
             const ackedApproval = clearedApproval ?? retiredResumeEntry;
@@ -2322,7 +2380,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               return publishDeclinedApproval({
                 ...inputData,
                 args: identityArgs,
-                ...(metadataToolCallId !== inputData.toolCallId ? { resumeTargetToolCallId: metadataToolCallId } : {}),
+                ...resumeTarget,
                 approval: {
                   id: metadataToolCallId,
                   approved: false as const,
@@ -2381,6 +2439,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           abortSignal,
           runId,
           toolCallId: inputData.toolCallId,
+          [RUN_LEASE_FENCE_SCOPE]: options?.stepOwner ?? options?.abortSignal,
           // Agent tools receive the exact processor-adjusted prompt visible to the parent model.
           // Regular tools retain the input-only context expected by the AI SDK tool contract.
           messages: isAgentTool
@@ -2565,7 +2624,11 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         if ((!approvalGated || isAnyResume) && resumeData != null) {
           // Single-target retirement: always retire the authenticated effective target established
           // before lookup. Never retire an independently resolved other call.
-          const cleanupTarget = { toolCallId: metadataToolCallId, toolName: inputData.toolName };
+          const cleanupTarget = {
+            toolCallId: metadataToolCallId,
+            toolName: inputData.toolName,
+            ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+          };
           const cleanupType = resolvedSuspensionIdentity?.type ?? storedResumeMetadata?.type ?? 'suspension';
           const clearedEntry = (await removeToolMetadata(cleanupTarget, cleanupType)) ?? retiredResumeEntry;
           // Upstream #25491: model-supplied `resumeData` alone is not proof of a suspension;
@@ -2735,6 +2798,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               }
             };
 
+            let bgTaskSuspended = false;
             return {
               // Fork: lets the manager run a queued awaited nested dispatch inline
               // when its own ancestor holds the saturated reservation.
@@ -2747,11 +2811,17 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     abortSignal?: AbortSignal;
                     onProgress?: (chunk: BackgroundTaskProgressChunk) => Promise<void>;
                     suspend?: (data?: unknown, options?: SuspendOptions) => Promise<void>;
+                    isResume?: boolean;
                     resumeData?: unknown;
                     suspendedToolRunId?: string;
                     suspendPayload?: unknown;
                   },
                 ) => {
+                  const isBgTaskResume =
+                    bgTaskSuspended ||
+                    opts?.isResume === true ||
+                    opts?.resumeData !== undefined ||
+                    opts?.suspendPayload !== undefined;
                   if (typeof onBeforeToolExecution === 'function') {
                     let attemptDecision: 'allow' | 'deny' | void;
                     try {
@@ -2763,7 +2833,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                         // even when this attempt itself carries no resumeData —
                         // e.g. an approved call dispatched into background
                         // execution for the first time.
-                        isResume: isAnyResume || opts?.resumeData !== undefined,
+                        isResume: isAnyResume || isBgTaskResume,
                         policyDecision: toolPermissionPolicy,
                       });
                     } catch {
@@ -2790,6 +2860,15 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                       );
                     }
                   }
+                  const effectiveBgSuspendedToolRunId =
+                    opts?.suspendedToolRunId ?? (!isBgTaskResume ? toolOptions.suspendedToolRunId : undefined);
+                  const effectiveBgArgs =
+                    effectiveBgSuspendedToolRunId && bgArgs && typeof bgArgs === 'object'
+                      ? { ...bgArgs, suspendedToolRunId: effectiveBgSuspendedToolRunId }
+                      : bgArgs;
+                  const effectiveBgResumeContext = isBgTaskResume
+                    ? { resumeData: opts?.resumeData, suspendPayload: opts?.suspendPayload }
+                    : {};
                   // Override the agent loop's `suspend`/`resumeData` (which
                   // would suspend the AGENT run via tool-call-approval) with
                   // the bg-task workflow's, so calling `suspend()` from the
@@ -2800,7 +2879,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
                     abortSignal: opts?.abortSignal ?? options?.abortSignal,
                     execute: background =>
-                      resolvedTool.execute!(bgArgs, {
+                      resolvedTool.execute!(effectiveBgArgs, {
                         ...toolOptions,
                         isBackgroundTask: true,
                         background,
@@ -2811,16 +2890,16 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                           invocationKind: isAgentTool ? 'agent' : 'tool',
                           disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
                         },
-                        ...(opts?.resumeData !== undefined
-                          ? { resumeData: opts.resumeData, suspendPayload: opts.suspendPayload }
-                          : {}),
+                        ...effectiveBgResumeContext,
                         // Framework-resolved delegated run id recovered from persisted
                         // suspension state (#23739) — never the model-authored one.
-                        suspendedToolRunId: opts?.suspendedToolRunId,
+                        suspendedToolRunId: effectiveBgSuspendedToolRunId,
                         suspend: async (data?: unknown, options?: SuspendOptions) => {
                           await toolOptions.suspend?.(data, options);
                           parentStepSuspended = true;
-                          return opts?.suspend?.(data, options);
+                          const suspendResult = await opts?.suspend?.(data, options);
+                          if (opts?.suspend) bgTaskSuspended = true;
+                          return suspendResult;
                         },
                         outputWriter: async (chunk: any) => {
                           await opts?.onProgress?.(chunk);
@@ -2984,6 +3063,8 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     args: verifiedApprovedArgs ?? args,
                     messageList,
                     approvalGrant: approvalGrant as Record<string, unknown> | undefined,
+                    resumeTargetToolCallId,
+                    resumeTargetMessageId,
                     baseProviderMetadata,
                     transformForTranscript: async result => {
                       const transformCarrier = await applyToolPayloadTransformToChunk(
@@ -3323,6 +3404,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           error: serializeToolError(error),
           ...inputData,
           ...(resumeTargetToolCallId ? { resumeTargetToolCallId } : {}),
+          ...(resumeTargetMessageId ? { resumeTargetMessageId } : {}),
           ...(resumedFromSuspension ? { resumedFromSuspension: true as const } : {}),
           ...(approvalGrant ?? {}),
           ...(verifiedApprovedArgs ? { approvedArgs: verifiedApprovedArgs } : {}),

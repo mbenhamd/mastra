@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { extractExecutionFenceErrorId } from '../agent/durable/execution-fence';
 import { TOOL_PERMISSION_DENIED_ERROR_NAME } from '../agent/tool-permission-prefilter';
 import { resolveSuspendedToolRunId } from '../agent/utils';
 import { InternalSpans } from '../observability';
@@ -11,13 +12,17 @@ import { BACKGROUND_TASK_REQUIRES_PERMISSION_HOOK_KEY } from './types';
 import type { BackgroundTaskStatus } from './types';
 import {
   BACKGROUND_TASK_WORKFLOW_ID,
+  findErrorNameInCauseChain,
+  isBackgroundTaskAbortedError,
   nextAttemptStart,
   suspendEnvelope,
+  suspendedToolRunIdFromSuspendData,
   toolSuspendPayload,
-  unwrapSuspendData,
 } from './workflow-id';
 
-export { BACKGROUND_TASK_WORKFLOW_ID } from './workflow-id';
+const NON_RETRYABLE_AUTH_ERROR_NAMES = new Set(['FGADeniedError', TOOL_PERMISSION_DENIED_ERROR_NAME]);
+
+export { BACKGROUND_TASK_ABORTED_ERROR_NAME, BACKGROUND_TASK_WORKFLOW_ID } from './workflow-id';
 
 const inputSchema = z.object({ taskId: z.string() });
 
@@ -194,25 +199,28 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
         if (current?.status !== 'running' || current.ownerId !== manager.ownerId) {
           return { taskId, done: true };
         }
-        // Agent-as-tool delegations carry the nested sub-agent's runId in
-        // `suspendOptions.runId` (with `isAgentSuspend: true`), never in the
-        // suspend payload. The resume path below restores it from the step's
-        // persisted `suspendData.suspendedToolRunId`, so bridge it into the
-        // engine suspend data here. Keep the user-facing `suspendPayload`
-        // stored by the manager untouched — this only augments the internal snapshot.
-        const agentRunId =
-          suspendOptions?.isAgentSuspend && typeof suspendOptions.runId === 'string' ? suspendOptions.runId : undefined;
-        const engineData = !agentRunId
-          ? data
-          : data && typeof data === 'object'
-            ? { ...(data as Record<string, unknown>), suspendedToolRunId: agentRunId }
-            : { suspendedToolRunId: agentRunId };
+        // Delegated child executions (sub-agents, workflow wrappers, or custom
+        // delegating tools) carry the nested child's runId in `suspendOptions.runId`.
+        // Store it separately on the suspension envelope whenever it names a
+        // distinct child run so primitive, array, and object `data` payloads are
+        // preserved verbatim through resume and crash recovery.
+        const delegatedRunId =
+          typeof suspendOptions?.runId === 'string' &&
+          suspendOptions.runId.length > 0 &&
+          suspendOptions.runId !== taskId &&
+          suspendOptions.runId !== task.runId
+            ? suspendOptions.runId
+            : undefined;
         // Named by the attempt this step started (its claim's owner and
         // `startedAt`). Crash recovery restores only a suspension saved by the
         // attempt the task still names, so an answered or superseded one is
         // never asked again.
         return suspend(
-          suspendEnvelope(engineData, { ownerId: manager.ownerId, startedAt: task.startedAt?.getTime() ?? 0 }),
+          suspendEnvelope(
+            data,
+            { ownerId: manager.ownerId, startedAt: task.startedAt?.getTime() ?? 0 },
+            delegatedRunId,
+          ),
           suspendOptions as SuspendOptions,
         );
       };
@@ -224,7 +232,7 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
       }: {
         outcome: 'success' | 'retry' | 'failed' | 'cancelled' | 'timed_out';
         result?: unknown;
-        error?: { name?: string; message: string; stack?: string };
+        error?: { id?: string; name?: string; message: string; stack?: string };
       }) => {
         const currentTask = await storage.getTask(taskId);
         if (!currentTask) return { taskId, done: true };
@@ -327,7 +335,7 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
 
       let outcome: 'success' | 'retry' | 'failed' | 'cancelled' | 'timed_out';
       let attemptResult: unknown;
-      let attemptError: { name?: string; message: string; stack?: string } | undefined;
+      let attemptError: { id?: string; name?: string; message: string; stack?: string } | undefined;
       try {
         const args = { ...task.args };
         // Internal enqueue-time marker — never part of the tool's input.
@@ -335,10 +343,9 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
         // Suspended-tool run identity is framework-owned: drop any model-authored
         // value and restore only the id persisted in the suspension snapshot.
         delete args.suspendedToolRunId;
-        const suspendedToolRunId = resolveSuspendedToolRunId(
-          (unwrapSuspendData(suspendData) as { suspendedToolRunId?: unknown } | undefined)?.suspendedToolRunId,
-        );
-        if (resumeData !== undefined && suspendedToolRunId) {
+        const isTaskResume = suspendData !== undefined;
+        const suspendedToolRunId = resolveSuspendedToolRunId(suspendedToolRunIdFromSuspendData(suspendData));
+        if (isTaskResume && suspendedToolRunId) {
           args.suspendedToolRunId = suspendedToolRunId;
         }
         // The payload this task suspended with, so the resumed tool knows which
@@ -351,11 +358,13 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
             abortSignal: abortController.signal,
             onProgress,
             suspend: wrappedSuspend,
-            // On resume the runtime populates `resumeData`; undefined on
-            // the initial run.
+            // On resume the runtime sets `isResume: true` (even for payload-free
+            // `resume(taskId, undefined)`), alongside `resumeData` and the
+            // suspension snapshot's payload/run ID.
+            isResume: isTaskResume,
             resumeData,
-            suspendedToolRunId: resumeData !== undefined ? suspendedToolRunId : undefined,
-            suspendPayload: resumeData !== undefined ? suspendPayload : undefined,
+            suspendedToolRunId: isTaskResume ? suspendedToolRunId : undefined,
+            suspendPayload: isTaskResume ? suspendPayload : undefined,
           }),
         );
 
@@ -377,20 +386,57 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
           // Shutdown aborts are local process teardown, not task timeouts.
           manager.deregisterTaskContext(taskId);
           outcome = 'cancelled';
-        } else if (
-          abortController.signal.aborted ||
-          error?.message === 'Task cancelled' ||
-          error?.message?.startsWith('Task timed out after ')
-        ) {
-          outcome = 'timed_out';
-        } else if (error?.name === 'FGADeniedError' || error?.name === TOOL_PERMISSION_DENIED_ERROR_NAME) {
-          // Authorization denials are non-retryable — retrying cannot succeed
-          // and would just burn attempts before surfacing the denial.
-          outcome = 'failed';
-          attemptError = { name: error.name, message: error?.message ?? 'Authorization denied', stack: error?.stack };
+        } else if (isBackgroundTaskAbortedError(error)) {
+          // An awaited background task's foreground run cancelled while suspending:
+          // cancel the task cleanly without retrying side effects or invoking failure hooks.
+          const marked = await storage.updateTask(
+            taskId,
+            {
+              status: 'cancelled',
+              completedAt: new Date(),
+              ownerId: undefined,
+              leaseExpiresAt: undefined,
+            },
+            { expectedStatus: 'running', expectedOwnerId: manager.ownerId },
+          );
+          if (marked) {
+            const cancelledTask = await storage.getTask(taskId);
+            if (cancelledTask) await manager.publishLifecycleEvent('task.cancelled', cancelledTask);
+          }
+          manager.deregisterTaskContext(taskId);
+          outcome = 'cancelled';
         } else {
-          outcome = 'retry';
-          attemptError = { message: error?.message ?? 'Unknown error', stack: error?.stack };
+          const fenceErrorId = extractExecutionFenceErrorId(error);
+          const authErrorName = findErrorNameInCauseChain(error, NON_RETRYABLE_AUTH_ERROR_NAMES);
+          if (fenceErrorId) {
+            // Execution-fence loss is non-retryable and must retain its fence ID so awaiting
+            // durable steps recognize ownership loss even without local lease observation.
+            outcome = 'failed';
+            attemptError = {
+              id: fenceErrorId,
+              name: error?.name ?? 'RunFenceConflictError',
+              message: error?.message ?? 'Execution fenced',
+              stack: error?.stack,
+            };
+          } else if (
+            abortController.signal.aborted ||
+            error?.message === 'Task cancelled' ||
+            error?.message?.startsWith('Task timed out after ')
+          ) {
+            outcome = 'timed_out';
+          } else if (authErrorName) {
+            // Authorization denials are non-retryable — retrying cannot succeed
+            // and would just burn attempts before surfacing the denial.
+            outcome = 'failed';
+            attemptError = {
+              name: authErrorName,
+              message: error?.message ?? 'Authorization denied',
+              stack: error?.stack,
+            };
+          } else {
+            outcome = 'retry';
+            attemptError = { message: error?.message ?? 'Unknown error', stack: error?.stack };
+          }
         }
       } finally {
         clearTimeout(timeoutHandle);

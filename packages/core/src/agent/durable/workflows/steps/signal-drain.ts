@@ -6,7 +6,7 @@ import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { createStep } from '../../../../workflows/workflow';
 import { ensureRemoteAbortListener } from '../../abort-transport';
 import { DurableStepIds } from '../../constants';
-import { getBoundRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getReusableRunRegistryEntry } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
 import { createRunMessageList } from '../../utils/run-message-list';
 
@@ -38,16 +38,27 @@ export function createDurableSignalDrainStep() {
     execute: async params => {
       const { inputData, getInitData } = params;
       const execOutput = inputData as Record<string, any>;
-      const initData = getInitData<{ runId: string; runtimeBindingId?: string; inputTripwire?: unknown }>();
-      if (initData.inputTripwire) return execOutput;
-      const { runId, runtimeBindingId } = initData;
+      if (execOutput.stepResult?.signalPreempted && !execOutput.stepResult.isContinued) return execOutput;
+      if (execOutput.runAborted === true || execOutput.deadlineTimeout !== undefined) return execOutput;
+      const initData = getInitData<{
+        runId: string;
+        agentId?: string;
+        runtimeBindingId?: string;
+        inputTripwire?: unknown;
+        runAborted?: boolean;
+        deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
+      }>();
+      if (initData.inputTripwire || initData.runAborted === true || initData.deadlineTimeout !== undefined) {
+        return execOutput;
+      }
+      const { runId, agentId, runtimeBindingId } = initData;
       const mastra = params.mastra as Mastra | undefined;
       getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
       const pubsub = (params as any)[PUBSUB_SYMBOL] as PubSub | undefined;
       // Fork: only a bound run hears bound aborts here; an unbound run listens from its model and tool steps.
       if (pubsub && runtimeBindingId) {
         try {
-          await ensureRemoteAbortListener(pubsub, runId, runtimeBindingId, mastra);
+          await ensureRemoteAbortListener(pubsub, runId, runtimeBindingId, mastra, undefined, agentId);
         } catch (error) {
           mastra?.getLogger?.()?.warn?.('Failed to subscribe to cross-process abort requests', {
             runId,
@@ -55,7 +66,7 @@ export function createDurableSignalDrainStep() {
           });
         }
       }
-      const registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, mastra);
+      const registryEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra);
       if (!registryEntry?.drainPendingSignals) return execOutput;
 
       try {

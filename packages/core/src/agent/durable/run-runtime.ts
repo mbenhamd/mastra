@@ -41,7 +41,7 @@ import { CONSUMED_SIGNAL_IDS_KEY, closeStoredSignalRun } from './stored-signal-d
 import { createRunGenerationFilter, emitAbortEvent, emitErrorEvent } from './stream-adapter';
 import type { DurableStreamAdapterOptions } from './stream-adapter';
 import type { AgentStreamEvent, DurableAgenticWorkflowInput, RunRegistryEntry } from './types';
-import { deadlineMessageListState, runDurableDeadlineOutputPass, transcriptSignalIds } from './workflows/finalize-run';
+import { deadlineMessageListState, runDurableDeadlineOutputPass } from './workflows/finalize-run';
 import { hydrateMessageListState, loadMessageListStateForResume } from './workflows/shared/message-list-state';
 
 /**
@@ -70,6 +70,22 @@ export interface DurableRunRuntimeOptions {
 
 export type DurableRunOutcome = { status?: string; error?: Error; state?: unknown; ran?: boolean };
 
+/**
+ * Deduplication and barrier key for a canceled parked execution.
+ * Uses `runtimeBindingId` for bound executions and `(runId, executionGeneration)` for legacy
+ * unbound executions so two sequential unbound executions sharing `runId` never suppress each
+ * other's terminal publication.
+ */
+export function canceledRunExecutionKey(
+  runId: string,
+  runtimeBindingId: string | undefined,
+  executionGeneration?: string,
+): string {
+  if (runtimeBindingId !== undefined) return runtimeBindingId;
+  if (executionGeneration !== undefined) return `${runId}\0gen:${executionGeneration}`;
+  return runId;
+}
+
 export interface DurableRunHooks {
   emitError(runId: string, error: Error, generation?: number, thread?: 'end' | 'none'): Promise<void>;
   settleExecution(runId: string, fence: ExecutionFence | undefined, outcome: DurableRunOutcome): Promise<void>;
@@ -97,6 +113,12 @@ export class DurableRunRuntime {
   readonly #unverifiedReaderFences = new WeakSet<ExecutionFence>();
   /** Canceled parked runs whose abort terminal this process already published. */
   readonly #canceledRunTerminals = new Set<string>();
+  /** Abort terminals currently being published, keyed by execution binding. */
+  readonly #canceledRunTerminalPublications = new Map<string, Promise<void>>();
+  /** Runs whose abort terminal this process published after it had released them, and with them their topics. */
+  readonly #abortsOnReleasedTopics = new Set<string>();
+  /** Topic cleanup operations currently removing a released run's abort marker. */
+  readonly #releasedAbortTopicCleanups = new Map<string, Promise<void>>();
   readonly #recoveryAttempts = new Map<string, Promise<unknown>>();
 
   constructor(options: DurableRunRuntimeOptions) {
@@ -151,39 +173,116 @@ export class DurableRunRuntime {
    * the approval. Only the call that won the cancel publishes. A failed publish does
    * not undo the abort: the cancel is already stored, and a refused resume on this
    * server retries the publish.
+   * @param runtimeBindingId - The canceled execution, when known: a later run that reuses the id has its own abort
    * @param aroundPublish - Runs the publish, so a produced thread stream gets the abort before it and its end after it
    */
-  async announceCanceledRun(runId: string, pubsub: PubSub, aroundPublish?: TerminalPublishWrapper): Promise<void> {
+  async announceCanceledRun(
+    runId: string,
+    runtimeBindingId: string | undefined,
+    pubsub: PubSub,
+    aroundPublish?: TerminalPublishWrapper,
+    generation?: number,
+    executionGeneration?: string,
+  ): Promise<void> {
     try {
-      await this.publishCanceledRunTerminal(runId, pubsub, aroundPublish);
+      await this.publishCanceledRunTerminal(
+        runId,
+        runtimeBindingId,
+        pubsub,
+        aroundPublish,
+        generation,
+        executionGeneration,
+      );
     } catch (error) {
       this.#mastra?.getLogger?.()?.warn?.(`Failed to publish the abort of canceled run ${runId}`, { runId, error });
     }
   }
 
   /**
-   * Publish the abort terminal of a canceled run once per process. Reserved before the
-   * publish, so concurrent callers publish once; released if the publish fails, so the
-   * next caller retries it.
+   * Concurrent callers share the abort publication so none can delete the canceled run
+   * and free its ID while its terminal is still in flight. A failed publish can be retried.
    * @param aroundPublish - Runs the publish, so a produced thread stream gets the abort before it and its end after it
+   * @param generation - Claim generation to tag the abort event with so a newer execution's reader drops a delayed abort
+   * @param executionGeneration - Persisted execution generation for legacy unbound executions so sequential runs sharing `runId` stay distinct
    */
   async publishCanceledRunTerminal(
     runId: string,
+    runtimeBindingId: string | undefined,
     pubsub: PubSub,
     aroundPublish?: TerminalPublishWrapper,
+    generation?: number,
+    executionGeneration?: string,
   ): Promise<void> {
-    if (this.#canceledRunTerminals.has(runId)) return;
-    this.#canceledRunTerminals.add(runId);
-    if (this.#canceledRunTerminals.size > 1000) {
-      this.#canceledRunTerminals.delete(this.#canceledRunTerminals.values().next().value!);
-    }
-    try {
+    const execution = canceledRunExecutionKey(runId, runtimeBindingId, executionGeneration);
+    if (this.#canceledRunTerminals.has(execution)) return;
+    const inFlight = this.#canceledRunTerminalPublications.get(execution);
+    if (inFlight) return inFlight;
+
+    const publication = Promise.resolve().then(async () => {
       const data = { steps: [], text: '' };
-      const publish = () => emitAbortEvent(pubsub, runId, data);
-      await (aroundPublish ? aroundPublish(publish, { type: AgentStreamEventTypes.ABORT, runId, data }) : publish());
-    } catch (error) {
-      this.#canceledRunTerminals.delete(runId);
-      throw error;
+      const publish = () => emitAbortEvent(pubsub, runId, data, generation);
+      await (aroundPublish
+        ? aroundPublish(publish, {
+            type: AgentStreamEventTypes.ABORT,
+            runId,
+            data,
+            ...(generation !== undefined ? { generation } : {}),
+          })
+        : publish());
+      if (!this.registry.get(runId) && !getRunRegistryEntry(runId, this.#mastra)) {
+        this.#abortsOnReleasedTopics.add(runId);
+        if (this.#abortsOnReleasedTopics.size > 1000) {
+          this.#abortsOnReleasedTopics.delete(this.#abortsOnReleasedTopics.values().next().value!);
+        }
+      }
+    });
+    this.#canceledRunTerminalPublications.set(execution, publication);
+    try {
+      await publication;
+      this.#canceledRunTerminals.add(execution);
+      if (this.#canceledRunTerminals.size > 1000) {
+        this.#canceledRunTerminals.delete(this.#canceledRunTerminals.values().next().value!);
+      }
+    } finally {
+      this.#canceledRunTerminalPublications.delete(execution);
+    }
+  }
+
+  /**
+   * Returns any in-flight abort terminal publication for `(runId, runtimeBindingId, executionGeneration)`
+   * so concurrent deletion paths can wait for it before freeing the run ID.
+   */
+  pendingCanceledRunTerminal(
+    runId: string,
+    runtimeBindingId: string | undefined,
+    executionGeneration?: string,
+  ): Promise<void> | undefined {
+    return this.#canceledRunTerminalPublications.get(
+      canceledRunExecutionKey(runId, runtimeBindingId, executionGeneration),
+    );
+  }
+
+  /**
+   * Clear the abort of an ended run from the topic a new run with its id is about to use. A run's topic is cleared
+   * when the run is released, so an abort published after that stays, and the new run would read it as its own end.
+   */
+  async clearAbortOfReleasedRun(runId: string): Promise<void> {
+    if (!this.#abortsOnReleasedTopics.has(runId)) return;
+    const inFlight = this.#releasedAbortTopicCleanups.get(runId);
+    if (inFlight) return inFlight;
+    const { pubsub } = this.#executionStreamBus.forRun(this.#agent.__usesSharedRunLog());
+    // Record the in-flight deletion before calling the transport, even if it re-enters.
+    const cleanup = Promise.resolve().then(async () => {
+      await pubsub.clearTopicOrThrow(AGENT_STREAM_TOPIC(runId));
+      this.#abortsOnReleasedTopics.delete(runId);
+    });
+    this.#releasedAbortTopicCleanups.set(runId, cleanup);
+    try {
+      await cleanup;
+    } finally {
+      if (this.#releasedAbortTopicCleanups.get(runId) === cleanup) {
+        this.#releasedAbortTopicCleanups.delete(runId);
+      }
     }
   }
 
@@ -314,11 +413,16 @@ export class DurableRunRuntime {
    * memory writes fail the same way. Warns about a memory store that can't
    * fence when the run is being recovered, or when recovery is automatic.
    */
-  async coverMemory(fence: ExecutionFence, requestContext: RequestContext, recovering = false): Promise<void> {
+  async coverMemory(
+    fence: ExecutionFence,
+    requestContext: RequestContext,
+    recovering = false,
+    resolvedMemory?: { value: Awaited<ReturnType<DurableRunAgent['getMemory']>> },
+  ): Promise<void> {
     if (fence.generation === undefined) return;
     let store: MemoryStorage | undefined;
     try {
-      const memory = await this.#agent.getMemory({ requestContext });
+      const memory = resolvedMemory ? resolvedMemory.value : await this.#agent.getMemory({ requestContext });
       store = memory ? await memory.storage.getStore('memory') : undefined;
     } catch (error) {
       this.#logger.warn(`[DurableAgent] run ${fence.runId}: memory is not fenced, failed to resolve its store`, {
@@ -326,6 +430,15 @@ export class DurableRunRuntime {
         error,
       });
     }
+    await this.coverMemoryStore(fence, store, recovering);
+  }
+
+  /**
+   * Raise a specific already-resolved memory store to `fence`'s claim (no redundant store
+   * resolution and no swallowed resolution errors).
+   */
+  async coverMemoryStore(fence: ExecutionFence, store: MemoryStorage | undefined, recovering = false): Promise<void> {
+    if (fence.generation === undefined) return;
     if (recovering || this.#mastra?.recoveryConfig?.durableAgents === 'auto') {
       await this.#engine.warnIfUnfenced(store, 'memory', this.#guardrailLogger);
     }
@@ -729,11 +842,10 @@ export class DurableRunRuntime {
         // deadline replaced are rejected; this one writes under the replacement. Saves upsert by ID.
         // Like the finish step, memory is saved before the caller sees the run end.
         this.#runInputs.delete(fence!);
-        // The signals the deadline saves, chosen with the transcript. Nothing is chosen when the save fails before.
-        // When the save itself fails, the turn's unsaved input and response are dropped and the close deletes these
-        // signals with them, as for any failed run: back in pending they would reach a turn after the dropped one.
-        let savedSignalIds: string[] = [];
-        deadlineSave = (async () => {
+        // A step the deadline interrupted can hold signals absent from its last saved state.
+        // Leave the close to the deadline so that a failed or skipped save returns those rows to pending.
+        if (runInput.signalsStored) runInputEntry.deadlineClosesStoredSignals = true;
+        const saving = (async () => {
           // A tool the deadline aborted still gets its grace window to return; wait (bounded) so its step can be saved.
           await settledOrElapsed(
             new Promise<void>(resolve => whenRunStepsSettle(runInputEntry, resolve)),
@@ -741,8 +853,7 @@ export class DurableRunRuntime {
           );
           const deadlineSpan = runInputEntry.resumeAgentSpan ?? runInputEntry.agentSpan;
           const saved = deadlineMessageListState(runInputEntry, runInput.messageListState);
-          if (runInput.signalsStored) savedSignalIds = transcriptSignalIds(saved.messageListState);
-          await runDurableDeadlineOutputPass({
+          return runDurableDeadlineOutputPass({
             runId,
             initData: runInput,
             ...saved,
@@ -754,25 +865,32 @@ export class DurableRunRuntime {
           });
         })().catch(saveError => {
           this.#logger.warn(`Failed to save run ${runId} at its total deadline`, { runId, error: saveError });
+          return [];
         });
-        if (runInput.signalsStored) {
-          // The step the deadline cut off took signals its saved state doesn't list, and steps may still take some
-          // after the transcript is chosen. Only this close knows what reached memory, so the run's other endings
-          // here leave the close to it.
-          runInputEntry.deadlineClosesStoredSignals = true;
-          deadlineSave = deadlineSave.then(() =>
-            closeStoredSignalRun({
-              mastra: this.#mastra,
-              runId,
-              input: runInput,
-              deadline: true,
-              // The signals the save holds are settled, and every other row the run claimed is pending again.
-              state: () => ({ [CONSUMED_SIGNAL_IDS_KEY]: savedSignalIds }),
-            }),
-          );
-        }
+        deadlineSave = runInput.signalsStored
+          ? saving.then(consumedIds =>
+              closeStoredSignalRun({
+                mastra: this.#mastra,
+                runId,
+                input: runInput,
+                deadline: true,
+                state: { [CONSUMED_SIGNAL_IDS_KEY]: consumedIds },
+              }),
+            )
+          : saving;
         // Saved before the caller sees the run end, unless the store hangs: the deadline must still surface.
         await settledOrElapsed(deadlineSave, DEADLINE_SAVE_WAIT_MS);
+      } else if (runInput?.signalsStored && runInputEntry?.tripwire) {
+        this.#runInputs.delete(fence!);
+        runInputEntry.deadlineClosesStoredSignals = true;
+        deadlineSave = closeStoredSignalRun({
+          mastra: this.#mastra,
+          runId,
+          input: runInput,
+          deadline: true,
+          state: { [CONSUMED_SIGNAL_IDS_KEY]: [] },
+        });
+        if (deadlineSave) await settledOrElapsed(deadlineSave, DEADLINE_SAVE_WAIT_MS);
       }
       // A run that failed or was canceled here never reaches the finish step's close; its workers' settle would
       // close it with the state it ended with, and so does this one. A run whose start or resume threw, a
@@ -791,6 +909,9 @@ export class DurableRunRuntime {
       }
       // The observable deadline must not wait for snapshot I/O.
       if (error) await reportError(error);
+      if (runInput?.runtimeBindingId && this.#agent.__usesSharedRunLog()) {
+        await this.#engine.deleteTimedOutIteration(runId, runInput.runtimeBindingId);
+      }
       if (finished) await this.#hooks.deleteRunSnapshots(runId);
       // Final runs no longer need abort listeners; suspended runs keep theirs for resume.
       if (finished) await releaseRemoteAbortListener(runId, this.#mastra);

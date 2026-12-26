@@ -1,7 +1,21 @@
 import type { CreatedAgentSignal } from './signals';
 
+export type PreRunSignalDisposition = 'deliver' | 'discard';
+
+/** Tracks an in-flight remote run-scoped insert so retirement marks it without bounded LRU eviction. */
+export type PendingRemoteRunScopedInsert = {
+  readonly key: string;
+  readonly ownerKey: string;
+  retired: boolean;
+};
+
 /** A sender waiting for a reserved run to decide where the signal it queued for that run goes. */
-type PreRunSignalWaiter = { resolve: () => void; reject: (error: unknown) => void; settled: Promise<void> };
+type PreRunSignalWaiter = {
+  signal: CreatedAgentSignal;
+  resolve: (disposition: PreRunSignalDisposition) => void;
+  reject: (error: unknown) => void;
+  settled: Promise<PreRunSignalDisposition>;
+};
 
 /**
  * What a thread runtime keeps in memory about signals kept in storage: runs
@@ -13,9 +27,9 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
   /** Remote runs whose registration said they keep their signals in storage, so a sender here may store for them. */
   const remoteStoredRunIds = new Set<string>();
   /**
-   * Per reserved run id, by signal id, senders whose answer waits for the
-   * signal they queued for that run to reach its store, until the run
-   * registers or ends.
+   * Per reserved run id, by signal id, senders whose answer waits until that
+   * run takes the signal they queued for it: when it registers, or when the
+   * signal reached its store.
    */
   const preRunSignalWaiters = new Map<string, Map<string, PreRunSignalWaiter>>();
   /** Per thread key, the last storage-backed run of this process that ended there, with the lease owner it held. */
@@ -36,12 +50,35 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
    * run instead of starting another follow-up.
    */
   const followUpInputs = new Map<string, Set<string>>();
+  /** Per thread key, stored signals that belong to one run (`ifActive.expireWithRun`), with owner and locality. */
+  const runScoped = new Map<string, Map<string, { ownerKey: string; remote: boolean }>>();
+  /**
+   * Currently in-flight remote run-scoped inserts, tracked for their exact async lifetime rather than
+   * a bounded historical LRU. Retiring a remote execution marks every matching in-flight insert as
+   * retired regardless of how many other executions subsequently retire, and never poisons future
+   * live resumes of the same execution binding.
+   */
+  const pendingRemoteInserts = new Set<PendingRemoteRunScopedInsert>();
 
   const settlePreRunWaiters = (runId: string): void => {
     const waiters = preRunSignalWaiters.get(runId);
     if (!waiters) return;
     preRunSignalWaiters.delete(runId);
-    for (const waiter of waiters.values()) waiter.resolve();
+    for (const waiter of waiters.values()) waiter.resolve('deliver');
+  };
+
+  const failPreRunWaiters = (
+    runId: string,
+    error: unknown,
+    keeps: (signal: CreatedAgentSignal) => boolean = () => false,
+  ): void => {
+    const waiters = preRunSignalWaiters.get(runId);
+    if (!waiters) return;
+    preRunSignalWaiters.delete(runId);
+    for (const waiter of waiters.values()) {
+      if (keeps(waiter.signal)) waiter.resolve('deliver');
+      else waiter.reject(error);
+    }
   };
 
   return {
@@ -62,25 +99,25 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
     },
 
     /**
-     * A promise for a sender that queued `signalId` for the reserved run
+     * A promise for a sender that queued `signal` for the reserved run
      * `runId`, settled through the run's waiters. Rejections are handled, since
      * a sender whose reservation lost never reads it. A sender repeating an id
      * that already waits shares its promise: storage keeps one row per id, so
      * the first copy's insert answers both.
      */
-    preRunInsertWaiter(runId: string, signalId: string): Promise<void> {
+    preRunInsertWaiter(runId: string, signal: CreatedAgentSignal): Promise<PreRunSignalDisposition> {
       const waiters = preRunSignalWaiters.get(runId) ?? new Map<string, PreRunSignalWaiter>();
       preRunSignalWaiters.set(runId, waiters);
-      const waiting = waiters.get(signalId);
+      const waiting = waiters.get(signal.id);
       if (waiting) return waiting.settled;
-      let resolve!: () => void;
+      let resolve!: (disposition: PreRunSignalDisposition) => void;
       let reject!: (error: unknown) => void;
-      const settled = new Promise<void>((res, rej) => {
+      const settled = new Promise<PreRunSignalDisposition>((res, rej) => {
         resolve = res;
         reject = rej;
       });
       void settled.catch(() => {});
-      waiters.set(signalId, { resolve, reject, settled });
+      waiters.set(signal.id, { signal, resolve, reject, settled });
       return settled;
     },
 
@@ -99,13 +136,20 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
           return waiter;
         },
         resolveRest(): void {
-          for (const waiter of waiters?.values() ?? []) waiter.resolve();
+          for (const waiter of waiters?.values() ?? []) waiter.resolve('deliver');
         },
       };
     },
 
-    /** Releases the senders still waiting on `runId`'s decision: the run registered or ended. */
+    /** Releases the senders still waiting on `runId`: the run registered, or its input went where they were told. */
     settlePreRunWaiters,
+
+    /**
+     * Fails the senders still waiting on `runId`, a run that ended before it
+     * took their signals, so each can send its signal again. A signal `keeps`
+     * accepts still waits for the thread's next run, so its sender is released.
+     */
+    failPreRunWaiters,
 
     /**
      * Remembers `run` as the thread's last storage-backed run that ended here,
@@ -215,15 +259,90 @@ export function createStoredRunSignals<T>(maxEndedRuns = 1000) {
       followUpInputs.get(key)?.delete(signalId);
     },
 
-    /** Settles every waiter, then forgets everything. */
+    /** Registers an in-flight remote run-scoped insert so owner retirement marks it retired before its ack arrives. */
+    beginRemoteRunScopedInsert(key: string, ownerKey: string): PendingRemoteRunScopedInsert {
+      const token: PendingRemoteRunScopedInsert = { key, ownerKey, retired: false };
+      pendingRemoteInserts.add(token);
+      return token;
+    },
+
+    /** Completes tracking of an in-flight remote run-scoped insert. */
+    endRemoteRunScopedInsert(token: PendingRemoteRunScopedInsert | undefined): void {
+      if (token) pendingRemoteInserts.delete(token);
+    },
+
+    /** Notes that the stored signal expires with the execution `ownerKey`. Returns `false` if its remote insert was retired while in flight. */
+    noteRunScoped(
+      key: string,
+      signalId: string,
+      ownerKey: string,
+      remote = false,
+      insertToken?: PendingRemoteRunScopedInsert,
+    ): boolean {
+      if (remote && insertToken?.retired) {
+        return false;
+      }
+      const ids = runScoped.get(key) ?? new Map<string, { ownerKey: string; remote: boolean }>();
+      ids.set(signalId, { ownerKey, remote });
+      runScoped.set(key, ids);
+      return true;
+    },
+
+    /** Drops sender-side run-scoped tracking entries for an execution that terminated remotely and retires any in-flight inserts for it. */
+    forgetRunScopedOwner(key: string, ownerKey: string): void {
+      for (const token of pendingRemoteInserts) {
+        if (token.key === key && token.ownerKey === ownerKey) {
+          token.retired = true;
+        }
+      }
+      const ids = runScoped.get(key);
+      if (!ids) return;
+      for (const [id, entry] of ids) {
+        if (entry.ownerKey === ownerKey) ids.delete(id);
+      }
+      if (!ids.size && runScoped.get(key) === ids) runScoped.delete(key);
+    },
+
+    /** Forget expired rows only once storage has canceled them or confirmed they are no longer pending. */
+    async cancelExpired(
+      key: string,
+      endedOwnerKey: string,
+      activeOwnerKey: string | undefined,
+      cancel: (ids: string[]) => Promise<string[]>,
+    ): Promise<string[]> {
+      const ids = runScoped.get(key);
+      if (!ids) return [];
+      // A local entry belongs to a run in this process: if it matches the ended owner or does not match
+      // the thread's current active owner, it is safe to cancel. A remote entry was stored on behalf of
+      // an execution in another process whose active status may be unobserved here: cancel it only when
+      // that exact remote owner ended, never merely because local active ownership is absent or different.
+      const expired = [...ids].filter(([, entry]) =>
+        entry.remote
+          ? entry.ownerKey === endedOwnerKey
+          : entry.ownerKey === endedOwnerKey || entry.ownerKey !== activeOwnerKey,
+      );
+      if (!expired.length) return [];
+
+      const dropped = await cancel(expired.map(([id]) => id));
+      for (const [id, entry] of expired) {
+        if (ids.get(id) === entry) ids.delete(id);
+      }
+      if (!ids.size && runScoped.get(key) === ids) runScoped.delete(key);
+      return dropped;
+    },
+
+    /** Fails every waiter, then forgets everything. */
     clear(): void {
       remoteStoredRunIds.clear();
-      for (const runId of [...preRunSignalWaiters.keys()]) settlePreRunWaiters(runId);
+      const cleared = new Error('The thread runtime was cleared before the run took this signal');
+      for (const runId of [...preRunSignalWaiters.keys()]) failPreRunWaiters(runId, cleared);
       endedRuns.clear();
       writes.clear();
       rowTimes.clear();
       endOfRunChecks.clear();
       followUpInputs.clear();
+      runScoped.clear();
+      pendingRemoteInserts.clear();
     },
   };
 }

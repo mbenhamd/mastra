@@ -12,6 +12,7 @@ import type {
 import type { MastraPrimitives, MastraUnion } from '../action';
 export type { MastraPrimitives, MastraUnion };
 import type { MastraDBMessage } from '../agent/message-list';
+import type { RUN_LEASE_FENCE_SCOPE } from '../agent/run-lease-fence';
 import type { ActorSignal } from '../auth/ee';
 import type { BackgroundTaskAdoptionContext, ToolBackgroundConfig } from '../background-tasks';
 import type { MastraBrowser } from '../browser/browser';
@@ -511,6 +512,8 @@ export type MastraToolInvocationOptions = ToolInvocationOptions &
     isBackgroundTask?: boolean;
     /** Process-local lifecycle bridge for an operation adopted by the background task. */
     background?: BackgroundTaskAdoptionContext;
+    /** Internal runtime/execution scope for per-runtime lease-fence verification. */
+    [RUN_LEASE_FENCE_SCOPE]?: object;
   };
 
 /**

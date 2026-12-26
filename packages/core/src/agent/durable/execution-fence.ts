@@ -31,7 +31,12 @@ import type { RunScope, RunScopeKey } from '../../mastra/run-scope';
 import { RequestContext } from '../../request-context';
 import type { MemoryStorage } from '../../storage/domains/memory/base';
 import type { WorkflowsStorage } from '../../storage/domains/workflows/base';
-import { isRunFenceConflictError, matchesRunFence, runOutsideRunFenceScope } from '../../storage/run-fencing';
+import {
+  isRunFenceConflictError,
+  matchesRunFence,
+  RUN_FENCE_CONFLICT_ERROR_ID,
+  runOutsideRunFenceScope,
+} from '../../storage/run-fencing';
 import type { RunFence, RunFenceScope } from '../../storage/run-fencing';
 import { PUBSUB_SYMBOL } from '../../workflows/constants';
 import { MASTRA_DURABLE_EXECUTIONS_KEY } from '../request-context-snapshot';
@@ -218,15 +223,22 @@ function runActiveError(args: {
  * `id` so serialized errors from the evented engine and wrappers such as the
  * nested-workflow `MastraNonRetryableError` match too.
  */
-export function isExecutionFenceError(error: unknown): boolean {
-  if (isRunFenceConflictError(error)) return true;
+export function extractExecutionFenceErrorId(error: unknown): string | undefined {
   let current: unknown = error;
-  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth++) {
-    const id = (current as { id?: unknown }).id;
-    if (typeof id === 'string' && Object.hasOwn(EXECUTION_LOSS_MESSAGES, id)) return true;
+  for (let depth = 0; depth < 8 && current && typeof current === 'object'; depth++) {
+    const { id, code } = current as { id?: unknown; code?: unknown };
+    if (id === RUN_FENCE_CONFLICT_ERROR_ID || code === RUN_FENCE_CONFLICT_ERROR_ID) {
+      return RUN_FENCE_CONFLICT_ERROR_ID;
+    }
+    if (typeof id === 'string' && Object.hasOwn(EXECUTION_LOSS_MESSAGES, id)) return id;
     current = (current as { cause?: unknown }).cause;
   }
-  return false;
+  return undefined;
+}
+
+export function isExecutionFenceError(error: unknown): boolean {
+  if (isRunFenceConflictError(error)) return true;
+  return extractExecutionFenceErrorId(error) !== undefined;
 }
 
 export function executionLeaseKey(agentId: string, runId: string): string {

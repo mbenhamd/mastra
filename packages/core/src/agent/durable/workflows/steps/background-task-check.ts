@@ -6,7 +6,7 @@ import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { createStep } from '../../../../workflows/workflow';
 import { ensureRemoteAbortListener } from '../../abort-transport';
 import { DurableStepIds } from '../../constants';
-import { getBoundRunRegistryEntry } from '../../run-registry';
+import { getBoundRunRegistryEntry, getReusableRunRegistryEntry } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
 import type { SerializableDurableOptions } from '../../types';
 import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
@@ -56,6 +56,7 @@ export function createDurableBackgroundTaskCheckStep() {
       const pubsub = (params as any)[PUBSUB_SYMBOL] as PubSub | undefined;
       const typedInput = inputData as Record<string, any>;
       if (typedInput.stepResult?.signalPreempted && !typedInput.stepResult.isContinued) return typedInput;
+      if (typedInput.runAborted === true || typedInput.deadlineTimeout !== undefined) return typedInput;
 
       const initData = getInitData<{
         runId: string;
@@ -65,8 +66,12 @@ export function createDurableBackgroundTaskCheckStep() {
         options?: Pick<SerializableDurableOptions, 'skipBgTaskWait' | 'callOutputProcessors'>;
         state?: { threadId?: string; resourceId?: string };
         inputTripwire?: unknown;
+        runAborted?: boolean;
+        deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
       }>();
-      if (initData.inputTripwire) return typedInput;
+      if (initData.inputTripwire || initData.runAborted === true || initData.deadlineTimeout !== undefined) {
+        return typedInput;
+      }
       const { runId, runtimeBindingId, agentId } = initData;
       const registryEntryBeforeAbortListener = getBoundRunRegistryEntry(runId, runtimeBindingId, params.mastra);
       if (
@@ -85,7 +90,7 @@ export function createDurableBackgroundTaskCheckStep() {
       // Fork: only a bound run hears bound aborts here; an unbound run listens from its model and tool steps.
       if (pubsub && runtimeBindingId) {
         try {
-          await ensureRemoteAbortListener(pubsub, runId, runtimeBindingId, params.mastra);
+          await ensureRemoteAbortListener(pubsub, runId, runtimeBindingId, params.mastra, undefined, agentId);
         } catch (error) {
           params.mastra?.getLogger?.()?.warn?.('Failed to subscribe to cross-process abort requests', {
             runId,
@@ -94,7 +99,7 @@ export function createDurableBackgroundTaskCheckStep() {
         }
       }
 
-      const registryEntry = getBoundRunRegistryEntry(runId, runtimeBindingId, params.mastra);
+      const registryEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, params.mastra);
       const bgManager = registryEntry?.backgroundTaskManager;
       const waitTimeoutMs = registryEntry?.backgroundTasksConfig?.waitTimeoutMs ?? bgManager?.config?.waitTimeoutMs;
 

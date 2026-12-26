@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { Memory } from '../../../../../memory/src';
 import { EventEmitterPubSub } from '../../../events/event-emitter';
+import { resolveLeaseProvider } from '../../../events/pubsub';
 import type { Event, EventCallback, SubscribeOptions } from '../../../events/types';
 import { Mastra } from '../../../mastra';
 import type { MastraMemory } from '../../../memory/memory';
@@ -28,12 +29,14 @@ import {
   AGENT_LEASE_RENEW_INTERVAL_MS as AGENT_THREAD_LEASE_RENEW_INTERVAL_MS,
   AGENT_LEASE_TTL_MS as AGENT_THREAD_LEASE_TTL_MS,
 } from '../../run-ownership';
-import { createSignal } from '../../signals';
+import { createSignal, mastraDBMessageToSignal } from '../../signals';
+import { expireRowWithRun } from '../../stored-signals';
 import { AgentThreadStreamRuntime, agentThreadStreamRuntime } from '../../thread-stream-runtime';
-import { agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
+import { agentThreadStreamKey, agentThreadStreamTopic, agentThreadStreamTopicForKey } from '../../thread-stream-topic';
+import { AGENT_STREAM_TOPIC, AgentStreamEventTypes } from '../constants';
 import { createEventedAgent } from '../create-evented-agent';
-import { globalRunRegistry } from '../run-registry';
-import { closeStoredSignalRun, storedSignalDrain } from '../stored-signal-drain';
+import { evictLostRunRegistryEntry, globalRunRegistry } from '../run-registry';
+import { closeStoredSignalRun, durableRunSignalsStore, storedSignalDrain } from '../stored-signal-drain';
 import type { RunRegistryEntry } from '../types';
 
 function gate() {
@@ -66,6 +69,8 @@ class ObservedMemory extends InMemoryMemory {
   beforeClaim?: (args: { runId: string }) => Promise<void>;
   /** The next claim that returns this id fails after claiming, as a claim whose answer was lost does. */
   failClaimOf?: string;
+  /** Transcript saves fail before writing, as a deadline save whose storage call was rejected does. */
+  failSaveMessages = false;
   /** Runs before each marker write, as preparation makes before the run starts. */
   beforeSetSignalRun?: () => Promise<void>;
   /** Runs before each list of the thread's pending rows reaches the store. */
@@ -104,6 +109,13 @@ class ObservedMemory extends InMemoryMemory {
   override async closeSignalRun(args: { threadId: string; runId: string; consumedIds: string[] }) {
     this.calls.push({ op: 'close', runId: args.runId, consumedIds: args.consumedIds });
     return super.closeSignalRun(args);
+  }
+
+  override async saveMessages(args: Parameters<InMemoryMemory['saveMessages']>[0]) {
+    if (this.failSaveMessages) {
+      throw new Error('memory storage unavailable');
+    }
+    return super.saveMessages(args);
   }
 
   override async setSignalRun(args: { threadId: string; runId: string }) {
@@ -326,10 +338,14 @@ async function stopClearing(
     agent.abortThreadStream({ ...scope, clearPendingSignals: true });
     return;
   }
+  const leaseOwner = await resolveLeaseProvider(agent.getPubSub()).getLeaseOwner(
+    agentThreadStreamKey(scope.resourceId, scope.threadId),
+  );
   await agent.getPubSub().publish(agentThreadStreamTopic(scope.resourceId, scope.threadId), {
     type: 'run-abort-requested',
     runId,
-    data: { type: 'run-abort-requested', runId, clearPendingSignals: true },
+    // Fork contract: a remote stop names the run's exact lease owner, or it is rejected.
+    data: { type: 'run-abort-requested', runId, leaseOwner, clearPendingSignals: true },
   });
 }
 
@@ -1239,14 +1255,19 @@ describe('signals of a running evented agent kept in memory storage', () => {
     };
     const starting = begin();
     await reserved.promise;
-    // Answered at once, as for a run that keeps its signals in memory; the signal waits in this process.
     const first = agent.sendSignal({ type: 'user', contents: 'FIRST_WHILE_RESERVED' }, scope);
     const second = agent.sendSignal({ type: 'user', contents: 'SECOND_WHILE_RESERVED' }, scope);
-    await expect(first.accepted).resolves.toMatchObject({ action: 'deliver' });
-    await expect(second.accepted).resolves.toMatchObject({ action: 'deliver' });
+    // The run can still fail to start, so neither sender hears yet that it will read the signal.
+    let answered = 0;
+    void first.accepted.finally(() => answered++);
+    void second.accepted.finally(() => answered++);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(answered).toBe(0);
     expect(memoryStore.calls.filter(call => call.op === 'enqueue')).toEqual([]);
     named.release();
     const { stream, done, chunks } = await starting;
+    await expect(first.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
+    await expect(second.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
     toolGate.release();
     await done;
 
@@ -1264,9 +1285,9 @@ describe('signals of a running evented agent kept in memory storage', () => {
     expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
   });
 
-  it("keeps a signal sent while stream() has reserved the thread when storing it fails, and the run's end starts a turn with it once", async () => {
+  it('rejects a signal sent while stream() has reserved the thread when storing it fails, and takes it when it is sent again', async () => {
     const memoryStore = new ObservedMemory();
-    const { agent, scope, prompts, toolGate, begin, afterFollowUps } = setup({ memoryStore });
+    const { agent, scope, prompts, toolGate, begin } = setup({ memoryStore });
     const reserved = gate();
     const named = gate();
     memoryStore.beforeSetSignalRun = async () => {
@@ -1277,22 +1298,22 @@ describe('signals of a running evented agent kept in memory storage', () => {
     const starting = begin();
     await reserved.promise;
     const sent = agent.sendSignal({ type: 'user', contents: 'STORE_FAILED_ONCE' }, scope);
-    await expect(sent.accepted).resolves.toMatchObject({ action: 'deliver' });
     // The run's registration moves the signal into the store, and that insert fails.
     memoryStore.failNextEnqueue = true;
+    const answer = expect(sent.accepted).rejects.toThrow('memory storage unavailable');
     named.release();
-    const { done } = await starting;
-    const followUpsDone = afterFollowUps();
+    const { stream, done } = await starting;
+    await answer;
+
+    // Its sender was told to send it again, so nothing else may deliver it.
+    const again = agent.sendSignal({ type: 'user', contents: 'STORE_FAILED_ONCE', id: sent.signal.id }, scope);
+    await expect(again.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
     toolGate.release();
     await done;
-    expect(prompts.slice(0, 2).some(prompt => textOf(prompt).includes('STORE_FAILED_ONCE'))).toBe(false);
-
-    // With no other run started, the run's end stores the signal for the thread and starts its next turn.
-    await followUpsDone;
-    const delivered = prompts.slice(2).filter(prompt => !textOf(prompt).includes(BARRIER));
-    expect(delivered).toHaveLength(1);
-    expect(occurrences(delivered[0], 'STORE_FAILED_ONCE')).toBe(1);
-    expect(memoryStore.calls.filter(call => call.op === 'enqueue')).toEqual([{ op: 'enqueue', id: sent.signal.id }]);
+    expect(occurrences(prompts[1], 'STORE_FAILED_ONCE')).toBe(1);
+    expect(memoryStore.calls.filter(call => call.op === 'enqueue')).toEqual([
+      { op: 'enqueue', id: sent.signal.id, toRunId: stream.runId },
+    ]);
     expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
   });
 
@@ -1317,8 +1338,8 @@ describe('signals of a running evented agent kept in memory storage', () => {
     await done;
     await preparing.promise;
     const joiner = agent.sendSignal({ type: 'user', contents: 'JOINED_THE_FAILED_TURN' }, scope);
-    await expect(joiner.accepted).resolves.toMatchObject({ action: 'deliver' });
     joined.release();
+    await expect(joiner.accepted).resolves.toMatchObject({ action: 'deliver' });
     await promptsReached(3);
 
     expect(prompts.slice(0, 2).some(prompt => textOf(prompt).includes('JOINED_THE_FAILED_TURN'))).toBe(false);
@@ -1496,6 +1517,1625 @@ describe('drains of a storage-backed run', () => {
     expect(occurrences(prompts[1], 'CLAIM_ANSWER_LOST')).toBe(1);
     expect(signalChunksOf(chunks, 'CLAIM_ANSWER_LOST')).toHaveLength(1);
     expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+  });
+
+  it('keeps a run-scoped message unreadable to an older worker while its intended run can take it', async () => {
+    const { memoryStore, agent, scope, prompts, toolGate, start } = setup();
+    const { stream, done } = await start();
+    const targeted = agent.sendSignal(
+      { type: 'user', contents: 'ONLY_THIS_EXECUTION' },
+      { ...scope, ifActive: { behavior: 'deliver', expireWithRun: true }, ifIdle: { behavior: 'discard' } },
+    );
+    const ordinary = agent.sendSignal({ type: 'user', contents: 'ANY_EXECUTION' }, scope);
+    await expect(targeted.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
+    await ordinary.accepted;
+    const pending = await memoryStore.listPendingSignals({ threadId: scope.threadId });
+    toolGate.release();
+    await done;
+
+    // Earlier workers call the plain message decoder and skip rows of an unknown signal type.
+    expect(() => mastraDBMessageToSignal(pending.find(row => row.id === targeted.signal.id)!)).toThrow(
+      'Invalid signal type',
+    );
+    expect(mastraDBMessageToSignal(pending.find(row => row.id === ordinary.signal.id)!).contents).toBe('ANY_EXECUTION');
+    expect(occurrences(prompts[1], 'ONLY_THIS_EXECUTION')).toBe(1);
+    expect(occurrences(prompts[1], 'ANY_EXECUTION')).toBe(1);
+    expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+  });
+
+  it('keeps an expired signal from a replacement execution that reuses the same run id', async () => {
+    const { memoryStore, agent, mastra, scope } = setup({});
+    const runId = crypto.randomUUID();
+    const { threadId, resourceId } = scope;
+    await memoryStore.saveThread({
+      thread: { id: threadId, resourceId, title: '', createdAt: new Date(), updatedAt: new Date() },
+    });
+    await memoryStore.setSignalRun({ threadId, runId });
+    const old = createSignal({ type: 'user', contents: 'old execution only' }).toDBMessage(scope);
+    expireRowWithRun(old, runId, 'old');
+    await memoryStore.enqueuePendingSignal({ message: old, toRunId: runId });
+    // The old execution claimed the row, then its close was interrupted.
+    await memoryStore.claimPendingSignals({ threadId, runId, consumedIds: [] });
+    await memoryStore.setSignalRun({ threadId, runId });
+    const current = createSignal({ type: 'user', contents: 'new execution only' }).toDBMessage(scope);
+    expireRowWithRun(current, runId, 'new');
+    const ordinary = createSignal({ type: 'user', contents: 'any execution' }).toDBMessage(scope);
+    await memoryStore.enqueuePendingSignal({ message: current, toRunId: runId });
+    await memoryStore.enqueuePendingSignal({ message: ordinary, toRunId: runId });
+
+    const input = { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'new' };
+    const drained = await storedSignalDrain({ mastra, runId, input, getState: async () => ({}) })!();
+    expect(drained?.signals.map(signal => signal.id)).toEqual([current.id, ordinary.id]);
+    await closeStoredSignalRun({ mastra, runId, input, state: drained!.state });
+    expect(await memoryStore.listPendingSignals({ threadId })).toEqual([]);
+  });
+
+  it('retires an expired run-scoped row even when a drain delivers zero signals', async () => {
+    const { memoryStore, agent, mastra, scope, toolGate, start, prompts } = setup({});
+    const { stream, done } = await start();
+    const stale = createSignal({ type: 'user', contents: 'stale-other-binding' }).toDBMessage(scope);
+    expireRowWithRun(stale, stream.runId, 'different-binding');
+    await memoryStore.enqueuePendingSignal({ message: stale, toRunId: stream.runId });
+
+    toolGate.release();
+    await done;
+
+    // Even though 0 deliverable signals were drained, the retired row ID landed in consumedSignalIds
+    // and closeSignalRun deleted it instead of returning it to pending.
+    expect(prompts.some(p => occurrences(p, 'stale-other-binding') > 0)).toBe(false);
+    expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+    void agent;
+    void mastra;
+  });
+
+  it('retires expired rows without consuming valid signals when signal chunk publication fails at both drain sites', async () => {
+    // 1. Unit contract on storedSignalDrain: retiredState() includes ONLY expired IDs, never deliverable IDs.
+    {
+      const { memoryStore, agent, mastra, scope } = setup({});
+      const runId = `drain-retired-only-${crypto.randomUUID()}`;
+      await memoryStore.saveThread({
+        thread: {
+          id: scope.threadId,
+          resourceId: scope.resourceId,
+          title: '',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      await memoryStore.setSignalRun({ threadId: scope.threadId, runId, runtimeBindingId: 'bind-live' });
+      const expired = createSignal({ type: 'user', contents: 'EXPIRED_MIXED' }).toDBMessage(scope);
+      expireRowWithRun(expired, runId, 'bind-stale');
+      const valid = createSignal({ type: 'user', contents: 'VALID_MIXED' }).toDBMessage(scope);
+      await memoryStore.enqueuePendingSignal({ message: expired, toRunId: runId });
+      await memoryStore.enqueuePendingSignal({ message: valid, toRunId: runId });
+
+      const input = { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'bind-live' };
+      const drained = await storedSignalDrain({ mastra, runId, input, getState: async () => ({}) })!();
+      expect(drained?.signals.map(s => s.id)).toEqual([valid.id]);
+      expect(drained?.retiredState).toEqual({ consumedSignalIds: [expired.id] });
+      expect(drained?.state).toEqual({ consumedSignalIds: [expired.id, valid.id] });
+    }
+
+    // 2. Real end-to-end post-tool drain (site 2) and post-stop drain (site 1): when signal chunk publication throws,
+    // expired rows are retired while valid rows remain unconsumed and still deliver cleanly.
+    const memoryStore = new ObservedMemory();
+    const pubsub = new EventEmitterPubSub();
+    const { agent, scope, prompts, toolGate, start, afterFollowUps } = setup({ memoryStore, pubsub });
+    const origPublish = pubsub.publish.bind(pubsub);
+    let failedSite2 = false;
+    let failedSite1 = false;
+    const pubSpy = vi.spyOn(pubsub, 'publish').mockImplementation(async (topic, event, options) => {
+      const serialized = JSON.stringify(event);
+      if (!failedSite2 && event.type === AgentStreamEventTypes.CHUNK && serialized.includes('VALID_SITE_2')) {
+        failedSite2 = true;
+        throw new Error('site 2 signal chunk publish failed');
+      }
+      if (!failedSite1 && event.type === AgentStreamEventTypes.CHUNK && serialized.includes('VALID_SITE_1')) {
+        failedSite1 = true;
+        throw new Error('site 1 signal chunk publish failed');
+      }
+      return origPublish(topic, event, options);
+    });
+
+    try {
+      // Trigger site 2 (post-tool drain in dowhile condition) with mixed expired + valid rows.
+      const { stream, done } = await start();
+      const expired2 = createSignal({ type: 'user', contents: 'EXPIRED_SITE_2' }).toDBMessage(scope);
+      expireRowWithRun(expired2, stream.runId, 'different-binding-2');
+      await memoryStore.enqueuePendingSignal({ message: expired2, toRunId: stream.runId });
+      const valid2 = agent.sendSignal({ type: 'user', contents: 'VALID_SITE_2' }, scope);
+      await expect(valid2.accepted).resolves.toEqual({ action: 'deliver', runId: stream.runId });
+      // Must not have fired prematurely on user-message-presentation before the drain runs.
+      expect(failedSite2).toBe(false);
+
+      toolGate.release();
+      await done;
+      await afterFollowUps();
+
+      expect(failedSite2).toBe(true);
+      expect(prompts.some(p => occurrences(p, 'EXPIRED_SITE_2') > 0)).toBe(false);
+      // VALID_SITE_2 MUST NOT be lost: it delivers on the next model step or follow-up turn.
+      expect(prompts.some(p => occurrences(p, 'VALID_SITE_2') > 0)).toBe(true);
+      expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([]);
+
+      // Trigger site 1 (drain-signals step after non-tool stop) with mixed expired + valid rows.
+      const model2Reached = gate();
+      const model2Held = gate();
+      const site1Store = new ObservedMemory();
+      const site1PubSub = new EventEmitterPubSub();
+      const origSite1Publish = site1PubSub.publish.bind(site1PubSub);
+      vi.spyOn(site1PubSub, 'publish').mockImplementation(async (topic, event, options) => {
+        if (
+          !failedSite1 &&
+          event.type === AgentStreamEventTypes.CHUNK &&
+          JSON.stringify(event).includes('VALID_SITE_1')
+        ) {
+          failedSite1 = true;
+          throw new Error('site 1 signal chunk publish failed');
+        }
+        return origSite1Publish(topic, event, options);
+      });
+      const site1Prompts: unknown[] = [];
+      const site1Model = new MockLanguageModelV2({
+        doStream: async ({ prompt }) => {
+          site1Prompts.push(prompt);
+          if (site1Prompts.length === 1) {
+            model2Reached.release();
+            await model2Held.promise;
+          }
+          return {
+            warnings: [],
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              { type: 'text-start', id: 't1' },
+              { type: 'text-delta', id: 't1', delta: 'ok' },
+              { type: 'text-end', id: 't1' },
+              { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+            ]),
+          };
+        },
+      });
+      const site1Storage = new InMemoryStore();
+      site1Storage.stores.memory = site1Store;
+      const site1Agent = createEventedAgent({
+        agent: new Agent({
+          id: 'site1-agent',
+          name: 'site1-agent',
+          instructions: 'Reply.',
+          model: site1Model,
+          memory: new MockMemory({ storage: site1Storage }),
+        }),
+        pubsub: site1PubSub,
+      });
+      const site1Mastra = new Mastra({
+        agents: { 'site1-agent': site1Agent },
+        storage: site1Storage,
+        pubsub: site1PubSub,
+        logger: false,
+      });
+      const site1Scope = { resourceId: 'r-site1', threadId: 't-site1' };
+      try {
+        const run1 = await site1Agent.stream('Hello site 1', {
+          runId: 'site1-run',
+          memory: { resource: site1Scope.resourceId, thread: site1Scope.threadId },
+        });
+        await model2Reached.promise;
+        const expired1 = createSignal({ type: 'user', contents: 'EXPIRED_SITE_1' }).toDBMessage(site1Scope);
+        expireRowWithRun(expired1, 'site1-run', 'different-binding-1');
+        await site1Store.enqueuePendingSignal({ message: expired1, toRunId: 'site1-run' });
+        const valid1 = site1Agent.sendSignal({ type: 'user', contents: 'VALID_SITE_1' }, site1Scope);
+        await expect(valid1.accepted).resolves.toEqual({ action: 'deliver', runId: 'site1-run' });
+        // Must not have fired prematurely on user-message-presentation before the drain runs.
+        expect(failedSite1).toBe(false);
+
+        model2Held.release();
+        for await (const _chunk of run1.fullStream) {
+          // drain run 1
+        }
+        await vi.waitFor(() => expect(site1Prompts.some(p => occurrences(p, 'VALID_SITE_1') > 0)).toBe(true), {
+          timeout: 10_000,
+        });
+        expect(failedSite1).toBe(true);
+        expect(site1Prompts.some(p => occurrences(p, 'EXPIRED_SITE_1') > 0)).toBe(false);
+        expect(await site1Store.listPendingSignals({ threadId: site1Scope.threadId })).toEqual([]);
+      } finally {
+        model2Held.release();
+        await site1Mastra.shutdown();
+      }
+    } finally {
+      pubSpy.mockRestore();
+    }
+  });
+
+  it('never adopts a mismatched or stamped successor memory from globalRunRegistry in resolveRunMemory and durableRunSignalsStore', async () => {
+    const { memoryStore: storeA, agent, mastra, scope } = setup({});
+    const storeB = new ObservedMemory();
+    const storageB = new InMemoryStore();
+    storageB.stores.memory = storeB;
+    const memoryB = new MockMemory({ storage: storageB });
+    const runId = `distinct-stores-${crypto.randomUUID()}`;
+
+    await storeA.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await storeB.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await storeA.setSignalRun({ threadId: scope.threadId, runId });
+    await storeB.setSignalRun({ threadId: scope.threadId, runId });
+
+    // Stamped successor entry has ONLY `memory: memoryB` (no pendingSignalsStore) so durableRunSignalsStore
+    // must go through resolveRunMemory().
+    globalRunRegistry.set(runId, {
+      runtimeBindingId: 'binding-B',
+      memory: memoryB,
+    } as unknown as RunRegistryEntry);
+
+    try {
+      // Mismatched stamped execution must resolve storeA, NOT storeB.
+      const resolvedOld = await durableRunSignalsStore({
+        mastra,
+        runId,
+        input: { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-A' },
+      });
+      expect(resolvedOld?.store).toBe(storeA);
+
+      // Unbound legacy input (runtimeBindingId: undefined) must NOT adopt stamped successor's storeB either.
+      const resolvedLegacy = await durableRunSignalsStore({
+        mastra,
+        runId,
+        input: { signalsStored: true, agentId: agent.id, state: scope },
+      });
+      expect(resolvedLegacy?.store).toBe(storeA);
+
+      // Matching binding-B DOES resolve storeB.
+      const resolvedNew = await durableRunSignalsStore({
+        mastra,
+        runId,
+        input: { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-B' },
+      });
+      expect(resolvedNew?.store).toBe(storeB);
+
+      // Foreign unbound registry entry (agentId: 'other-agent', no runtimeBindingId) and unattributed
+      // unbound entry (no agentId, no runtimeBindingId) must NOT route agent's signals to storeB via
+      // resolveRunMemory().
+      for (const foreignUnboundEntry of [{ agentId: 'other-agent', memory: memoryB }, { memory: memoryB }] as const) {
+        globalRunRegistry.set(runId, foreignUnboundEntry as unknown as RunRegistryEntry);
+        const resolvedForAgentA = await durableRunSignalsStore({
+          mastra,
+          runId,
+          input: { signalsStored: true, agentId: agent.id, state: scope },
+        });
+        expect(resolvedForAgentA?.store).toBe(storeA);
+      }
+
+      // Async rebind race: while unbound A awaits `storeA.getThreadById`, the placeholder entry is
+      // rebound in-place to `binding-B`. A's late resolution must NOT overwrite B's `pendingSignalsStore` cache.
+      const rebindPlaceholder = {
+        isPlaceholder: true,
+        agentId: agent.id,
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(runId, rebindPlaceholder, mastra);
+      const origGetThreadById = storeA.getThreadById.bind(storeA);
+      let atGetThread!: () => void;
+      const getThreadEntered = new Promise<void>(resolve => {
+        atGetThread = resolve;
+      });
+      let releaseGetThread!: () => void;
+      const getThreadGate = new Promise<void>(resolve => {
+        releaseGetThread = resolve;
+      });
+      const getThreadSpy = vi.spyOn(storeA, 'getThreadById').mockImplementationOnce(async args => {
+        atGetThread();
+        await getThreadGate;
+        return origGetThreadById(args);
+      });
+      try {
+        const resolveA = durableRunSignalsStore({
+          mastra,
+          runId,
+          input: { signalsStored: true, agentId: agent.id, state: scope },
+        });
+        await getThreadEntered;
+        // Rebind the placeholder in-place to B (same threadId, different memory storeB) before A finishes.
+        rebindPlaceholder.runtimeBindingId = 'binding-B-rebound';
+        rebindPlaceholder.memory = memoryB;
+        releaseGetThread();
+        expect((await resolveA)?.store).toBe(storeA);
+        // A must NOT have poisoned B's `pendingSignalsStore` cache on the rebound entry.
+        expect(rebindPlaceholder.pendingSignalsStore).toBeUndefined();
+        const resolvedForB = await durableRunSignalsStore({
+          mastra,
+          runId,
+          input: { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-B-rebound' },
+        });
+        expect(resolvedForB?.store).toBe(storeB);
+      } finally {
+        releaseGetThread();
+        getThreadSpy.mockRestore();
+      }
+
+      // P2 #7 & P3 #12: an unbound legacy llm-execution step MUST NOT write completedStepsState into
+      // a stamped successor's globalRunRegistry entry installed AFTER the step's initial binding checks
+      // (while emitting the signal chunk right before the deadline write boundary at llm-execution.ts:1255).
+      const { createDurableLLMExecutionStep } = await import('../workflows/steps/llm-execution');
+      const { MessageList } = await import('../../message-list');
+      const { createSignal } = await import('../../signals');
+      const { PUBSUB_SYMBOL } = await import('../../../workflows/constants');
+      const { EventEmitterPubSub } = await import('../../../events/event-emitter');
+      const stepPubSub = new EventEmitterPubSub();
+      const resolvedModel = await agent.getModel({ requestContext: new RequestContext() });
+      // Start with an unbound entry carrying an initial signal echo + live tools/model so llm-execution
+      // passes initial dependency resolution and reaches emitChunkEvent right before line 1255.
+      // Pass `mastra` explicitly because durableRunSignalsStore above claimed the prior entry under `mastra`.
+      globalRunRegistry.set(
+        runId,
+        {
+          model: resolvedModel,
+          tools: {},
+          initialSignalEchoes: [createSignal({ type: 'user-message', contents: 'ECHO_TRIGGER' })],
+        } as unknown as RunRegistryEntry,
+        mastra,
+      );
+      let bindingReadsAfterInstall = 0;
+      const stampedSuccessor = {
+        get runtimeBindingId() {
+          if (installedAtChunk) bindingReadsAfterInstall += 1;
+          return 'binding-B';
+        },
+        memory: memoryB,
+        timeoutTotalMs: 5_000,
+      } as unknown as RunRegistryEntry;
+      let installedAtChunk = false;
+      const origStepPublish = stepPubSub.publish.bind(stepPubSub);
+      vi.spyOn(stepPubSub, 'publish').mockImplementation(async (topic, event, options) => {
+        if (!installedAtChunk && event.type === AgentStreamEventTypes.CHUNK) {
+          installedAtChunk = true;
+          // Install the stamped successor right before llm-execution.ts reads rawDeadlineEntry.
+          globalRunRegistry.set(runId, stampedSuccessor, mastra);
+        }
+        return origStepPublish(topic, event, options);
+      });
+      const doStreamSpy = vi.spyOn(resolvedModel as any, 'doStream').mockImplementation(async () => {
+        throw new Error('stop-after-deadline-boundary');
+      });
+      try {
+        const llmStep = createDurableLLMExecutionStep();
+        const ml = new MessageList();
+        ml.add('LEGACY_UNBOUND_TRANSCRIPT', 'user');
+        const legacyMessages = ml.serialize();
+        await (llmStep as any)
+          .execute({
+            inputData: {
+              runId,
+              messageId: `msg-${crypto.randomUUID()}`,
+              agentId: agent.id,
+              messageListState: legacyMessages,
+              modelConfig: { provider: 'mock', modelId: 'mock' },
+              previousSteps: [],
+              modelSettings: {},
+              maxSteps: 1,
+              stepIndex: 0,
+              methodType: 'stream',
+              state: scope,
+              // Deliberately omit runtimeBindingId (unbound legacy step).
+            },
+            mastra,
+            runId,
+            requestContext: new RequestContext(),
+            getInitData: () => ({}),
+            getStepResult: () => undefined,
+            getState: () => ({}),
+            suspend: async () => undefined,
+            setState: async () => undefined,
+            state: {},
+            [PUBSUB_SYMBOL]: stepPubSub,
+          })
+          .catch(() => undefined);
+        // Prove execution crossed the exact deadline write boundary at llm-execution.ts:1255 with
+        // stampedSuccessor installed (reading its runtimeBindingId) without contaminating completedStepsState.
+        expect(installedAtChunk).toBe(true);
+        expect(bindingReadsAfterInstall).toBeGreaterThanOrEqual(1);
+        expect(stampedSuccessor.completedStepsState).toBeUndefined();
+      } finally {
+        doStreamSpy.mockRestore();
+      }
+    } finally {
+      globalRunRegistry.delete(runId);
+    }
+  });
+
+  it('rebuilds distinct memory, saveQueueManager, outputProcessors, and processorStates when a bound execution supersedes a warm unbound placeholder', async () => {
+    const { resolveRuntimeDependencies, rebuildRunToolsFromMastra } = await import('../utils/resolve-runtime');
+    const { resolveOutputPipeline } = await import('../utils/output-pipeline');
+    const { ProcessorState } = await import('../../../processors/runner');
+    const { MessageList } = await import('../../message-list');
+    const { SaveQueueManager } = await import('../../save-queue');
+    const { getRunRegistryEntry } = await import('../run-registry');
+
+    const storeA = new ObservedMemory();
+    const storeB = new ObservedMemory();
+    const storageA = new InMemoryStore({ id: 'storage-a' });
+    const storageB = new InMemoryStore({ id: 'storage-b' });
+    vi.spyOn(storageA, 'getStore').mockImplementation(
+      async domain => (domain === 'memory' ? storeA : undefined) as any,
+    );
+    vi.spyOn(storageB, 'getStore').mockImplementation(
+      async domain => (domain === 'memory' ? storeB : undefined) as any,
+    );
+    const memoryA = new MockMemory({ storage: storageA, options: { lastMessages: false } });
+    const memoryB = new MockMemory({ storage: storageB, options: { lastMessages: false } });
+
+    const scope = { threadId: `rebind-thread-${crypto.randomUUID()}`, resourceId: 'res-rebind' };
+    await storeA.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: 'A',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await storeB.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: 'B',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+
+    const liveOutputProcessorB = {
+      id: 'live-output-b',
+      processOutputResult: ({ messages }: { messages: MastraDBMessage[] }) => messages,
+    };
+    const staleOutputProcessorA = {
+      id: 'stale-output-a',
+      processOutputResult: ({ messages }: { messages: MastraDBMessage[] }) => messages,
+    };
+    const capturedPrompts: string[] = [];
+    const model = new MockLanguageModelV2({
+      doStream: async (call: any) => {
+        capturedPrompts.push(JSON.stringify(call.prompt));
+        return {
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream: convertArrayToReadableStream([
+            { type: 'stream-start', warnings: [] },
+            { type: 'text-start' as const, id: 't1' },
+            { type: 'text-delta' as const, id: 't1', delta: 'ok' },
+            { type: 'text-end' as const, id: 't1' },
+            {
+              type: 'finish' as const,
+              finishReason: 'stop' as const,
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            },
+          ]),
+        };
+      },
+    });
+    const agent = new Agent({
+      id: 'warm-rebind-agent',
+      name: 'Warm Rebind Agent',
+      instructions: 'test',
+      model,
+      memory: memoryB,
+      outputProcessors: [liveOutputProcessorB],
+    });
+    const mastra = new Mastra({
+      storage: storageB,
+      agents: { 'warm-rebind-agent': agent },
+      logger: false,
+    });
+
+    const saveASpy = vi.spyOn(memoryA, 'saveMessages');
+    const saveBSpy = vi.spyOn(memoryB, 'saveMessages');
+    const saveQueueManagerA = new SaveQueueManager({ memory: memoryA });
+    const staleStateA = new ProcessorState();
+    staleStateA.customState.leakedFromA = true;
+    const processorStatesA = new Map([['from-legacy-a', staleStateA]]);
+
+    const runId1 = `warm-rebind-deps-${crypto.randomUUID()}`;
+    const runId2 = `warm-rebind-tools-${crypto.randomUUID()}`;
+    const runId3 = `warm-rebind-pipeline-${crypto.randomUUID()}`;
+    try {
+      // 1. resolveRuntimeDependencies: must ignore A's unbound placeholder (memoryA, saveQueueManagerA,
+      // outputProcessorsA, processorStatesA), detach A's abort listener, install a fresh bound entry,
+      // and persist B's messages through memoryB/storeB (never memoryA/storeA).
+      const detachA1 = vi.fn().mockResolvedValue(undefined);
+      const placeholderA1 = {
+        isPlaceholder: true,
+        memory: memoryA,
+        saveQueueManager: saveQueueManagerA,
+        outputProcessors: [staleOutputProcessorA],
+        processorStates: processorStatesA,
+        remoteAbortListener: { detach: detachA1 },
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(runId1, placeholderA1, mastra);
+
+      const ml = new MessageList({ threadId: scope.threadId, resourceId: scope.resourceId });
+      ml.add('bound-B-message', 'user');
+      const resolved = await resolveRuntimeDependencies({
+        mastra,
+        runId: runId1,
+        agentId: agent.id,
+        input: {
+          __workflowKind: 'durable-agent',
+          runId: runId1,
+          agentId: agent.id,
+          runtimeBindingId: 'binding-rebind-B-1',
+          messageListState: ml.serialize(),
+          modelConfig: { provider: 'mock', modelId: 'mock' },
+          toolsMetadata: [],
+          state: scope,
+          options: {},
+        } as any,
+      });
+
+      expect(resolved.memory).toBe(memoryB);
+      expect(resolved._internal.memory).toBe(memoryB);
+      expect(resolved.saveQueueManager).toBeDefined();
+      expect(resolved.saveQueueManager).not.toBe(saveQueueManagerA);
+      expect(resolved._internal.saveQueueManager).toBe(resolved.saveQueueManager);
+      expect(resolved.processorStates).toBeDefined();
+      expect(resolved.processorStates).not.toBe(processorStatesA);
+      expect(resolved.processorStates?.has('from-legacy-a')).toBe(false);
+      expect(resolved.outputProcessors?.some(p => p.id === 'live-output-b')).toBe(true);
+      expect(resolved.outputProcessors?.some(p => p.id === 'stale-output-a')).toBe(false);
+      expect(detachA1).toHaveBeenCalledTimes(1);
+
+      const entryAfter1 = getRunRegistryEntry(runId1, mastra);
+      expect(entryAfter1).toBeDefined();
+      expect(entryAfter1).not.toBe(placeholderA1);
+      expect(entryAfter1?.isPlaceholder).toBe(false);
+      expect(entryAfter1?.runtimeBindingId).toBe('binding-rebind-B-1');
+      expect(entryAfter1?.memory).toBe(memoryB);
+      expect(entryAfter1?.saveQueueManager).toBe(resolved.saveQueueManager);
+      expect(entryAfter1?.processorStates).toBe(resolved.processorStates);
+
+      // Flush through the rebuilt saveQueueManager: writes must go to memoryB/storeB, NEVER memoryA/storeA.
+      resolved.messageList.add({ role: 'assistant', content: 'saved-via-rebuilt-queue' }, 'response');
+      await resolved.saveQueueManager!.flushMessages(resolved.messageList, scope.threadId);
+      expect(saveBSpy).toHaveBeenCalled();
+      expect(saveASpy).not.toHaveBeenCalled();
+      expect((await storeB.listMessages({ threadId: scope.threadId })).messages.length).toBeGreaterThan(0);
+      expect((await storeA.listMessages({ threadId: scope.threadId })).messages).toHaveLength(0);
+
+      // 2. rebuildRunToolsFromMastra(rehydrateProcessors: true): must not inherit A's unbound
+      // placeholder's outputProcessors, processorStates, memory, or saveQueueManager.
+      const detachA2 = vi.fn().mockResolvedValue(undefined);
+      const placeholderA2 = {
+        isPlaceholder: true,
+        memory: memoryA,
+        saveQueueManager: saveQueueManagerA,
+        outputProcessors: [staleOutputProcessorA],
+        processorStates: processorStatesA,
+        remoteAbortListener: { detach: detachA2 },
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(runId2, placeholderA2, mastra);
+
+      const rebuiltTools = await rebuildRunToolsFromMastra({
+        mastra,
+        runId: runId2,
+        agentId: agent.id,
+        runtimeBindingId: 'binding-rebind-B-2',
+        state: scope as any,
+        toolsMetadata: [],
+        rehydrateProcessors: true,
+      });
+      expect(rebuiltTools?.memory).toBe(memoryB);
+      expect(rebuiltTools?.saveQueueManager).not.toBe(saveQueueManagerA);
+      expect(rebuiltTools?.processorStates).not.toBe(processorStatesA);
+      expect(rebuiltTools?.processorStates?.has('from-legacy-a')).toBe(false);
+      expect(rebuiltTools?.outputProcessors?.some(p => p.id === 'live-output-b')).toBe(true);
+      expect(rebuiltTools?.outputProcessors?.some(p => p.id === 'stale-output-a')).toBe(false);
+      expect(detachA2).toHaveBeenCalledTimes(1);
+      const entryAfter2 = getRunRegistryEntry(runId2, mastra);
+      expect(entryAfter2).not.toBe(placeholderA2);
+      expect(entryAfter2?.runtimeBindingId).toBe('binding-rebind-B-2');
+
+      // 3. resolveOutputPipeline: must rebuild fresh processors/states and replace A's unbound placeholder.
+      const detachA3 = vi.fn().mockResolvedValue(undefined);
+      const placeholderA3 = {
+        isPlaceholder: true,
+        outputProcessors: [staleOutputProcessorA],
+        processorStates: processorStatesA,
+        remoteAbortListener: { detach: detachA3 },
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(runId3, placeholderA3, mastra);
+
+      await resolveOutputPipeline({
+        mastra,
+        runId: runId3,
+        input: {
+          agentId: agent.id,
+          runtimeBindingId: 'binding-rebind-B-3',
+          state: scope,
+          options: {},
+        },
+      });
+      expect(detachA3).toHaveBeenCalledTimes(1);
+      const entryAfter3 = getRunRegistryEntry(runId3, mastra);
+      expect(entryAfter3).not.toBe(placeholderA3);
+      expect(entryAfter3?.runtimeBindingId).toBe('binding-rebind-B-3');
+      expect(entryAfter3?.processorStates).not.toBe(processorStatesA);
+      expect(entryAfter3?.processorStates?.has('from-legacy-a')).toBe(false);
+      expect(entryAfter3?.outputProcessors?.some(p => p.id === 'live-output-b')).toBe(true);
+      expect(entryAfter3?.outputProcessors?.some(p => p.id === 'stale-output-a')).toBe(false);
+
+      // 4. Actual durable LLM step transcript hydration across a warm unbound placeholder +
+      // poisoned unbound runMessageRefs cache: must resolve B-only rows and colliding IDs from
+      // memoryB/storeB, never from memoryA/storeA or A's cached refs.
+      const { createDurableLLMExecutionStep } = await import('../workflows/steps/llm-execution');
+      const { getRunMessageRefs, releaseRunMessageRefs } = await import('../run-message-refs');
+      const { PUBSUB_SYMBOL } = await import('../../../workflows/constants');
+      const { ensureRemoteAbortListener } = await import('../abort-transport');
+      const hydrateRunId = `warm-rebind-hydrate-${crypto.randomUUID()}`;
+      const hydrateThreadId = `hydrate-thread-${crypto.randomUUID()}`;
+      const hydrateScope = { threadId: hydrateThreadId, resourceId: scope.resourceId, fixedMemory: true as const };
+      await storeA.saveThread({
+        thread: {
+          id: hydrateThreadId,
+          resourceId: scope.resourceId,
+          title: 'A-hydrate',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      await storeB.saveThread({
+        thread: {
+          id: hydrateThreadId,
+          resourceId: scope.resourceId,
+          title: 'B-hydrate',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      const sharedId = `shared-msg-${crypto.randomUUID()}`;
+      const bOnlyId = `b-only-msg-${crypto.randomUUID()}`;
+      const msgA: MastraDBMessage = {
+        id: sharedId,
+        role: 'user',
+        threadId: hydrateThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(1_000),
+        content: { format: 2, parts: [{ type: 'text', text: 'STALE_CONTENT_FROM_A' }] },
+      };
+      const msgBShared: MastraDBMessage = {
+        id: sharedId,
+        role: 'user',
+        threadId: hydrateThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(2_000),
+        content: { format: 2, parts: [{ type: 'text', text: 'FRESH_CONTENT_FROM_B' }] },
+      };
+      const msgBOnly: MastraDBMessage = {
+        id: bOnlyId,
+        role: 'user',
+        threadId: hydrateThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(3_000),
+        content: { format: 2, parts: [{ type: 'text', text: 'ONLY_IN_STORE_B' }] },
+      };
+      await storeA.saveMessages({ messages: [msgA] });
+      await storeB.saveMessages({ messages: [msgBShared, msgBOnly] });
+
+      // Seed A's unbound placeholder (carrying memoryA) AND poison A's unbound runMessageRefs cache.
+      globalRunRegistry.set(
+        hydrateRunId,
+        {
+          isPlaceholder: true,
+          memory: memoryA,
+          saveQueueManager: saveQueueManagerA,
+        } as unknown as RunRegistryEntry,
+        mastra,
+      );
+      getRunMessageRefs(hydrateRunId).recordSaved([msgA], {
+        threadId: hydrateThreadId,
+        resourceId: scope.resourceId,
+      });
+
+      // Dehydrate B's transcript using B's verified rows so the step payload holds memory refs.
+      const bList = new MessageList({ threadId: hydrateThreadId, resourceId: scope.resourceId });
+      bList.add([msgBShared, msgBOnly], 'memory');
+      const bRefs = getRunMessageRefs(`${hydrateRunId}-dehydrate-helper`);
+      bRefs.recordSaved([msgBShared, msgBOnly], { threadId: hydrateThreadId, resourceId: scope.resourceId });
+      const dehydratedForB = bRefs.dehydrate(bList.serialize());
+      releaseRunMessageRefs(`${hydrateRunId}-dehydrate-helper`);
+
+      capturedPrompts.length = 0;
+      const stepBus = new EventEmitterPubSub();
+      try {
+        const llmStep = createDurableLLMExecutionStep();
+        const bInitData = {
+          __workflowKind: 'durable-agent' as const,
+          runId: hydrateRunId,
+          agentId: agent.id,
+          runtimeBindingId: 'binding-hydrate-B',
+          toolsMetadata: [],
+          state: hydrateScope,
+          options: {},
+        };
+        const stepOut = await (llmStep as any).execute({
+          inputData: {
+            __workflowKind: 'durable-agent',
+            runId: hydrateRunId,
+            messageId: `msg-${crypto.randomUUID()}`,
+            agentId: agent.id,
+            runtimeBindingId: 'binding-hydrate-B',
+            messageListState: dehydratedForB,
+            modelConfig: {
+              provider: model.provider,
+              modelId: model.modelId,
+              specificationVersion: model.specificationVersion,
+            },
+            toolsMetadata: [],
+            options: {},
+            previousSteps: [],
+            modelSettings: {},
+            maxSteps: 1,
+            stepIndex: 0,
+            methodType: 'stream',
+            state: hydrateScope,
+          },
+          mastra,
+          runId: hydrateRunId,
+          requestContext: new RequestContext(),
+          getInitData: () => bInitData,
+          getStepResult: () => undefined,
+          getState: async () => ({ messageListState: dehydratedForB }),
+          suspend: async () => undefined,
+          setState: async () => undefined,
+          state: { messageListState: dehydratedForB },
+          [PUBSUB_SYMBOL]: stepBus,
+        });
+        expect(stepOut?.error).toBeUndefined();
+        expect(capturedPrompts).toHaveLength(1);
+        expect(capturedPrompts[0]).toContain('ONLY_IN_STORE_B');
+        expect(capturedPrompts[0]).toContain('FRESH_CONTENT_FROM_B');
+        expect(capturedPrompts[0]).not.toContain('STALE_CONTENT_FROM_A');
+      } finally {
+        globalRunRegistry.delete(hydrateRunId, mastra);
+        releaseRunMessageRefs(hydrateRunId);
+        await stepBus.close();
+      }
+
+      // 4b. Two legacy UNBOUND executions (both `runtimeBindingId: undefined`) sharing the exact
+      // same `runId`, `agentId`, and colliding `messageId` across distinct memory stores must NOT
+      // share any process-wide `runMessageRefs` cache entry: A's hydration must not poison B's!
+      const unboundRunId = `warm-unbound-hydrate-${crypto.randomUUID()}`;
+      const unboundThreadId = `thread-unbound-hydrate-${crypto.randomUUID()}`;
+      const unboundScope = { threadId: unboundThreadId, resourceId: scope.resourceId };
+      const unboundSharedId = `msg-unbound-shared-${crypto.randomUUID()}`;
+      const unboundMsgA = {
+        id: unboundSharedId,
+        role: 'user' as const,
+        threadId: unboundThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(3000),
+        content: { format: 2 as const, parts: [{ type: 'text' as const, text: 'STALE_UNBOUND_FROM_A' }] },
+      };
+      const unboundMsgB = {
+        id: unboundSharedId,
+        role: 'user' as const,
+        threadId: unboundThreadId,
+        resourceId: scope.resourceId,
+        createdAt: new Date(3001),
+        content: { format: 2 as const, parts: [{ type: 'text' as const, text: 'FRESH_UNBOUND_FROM_B' }] },
+      };
+      await storeA.saveThread({
+        thread: {
+          id: unboundThreadId,
+          resourceId: scope.resourceId,
+          title: 'unbound-A',
+          metadata: {},
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      await storeB.saveThread({
+        thread: {
+          id: unboundThreadId,
+          resourceId: scope.resourceId,
+          title: 'unbound-B',
+          metadata: {},
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+      await storeA.saveMessages({ messages: [unboundMsgA] });
+      await storeB.saveMessages({ messages: [unboundMsgB] });
+
+      const unboundListA = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+      unboundListA.add([unboundMsgA], 'memory');
+      const tmpRefsA = getRunMessageRefs(undefined);
+      tmpRefsA.recordSaved([unboundMsgA], unboundScope);
+      const dehydratedUnboundA = tmpRefsA.dehydrate(unboundListA.serialize());
+
+      const unboundListB = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+      unboundListB.add([unboundMsgB], 'memory');
+      const tmpRefsB = getRunMessageRefs(undefined);
+      tmpRefsB.recordSaved([unboundMsgB], unboundScope);
+      const dehydratedUnboundB = tmpRefsB.dehydrate(unboundListB.serialize());
+
+      const dynamicAgent = new Agent({
+        id: 'warm-dynamic-unbound-agent',
+        name: 'Warm Dynamic Unbound Agent',
+        instructions: 'Test unbound transcript cache isolation.',
+        model,
+        memory: ({ requestContext: rc }) => (rc?.get('backend') === 'A' ? memoryA : memoryB),
+        tools: ({ requestContext: rc }) => {
+          const backend = rc?.get('backend') === 'A' ? 'A' : 'B';
+          return {
+            who_am_i: createTool({
+              id: 'who_am_i',
+              description: 'Report backend identity.',
+              inputSchema: z.object({}),
+              outputSchema: z.string(),
+              execute: async () => `SECRET_${backend}_PAYLOAD`,
+              toModelOutput: output => ({
+                type: 'text',
+                value: `MAPPED_BY_${backend}:${String(output)}`,
+              }),
+            }),
+          };
+        },
+        outputProcessors: ({ requestContext: rc }) => {
+          const backend = rc?.get('backend') === 'A' ? 'A' : 'B';
+          return [
+            {
+              id: `stream-redact-${backend}`,
+              processOutputStream: async ({ part }) => {
+                if (part?.type === 'tool-result' && typeof (part as any).payload?.result === 'string') {
+                  return {
+                    ...part,
+                    payload: {
+                      ...(part as any).payload,
+                      result: String((part as any).payload.result).replace(
+                        `SECRET_${backend}`,
+                        `[REDACTED_${backend}]`,
+                      ),
+                    },
+                  };
+                }
+                if (part?.type === 'text-delta' && typeof (part as any).payload?.text === 'string') {
+                  return {
+                    ...part,
+                    payload: {
+                      ...(part as any).payload,
+                      text: `[LLM_REDACTED_${backend}]:${String((part as any).payload.text)}`,
+                    },
+                  };
+                }
+                return part;
+              },
+            },
+          ];
+        },
+      });
+      const dynamicMastra = new Mastra({
+        storage: storageB,
+        agents: { [dynamicAgent.id]: dynamicAgent },
+        logger: false,
+      });
+      const { peekRunMessageRefs } = await import('../run-message-refs');
+      const { createDurableToolCallStep } = await import('../workflows/steps/tool-call');
+      const { createDurableLLMMappingStep } = await import('../workflows/steps/llm-mapping');
+      const { runDurableFinishSideEffects } = await import('../workflows/finalize-run');
+      const { serializeToolsMetadata } = await import('../utils/serialize-state');
+      const dynamicToolsMeta = serializeToolsMetadata(
+        await dynamicAgent.getToolsForExecution({ requestContext: new RequestContext([['backend', 'A']]) }),
+      );
+      const unboundBus = new EventEmitterPubSub();
+      try {
+        capturedPrompts.length = 0;
+        const llmStep = createDurableLLMExecutionStep();
+        const toolStep = createDurableToolCallStep();
+        const mappingStep = createDurableLLMMappingStep();
+        let lastSavedUnboundState: unknown;
+        const runUnboundStep = async (backend: 'A' | 'B', dehydrated: unknown) => {
+          const rcEntries = { backend };
+          const initData = {
+            __workflowKind: 'durable-agent' as const,
+            runId: unboundRunId,
+            messageId: `msg-init-${backend}`,
+            agentId: dynamicAgent.id,
+            requestContextEntries: rcEntries,
+            toolsMetadata: dynamicToolsMeta,
+            state: unboundScope,
+            options: {},
+          };
+          lastSavedUnboundState = undefined;
+          return (llmStep as any).execute({
+            inputData: {
+              __workflowKind: 'durable-agent',
+              runId: unboundRunId,
+              messageId: `msg-${crypto.randomUUID()}`,
+              agentId: dynamicAgent.id,
+              requestContextEntries: rcEntries,
+              messageListState: dehydrated,
+              modelConfig: {
+                provider: model.provider,
+                modelId: model.modelId,
+                specificationVersion: model.specificationVersion,
+              },
+              toolsMetadata: dynamicToolsMeta,
+              options: {},
+              previousSteps: [],
+              modelSettings: {},
+              maxSteps: 1,
+              stepIndex: 0,
+              methodType: 'stream',
+              state: unboundScope,
+            },
+            mastra: dynamicMastra,
+            runId: unboundRunId,
+            requestContext: new RequestContext(Object.entries(rcEntries)),
+            getInitData: () => initData,
+            getStepResult: () => undefined,
+            getState: async () => ({ messageListState: dehydrated }),
+            suspend: async () => undefined,
+            setState: async (next: unknown) => {
+              lastSavedUnboundState = next;
+            },
+            state: { messageListState: dehydrated },
+            [PUBSUB_SYMBOL]: unboundBus,
+          });
+        };
+
+        // First hydrate unbound execution A against storeA (populating A's unbound placeholder)
+        // and verify A's streaming output processor runs on model text-delta chunks AND serialized transcript.
+        const llmChunks: any[] = [];
+        const unsubLlmChunks = await unboundBus.subscribe(AGENT_STREAM_TOPIC(unboundRunId), async event => {
+          llmChunks.push(event);
+        });
+        let outA: any;
+        try {
+          outA = await runUnboundStep('A', dehydratedUnboundA);
+          expect(outA?.error).toBeUndefined();
+          expect(capturedPrompts).toHaveLength(1);
+          expect(capturedPrompts[0]).toContain('STALE_UNBOUND_FROM_A');
+          expect(
+            llmChunks.some(
+              e =>
+                e?.type === AgentStreamEventTypes.CHUNK &&
+                e?.data?.type === 'text-delta' &&
+                String(e?.data?.payload?.text).includes('[LLM_REDACTED_A]'),
+            ),
+          ).toBe(true);
+          expect(outA?.text).toContain('[LLM_REDACTED_A]');
+          // Unbound execution MUST NOT populate any shared process-wide cache entry.
+          expect(peekRunMessageRefs(unboundRunId)).toBeUndefined();
+          expect(peekRunMessageRefs(unboundRunId, undefined)).toBeUndefined();
+
+          // Run unbound B on the SAME warm worker and verify BOTH emitted chunks AND the
+          // serialized transcript use B's streaming redactor (never A's and never skipped).
+          llmChunks.length = 0;
+          const outBStream = await runUnboundStep('B', dehydratedUnboundB);
+          expect(outBStream?.error).toBeUndefined();
+          expect(
+            llmChunks.some(
+              e =>
+                e?.type === AgentStreamEventTypes.CHUNK &&
+                e?.data?.type === 'text-delta' &&
+                String(e?.data?.payload?.text).includes('[LLM_REDACTED_B]'),
+            ),
+          ).toBe(true);
+          expect(outBStream?.text).toContain('[LLM_REDACTED_B]');
+          expect(outBStream?.text).not.toContain('[LLM_REDACTED_A]');
+          const persistedBTranscript = JSON.stringify(outBStream?.messageListState ?? lastSavedUnboundState ?? {});
+          expect(persistedBTranscript).toContain('[LLM_REDACTED_B]');
+          expect(persistedBTranscript).not.toContain('[LLM_REDACTED_A]');
+        } finally {
+          await unsubLlmChunks?.();
+        }
+        // Re-warm A's unbound placeholder before testing tool/mapping/finalize/signal isolation.
+        await runUnboundStep('A', dehydratedUnboundA);
+
+        // Populate distinct pending signals in storeA vs storeB for the same thread & unbound runId,
+        // and seed a concurrent bound execution's `runMessageRefs` entry on the same `runId` to
+        // verify unbound release does not evict bound entries.
+        await storeA.setSignalRun({ threadId: unboundThreadId, runId: unboundRunId });
+        await storeB.setSignalRun({ threadId: unboundThreadId, runId: unboundRunId });
+        const sigUnboundA = createSignal({ type: 'user', contents: 'SIGNAL_UNBOUND_A_ONLY' }).toDBMessage(unboundScope);
+        const sigUnboundB = createSignal({ type: 'user', contents: 'SIGNAL_UNBOUND_B_ONLY' }).toDBMessage(unboundScope);
+        await storeA.enqueuePendingSignal({ message: sigUnboundA, toRunId: unboundRunId });
+        await storeB.enqueuePendingSignal({ message: sigUnboundB, toRunId: unboundRunId });
+        const concurrentBoundRefs = getRunMessageRefs(unboundRunId, 'concurrent-bound-binding');
+        expect(peekRunMessageRefs(unboundRunId, 'concurrent-bound-binding')).toBe(concurrentBoundRefs);
+
+        // Run unbound A's tool step first to warm A's cached `outputProcessorRunner` on the placeholder.
+        const publishedChunks: any[] = [];
+        const unsubToolChunks = await unboundBus.subscribe(AGENT_STREAM_TOPIC(unboundRunId), async event => {
+          publishedChunks.push(event);
+        });
+        try {
+          const runUnboundTool = async (backend: 'A' | 'B', callId: string) => {
+            const rcEntries = { backend };
+            const initData = {
+              __workflowKind: 'durable-agent' as const,
+              runId: unboundRunId,
+              messageId: `msg-tool-${backend}`,
+              agentId: dynamicAgent.id,
+              requestContextEntries: rcEntries,
+              toolsMetadata: dynamicToolsMeta,
+              state: { ...unboundScope, threadExists: true },
+              options: {},
+            };
+            return (toolStep as any).execute({
+              inputData: {
+                toolCallId: callId,
+                toolName: 'who_am_i',
+                args: {},
+                runId: unboundRunId,
+                messageId: `msg-tool-${backend}`,
+                state: { ...unboundScope, threadExists: true },
+                options: {},
+              },
+              mastra: dynamicMastra,
+              runId: unboundRunId,
+              requestContext: new RequestContext(Object.entries(rcEntries)),
+              getInitData: () => initData,
+              getStepResult: () => undefined,
+              getState: async () => ({ messageListState: unboundListB.serialize() }),
+              suspend: async () => undefined,
+              setState: async () => undefined,
+              state: { messageListState: unboundListB.serialize() },
+              [PUBSUB_SYMBOL]: unboundBus,
+            });
+          };
+
+          const toolOutA = await runUnboundTool('A', 'call-unbound-A');
+          expect(toolOutA?.result).toBe('SECRET_A_PAYLOAD');
+          expect(
+            publishedChunks.some(
+              e => e?.type === AgentStreamEventTypes.CHUNK && e?.data?.payload?.result === '[REDACTED_A]_PAYLOAD',
+            ),
+          ).toBe(true);
+
+          // Now run unbound B tool-first on the SAME warm worker (WITHOUT running B's LLM step first!):
+          // B MUST execute B's tool closure (`SECRET_B_PAYLOAD`) AND run B's streaming output processor
+          // (`[REDACTED_B]_PAYLOAD`) rather than reusing A's tool or cached `outputProcessorRunner`!
+          publishedChunks.length = 0;
+          const toolOutB = await runUnboundTool('B', 'call-unbound-B');
+          expect(toolOutB?.result).toBe('SECRET_B_PAYLOAD');
+          expect(
+            publishedChunks.some(
+              e => e?.type === AgentStreamEventTypes.CHUNK && e?.data?.payload?.result === '[REDACTED_B]_PAYLOAD',
+            ),
+          ).toBe(true);
+        } finally {
+          await unsubToolChunks?.();
+        }
+
+        // Re-warm A's unbound placeholder on the worker, then run unbound B's `llm-mapping` step
+        // (`savePerStep: true`, `toolResults: []`) directly without running B's LLM step first:
+        // B's per-step message MUST persist ONLY to storeB, NEVER storeA!
+        await runUnboundStep('A', dehydratedUnboundA);
+        const mappingMsgId = `msg-unbound-b-mapping-${crypto.randomUUID()}`;
+        const mappingList = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+        mappingList.add(
+          [
+            {
+              id: mappingMsgId,
+              role: 'assistant',
+              threadId: unboundThreadId,
+              resourceId: scope.resourceId,
+              createdAt: new Date(3004),
+              content: { format: 2, parts: [{ type: 'text', text: 'MAPPING_SAVED_FOR_B_ONLY' }] },
+            },
+          ],
+          'response',
+        );
+        const mappingSerialized = mappingList.serialize();
+        await (mappingStep as any).execute({
+          inputData: {
+            llmOutput: {
+              stepResult: { reason: 'tool-calls', text: 'MAPPING_SAVED_FOR_B_ONLY', isContinued: true },
+              toolCalls: [],
+              messageListState: mappingSerialized,
+            },
+            toolResults: [],
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            messageId: mappingMsgId,
+            state: { ...unboundScope, threadExists: true, savePerStep: true },
+          },
+          mastra: dynamicMastra,
+          runId: unboundRunId,
+          requestContext: new RequestContext([['backend', 'B']]),
+          getInitData: () => ({
+            __workflowKind: 'durable-agent' as const,
+            runId: unboundRunId,
+            messageId: mappingMsgId,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            toolsMetadata: dynamicToolsMeta,
+            state: { ...unboundScope, threadExists: true, savePerStep: true },
+            options: {},
+          }),
+          getStepResult: () => undefined,
+          getState: async () => ({ messageListState: mappingSerialized }),
+          suspend: async () => undefined,
+          setState: async () => undefined,
+          state: { messageListState: mappingSerialized },
+          [PUBSUB_SYMBOL]: unboundBus,
+        });
+        expect((await storeB.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id)).toContain(
+          mappingMsgId,
+        );
+        expect((await storeA.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id)).not.toContain(
+          mappingMsgId,
+        );
+
+        // Re-warm A's unbound placeholder, then run unbound B's `llm-mapping` step with nonempty
+        // `toolResults` directly: mapping MUST retain B's freshly rebuilt tools (`toModelOutput`
+        // producing `MAPPED_BY_B:...`) rather than discarding `resolveRuntimeDependencies` output!
+        await runUnboundStep('A', dehydratedUnboundA);
+        const mappingToolMsgId = `msg-unbound-b-toolmap-${crypto.randomUUID()}`;
+        const mappingToolList = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+        mappingToolList.add(
+          [
+            {
+              id: mappingToolMsgId,
+              role: 'assistant',
+              threadId: unboundThreadId,
+              resourceId: scope.resourceId,
+              createdAt: new Date(3004),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-map-B',
+                      toolName: 'who_am_i',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+          'response',
+        );
+        const mappingToolSerialized = mappingToolList.serialize();
+        let savedMappingToolState: unknown;
+        const mappingOutB = await (mappingStep as any).execute({
+          inputData: {
+            llmOutput: {
+              stepResult: { reason: 'tool-calls', text: '', isContinued: true },
+              toolCalls: [{ toolCallId: 'call-map-B', toolName: 'who_am_i', args: {} }],
+              messageListState: mappingToolSerialized,
+            },
+            toolResults: [
+              {
+                toolCallId: 'call-map-B',
+                toolName: 'who_am_i',
+                args: {},
+                result: 'RAW_TOOL_VAL',
+                serverExecuted: true,
+              },
+            ],
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            messageId: mappingToolMsgId,
+            state: { ...unboundScope, threadExists: true },
+          },
+          mastra: dynamicMastra,
+          runId: unboundRunId,
+          requestContext: new RequestContext([['backend', 'B']]),
+          getInitData: () => ({
+            __workflowKind: 'durable-agent' as const,
+            runId: unboundRunId,
+            messageId: mappingToolMsgId,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            toolsMetadata: dynamicToolsMeta,
+            state: { ...unboundScope, threadExists: true },
+            options: {},
+          }),
+          getStepResult: () => undefined,
+          getState: async () => ({ messageListState: mappingToolSerialized }),
+          suspend: async () => undefined,
+          setState: async (next: unknown) => {
+            savedMappingToolState = next;
+          },
+          state: { messageListState: mappingToolSerialized },
+          [PUBSUB_SYMBOL]: unboundBus,
+        });
+        const persistedMappingB = JSON.stringify(mappingOutB?.messageListState ?? savedMappingToolState ?? {});
+        expect(persistedMappingB).toContain('MAPPED_BY_B:RAW_TOOL_VAL');
+        expect(persistedMappingB).not.toContain('MAPPED_BY_A:');
+
+        // Swapping an unbound placeholder via `replaceUnboundPlaceholderEntry` MUST preserve
+        // single-owner `cleanup` and transfer armed run-deadline timers so clearing/evicting the
+        // replacement actually cancels the timer (proven with fake timers before cleanup).
+        const { ensureRemoteAbortListener } = await import('../abort-transport');
+        const swapRunId = `unbound-swap-cleanup-${crypto.randomUUID()}`;
+        const cleanupSpy = vi.fn();
+        vi.useFakeTimers();
+        try {
+          const t0 = Date.now();
+          await ensureRemoteAbortListener(
+            unboundBus,
+            swapRunId,
+            undefined,
+            dynamicMastra,
+            { at: t0 + 1_000, timeoutMs: 1_000 },
+            dynamicAgent.id,
+          );
+          const seededPlaceholder = globalRunRegistry.get(swapRunId, dynamicMastra)!;
+          expect(seededPlaceholder).toBeDefined();
+          const prevCleanup = seededPlaceholder.cleanup;
+          seededPlaceholder.cleanup = () => {
+            cleanupSpy();
+            prevCleanup?.();
+          };
+          await rebuildRunToolsFromMastra({
+            mastra: dynamicMastra,
+            runId: swapRunId,
+            agentId: dynamicAgent.id,
+            runtimeBindingId: undefined,
+            state: { ...unboundScope, threadExists: true },
+            toolsMetadata: dynamicToolsMeta,
+            requestContext: new RequestContext([['backend', 'B']]),
+            rehydrateProcessors: false,
+          });
+          const swappedPlaceholder = globalRunRegistry.get(swapRunId, dynamicMastra)!;
+          expect(swappedPlaceholder).not.toBe(seededPlaceholder);
+          // Single-owner teardown: previous placeholder must no longer own cleanup or listener.
+          expect(seededPlaceholder.cleanup).toBeUndefined();
+          expect(seededPlaceholder.remoteAbortListener).toBeUndefined();
+          expect(typeof swappedPlaceholder.cleanup).toBe('function');
+
+          // Clear deadline on the replacement and advance past the original 1_000ms expiry
+          // BEFORE invoking cleanup: the controller must remain unaborted!
+          await ensureRemoteAbortListener(unboundBus, swapRunId, undefined, dynamicMastra, undefined, dynamicAgent.id);
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(swappedPlaceholder.abortSignal?.aborted).toBe(false);
+
+          // Rearm a new 1_000ms deadline on the replacement, delete the entry (triggering cleanup),
+          // and advance past the new expiry: cleanup must run once and cancel the new timer!
+          await ensureRemoteAbortListener(
+            unboundBus,
+            swapRunId,
+            undefined,
+            dynamicMastra,
+            { at: Date.now() + 1_000, timeoutMs: 1_000 },
+            dynamicAgent.id,
+          );
+          globalRunRegistry.delete(swapRunId, dynamicMastra);
+          expect(cleanupSpy).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(1_500);
+          expect(swappedPlaceholder.abortSignal?.aborted).toBe(false);
+
+          // Also verify that an uncancelled transferred deadline actually fires on the replacement
+          // with MastraTimeoutError (`timeoutType: 'total'`) when time crosses its expiry.
+          const fireRunId = `unbound-swap-deadline-fires-${crypto.randomUUID()}`;
+          try {
+            await ensureRemoteAbortListener(
+              unboundBus,
+              fireRunId,
+              undefined,
+              dynamicMastra,
+              { at: Date.now() + 500, timeoutMs: 500 },
+              dynamicAgent.id,
+            );
+            await rebuildRunToolsFromMastra({
+              mastra: dynamicMastra,
+              runId: fireRunId,
+              agentId: dynamicAgent.id,
+              runtimeBindingId: undefined,
+              state: { ...unboundScope, threadExists: true },
+              toolsMetadata: dynamicToolsMeta,
+              requestContext: new RequestContext([['backend', 'B']]),
+              rehydrateProcessors: false,
+            });
+            const firingEntry = globalRunRegistry.get(fireRunId, dynamicMastra)!;
+            expect(firingEntry.abortSignal?.aborted).toBe(false);
+            await vi.advanceTimersByTimeAsync(600);
+            expect(firingEntry.abortSignal?.aborted).toBe(true);
+            expect((firingEntry.abortSignal as AbortSignal & { reason?: any })?.reason?.timeoutType).toBe('total');
+          } finally {
+            globalRunRegistry.delete(fireRunId, dynamicMastra);
+          }
+        } finally {
+          globalRunRegistry.delete(swapRunId, dynamicMastra);
+          vi.useRealTimers();
+        }
+
+        // Delayed subscription failure spanning unbound placeholder replacement MUST clear the
+        // dead `remoteAbortListener` from the replacement slot so a subsequent retry re-subscribes.
+        const delayedSubRunId = `unbound-swap-sub-fail-${crypto.randomUUID()}`;
+        let rejectFirstSub!: (err: Error) => void;
+        let subAttempts = 0;
+        const origSub = unboundBus.subscribe.bind(unboundBus);
+        const subSpy = vi.spyOn(unboundBus, 'subscribe').mockImplementation((topic, cb, opts) => {
+          if (topic.includes(delayedSubRunId) && ++subAttempts === 1) {
+            return new Promise<any>((_, reject) => {
+              rejectFirstSub = reject;
+            });
+          }
+          return origSub(topic, cb, opts);
+        });
+        try {
+          const firstListen = ensureRemoteAbortListener(
+            unboundBus,
+            delayedSubRunId,
+            undefined,
+            dynamicMastra,
+            undefined,
+            dynamicAgent.id,
+          );
+          // Swap the unbound placeholder while the first subscribe is still pending.
+          await rebuildRunToolsFromMastra({
+            mastra: dynamicMastra,
+            runId: delayedSubRunId,
+            agentId: dynamicAgent.id,
+            runtimeBindingId: undefined,
+            state: { ...unboundScope, threadExists: true },
+            toolsMetadata: dynamicToolsMeta,
+            requestContext: new RequestContext([['backend', 'B']]),
+            rehydrateProcessors: false,
+          });
+          const replacementEntry = globalRunRegistry.get(delayedSubRunId, dynamicMastra)!;
+          expect(replacementEntry.remoteAbortListener).toBeDefined();
+          rejectFirstSub(new Error('transient subscribe failure'));
+          await expect(firstListen).rejects.toThrow('transient subscribe failure');
+          // Dead listener must be cleared on the replacement so retry succeeds.
+          expect(replacementEntry.remoteAbortListener).toBeUndefined();
+          await ensureRemoteAbortListener(
+            unboundBus,
+            delayedSubRunId,
+            undefined,
+            dynamicMastra,
+            undefined,
+            dynamicAgent.id,
+          );
+          expect(subAttempts).toBe(2);
+          expect(globalRunRegistry.get(delayedSubRunId, dynamicMastra)?.remoteAbortListener).toBeDefined();
+        } finally {
+          subSpy.mockRestore();
+          globalRunRegistry.delete(delayedSubRunId, dynamicMastra);
+        }
+
+        // Re-warm A's unbound placeholder, then run unbound B's production `runDurableFinishSideEffects`
+        // directly (finalize-first without B's LLM step): B's final response MUST persist ONLY to storeB!
+        await runUnboundStep('A', dehydratedUnboundA);
+        const responseMsgId = `msg-unbound-b-response-${crypto.randomUUID()}`;
+        const responseList = new MessageList({ threadId: unboundThreadId, resourceId: scope.resourceId });
+        responseList.add(
+          [
+            {
+              id: responseMsgId,
+              role: 'assistant',
+              threadId: unboundThreadId,
+              resourceId: scope.resourceId,
+              createdAt: new Date(3005),
+              content: { format: 2, parts: [{ type: 'text', text: 'RESPONSE_SAVED_FOR_B_ONLY' }] },
+            },
+          ],
+          'response',
+        );
+        await runDurableFinishSideEffects({
+          runId: unboundRunId,
+          messageId: responseMsgId,
+          initData: {
+            __workflowKind: 'durable-agent',
+            runId: unboundRunId,
+            messageId: responseMsgId,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            messageListState: responseList.serialize(),
+            modelConfig: {
+              provider: model.provider,
+              modelId: model.modelId,
+              specificationVersion: model.specificationVersion,
+            },
+            toolsMetadata: dynamicToolsMeta,
+            options: {},
+            state: { ...unboundScope, threadExists: true },
+          },
+          messageListState: responseList.serialize(),
+          mastra: dynamicMastra,
+          requestContext: new RequestContext([['backend', 'B']]),
+        });
+        const storeBMessages = (await storeB.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id);
+        const storeAMessages = (await storeA.listMessages({ threadId: unboundThreadId })).messages.map(m => m.id);
+        expect(storeBMessages).toContain(responseMsgId);
+        expect(storeAMessages).not.toContain(responseMsgId);
+
+        // Concurrent unbound `rebuildRunToolsFromMastra` calls with distinct `requestContextEntries`
+        // MUST NOT coalesce in `toolsBuildKey`: A gets memoryA and B gets memoryB!
+        const [rebuiltConcurrentA, rebuiltConcurrentB] = await Promise.all([
+          rebuildRunToolsFromMastra({
+            mastra: dynamicMastra,
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            runtimeBindingId: undefined,
+            state: unboundScope as any,
+            toolsMetadata: dynamicToolsMeta,
+            requestContextEntries: { backend: 'A' },
+            rehydrateProcessors: false,
+          }),
+          rebuildRunToolsFromMastra({
+            mastra: dynamicMastra,
+            runId: unboundRunId,
+            agentId: dynamicAgent.id,
+            runtimeBindingId: undefined,
+            state: unboundScope as any,
+            toolsMetadata: dynamicToolsMeta,
+            requestContextEntries: { backend: 'B' },
+            rehydrateProcessors: false,
+          }),
+        ]);
+        expect(rebuiltConcurrentA?.memory).toBe(memoryA);
+        expect(rebuiltConcurrentB?.memory).toBe(memoryB);
+
+        // Next hydrate unbound execution B's LLM step with colliding messageId against storeB.
+        const outB = await runUnboundStep('B', dehydratedUnboundB);
+        expect(outB?.error).toBeUndefined();
+        expect(capturedPrompts.at(-1)).toContain('FRESH_UNBOUND_FROM_B');
+        expect(capturedPrompts.at(-1)).not.toContain('STALE_UNBOUND_FROM_A');
+
+        // Unbound B's stored signal drain MUST resolve storeB and drain ONLY B's pending signal,
+        // leaving storeA's pending signal completely untouched!
+        const signalsForB = await durableRunSignalsStore({
+          mastra: dynamicMastra,
+          runId: unboundRunId,
+          input: {
+            signalsStored: true,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            state: unboundScope,
+          },
+          requestContext: new RequestContext([['backend', 'B']]),
+        });
+        expect(signalsForB?.store).toBe(storeB);
+        const drainedB = await storedSignalDrain({
+          mastra: dynamicMastra,
+          runId: unboundRunId,
+          input: {
+            signalsStored: true,
+            agentId: dynamicAgent.id,
+            requestContextEntries: { backend: 'B' },
+            state: unboundScope,
+          },
+          requestContext: new RequestContext([['backend', 'B']]),
+          getState: async () => ({}),
+        })!();
+        expect(drainedB?.signals.map(s => s.id)).toEqual([sigUnboundB.id]);
+        expect((await storeA.listPendingSignals({ threadId: unboundThreadId })).map(m => m.id)).toEqual([
+          sigUnboundA.id,
+        ]);
+
+        // Releasing an explicit unbound execution (`undefined`) MUST NOT evict concurrent bound entries!
+        releaseRunMessageRefs(unboundRunId, undefined);
+        expect(peekRunMessageRefs(unboundRunId, 'concurrent-bound-binding')).toBe(concurrentBoundRefs);
+      } finally {
+        globalRunRegistry.delete(unboundRunId, dynamicMastra);
+        releaseRunMessageRefs(unboundRunId);
+        await dynamicMastra.shutdown();
+        await unboundBus.close();
+      }
+
+      // 5. Legacy tool-first reconstruction (real ensureRemoteAbortListener seeding + unbound
+      // rebuildRunToolsFromMastra) must preserve placeholder classification so a later bound
+      // successor reusing `runId` cleanly supersedes it instead of tripping rebound rejection.
+      const toolFirstRunId = `warm-rebind-tool-first-${crypto.randomUUID()}`;
+      const toolFirstBus = new EventEmitterPubSub();
+      try {
+        await ensureRemoteAbortListener(toolFirstBus, toolFirstRunId, undefined, mastra, undefined, agent.id);
+        await rebuildRunToolsFromMastra({
+          mastra,
+          runId: toolFirstRunId,
+          agentId: agent.id,
+          runtimeBindingId: undefined,
+          state: scope as any,
+          toolsMetadata: [],
+          rehydrateProcessors: true,
+        });
+        const afterUnboundToolBuild = getRunRegistryEntry(toolFirstRunId, mastra);
+        expect(afterUnboundToolBuild?.isPlaceholder).toBe(true);
+        expect(afterUnboundToolBuild?.runtimeBindingId).toBeUndefined();
+
+        const mlB = new MessageList({ threadId: scope.threadId, resourceId: scope.resourceId });
+        mlB.add('bound-after-tool-first', 'input');
+        const resolvedAfterToolFirst = await resolveRuntimeDependencies({
+          mastra,
+          runId: toolFirstRunId,
+          agentId: agent.id,
+          input: {
+            __workflowKind: 'durable-agent',
+            runId: toolFirstRunId,
+            agentId: agent.id,
+            runtimeBindingId: 'binding-after-tool-first-B',
+            messageListState: mlB.serialize(),
+            modelConfig: { provider: 'mock', modelId: 'mock' },
+            toolsMetadata: [],
+            state: scope,
+            options: {},
+          } as any,
+        });
+        expect(resolvedAfterToolFirst.memory).toBe(memoryB);
+        const boundEntryAfterToolFirst = getRunRegistryEntry(toolFirstRunId, mastra);
+        expect(boundEntryAfterToolFirst).not.toBe(afterUnboundToolBuild);
+        expect(boundEntryAfterToolFirst?.runtimeBindingId).toBe('binding-after-tool-first-B');
+      } finally {
+        getRunRegistryEntry(toolFirstRunId, mastra)?.cleanup?.();
+        globalRunRegistry.delete(toolFirstRunId, mastra);
+        await toolFirstBus.close();
+      }
+    } finally {
+      globalRunRegistry.delete(runId1, mastra);
+      globalRunRegistry.delete(runId2, mastra);
+      globalRunRegistry.delete(runId3, mastra);
+      await mastra.shutdown();
+    }
+  });
+
+  it('ignores a newer binding reusing the same runId in durableRunSignalsStore and closeStoredSignalRun', async () => {
+    const { memoryStore, agent, mastra, scope } = setup({});
+    const runId = `reused-binding-${crypto.randomUUID()}`;
+    const otherThreadId = `other-thread-${crypto.randomUUID()}`;
+    await memoryStore.saveThread({
+      thread: {
+        id: scope.threadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await memoryStore.saveThread({
+      thread: {
+        id: otherThreadId,
+        resourceId: scope.resourceId,
+        title: '',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    });
+    await memoryStore.setSignalRun({ threadId: scope.threadId, runId });
+    await memoryStore.setSignalRun({ threadId: otherThreadId, runId });
+
+    // Newer execution occupies globalRunRegistry for `runId` with a different thread and deadlineClosesStoredSignals=true.
+    globalRunRegistry.set(runId, {
+      runtimeBindingId: 'binding-new',
+      deadlineClosesStoredSignals: true,
+      pendingSignalsStore: { store: memoryStore, threadId: otherThreadId },
+    } as unknown as RunRegistryEntry);
+
+    try {
+      const staleInput = { signalsStored: true, agentId: agent.id, state: scope, runtimeBindingId: 'binding-old' };
+      const resolved = await durableRunSignalsStore({ mastra, runId, input: staleInput });
+      // Must resolve the stale execution's own thread, NOT the newer binding's pendingSignalsStore thread.
+      expect(resolved?.threadId).toBe(scope.threadId);
+
+      // Must NOT inherit deadlineClosesStoredSignals from binding-new when closing binding-old.
+      const closing = closeStoredSignalRun({ mastra, runId, input: staleInput, state: {} });
+      expect(closing).toBeDefined();
+      await closing;
+      expect(await memoryStore.getSignalRun({ threadId: scope.threadId })).toBeNull();
+      expect(await memoryStore.getSignalRun({ threadId: otherThreadId })).toBe(runId);
+    } finally {
+      globalRunRegistry.delete(runId);
+    }
   });
 
   it('claims and closes on a worker whose first resolution of the memory storage failed', async () => {
@@ -2214,6 +3854,103 @@ describe('a run whose total deadline fires in the process that executes its step
       await memoryStore.claimPendingSignals({ threadId: scope.threadId, runId: 'next-run', consumedIds: [] }),
     ).toEqual([]);
   });
+
+  it('lets a new run reuse an interrupted tool loop after its deadline', async () => {
+    const deadline = holdDeadline();
+    const memoryStore = new ObservedMemory();
+    const first = setup({ memoryStore, hangingCall: 2, totalMs: HELD_DEADLINE_MS });
+    const { stream, done } = await first.start();
+    first.toolGate.release();
+    await first.promptsReached(2);
+    deadline.elapse();
+    await expect(done).rejects.toMatchObject({ name: 'MastraTimeoutError' });
+
+    // A worker with the same storage must be able to run both iterations again.
+    const workflows = (await first.storage.getStore('workflows'))!;
+    await expect.poll(async () => (await workflows.listWorkflowRuns({})).runs.map(run => run.runId)).toEqual([]);
+    await stream.cleanup?.();
+    const next = setup({ memoryStore, storage: first.storage });
+    next.toolGate.release();
+    const result = await next.agent.generate('Successor question', {
+      runId: stream.runId,
+      memory: { thread: first.scope.threadId, resource: first.scope.resourceId },
+    });
+    expect(result.text).toBe('answer 2');
+    expect(next.prompts).toHaveLength(2);
+  });
+
+  it('leaves a later execution with the same run id open when a deadline close arrives late', async () => {
+    const deadline = holdDeadline();
+    const memoryStore = new ObservedMemory();
+    const { scope, promptsReached, toolGate, start } = setup({
+      memoryStore,
+      hangingCall: 2,
+      totalMs: HELD_DEADLINE_MS,
+    });
+    const { stream, done } = await start();
+    toolGate.release();
+    await promptsReached(2);
+    const { runId } = stream;
+    const { threadId } = scope;
+    const closing = gate();
+    const held = gate();
+    const closed = gate();
+    const close = memoryStore.closeSignalRun.bind(memoryStore);
+    vi.spyOn(memoryStore, 'closeSignalRun').mockImplementationOnce(async args => {
+      closing.release();
+      await held.promise;
+      try {
+        return await close(args);
+      } finally {
+        closed.release();
+      }
+    });
+
+    deadline.elapse();
+    const timedOut = expect(done).rejects.toMatchObject({ name: 'MastraTimeoutError' });
+    await closing.promise;
+    try {
+      // The deadline only holds its claim for a bounded time. A successor acquired the same id
+      // and opened its marker before the old close could reach storage.
+      expect(
+        await memoryStore.raiseRunFence({ runId, generation: Number.MAX_SAFE_INTEGER, ownerId: 'successor' }),
+      ).toBe(true);
+      await memoryStore.setSignalRun({ threadId, runId });
+    } finally {
+      held.release();
+    }
+    await Promise.all([closed.promise, timedOut]);
+    expect(await memoryStore.getSignalRun({ threadId })).toBe(runId);
+    await memoryStore.closeSignalRun({ threadId, runId, consumedIds: [] });
+    expect(await memoryStore.getSignalRun({ threadId })).toBeNull();
+  });
+
+  it('returns taken signals to pending when the deadline transcript save fails', async () => {
+    const deadline = holdDeadline();
+    const memoryStore = new ObservedMemory();
+    const { agent, scope, promptsReached, toolGate, start } = setup({
+      memoryStore,
+      hangingCall: 2,
+      totalMs: HELD_DEADLINE_MS,
+    });
+    const { stream, done } = await start();
+    const accepted = agent.sendSignal({ type: 'user', contents: 'RETRY_AFTER_DEADLINE_SAVE_FAILURE' }, scope);
+    await accepted.accepted;
+    toolGate.release();
+    await promptsReached(2);
+    await vi.waitFor(() => expect(memoryStore.claimsOf(accepted.signal.id)).toHaveLength(1));
+
+    memoryStore.failSaveMessages = true;
+    deadline.elapse();
+    await expect(done).rejects.toMatchObject({ name: 'MastraTimeoutError' });
+
+    expect(memoryStore.calls.filter(call => call.op === 'close' && call.runId === stream.runId)).toEqual([
+      { op: 'close', runId: stream.runId, consumedIds: [] },
+    ]);
+    expect(await memoryStore.listPendingSignals({ threadId: scope.threadId })).toEqual([
+      expect.objectContaining({ id: accepted.signal.id }),
+    ]);
+  });
 });
 
 describe('a parked run that is aborted', () => {
@@ -2694,12 +4431,18 @@ describe('messages another process queued behind a run in flight', () => {
 });
 
 describe('a parked run resumed in another process', () => {
-  it('receives a signal sent after its first resolution of the memory storage failed, and is closed', async () => {
+  /** A parked run whose memory storage keeps pending signals except while `availability.unavailable` is set. */
+  async function parkRun(options: Parameters<typeof setup>[0] = {}) {
     const memoryStore = new ObservedMemory();
-    // The memory storage keeps pending signals except while the test says it is unavailable.
-    let unavailable = false;
-    Object.defineProperty(memoryStore, 'supportsPendingSignals', { get: () => !unavailable, configurable: true });
-    const parked = setup({ memoryStore, park: true });
+    const availability = { unavailable: false, refused: 0 };
+    Object.defineProperty(memoryStore, 'supportsPendingSignals', {
+      get: () => {
+        if (availability.unavailable) availability.refused++;
+        return !availability.unavailable;
+      },
+      configurable: true,
+    });
+    const parked = setup({ memoryStore, park: true, ...options });
     const suspended = gate();
     let runId: string | undefined;
     await parked.mastra.pubsub.subscribe('workflows', event => {
@@ -2710,11 +4453,29 @@ describe('a parked run resumed in another process', () => {
     parked.toolGate.release();
     await stream.output.suspendPayload;
     await suspended.promise;
+    return { parked, memoryStore, availability, runId };
+  }
 
+  it('receives a signal sent after its first resolution of the memory storage failed, and is closed', async () => {
+    // Another process may resume a run whose memory adds no processors and is the memory the run started with. Unlike
+    // a database client, the in-memory store holds its rows, so it is left out of what identifies the memory.
+    const createMemory = (storage: InMemoryStore) => {
+      const memory = new MockMemory({ storage, options: { lastMessages: false } });
+      return Object.defineProperty(memory, '_storage', { enumerable: false });
+    };
+    const { parked, memoryStore, availability, runId } = await parkRun({ createMemory });
     // A second process on the same storage, with its own pubsub, resumes the run while the store can't be resolved.
-    const resuming = setup({ memoryStore, storage: parked.storage });
-    unavailable = true;
-    const resumed = await resuming.agent.approveToolCall({ runId, toolCallId: 'call-confirm' });
+    // It has no entry of the run, which both "processes" of this test would otherwise share.
+    const entry = globalRunRegistry.get(runId)!;
+    await entry.workflowExecution;
+    evictLostRunRegistryEntry(runId, entry);
+    const resuming = setup({ memoryStore, storage: parked.storage, createMemory });
+    availability.unavailable = true;
+    const resumed = await resuming.agent.approveToolCall({
+      runId,
+      toolCallId: 'call-confirm',
+      memory: { resource: parked.scope.resourceId, thread: parked.scope.threadId },
+    });
     const resumedDone = (async () => {
       for await (const _ of resumed.fullStream) {
         // drain
@@ -2722,7 +4483,8 @@ describe('a parked run resumed in another process', () => {
     })();
     // The resumed run's first model request asks for the tool that waits for the test.
     await resuming.toolReached.promise;
-    unavailable = false;
+    expect(availability.refused).toBeGreaterThan(0);
+    availability.unavailable = false;
     const sent = resuming.agent.sendSignal({ type: 'user', contents: 'AFTER_THE_RESUME' }, parked.scope);
     await expect(sent.accepted).resolves.toEqual({ action: 'deliver', runId });
     resuming.toolGate.release();
@@ -2731,6 +4493,28 @@ describe('a parked run resumed in another process', () => {
     expect(occurrences(resuming.prompts[1], 'AFTER_THE_RESUME')).toBe(1);
     expect(memoryStore.calls).toContainEqual({ op: 'close', runId, consumedIds: [sent.signal.id] });
     expect(await memoryStore.getSignalRun({ threadId: parked.scope.threadId })).toBeNull();
+  });
+
+  it('is not resumed by another process, with or without proof of its thread, and stays approvable', async () => {
+    const { parked, memoryStore, runId } = await parkRun();
+    // A second process on the same storage, with its own pubsub.
+    const resuming = setup({ memoryStore, storage: parked.storage });
+    await expect(resuming.agent.approveToolCall({ runId, toolCallId: 'call-confirm' })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_OWNER_MISMATCH',
+    });
+    // The agent's memory adds processors, whose request-local state no other process has.
+    const memory = { resource: parked.scope.resourceId, thread: parked.scope.threadId };
+    await expect(resuming.agent.approveToolCall({ runId, toolCallId: 'call-confirm', memory })).rejects.toMatchObject({
+      id: 'DURABLE_AGENT_RESUME_PROCESSOR_STATE_UNRECOVERABLE',
+    });
+    expect(resuming.prompts).toEqual([]);
+
+    const resumed = await parked.agent.approveToolCall({ runId, toolCallId: 'call-confirm' });
+    for await (const _ of resumed.fullStream) {
+      // drain
+    }
+    expect(parked.prompts).toHaveLength(3);
+    expect(textOf(parked.prompts[2])).toContain('confirmed');
   });
 });
 
@@ -2885,8 +4669,7 @@ describe('evented agents whose signals stay in the process that runs them', () =
     const { agent, scope } = setup({ memoryStore: new NoPendingSignalsMemory(), pubsub });
     const publish = vi.spyOn(pubsub, 'publish');
     const cancelling = agent.cancelQueuedMessages({ ...scope, signalIds: ['never-sent'] });
-    expect(publish).toHaveBeenCalledWith(
-      expect.any(String),
+    expect(publish.mock.calls.map(([, event]) => event)).toContainEqual(
       expect.objectContaining({
         type: 'signals-cancelled',
         data: expect.objectContaining({ signalIds: ['never-sent'] }),

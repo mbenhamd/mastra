@@ -1,5 +1,6 @@
 import { MockLanguageModelV2 } from '@internal/ai-sdk-v5/test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MastraTimeoutError } from '../../../../loop/timeout';
 import { RequestContext } from '../../../../request-context';
 import { AGENT_RESPONSE_RECOVERY_STEP } from '../../../merge-execution-options';
 import { MessageList } from '../../../message-list';
@@ -15,6 +16,8 @@ vi.mock('../../utils/resolve-runtime', () => ({
 afterEach(() => {
   globalRunRegistry.delete('warm-recovery-run');
   globalRunRegistry.delete('cold-recovery-run');
+  globalRunRegistry.delete('preempt-abort-store-run');
+  globalRunRegistry.delete('preempt-timeout-store-run');
   vi.clearAllMocks();
 });
 
@@ -234,5 +237,109 @@ describe('durable response recovery admission', () => {
       toolCalls: [],
       stepResult: { reason: 'error', isContinued: false },
     });
+  });
+
+  it('observes cancellation and total deadline arriving during async transcript storage after signal preemption', async () => {
+    const runPreemptionWithLateStop = async (runId: string, abortReason: unknown) => {
+      let emitSignal: ((signals: Array<{ id: string }>) => void) | undefined;
+      const lateAbortController = new AbortController();
+      const messageList = new MessageList();
+      const model = new MockLanguageModelV2({
+        doStream: async ({ abortSignal }) => ({
+          stream: new ReadableStream({
+            start(controller) {
+              // Trigger signal preemption during reasoning before any assistant text is produced.
+              queueMicrotask(() => emitSignal?.([{ id: 'queued-sig-1' }]));
+              abortSignal?.addEventListener(
+                'abort',
+                () => {
+                  controller.error(abortSignal.reason ?? new Error('preempted'));
+                },
+                { once: true },
+              );
+            },
+          }),
+        }),
+      });
+
+      vi.mocked(resolveRuntime.resolveRuntimeDependencies).mockResolvedValue({
+        messageList,
+        tools: {},
+        model,
+        modelList: undefined,
+        inputProcessors: [],
+        llmRequestInputProcessors: [],
+        outputProcessors: [],
+      } as any);
+
+      const registryEntry: any = {
+        runtimeBindingId: `${runId}-binding`,
+        // No abortSignal attached at step start — attached mid-step during storeStepTranscript().
+        subscribePendingSignals: (cb: (signals: Array<{ id: string }>) => void) => {
+          emitSignal = cb;
+          return () => {
+            emitSignal = undefined;
+          };
+        },
+        inputProcessors: [],
+        outputProcessors: [],
+        errorProcessors: [],
+        messageList,
+      };
+      registerGlobalRunRegistryEntry(runId, registryEntry);
+
+      return (createDurableLLMExecutionStep() as any).execute({
+        inputData: {
+          __workflowKind: 'durable-agent',
+          runId,
+          runtimeBindingId: `${runId}-binding`,
+          agentId: 'preempt-agent',
+          messageListState: messageList.serialize(),
+          toolsMetadata: [],
+          modelConfig: {
+            provider: model.provider,
+            modelId: model.modelId,
+            specificationVersion: model.specificationVersion,
+          },
+          options: {},
+          state: {},
+          messageId: 'message-1',
+          stepIndex: 0,
+        },
+        mastra: undefined,
+        tracingContext: undefined,
+        requestContext: new RequestContext(),
+        getInitData: () => ({ state: {} }),
+        getState: async () => ({ messageListState: messageList.serialize() }),
+        setState: async () => {
+          // Simulate async transcript storage window where cancellation or total deadline arrives.
+          await Promise.resolve();
+          registryEntry.abortSignal = lateAbortController.signal;
+          lateAbortController.abort(abortReason);
+        },
+        abortSignal: undefined,
+      });
+    };
+
+    const abortedResult = await runPreemptionWithLateStop(
+      'preempt-abort-store-run',
+      new Error('caller cancelled during storeStepTranscript'),
+    );
+    expect(abortedResult.stepResult).toMatchObject({
+      reason: 'abort',
+      isContinued: false,
+      signalPreempted: true,
+    });
+
+    const timeoutResult = await runPreemptionWithLateStop(
+      'preempt-timeout-store-run',
+      new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 777 }),
+    );
+    expect(timeoutResult.stepResult).toMatchObject({
+      reason: 'error',
+      isContinued: false,
+      signalPreempted: true,
+    });
+    expect(timeoutResult.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 777 });
   });
 });

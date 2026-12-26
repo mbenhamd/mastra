@@ -137,13 +137,22 @@ export class MockMemory extends MastraMemory {
   async saveThread({
     thread,
     observationalMemorySourceWriteGuard,
+    ifNotExists,
+    creationReceipt,
   }: {
     thread: StorageThreadType;
     memoryConfig?: MemoryConfigInternal;
     observationalMemorySourceWriteGuard?: ObservationalMemorySourceWriteGuard;
+    ifNotExists?: boolean;
+    creationReceipt?: { created: boolean; status?: 'created' | 'existing' };
   }): Promise<StorageThreadType> {
     const memoryStorage = await this.getMemoryStore();
-    return memoryStorage.saveThread({ thread, observationalMemorySourceWriteGuard });
+    return memoryStorage.saveThread({
+      thread,
+      observationalMemorySourceWriteGuard,
+      ...(ifNotExists ? { ifNotExists } : {}),
+      ...(creationReceipt ? { creationReceipt } : {}),
+    });
   }
 
   /**

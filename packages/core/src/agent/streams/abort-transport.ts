@@ -93,6 +93,7 @@ export async function requestAcknowledgedAbort(
   const subscribed = pubsub.subscribe(topic, handler as Parameters<PubSub['subscribe']>[1], { startFrom: 'latest' });
   const exchange = (async () => {
     await subscribed;
+    if (timedOut) return false;
     await pubsub.publish(AGENT_CONTROL_TOPIC(runId), {
       type: AgentControlEventTypes.ABORT_REQUEST,
       runId,

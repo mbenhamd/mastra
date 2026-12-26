@@ -218,11 +218,13 @@ export type AgentSignalIfActiveOptions = {
   behavior?: AgentSignalActiveBehavior;
   attributes?: AgentSignalAttributes;
   /**
-   * With `behavior: 'deliver'` to a same-agent run in this runtime, the signal
-   * belongs to that run: if the run ends or loses the thread without
-   * consuming it, it is dropped instead of starting a follow-up run or being
-   * handed to another owner. Not carried over pub/sub: a signal routed to a
-   * run owned by another process is delivered without this guarantee.
+   * With `behavior: 'deliver'`, scopes the signal to the target execution: if
+   * that execution ends, aborts, or loses the thread without consuming it, the
+   * signal is dropped instead of starting a follow-up run or being delivered to
+   * a successor (including across processes when the execution's identity is
+   * observed or carried on storage-backed runs). Rolling upgrades should
+   * deploy readers that understand scoped signal rows before enabling this
+   * option on cross-process storage-backed runs.
    */
   expireWithRun?: boolean;
 };

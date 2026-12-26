@@ -2208,8 +2208,8 @@ export function createRunJournalTests({ getStore }: { getStore: () => WorkflowsS
           await store.deleteWorkflowRunById({ ...run, storageVersion, expectedStatus: 'running' });
           expect(await store.loadWorkflowSnapshot({ ...run, storageVersion })).toMatchObject({ status: 'canceled' });
 
-          await write(running);
-          await store.deleteWorkflowRunById({ ...run, storageVersion, expectedStatus: ['running'] });
+          // A terminal v1 row cannot be made running again on stores that latch terminal status.
+          await store.deleteWorkflowRunById({ ...run, storageVersion, expectedStatus: ['canceled'] });
           expect(await store.loadWorkflowSnapshot({ ...run, storageVersion })).toBeNull();
         }
       });
@@ -2243,6 +2243,44 @@ export function createRunJournalTests({ getStore }: { getStore: () => WorkflowsS
           await write(
             makeSnapshot(run.runId, { status: 'running', guardedOnlySnapshot: true, guardedOnlySnapshotId: 'first' }),
           );
+          await store.deleteWorkflowRunById({ ...run, ...guarded });
+          expect(await store.loadWorkflowSnapshot({ ...run, storageVersion })).toBeNull();
+        }
+      });
+
+      it('keeps a replacement canceled execution when its generation does not match the delete guard', async ctx => {
+        if (!store.supportsExecutionGenerationDeletes()) ctx.skip();
+        for (const storageVersion of [1, 2] as const) {
+          const run = { workflowName, runId: `execution-generation-delete-v${storageVersion}` };
+          const write = (executionGeneration?: string) =>
+            storageVersion === 1
+              ? store.persistWorkflowSnapshot({
+                  ...run,
+                  snapshot: makeSnapshot(run.runId, { status: 'canceled', executionGeneration }),
+                })
+              : checkpoint(run.runId, makeSnapshot(run.runId, { status: 'canceled', executionGeneration }));
+          const guarded = {
+            storageVersion,
+            expectedStatus: 'canceled' as const,
+            expectedExecutionGeneration: 'first-generation',
+          };
+
+          // A replacement with a different generation must survive a stale cleanup request.
+          await write('second-generation');
+          await store.deleteWorkflowRunById({ ...run, ...guarded });
+          expect(await store.loadWorkflowSnapshot({ ...run, storageVersion })).toMatchObject({
+            status: 'canceled',
+            executionGeneration: 'second-generation',
+          });
+
+          // Older rows without a generation are not safe to delete through a generation guard.
+          await write();
+          await store.deleteWorkflowRunById({ ...run, ...guarded });
+          expect(await store.loadWorkflowSnapshot({ ...run, storageVersion })).toMatchObject({ status: 'canceled' });
+          expect((await store.loadWorkflowSnapshot({ ...run, storageVersion }))?.executionGeneration).toBeUndefined();
+
+          // The matching generation is deleted once the stopped execution is identified exactly.
+          await write('first-generation');
           await store.deleteWorkflowRunById({ ...run, ...guarded });
           expect(await store.loadWorkflowSnapshot({ ...run, storageVersion })).toBeNull();
         }

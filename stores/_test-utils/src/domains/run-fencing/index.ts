@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import { createSignal } from '@mastra/core/agent';
 import type {
   MastraStorage,
   MemoryStorage,
@@ -9,8 +12,6 @@ import type {
 } from '@mastra/core/storage';
 import { isRunFenceConflictError, setRunFenceContext } from '@mastra/core/storage';
 import type { WorkflowRunState } from '@mastra/core/workflows';
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createSampleMessageV2, createSampleThread } from '../memory/data';
 import { createSummaryListingTests } from './summary-listing';
@@ -651,6 +652,38 @@ export function createRunFencingTests({ storage }: RunFencingTestOptions) {
       expect(await memory.raiseRunFence(fenceB)).toBe(true);
       expect(await memory.retireRunFence(fenceB)).toBe(true);
       expect(await memory.raiseRunFence(fenceA)).toBe(false);
+    });
+
+    it('rejects a late close from an earlier fence when a run id is reused', async ctx => {
+      if (!memory.supportsPendingSignals || !(await memory.supportsRunFencing())) return ctx.skip();
+      const thread = await memory.saveThread({ thread: createSampleThread() });
+      const threadId = thread.id;
+      const runId = `run-${randomUUID()}`;
+      const oldFence = fence(runId, 1);
+      const newFence = fence(runId, 2);
+      const signal = createSignal({ type: 'user', contents: 'keep this input' }).toDBMessage({
+        threadId,
+        resourceId: thread.resourceId,
+      });
+
+      expect(await memory.raiseRunFence(oldFence)).toBe(true);
+      await memory.setSignalRun({ threadId, runId });
+      await memory.enqueuePendingSignal({ message: signal });
+      const claimed = await memory.claimPendingSignals({ threadId, runId, consumedIds: [] });
+      expect(claimed.map(message => message.id)).toEqual([signal.id]);
+
+      expect(await memory.raiseRunFence(newFence)).toBe(true);
+      await memory.setSignalRun({ threadId, runId });
+      const close = (owner: RunFence, consumedIds: string[]) =>
+        inRunFenceScope({ fenceFor: target => (target === memory ? owner : undefined) }, () =>
+          memory.closeSignalRun({ threadId, runId, consumedIds }),
+        );
+
+      await expectFenceConflict(close(oldFence, [signal.id]));
+      expect(await memory.getSignalRun({ threadId })).toBe(runId);
+      await close(newFence, []);
+      expect(await memory.getSignalRun({ threadId })).toBeNull();
+      expect((await memory.listPendingSignals({ threadId })).map(message => message.id)).toEqual([signal.id]);
     });
 
     it('keeps accepting writes from a retired fence while it is current', async ctx => {

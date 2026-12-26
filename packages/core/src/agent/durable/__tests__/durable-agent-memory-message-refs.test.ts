@@ -216,7 +216,7 @@ async function startColdCacheRun(engine: Engine, failures: number | 'always') {
   const started = await startProcess(history(), {
     engine,
     onLookup: async () => {
-      started.transcripts.releaseMessageListState({ getInitData: () => ({ runId }) });
+      started.runMessageRefs.releaseRunMessageRefs(runId);
       const memoryStore = (await started.storage.getStore('memory'))!;
       listMessagesById = vi.spyOn(memoryStore, 'listMessagesById');
       const outage = new Error('memory storage down');

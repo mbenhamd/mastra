@@ -13,8 +13,12 @@ export function persistDeniedApproval(
   toolCall: z.infer<typeof toolCallOutputSchema>,
   providerMetadata: ProviderMetadata | undefined,
   generateId: () => string,
+  currentMessageId?: string,
 ): void {
   const deniedToolCallId = toolCall.resumeTargetToolCallId ?? toolCall.toolCallId;
+  const targetMessageId = toolCall.resumeTargetMessageId;
+  const hasDistinctDeniedTarget =
+    deniedToolCallId !== toolCall.toolCallId || (targetMessageId !== undefined && targetMessageId !== currentMessageId);
   const hasVerifiedApprovedArgs = toolCall.approvedArgs !== undefined;
   const deniedPart = {
     type: 'tool-invocation' as const,
@@ -32,24 +36,33 @@ export function persistDeniedApproval(
     ...(providerMetadata !== undefined ? { providerMetadata } : {}),
   };
 
-  const updated = hasVerifiedApprovedArgs
-    ? messageList.updateToolInvocation(deniedPart, undefined, { replaceArgs: true })
+  const deniedUpdateOptions =
+    hasVerifiedApprovedArgs || targetMessageId !== undefined
+      ? {
+          ...(hasVerifiedApprovedArgs ? { replaceArgs: true } : {}),
+          ...(targetMessageId !== undefined ? { messageId: targetMessageId } : {}),
+        }
+      : undefined;
+  const updated = deniedUpdateOptions
+    ? messageList.updateToolInvocation(deniedPart, undefined, deniedUpdateOptions)
     : messageList.updateToolInvocation(deniedPart);
   if (!updated) {
     // A recalled or provider-shaped history can be missing the original call part. Retain
     // the resolved denial as a response instead of silently dropping the user decision.
-    messageList.add(
-      {
-        id: generateId(),
-        role: 'assistant',
-        content: { format: 2, parts: [deniedPart] },
-        createdAt: new Date(),
-      },
-      'response',
-    );
+    const fallbackMessage = {
+      id: generateId(),
+      role: 'assistant' as const,
+      content: { format: 2 as const, parts: [deniedPart] },
+      createdAt: new Date(),
+    };
+    if (targetMessageId !== undefined) {
+      messageList.add(fallbackMessage, 'response', { merge: false });
+    } else {
+      messageList.add(fallbackMessage, 'response');
+    }
   }
 
-  if (deniedToolCallId !== toolCall.toolCallId) {
+  if (hasDistinctDeniedTarget) {
     // The model created a new provider call to communicate the decision. Resolve that
     // technical invocation too; otherwise the next provider request contains an orphan call.
     const syntheticResultPart = {
@@ -63,18 +76,26 @@ export function persistDeniedApproval(
       },
       ...(providerMetadata !== undefined ? { providerMetadata } : {}),
     } as const;
-    if (!messageList.updateToolInvocation(syntheticResultPart)) {
+    const currentMessageScope =
+      targetMessageId !== undefined && targetMessageId !== currentMessageId ? currentMessageId : undefined;
+    const updatedSynthetic =
+      currentMessageScope !== undefined
+        ? messageList.updateToolInvocation(syntheticResultPart, undefined, { messageId: currentMessageScope })
+        : messageList.updateToolInvocation(syntheticResultPart);
+    if (!updatedSynthetic) {
       // Normalized/provider-shaped history may omit the current invocation too. Store a
       // complete resolved part so the next model prompt never contains an unmatched call.
-      messageList.add(
-        {
-          id: generateId(),
-          role: 'assistant',
-          content: { format: 2, parts: [syntheticResultPart] },
-          createdAt: new Date(),
-        },
-        'response',
-      );
+      const fallbackSynthetic = {
+        id: generateId(),
+        role: 'assistant' as const,
+        content: { format: 2 as const, parts: [syntheticResultPart] },
+        createdAt: new Date(),
+      };
+      if (currentMessageScope !== undefined) {
+        messageList.add(fallbackSynthetic, 'response', { merge: false });
+      } else {
+        messageList.add(fallbackSynthetic, 'response');
+      }
     }
   }
 }
