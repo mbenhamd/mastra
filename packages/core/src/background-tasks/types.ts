@@ -597,6 +597,11 @@ export interface ToolExecutor {
       // Resolves with the manager's id for this `suspend()` call, used internally to match its suspend hook.
       suspend?: (data?: unknown) => Promise<number | void>;
       /**
+       * True when this attempt was resumed from a suspension via
+       * `manager.resume(taskId, resumeData)` (including `resumeData === undefined`).
+       */
+      isResume?: boolean;
+      /**
        * Set when the task was resumed via `manager.resume(taskId, resumeData)` —
        * carries whatever was passed as the second arg. Undefined on the initial
        * execution.

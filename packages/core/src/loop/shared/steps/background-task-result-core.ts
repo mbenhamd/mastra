@@ -80,17 +80,31 @@ export async function applyBackgroundToolResult(deps: {
   resultStatus?: (output: unknown) => unknown;
   generateId?: () => string;
   logger?: IMastraLogger;
+  /** Optional original suspended toolCallId when this background task ran for a fresh-turn resume. */
+  resumeTargetToolCallId?: string;
   /** Engine-specific memory flush (save-queue wiring differs per engine). */
   flush: () => Promise<void>;
 }): Promise<void> {
   const { params, messageList } = deps;
   const failed = params.status === 'failed';
   const terminalStatus = failed ? 'failed' : 'completed';
+  const targetToolCallId =
+    deps.resumeTargetToolCallId && deps.resumeTargetToolCallId !== params.toolCallId
+      ? deps.resumeTargetToolCallId
+      : undefined;
 
+  let primaryAlreadyTerminal = false;
+  let targetExists = false;
+  let targetAlreadyTerminal = false;
   for (const message of messageList.get.all.db()) {
     if (message.role !== 'assistant' || !message.content?.parts) continue;
     for (const part of message.content.parts) {
-      if (part.type !== 'tool-invocation' || part.toolInvocation?.toolCallId !== params.toolCallId) continue;
+      if (part.type !== 'tool-invocation') continue;
+      const partToolCallId = part.toolInvocation?.toolCallId;
+      const isPrimary = partToolCallId === params.toolCallId;
+      const isTarget = targetToolCallId !== undefined && partToolCallId === targetToolCallId;
+      if (!isPrimary && !isTarget) continue;
+      if (isTarget) targetExists = true;
       const backgroundTask = (part.providerMetadata as any)?.mastra?.backgroundTask as
         | { taskId?: string; status?: string }
         | undefined;
@@ -112,9 +126,13 @@ export async function applyBackgroundToolResult(deps: {
             `Background task status conflict for task "${params.taskId}": expected "${terminalStatus}", found "${backgroundTask.status}"`,
           );
         }
-        return;
+        if (isPrimary) primaryAlreadyTerminal = true;
+        if (isTarget) targetAlreadyTerminal = true;
       }
     }
+  }
+  if (primaryAlreadyTerminal && (!targetExists || targetAlreadyTerminal)) {
+    return;
   }
 
   const result = failed ? `Background task failed: ${params.error?.message ?? 'Unknown error'}` : params.result;
@@ -164,33 +182,63 @@ export async function applyBackgroundToolResult(deps: {
         })
   ) as ProviderMetadata;
 
-  const updated = messageList.updateToolInvocation(
-    {
-      type: 'tool-invocation',
-      toolInvocation: {
-        // A failed background task is recorded as `output-error` with the
-        // message in `errorText`; a successful one keeps `state: 'result'`.
-        ...(failed
-          ? { state: 'output-error' as const, errorText: result as string }
-          : { state: 'result' as const, result: storedToolResult(result) }),
-        toolCallId: params.toolCallId,
-        toolName: params.toolName,
-        args: deps.args,
-        ...(deps.approvalGrant ?? {}),
-      },
-      providerMetadata,
-    },
-    {
-      mode: 'stream',
-      backgroundTasks: {
-        [params.toolCallId]: {
-          startedAt: params.startedAt,
-          completedAt: params.completedAt,
-          taskId: params.taskId,
+  const updated = primaryAlreadyTerminal
+    ? true
+    : messageList.updateToolInvocation(
+        {
+          type: 'tool-invocation',
+          toolInvocation: {
+            // A failed background task is recorded as `output-error` with the
+            // message in `errorText`; a successful one keeps `state: 'result'`.
+            ...(failed
+              ? { state: 'output-error' as const, errorText: result as string }
+              : { state: 'result' as const, result: storedToolResult(result) }),
+            toolCallId: params.toolCallId,
+            toolName: params.toolName,
+            args: deps.args,
+            ...(deps.approvalGrant ?? {}),
+          },
+          providerMetadata,
         },
-      },
-    },
-  );
+        {
+          mode: 'stream',
+          backgroundTasks: {
+            [params.toolCallId]: {
+              startedAt: params.startedAt,
+              completedAt: params.completedAt,
+              taskId: params.taskId,
+            },
+          },
+        },
+      );
+
+  const updatedTarget = targetToolCallId
+    ? messageList.updateToolInvocation(
+        {
+          type: 'tool-invocation',
+          toolInvocation: {
+            ...(failed
+              ? { state: 'output-error' as const, errorText: result as string }
+              : { state: 'result' as const, result: storedToolResult(result) }),
+            toolCallId: targetToolCallId,
+            toolName: params.toolName,
+            args: deps.args,
+            ...(deps.approvalGrant ?? {}),
+          },
+          providerMetadata,
+        },
+        {
+          mode: 'stream',
+          backgroundTasks: {
+            [targetToolCallId]: {
+              startedAt: params.startedAt,
+              completedAt: params.completedAt,
+              taskId: params.taskId,
+            },
+          },
+        },
+      )
+    : false;
 
   // Fallback: no matching tool-invocation was found in the current message
   // list (can happen if the initial run's message list was cleared, e.g.
@@ -198,7 +246,7 @@ export async function applyBackgroundToolResult(deps: {
   // reattached without the original call). Append a standalone tool message
   // so memory still records the result, even if it means a duplicate entry
   // for that toolCallId.
-  if (!updated) {
+  if (!updated && !updatedTarget) {
     if (params.runId !== deps.currentRunId || deps.hasResumeData) {
       messageList.add(
         [

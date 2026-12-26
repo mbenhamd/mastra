@@ -571,4 +571,97 @@ describe('resolveFrameworkSuspendedToolIdentity', () => {
       type: 'suspension',
     });
   });
+
+  it('rejects origin-less or outer-only data-tool-call-suspended parts when requireDelegatedRunId is set', () => {
+    const originLessPart = [
+      assistantMessage({
+        parts: [
+          {
+            type: 'data-tool-call-suspended',
+            data: {
+              version: 1,
+              stepId: 'durable-tool-call',
+              type: 'suspension',
+              toolCallId: 'call-deleg',
+              toolName: 'workflow-child',
+              runId: 'outer-run',
+            },
+          },
+        ],
+      }),
+    ];
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-deleg',
+        toolName: 'workflow-child',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'outer-run',
+        requireDelegatedRunId: true,
+        messages: originLessPart,
+      }),
+    ).toBeUndefined();
+
+    const outerOnlyPart = [
+      assistantMessage({
+        parts: [
+          {
+            type: 'data-tool-call-suspended',
+            data: {
+              version: 1,
+              originRunId: 'outer-run',
+              stepId: 'durable-tool-call',
+              type: 'suspension',
+              toolCallId: 'call-deleg',
+              toolName: 'workflow-child',
+              runId: 'outer-run',
+            },
+          },
+        ],
+      }),
+    ];
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-deleg',
+        toolName: 'workflow-child',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'outer-run',
+        requireDelegatedRunId: true,
+        messages: outerOnlyPart,
+      }),
+    ).toBeUndefined();
+
+    const delegatedPart = [
+      assistantMessage({
+        parts: [
+          {
+            type: 'data-tool-call-suspended',
+            data: {
+              version: 1,
+              originRunId: 'outer-run',
+              stepId: 'durable-tool-call',
+              type: 'suspension',
+              toolCallId: 'call-deleg',
+              toolName: 'workflow-child',
+              runId: 'inner-child-run',
+            },
+          },
+        ],
+      }),
+    ];
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-deleg',
+        toolName: 'workflow-child',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'outer-run',
+        requireDelegatedRunId: true,
+        messages: delegatedPart,
+      }),
+    ).toEqual({
+      toolCallId: 'call-deleg',
+      toolName: 'workflow-child',
+      runId: 'inner-child-run',
+      type: 'suspension',
+    });
+  });
 });

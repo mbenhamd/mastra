@@ -8,15 +8,18 @@ import { BackgroundTaskManager } from '../../../../background-tasks/manager';
 import { EventEmitterPubSub } from '../../../../events/event-emitter';
 import { MastraTimeoutError } from '../../../../loop/timeout';
 import { Mastra } from '../../../../mastra';
+import { RequestContext } from '../../../../request-context';
 import { MockStore } from '../../../../storage';
 import { RunFenceConflictError } from '../../../../storage/run-fencing';
 import { createTool } from '../../../../tools/tool';
 import { makeCoreTool } from '../../../../utils';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
+import { Agent } from '../../../agent';
 import { MessageList } from '../../../message-list';
 import { createToolCallIdentityDigest } from '../../../tool-call-identity';
 import { ensureRemoteAbortListener, publishAbortRequest, RUN_DEADLINE_KEY } from '../../abort-transport';
 import { globalRunRegistry } from '../../run-registry';
+import { emitChunkEvent } from '../../stream-adapter';
 import type { RunRegistryEntry } from '../../types';
 import { createDurableToolCallStep } from './tool-call';
 
@@ -2149,6 +2152,8 @@ describe('durable tool-call remote abort listener', () => {
             } as unknown as RunRegistryEntry,
             bgMastra,
           );
+          const emitChunkMock = vi.mocked(emitChunkEvent);
+          emitChunkMock.mockClear();
           await expect(
             (step as any).execute({
               inputData: { toolCallId: 'call-bg-fence', toolName: 'bgFenceTool', args: {} },
@@ -2167,6 +2172,11 @@ describe('durable tool-call remote abort listener', () => {
             }),
           ).rejects.toMatchObject({ id: 'STORAGE_RUN_FENCE_CONFLICT' });
           expect(bgFenceAttempts).toBe(1);
+          // onChunk must have suppressed emitting any tool-error chunk for the fenced failure:
+          const emittedToolErrors = emitChunkMock.mock.calls.filter(
+            ([, , chunk]) => (chunk as { type?: string } | undefined)?.type === 'tool-error',
+          );
+          expect(emittedToolErrors).toHaveLength(0);
           // onResult must have suppressed writing a tool-error into messageList:
           const bgFencePart = bgFenceList.get.all
             .db()
@@ -2176,7 +2186,7 @@ describe('durable tool-call remote abort listener', () => {
 
           // 11) Resumable workflow-* tool with outer-only suspendedTools (no delegatedRunId)
           //     fails closed with DurableResumeValidationError without removing original metadata,
-          //     while authenticated workflow-* resume(undefined) resolves suspendedToolRunId.
+          //     while the real Agent-generated workflow-* wrapper resumes (not restarts) on resume(undefined).
           const wfArgs = { inputData: { step: 1 } };
           const wfDigest = createToolCallIdentityDigest({
             toolCallId: 'call-wf-outer-only',
@@ -2221,20 +2231,42 @@ describe('durable tool-call remote abort listener', () => {
             },
             'memory',
           );
-          const wfCalls: any[] = [];
+          const wfStartSpy = vi.fn(async () => ({ status: 'success', result: 'wf-restarted-wrong' }));
+          const wfResumeSpy = vi.fn(async () => ({ status: 'success', result: 'wf-resumed-ok' }));
+          const wfCreatedRunIds: string[] = [];
+          const stubChildWorkflow = {
+            id: 'child',
+            description: 'Child workflow',
+            createRun: vi.fn(async ({ runId: childRunId }: { runId: string }) => {
+              wfCreatedRunIds.push(childRunId);
+              return {
+                runId: childRunId,
+                start: wfStartSpy,
+                resume: wfResumeSpy,
+                cancel: vi.fn(async () => {}),
+              };
+            }),
+          };
+          const wfStubModel = { modelId: 'test-model', provider: 'test' } as any;
+          const wfParentAgent = new Agent({
+            id: 'wf-parent-agent',
+            name: 'wf-parent-agent',
+            instructions: 'test',
+            model: wfStubModel,
+            workflows: { child: stubChildWorkflow as any },
+          });
+          const generatedWorkflowTools = await (wfParentAgent as any).listWorkflowTools({
+            runId: RUN_ID,
+            requestContext: new RequestContext(),
+            methodType: 'generate',
+            getModel: async () => wfStubModel,
+            getMemory: async () => undefined,
+          });
           globalRunRegistry.set(RUN_ID, {
             runtimeBindingId: 'binding-wf-delegated',
             messageList: wfList,
             saveQueueManager: { flushMessages: vi.fn(async () => {}) },
-            tools: {
-              'workflow-child': {
-                id: 'workflow-child',
-                execute: async (received: any) => {
-                  wfCalls.push(received);
-                  return 'wf-resumed-ok';
-                },
-              },
-            },
+            tools: generatedWorkflowTools,
             model: {},
             outputProcessors: [],
             processorStates: new Map(),
@@ -2267,7 +2299,8 @@ describe('durable tool-call remote abort listener', () => {
             [PUBSUB_SYMBOL]: pubsub,
           });
           expect(wfOuterOnlyOut.error?.name).toBe('DurableResumeValidationError');
-          expect(wfCalls).toHaveLength(0);
+          expect(wfStartSpy).not.toHaveBeenCalled();
+          expect(wfResumeSpy).not.toHaveBeenCalled();
           expect(
             (wfList.get.all.db().find(m => m.id === 'msg-wf-outer-only')?.content.metadata as any)?.suspendedTools?.[
               'call-wf-outer-only'
@@ -2303,9 +2336,305 @@ describe('durable tool-call remote abort listener', () => {
             [PUBSUB_SYMBOL]: pubsub,
           });
           expect(wfUndefOut.error).toBeUndefined();
-          expect(wfUndefOut.result).toBe('wf-resumed-ok');
-          expect(wfCalls).toHaveLength(1);
-          expect(wfCalls[0].suspendedToolRunId).toBe('inner-wf-child-run');
+          expect(wfUndefOut.result).toEqual({ runId: 'inner-wf-child-run', result: 'wf-resumed-ok' });
+          expect(wfStartSpy).not.toHaveBeenCalled();
+          expect(wfResumeSpy).toHaveBeenCalledTimes(1);
+          expect(wfCreatedRunIds).toEqual(['inner-wf-child-run']);
+
+          // 12) Malformed fresh-turn record missing runId/originRunId (delegatedRunId only)
+          //     must fail closed instead of matching undefined === undefined.
+          const malformedDigest = createToolCallIdentityDigest({
+            toolCallId: 'call-malformed-deleg',
+            toolName: 'agent-malformed',
+            args: { prompt: 'hi' },
+          });
+          const malformedList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          malformedList.add(
+            {
+              id: 'msg-malformed-deleg',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                metadata: {
+                  suspendedTools: {
+                    'call-malformed-deleg': {
+                      version: 1,
+                      delegatedRunId: 'inner-malformed',
+                      iterationCount: 0,
+                      stepId: 'durable-tool-call',
+                      toolCallId: 'call-malformed-deleg',
+                      toolName: 'agent-malformed',
+                      identityDigest: malformedDigest,
+                      type: 'suspension',
+                    },
+                  },
+                },
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-malformed-deleg',
+                      toolName: 'agent-malformed',
+                      args: { prompt: 'hi' },
+                    },
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          const malformedExecSpy = vi.fn(async () => 'should-not-run');
+          globalRunRegistry.set(RUN_ID, {
+            runtimeBindingId: 'binding-malformed-deleg',
+            messageList: malformedList,
+            saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+            tools: { 'agent-malformed': { id: 'agent-malformed', execute: malformedExecSpy } },
+            model: {},
+            outputProcessors: [],
+            processorStates: new Map(),
+          } as unknown as RunRegistryEntry);
+          const malformedOut = await (step as any).execute({
+            inputData: {
+              toolCallId: 'call-malformed-new',
+              toolName: 'agent-malformed',
+              args: {
+                prompt: 'hi',
+                suspendedToolCallId: 'call-malformed-deleg',
+                suspendedToolRunId: 'inner-malformed',
+                resumeData: { ok: true },
+              },
+            },
+            suspend: vi.fn(),
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-malformed-deleg',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          expect(malformedOut.error?.name).toBe('DurableResumeValidationError');
+          expect(malformedExecSpy).not.toHaveBeenCalled();
+
+          // 13) Deferred fresh-turn background resume:
+          //     (a) second-suspend bg resume(taskId, undefined) must NOT replay outer resumeData
+          //         or outer suspendedToolRunId, and must deliver the second suspension's payload;
+          //     (b) deferred completion must settle BOTH the fresh-turn toolCallId AND the
+          //         original resumeTargetToolCallId (metadataToolCallId) in messageList.
+          const bgDefArgs = { prompt: 'multi-step-bg' };
+          const bgDefDigest = createToolCallIdentityDigest({
+            toolCallId: 'call-orig-deferred',
+            toolName: 'agent-deferred-bg',
+            args: bgDefArgs,
+          });
+          const bgDefList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          bgDefList.add(
+            {
+              id: 'msg-orig-deferred',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                metadata: {
+                  suspendedTools: {
+                    'call-orig-deferred': {
+                      version: 1,
+                      originRunId: 'prior-run-deferred',
+                      runId: 'prior-run-deferred',
+                      delegatedRunId: 'inner-deferred-1',
+                      iterationCount: 0,
+                      stepId: 'durable-tool-call',
+                      toolCallId: 'call-orig-deferred',
+                      toolName: 'agent-deferred-bg',
+                      identityDigest: bgDefDigest,
+                      suspendPayload: { prompt: 'initial-prompt' },
+                      type: 'suspension',
+                    },
+                  },
+                },
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-orig-deferred',
+                      toolName: 'agent-deferred-bg',
+                      args: bgDefArgs,
+                    },
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          bgDefList.add(
+            {
+              id: 'msg-user-deferred',
+              role: 'user',
+              createdAt: new Date(1500),
+              content: { format: 2, parts: [{ type: 'text', text: 'please continue' }] },
+            },
+            'input',
+          );
+          bgDefList.add(
+            {
+              id: 'msg-new-deferred',
+              role: 'assistant',
+              createdAt: new Date(2000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-new-deferred',
+                      toolName: 'agent-deferred-bg',
+                      args: bgDefArgs,
+                    },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          const bgDefAttempts: Array<{
+            args: any;
+            resumeData: unknown;
+            suspendPayload: unknown;
+            suspendedToolRunId: unknown;
+          }> = [];
+          const bgDefTool = {
+            id: 'agent-deferred-bg',
+            backgroundConfig: { enabled: true, defaultDisposition: 'deferred' as const },
+            execute: async (receivedArgs: any, ctx: any) => {
+              bgDefAttempts.push({
+                args: receivedArgs,
+                resumeData: ctx?.resumeData,
+                suspendPayload: ctx?.suspendPayload,
+                suspendedToolRunId: ctx?.suspendedToolRunId,
+              });
+              if (bgDefAttempts.length === 1) {
+                await ctx?.suspend?.({ step: 'second-pause' });
+                return undefined;
+              }
+              return 'deferred-second-resume-done';
+            },
+          };
+          globalRunRegistry.set(
+            RUN_ID,
+            {
+              runtimeBindingId: 'binding-deferred-bg',
+              messageList: bgDefList,
+              backgroundTaskManager: bgMgr,
+              backgroundTasksConfig: { enabled: true },
+              saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+              tools: { 'agent-deferred-bg': bgDefTool },
+              model: {},
+              outputProcessors: [],
+              processorStates: new Map(),
+            } as unknown as RunRegistryEntry,
+            bgMastra,
+          );
+          const bgDefStepOut = await (step as any).execute({
+            inputData: {
+              toolCallId: 'call-new-deferred',
+              toolName: 'agent-deferred-bg',
+              args: {
+                ...bgDefArgs,
+                suspendedToolCallId: 'call-orig-deferred',
+                suspendedToolRunId: 'inner-deferred-1',
+                resumeData: { answer: 'first-answer' },
+              },
+            },
+            suspend: vi.fn(),
+            mastra: bgMastra,
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-deferred-bg',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          expect(bgDefStepOut.resumeTargetToolCallId).toBe('call-orig-deferred');
+          const bgDefTaskId = (bgDefStepOut.providerMetadata as any)?.mastra?.backgroundTask?.taskId as string;
+          expect(bgDefTaskId).toBeTruthy();
+
+          // Wait until attempt 1 has persisted its second suspension:
+          await vi.waitFor(
+            async () => {
+              const t = await bgMgr.getTask(bgDefTaskId);
+              expect(t?.status).toBe('suspended');
+            },
+            { timeout: 3000 },
+          );
+          expect(bgDefAttempts).toHaveLength(1);
+          expect(bgDefAttempts[0]).toMatchObject({
+            resumeData: { answer: 'first-answer' },
+            suspendPayload: { prompt: 'initial-prompt' },
+            suspendedToolRunId: 'inner-deferred-1',
+          });
+
+          // Simulate llm-mapping writing the 'running' placeholder onto both IDs before completion:
+          for (const id of ['call-orig-deferred', 'call-new-deferred']) {
+            bgDefList.updateToolInvocation({
+              type: 'tool-invocation',
+              toolInvocation: {
+                state: 'result',
+                toolCallId: id,
+                toolName: 'agent-deferred-bg',
+                args: bgDefArgs,
+                result: { status: 'running', taskId: bgDefTaskId },
+              },
+              providerMetadata: {
+                mastra: { backgroundTask: { taskId: bgDefTaskId, status: 'running' } },
+              } as any,
+            });
+          }
+
+          // Resume the suspended background task with undefined payload:
+          await bgMgr.resume(bgDefTaskId, undefined);
+          await vi.waitFor(
+            async () => {
+              const t = await bgMgr.getTask(bgDefTaskId);
+              expect(t?.status).toBe('completed');
+            },
+            { timeout: 3000 },
+          );
+          expect(bgDefAttempts).toHaveLength(2);
+          // Attempt 2 must NOT replay outer resumeData or outer suspendedToolRunId:
+          expect(bgDefAttempts[1].resumeData).toBeUndefined();
+          expect(bgDefAttempts[1].suspendPayload).toEqual({ step: 'second-pause' });
+          expect(bgDefAttempts[1].suspendedToolRunId).toBeUndefined();
+          expect(bgDefAttempts[1].args.suspendedToolRunId).toBeUndefined();
+
+          // Both the fresh-turn invocation AND original resumeTargetToolCallId must be settled:
+          await vi.waitFor(
+            () => {
+              const origPart = bgDefList.get.all
+                .db()
+                .find(m => m.id === 'msg-orig-deferred')
+                ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+              const newPart = bgDefList.get.all
+                .db()
+                .find(m => m.id === 'msg-new-deferred')
+                ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+              expect(origPart?.providerMetadata?.mastra?.backgroundTask?.status).toBe('completed');
+              expect(origPart?.toolInvocation?.result).toBe('deferred-second-resume-done');
+              expect(newPart?.providerMetadata?.mastra?.backgroundTask?.status).toBe('completed');
+              expect(newPart?.toolInvocation?.result).toBe('deferred-second-resume-done');
+            },
+            { timeout: 3000 },
+          );
         } finally {
           globalRunRegistry.delete(RUN_ID, bgMastra);
           await bgMgr.shutdown();

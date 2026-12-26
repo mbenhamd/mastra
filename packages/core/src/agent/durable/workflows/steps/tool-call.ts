@@ -1963,9 +1963,14 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       // Absent, only a `suspension` record whose own run ids agree qualifies, never an approval: consent stays boundary-only.
       const hasMatchingFreshTurnRunId =
         suppliedSuspendedToolRunId !== undefined
-          ? (suspendRecord?.originRunId === suppliedSuspendedToolRunId &&
+          ? (typeof suspendRecord?.runId === 'string' &&
+              suspendRecord.runId.length > 0 &&
+              suspendRecord.originRunId === suppliedSuspendedToolRunId &&
               suspendRecord.runId === suppliedSuspendedToolRunId) ||
-            (typeof suspendRecord?.delegatedRunId === 'string' &&
+            (suspensionType === 'suspension' &&
+              typeof suspendRecord?.runId === 'string' &&
+              suspendRecord.runId.length > 0 &&
+              typeof suspendRecord.delegatedRunId === 'string' &&
               suspendRecord.delegatedRunId.length > 0 &&
               suspendRecord.originRunId === suspendRecord.runId &&
               suspendRecord.delegatedRunId === suppliedSuspendedToolRunId)
@@ -3870,431 +3875,455 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             );
           }
         },
-        taskContext: info => ({
-          executor: {
-            execute: async (taskArgs: any, taskContext: any) => {
-              const taskId = info.getTaskId()!;
-              const execution = await executeAdoptedBackgroundOperation({
-                taskId,
-                disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
-                abortSignal: taskContext?.abortSignal ?? toolAbortSignal,
-                execute: async background => {
-                  // Fork (PF-4402): every attempt is a fresh side-effect
-                  // boundary — the gate above ran only before dispatch, so
-                  // retries must revalidate or a mid-flight grant revocation
-                  // never takes effect. A denial throws
-                  // TOOL_PERMISSION_DENIED_ERROR_NAME, which the bg-task
-                  // workflow classifies as non-retryable.
-                  if (typeof onBeforeToolExecution === 'function') {
-                    let attemptDecision: 'allow' | 'deny' | void;
-                    try {
-                      attemptDecision = await onBeforeToolExecution({
-                        toolName,
-                        toolCallId: metadataToolCallId,
-                        args: taskArgs,
-                        isResume: taskContext?.resumeData !== undefined || isAuthenticatedResume,
-                        policyDecision: snapshotPolicyDecision,
-                      });
-                    } catch {
-                      attemptDecision = 'deny';
+        taskContext: info => {
+          let bgTaskSuspended = false;
+          return {
+            executor: {
+              execute: async (taskArgs: any, taskContext: any) => {
+                const taskId = info.getTaskId()!;
+                const execution = await executeAdoptedBackgroundOperation({
+                  taskId,
+                  disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
+                  abortSignal: taskContext?.abortSignal ?? toolAbortSignal,
+                  execute: async background => {
+                    // Fork (PF-4402): every attempt is a fresh side-effect
+                    // boundary — the gate above ran only before dispatch, so
+                    // retries must revalidate or a mid-flight grant revocation
+                    // never takes effect. A denial throws
+                    // TOOL_PERMISSION_DENIED_ERROR_NAME, which the bg-task
+                    // workflow classifies as non-retryable.
+                    if (typeof onBeforeToolExecution === 'function') {
+                      let attemptDecision: 'allow' | 'deny' | void;
+                      try {
+                        attemptDecision = await onBeforeToolExecution({
+                          toolName,
+                          toolCallId: metadataToolCallId,
+                          args: taskArgs,
+                          isResume:
+                            bgTaskSuspended ||
+                            taskContext?.isResume === true ||
+                            taskContext?.resumeData !== undefined ||
+                            isAuthenticatedResume,
+                          policyDecision: snapshotPolicyDecision,
+                        });
+                      } catch {
+                        attemptDecision = 'deny';
+                      }
+                      if (toolAbortSignal?.aborted || taskContext?.abortSignal?.aborted) {
+                        const abortedSignal = taskContext?.abortSignal?.aborted
+                          ? taskContext.abortSignal
+                          : toolAbortSignal;
+                        throw (
+                          (abortedSignal as (AbortSignal & { reason?: unknown }) | undefined)?.reason ??
+                          new DOMException('The operation was aborted.', 'AbortError')
+                        );
+                      }
+                      if (attemptDecision !== undefined && attemptDecision !== 'allow') {
+                        notifyToolDenied(permissionContext, {
+                          toolName,
+                          stage: 'action',
+                          toolCallId,
+                        });
+                        throw Object.assign(
+                          new Error(`Tool "${toolName}" was denied by the pre-execution permission hook.`),
+                          { name: TOOL_PERMISSION_DENIED_ERROR_NAME },
+                        );
+                      }
                     }
-                    if (toolAbortSignal?.aborted || taskContext?.abortSignal?.aborted) {
-                      const abortedSignal = taskContext?.abortSignal?.aborted
-                        ? taskContext.abortSignal
-                        : toolAbortSignal;
-                      throw (
-                        (abortedSignal as (AbortSignal & { reason?: unknown }) | undefined)?.reason ??
-                        new DOMException('The operation was aborted.', 'AbortError')
-                      );
-                    }
-                    if (attemptDecision !== undefined && attemptDecision !== 'allow') {
-                      notifyToolDenied(permissionContext, {
-                        toolName,
-                        stage: 'action',
-                        toolCallId,
-                      });
-                      throw Object.assign(
-                        new Error(`Tool "${toolName}" was denied by the pre-execution permission hook.`),
-                        { name: TOOL_PERMISSION_DENIED_ERROR_NAME },
-                      );
-                    }
-                  }
-                  const effectiveBgSuspendedToolRunId =
-                    taskContext?.suspendedToolRunId ??
-                    (isResumingFromSuspension || isDelegatedApprovalResume ? suspendedToolRunId : undefined);
-                  const effectiveBgTaskArgs =
-                    effectiveBgSuspendedToolRunId && taskArgs && typeof taskArgs === 'object'
-                      ? { ...taskArgs, suspendedToolRunId: effectiveBgSuspendedToolRunId }
-                      : taskArgs;
-                  const effectiveBgResumeContext =
-                    taskContext?.resumeData !== undefined || taskContext?.suspendPayload !== undefined
-                      ? { resumeData: taskContext.resumeData, suspendPayload: taskContext.suspendPayload }
-                      : isResumingFromSuspension || isDelegatedApprovalResume
+                    const isBgTaskResume =
+                      bgTaskSuspended ||
+                      taskContext?.isResume === true ||
+                      taskContext?.resumeData !== undefined ||
+                      taskContext?.suspendPayload !== undefined;
+                    const effectiveBgSuspendedToolRunId =
+                      taskContext?.suspendedToolRunId ??
+                      (!isBgTaskResume && (isResumingFromSuspension || isDelegatedApprovalResume)
+                        ? suspendedToolRunId
+                        : undefined);
+                    const effectiveBgTaskArgs =
+                      effectiveBgSuspendedToolRunId && taskArgs && typeof taskArgs === 'object'
+                        ? { ...taskArgs, suspendedToolRunId: effectiveBgSuspendedToolRunId }
+                        : taskArgs;
+                    const initialBgSuspendPayload = suspendRecord?.suspendPayload ?? suspendRecord?.toolCallSuspended;
+                    const effectiveBgResumeContext = isBgTaskResume
+                      ? { resumeData: taskContext?.resumeData, suspendPayload: taskContext?.suspendPayload }
+                      : isResumingFromSuspension ||
+                          isToolExecutionApprovalResume ||
+                          isDelegatedApprovalResume ||
+                          hasCustomApprovalResumeData
                         ? {
                             resumeData,
-                            ...(suspendRecord?.suspendPayload !== undefined
-                              ? { suspendPayload: suspendRecord.suspendPayload }
+                            ...(initialBgSuspendPayload !== undefined
+                              ? { suspendPayload: initialBgSuspendPayload }
                               : {}),
                           }
                         : {};
-                  return tool.execute!(effectiveBgTaskArgs, {
-                    ...toolOptions,
-                    isBackgroundTask: true,
-                    abortSignal: taskContext?.abortSignal ?? toolAbortSignal,
-                    background,
-                    [BACKGROUND_WORK_CONTEXT]: {
-                      originRunId: runId,
-                      originToolCallId: toolCallId,
-                      taskId,
-                      invocationKind: isAgentTool ? 'agent' : 'tool',
-                      disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
-                    },
-                    ...effectiveBgResumeContext,
-                    // Framework-resolved delegated run id recovered from persisted
-                    // suspension state (#23739) — never the model-authored one.
-                    suspendedToolRunId: effectiveBgSuspendedToolRunId,
-                    suspend: async (data?: unknown, options?: SuspendOptions) => {
-                      // The run may have settled and stopped fencing its writes. The suspension's
-                      // memory save carries the run's claim, so storage rejects it once a successor
-                      // raised the memory fence, even when it lands after the ownership check (#30182).
-                      const publishes: CapturedPublish[] = [];
-                      capturingBackgroundSuspension = publishes;
-                      const prevDeferred = capturingDeferredBackgroundSuspension;
-                      capturingDeferredBackgroundSuspension = info.disposition !== 'awaited';
-                      try {
-                        await runFencedToClaim(claimFenceArgs(), () =>
-                          suspendToolCall(data, options, assertSuspensionNotSuperseded),
-                        );
-                      } catch (suspendError) {
-                        if (
-                          info.disposition === 'awaited' &&
-                          abortedInExecutionSuspend &&
-                          !isExecutionFenceError(suspendError)
-                        ) {
-                          const abortErr = new Error(
-                            suspendError instanceof Error ? suspendError.message : 'Background tool suspension aborted',
-                            { cause: suspendError },
+                    return tool.execute!(effectiveBgTaskArgs, {
+                      ...toolOptions,
+                      isBackgroundTask: true,
+                      abortSignal: taskContext?.abortSignal ?? toolAbortSignal,
+                      background,
+                      [BACKGROUND_WORK_CONTEXT]: {
+                        originRunId: runId,
+                        originToolCallId: toolCallId,
+                        taskId,
+                        invocationKind: isAgentTool ? 'agent' : 'tool',
+                        disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
+                      },
+                      ...effectiveBgResumeContext,
+                      // Framework-resolved delegated run id recovered from persisted
+                      // suspension state (#23739) — never the model-authored one.
+                      suspendedToolRunId: effectiveBgSuspendedToolRunId,
+                      suspend: async (data?: unknown, options?: SuspendOptions) => {
+                        // The run may have settled and stopped fencing its writes. The suspension's
+                        // memory save carries the run's claim, so storage rejects it once a successor
+                        // raised the memory fence, even when it lands after the ownership check (#30182).
+                        const publishes: CapturedPublish[] = [];
+                        capturingBackgroundSuspension = publishes;
+                        const prevDeferred = capturingDeferredBackgroundSuspension;
+                        capturingDeferredBackgroundSuspension = info.disposition !== 'awaited';
+                        try {
+                          await runFencedToClaim(claimFenceArgs(), () =>
+                            suspendToolCall(data, options, assertSuspensionNotSuperseded),
                           );
-                          abortErr.name = BACKGROUND_TASK_ABORTED_ERROR_NAME;
-                          throw abortErr;
+                        } catch (suspendError) {
+                          if (
+                            info.disposition === 'awaited' &&
+                            abortedInExecutionSuspend &&
+                            !isExecutionFenceError(suspendError)
+                          ) {
+                            const abortErr = new Error(
+                              suspendError instanceof Error
+                                ? suspendError.message
+                                : 'Background tool suspension aborted',
+                              { cause: suspendError },
+                            );
+                            abortErr.name = BACKGROUND_TASK_ABORTED_ERROR_NAME;
+                            throw abortErr;
+                          }
+                          throw suspendError;
+                        } finally {
+                          capturingBackgroundSuspension = undefined;
+                          capturingDeferredBackgroundSuspension = prevDeferred;
                         }
-                        throw suspendError;
-                      } finally {
-                        capturingBackgroundSuspension = undefined;
-                        capturingDeferredBackgroundSuspension = prevDeferred;
-                      }
-                      // Captured before the task is stored as suspended, which happens once the tool returns.
-                      const request = await taskContext?.suspend?.(data, options);
-                      if (request !== undefined) backgroundSuspensionBatches.push({ request, publishes });
-                    },
-                    outputWriter: async (chunk: any) => {
-                      await taskContext?.onProgress?.(chunk);
-                      return toolOptions.outputWriter?.(chunk);
-                    },
-                  } as any);
-                },
-                onCancelError: error => logger?.warn('Failed to cancel adopted background operation', error),
-              });
-
-              if (!execution.adopted) {
-                return execution.result;
-              }
-
-              if (jsonSchemaValidatorLoading()) await jsonSchemaValidatorReady();
-              const outputValidation = validateToolOutput(
-                resolveToolOutputValidationSchema(tool),
-                execution.result,
-                toolName,
-                false,
-              );
-              return outputValidation.error ?? outputValidation.data;
-            },
-          },
-          onChunk: (chunk: any) => {
-            if (!pubsub) return;
-            if (
-              chunk.type === 'background-task-failed' &&
-              ((info.disposition === 'awaited' && abortedInExecutionSuspend) ||
-                isExecutionFenceError(chunk.payload?.error))
-            ) {
-              return;
-            }
-            try {
-              const bgRunId = chunk.payload.runId;
-              const completionChunks: ChunkType[] = [];
-              // Emit tool-call chunk so UIs can render the invocation inline
-              if (bgRunId !== runId || (bgRunId === runId && resumeData != null)) {
-                completionChunks.push({
-                  type: 'tool-call',
-                  runId: bgRunId,
-                  from: ChunkFrom.AGENT,
-                  payload: {
-                    toolCallId: chunk.payload.toolCallId,
-                    toolName: chunk.payload.toolName,
-                    args: cleanedArgs,
-                    title: getToolTitle(tool),
+                        // Captured before the task is stored as suspended, which happens once the tool returns.
+                        const request = await taskContext?.suspend?.(data, options);
+                        if (taskContext?.suspend) bgTaskSuspended = true;
+                        if (request !== undefined) backgroundSuspensionBatches.push({ request, publishes });
+                      },
+                      outputWriter: async (chunk: any) => {
+                        await taskContext?.onProgress?.(chunk);
+                        return toolOptions.outputWriter?.(chunk);
+                      },
+                    } as any);
                   },
-                } as ChunkType);
-              }
-
-              if (chunk.type === 'background-task-completed') {
-                const awaitedVoidAsNull = (result: unknown) =>
-                  info.disposition === 'awaited' && result === undefined ? null : result;
-                completionChunks.push({
-                  type: 'tool-result',
-                  runId: bgRunId,
-                  from: ChunkFrom.AGENT,
-                  payload: {
-                    toolCallId: chunk.payload.toolCallId,
-                    toolName: chunk.payload.toolName,
-                    args: cleanedArgs,
-                    // Upstream #27482: match the awaited step result below: a void result is reported as null.
-                    result: awaitedVoidAsNull(chunk.payload.result),
-                    providerMetadata: withToolResultStatusProviderMetadata({
-                      tool: tool as { resultStatus?: (output: unknown) => unknown },
-                      result: awaitedVoidAsNull(chunk.payload.result),
-                      providerMetadata: backgroundResultMetadata(chunk.payload.taskId, 'completed'),
-                    }) as ProviderMetadata | undefined,
-                    providerExecuted,
-                  },
-                } as ChunkType);
-              } else if (chunk.type === 'background-task-failed') {
-                completionChunks.push({
-                  type: 'tool-error',
-                  runId: bgRunId,
-                  from: ChunkFrom.AGENT,
-                  payload: {
-                    toolCallId: chunk.payload.toolCallId,
-                    toolName: chunk.payload.toolName,
-                    error: chunk.payload.error,
-                    args: cleanedArgs,
-                    providerMetadata: backgroundResultMetadata(chunk.payload.taskId, 'failed'),
-                  },
-                } as ChunkType);
-              }
-              const task = {
-                taskId: chunk.payload.taskId,
-                status: chunk.type === 'background-task-failed' ? ('failed' as const) : ('completed' as const),
-              };
-              // The task's hooks do not wait for these: saving the result and announcing the task's
-              // completion must not depend on output processors, which may themselves wait for that
-              // completion. The run waits for them instead, before the step after a background check
-              // and before FINISH, in this process.
-              const completion = new CompletionOutcome();
-              backgroundCompletionPublished = backgroundCompletionPublished.then(() =>
-                publishBackgroundCompletion(bgRunId, completionChunks, task, completion),
-              );
-              const runEntry =
-                getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined) ?? registryEntry;
-              if (runEntry) {
-                trackCompletionPublish(runEntry, backgroundCompletionPublished, async () => {
-                  // The run finishes without the processed result: the stream gets a terminal outcome for
-                  // the call instead, and the result, published whenever the processors finish, is dropped.
-                  // A result already in flight settles first, so readers get one outcome either way.
-                  await completion.abandon(() =>
-                    publishFixedToolError(bgRunId, task, BACKGROUND_RESULT_STILL_PROCESSING),
-                  );
+                  onCancelError: error => logger?.warn('Failed to cancel adopted background operation', error),
                 });
-              }
-            } catch {
-              // PubSub may be closed — ignore
-            }
-          },
 
-          onResult: async (params: any) => {
-            if (
-              params.status === 'failed' &&
-              ((info.disposition === 'awaited' && abortedInExecutionSuspend) || isExecutionFenceError(params.error))
-            ) {
-              resolveReconciliation({});
-              return;
-            }
-            if (!messageList) {
-              if (info.disposition === 'awaited') {
-                const error = new Error('Cannot reconcile an awaited background task without a message list');
+                if (!execution.adopted) {
+                  return execution.result;
+                }
+
+                if (jsonSchemaValidatorLoading()) await jsonSchemaValidatorReady();
+                const outputValidation = validateToolOutput(
+                  resolveToolOutputValidationSchema(tool),
+                  execution.result,
+                  toolName,
+                  false,
+                );
+                return outputValidation.error ?? outputValidation.data;
+              },
+            },
+            onChunk: (chunk: any) => {
+              if (!pubsub) return;
+              if (
+                chunk.type === 'background-task-failed' &&
+                ((info.disposition === 'awaited' && abortedInExecutionSuspend) ||
+                  isExecutionFenceError(chunk.payload?.error))
+              ) {
+                return;
+              }
+              try {
+                const bgRunId = chunk.payload.runId;
+                const completionChunks: ChunkType[] = [];
+                // Emit tool-call chunk so UIs can render the invocation inline
+                if (bgRunId !== runId || (bgRunId === runId && resumeData != null)) {
+                  completionChunks.push({
+                    type: 'tool-call',
+                    runId: bgRunId,
+                    from: ChunkFrom.AGENT,
+                    payload: {
+                      toolCallId: chunk.payload.toolCallId,
+                      toolName: chunk.payload.toolName,
+                      args: cleanedArgs,
+                      title: getToolTitle(tool),
+                    },
+                  } as ChunkType);
+                }
+
+                if (chunk.type === 'background-task-completed') {
+                  const awaitedVoidAsNull = (result: unknown) =>
+                    info.disposition === 'awaited' && result === undefined ? null : result;
+                  completionChunks.push({
+                    type: 'tool-result',
+                    runId: bgRunId,
+                    from: ChunkFrom.AGENT,
+                    payload: {
+                      toolCallId: chunk.payload.toolCallId,
+                      toolName: chunk.payload.toolName,
+                      args: cleanedArgs,
+                      // Upstream #27482: match the awaited step result below: a void result is reported as null.
+                      result: awaitedVoidAsNull(chunk.payload.result),
+                      providerMetadata: withToolResultStatusProviderMetadata({
+                        tool: tool as { resultStatus?: (output: unknown) => unknown },
+                        result: awaitedVoidAsNull(chunk.payload.result),
+                        providerMetadata: backgroundResultMetadata(chunk.payload.taskId, 'completed'),
+                      }) as ProviderMetadata | undefined,
+                      providerExecuted,
+                    },
+                  } as ChunkType);
+                } else if (chunk.type === 'background-task-failed') {
+                  completionChunks.push({
+                    type: 'tool-error',
+                    runId: bgRunId,
+                    from: ChunkFrom.AGENT,
+                    payload: {
+                      toolCallId: chunk.payload.toolCallId,
+                      toolName: chunk.payload.toolName,
+                      error: chunk.payload.error,
+                      args: cleanedArgs,
+                      providerMetadata: backgroundResultMetadata(chunk.payload.taskId, 'failed'),
+                    },
+                  } as ChunkType);
+                }
+                const task = {
+                  taskId: chunk.payload.taskId,
+                  status: chunk.type === 'background-task-failed' ? ('failed' as const) : ('completed' as const),
+                };
+                // The task's hooks do not wait for these: saving the result and announcing the task's
+                // completion must not depend on output processors, which may themselves wait for that
+                // completion. The run waits for them instead, before the step after a background check
+                // and before FINISH, in this process.
+                const completion = new CompletionOutcome();
+                backgroundCompletionPublished = backgroundCompletionPublished.then(() =>
+                  publishBackgroundCompletion(bgRunId, completionChunks, task, completion),
+                );
+                const runEntry =
+                  getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined) ?? registryEntry;
+                if (runEntry) {
+                  trackCompletionPublish(runEntry, backgroundCompletionPublished, async () => {
+                    // The run finishes without the processed result: the stream gets a terminal outcome for
+                    // the call instead, and the result, published whenever the processors finish, is dropped.
+                    // A result already in flight settles first, so readers get one outcome either way.
+                    await completion.abandon(() =>
+                      publishFixedToolError(bgRunId, task, BACKGROUND_RESULT_STILL_PROCESSING),
+                    );
+                  });
+                }
+              } catch {
+                // PubSub may be closed — ignore
+              }
+            },
+
+            onResult: async (params: any) => {
+              if (
+                params.status === 'failed' &&
+                ((info.disposition === 'awaited' && abortedInExecutionSuspend) || isExecutionFenceError(params.error))
+              ) {
+                resolveReconciliation({});
+                return;
+              }
+              if (!messageList) {
+                if (info.disposition === 'awaited') {
+                  const error = new Error('Cannot reconcile an awaited background task without a message list');
+                  resolveReconciliation({ error });
+                  throw error;
+                }
+                resolveReconciliation({});
+                return;
+              }
+
+              try {
+                // Resolve the mapping tool at completion time: the registry entry
+                // may have been rebuilt (or expired) if the task finished after a
+                // process restart.
+                const liveEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
+                const mappingTool = liveEntry?.tools?.[toolName] ?? tool;
+                const baseProviderMetadata = withAgentWorkflowToolMarker(typedInput.providerMetadata, mappingTool);
+                // Resolve the tool-level transform from the live registry at
+                // completion, since the entry may have been rebuilt after dispatch.
+                // Use the same resolved run/agent/Mastra policy as the other chunks.
+                const transformForTranscript = async (result: unknown) => {
+                  const failed = params.status === 'failed';
+                  const transformCarrier = await applyToolPayloadTransformToChunk(
+                    {
+                      type: failed ? 'tool-error' : 'tool-result',
+                      payload: {
+                        toolCallId: params.toolCallId,
+                        toolName: params.toolName,
+                        args: cleanedArgs,
+                        ...(failed ? { error: params.error } : { result: params.result }),
+                      },
+                      metadata: {} as Record<string, any>,
+                    },
+                    {
+                      policy: toolPayloadTransform,
+                      toolTransform: (mappingTool as { transform?: any })?.transform,
+                      tools: toolsForTransform,
+                      logger: logger as any,
+                      transformInput: {
+                        providerMetadata: typedInput.providerMetadata as Record<string, unknown> | undefined,
+                      },
+                    },
+                  );
+                  const transcriptArgsTransform = getTransformedToolPayload(
+                    transformCarrier.metadata,
+                    'transcript',
+                    'input-available',
+                  );
+                  const transcriptResultTransform = getTransformedToolPayload(
+                    transformCarrier.metadata,
+                    'transcript',
+                    failed ? 'error' : 'output-available',
+                  );
+                  return {
+                    transcriptArgs: hasTransformedToolPayload(transcriptArgsTransform)
+                      ? transcriptArgsTransform.transformed
+                      : cleanedArgs,
+                    transcriptResult: hasTransformedToolPayload(transcriptResultTransform)
+                      ? transcriptResultTransform.transformed
+                      : result,
+                    providerMetadata: withToolPayloadTransformProviderMetadata(
+                      baseProviderMetadata as any,
+                      transformCarrier.metadata,
+                    ) as any,
+                  };
+                };
+                const toModelOutput = mappingTool.toModelOutput;
+                // Later steps apply this result again (see below); they reuse these instead of calling the tool's hooks twice.
+                let transcript: ReturnType<typeof transformForTranscript> | undefined;
+                let modelOutput: Promise<unknown> | undefined;
+                const applyTo = (list: MessageList, flush: () => Promise<void>) =>
+                  applyBackgroundToolResult({
+                    params,
+                    currentRunId: runId,
+                    hasResumeData: resumeData != null,
+                    args: cleanedArgs,
+                    messageList: list,
+                    approvalGrant: approvalGrant as Record<string, unknown> | undefined,
+                    baseProviderMetadata: baseProviderMetadata as any,
+                    transformForTranscript: result => (transcript ??= transformForTranscript(result)),
+                    resultStatus: (mappingTool as { resultStatus?: (output: unknown) => unknown }).resultStatus,
+                    toModelOutput:
+                      toModelOutput &&
+                      (output => (modelOutput ??= Promise.resolve().then(() => toModelOutput(output)))),
+                    // Respect a custom idGenerator for the fallback appended message —
+                    // parity with main, which reads generateId from its run scope.
+                    generateId: mastra ? () => (mastra as Mastra).generateId() : undefined,
+                    logger: logger as any,
+                    resumeTargetToolCallId: metadataToolCallId !== toolCallId ? metadataToolCallId : undefined,
+                    flush,
+                  });
+                await applyTo(messageList, async () => {
+                  const threadId = state?.threadId;
+                  if (saveQueueManager && threadId && !state?.memoryConfig?.readOnly) {
+                    // Like a late suspend, the result can land after the run settled: the write carries its claim.
+                    await runFencedToClaim(claimFenceArgs(), () =>
+                      saveQueueManager.flushMessages(messageList, threadId, state.memoryConfig, {
+                        beforePersist: assertNotSuperseded,
+                      }),
+                    );
+                  }
+                });
+                if (info.disposition !== 'awaited' && liveEntry) {
+                  // Later steps rebuild the transcript from workflow state; they apply this result too.
+                  recordBackgroundResult(liveEntry, params.taskId, params.toolCallId, reconciliationComplete).apply =
+                    list => applyTo(list, async () => {});
+                }
+                resolveReconciliation({
+                  validationError:
+                    params.status === 'completed' ? getModelFacingValidationError(params.result) : undefined,
+                });
+                // The notice starts a turn on an idle thread, and that turn would save to a thread this run only reads.
+                if (
+                  info.disposition !== 'awaited' &&
+                  state?.threadId &&
+                  state?.resourceId &&
+                  !state.memoryConfig?.readOnly
+                ) {
+                  const owner = Object.values(mastra?.listAgents?.() ?? {}).find(
+                    agent => agent.id === initData.agentId,
+                  );
+                  void owner?.__notifyBackgroundTaskFinished({
+                    threadId: state.threadId,
+                    resourceId: state.resourceId,
+                    taskId: params.taskId,
+                    toolCallId: params.toolCallId,
+                    toolName: params.toolName,
+                    status: params.status === 'failed' ? 'failed' : 'completed',
+                    requestContext: restoreRequestContext(
+                      initData.requestContextEntries,
+                      requestContext,
+                      getLiveRunRequestContext(registryEntry, runId, requestContext),
+                      scopeGrant,
+                    ),
+                  });
+                }
+              } catch (error) {
                 resolveReconciliation({ error });
                 throw error;
               }
-              resolveReconciliation({});
-              return;
-            }
+            },
 
-            try {
-              // Resolve the mapping tool at completion time: the registry entry
-              // may have been rebuilt (or expired) if the task finished after a
-              // process restart.
-              const liveEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
-              const mappingTool = liveEntry?.tools?.[toolName] ?? tool;
-              const baseProviderMetadata = withAgentWorkflowToolMarker(typedInput.providerMetadata, mappingTool);
-              // Resolve the tool-level transform from the live registry at
-              // completion, since the entry may have been rebuilt after dispatch.
-              // Use the same resolved run/agent/Mastra policy as the other chunks.
-              const transformForTranscript = async (result: unknown) => {
-                const failed = params.status === 'failed';
-                const transformCarrier = await applyToolPayloadTransformToChunk(
-                  {
-                    type: failed ? 'tool-error' : 'tool-result',
-                    payload: {
-                      toolCallId: params.toolCallId,
-                      toolName: params.toolName,
-                      args: cleanedArgs,
-                      ...(failed ? { error: params.error } : { result: params.result }),
-                    },
-                    metadata: {} as Record<string, any>,
-                  },
-                  {
+            onExecution: async (params: any) => {
+              // Called with `suspendedAt` once the task is stored as suspended.
+              if (!messageList) {
+                if (params.suspendedAt) await publishBackgroundSuspension(params.suspendRequest);
+                return;
+              }
+
+              await applyBackgroundToolExecution({
+                params,
+                args: cleanedArgs,
+                messageList,
+                transformChunk: chunk =>
+                  applyToolPayloadTransformToChunk(chunk, {
                     policy: toolPayloadTransform,
-                    toolTransform: (mappingTool as { transform?: any })?.transform,
                     tools: toolsForTransform,
                     logger: logger as any,
-                    transformInput: {
-                      providerMetadata: typedInput.providerMetadata as Record<string, unknown> | undefined,
-                    },
-                  },
-                );
-                const transcriptArgsTransform = getTransformedToolPayload(
-                  transformCarrier.metadata,
-                  'transcript',
-                  'input-available',
-                );
-                const transcriptResultTransform = getTransformedToolPayload(
-                  transformCarrier.metadata,
-                  'transcript',
-                  failed ? 'error' : 'output-available',
-                );
-                return {
-                  transcriptArgs: hasTransformedToolPayload(transcriptArgsTransform)
-                    ? transcriptArgsTransform.transformed
-                    : cleanedArgs,
-                  transcriptResult: hasTransformedToolPayload(transcriptResultTransform)
-                    ? transcriptResultTransform.transformed
-                    : result,
-                  providerMetadata: withToolPayloadTransformProviderMetadata(
-                    baseProviderMetadata as any,
-                    transformCarrier.metadata,
-                  ) as any,
-                };
-              };
-              const toModelOutput = mappingTool.toModelOutput;
-              // Later steps apply this result again (see below); they reuse these instead of calling the tool's hooks twice.
-              let transcript: ReturnType<typeof transformForTranscript> | undefined;
-              let modelOutput: Promise<unknown> | undefined;
-              const applyTo = (list: MessageList, flush: () => Promise<void>) =>
-                applyBackgroundToolResult({
-                  params,
-                  currentRunId: runId,
-                  hasResumeData: resumeData != null,
-                  args: cleanedArgs,
-                  messageList: list,
-                  approvalGrant: approvalGrant as Record<string, unknown> | undefined,
-                  baseProviderMetadata: baseProviderMetadata as any,
-                  transformForTranscript: result => (transcript ??= transformForTranscript(result)),
-                  resultStatus: (mappingTool as { resultStatus?: (output: unknown) => unknown }).resultStatus,
-                  toModelOutput:
-                    toModelOutput && (output => (modelOutput ??= Promise.resolve().then(() => toModelOutput(output)))),
-                  // Respect a custom idGenerator for the fallback appended message —
-                  // parity with main, which reads generateId from its run scope.
-                  generateId: mastra ? () => (mastra as Mastra).generateId() : undefined,
-                  logger: logger as any,
-                  flush,
-                });
-              await applyTo(messageList, async () => {
-                const threadId = state?.threadId;
-                if (saveQueueManager && threadId && !state?.memoryConfig?.readOnly) {
-                  // Like a late suspend, the result can land after the run settled: the write carries its claim.
+                  }),
+              });
+
+              // Flush to storage so the metadata update (especially an open suspension)
+              // is persisted. Unlike the regular agent which has a single long-lived
+              // messageList, the durable agent's workflow state is serialized before
+              // this async callback fires, so we must flush directly.
+              // A superseded execution skips the write. The hook runs outside this
+              // step (the background-task manager calls it), so the error is not
+              // rethrown: that would fail the task instead of stopping the step.
+              const threadId = state?.threadId;
+              if (saveQueueManager && threadId && !state?.memoryConfig?.readOnly) {
+                try {
                   await runFencedToClaim(claimFenceArgs(), () =>
                     saveQueueManager.flushMessages(messageList, threadId, state.memoryConfig, {
                       beforePersist: assertNotSuperseded,
                     }),
                   );
+                } catch (error) {
+                  if (!isExecutionFenceError(error)) throw error;
+                  logger?.debug?.('[DurableAgent] Skipped background-task metadata flush: execution superseded', {
+                    runId,
+                    toolCallId: params.toolCallId,
+                  });
                 }
-              });
-              if (info.disposition !== 'awaited' && liveEntry) {
-                // Later steps rebuild the transcript from workflow state; they apply this result too.
-                recordBackgroundResult(liveEntry, params.taskId, params.toolCallId, reconciliationComplete).apply =
-                  list => applyTo(list, async () => {});
               }
-              resolveReconciliation({
-                validationError:
-                  params.status === 'completed' ? getModelFacingValidationError(params.result) : undefined,
-              });
-              // The notice starts a turn on an idle thread, and that turn would save to a thread this run only reads.
-              if (
-                info.disposition !== 'awaited' &&
-                state?.threadId &&
-                state?.resourceId &&
-                !state.memoryConfig?.readOnly
-              ) {
-                const owner = Object.values(mastra?.listAgents?.() ?? {}).find(agent => agent.id === initData.agentId);
-                void owner?.__notifyBackgroundTaskFinished({
-                  threadId: state.threadId,
-                  resourceId: state.resourceId,
-                  taskId: params.taskId,
-                  toolCallId: params.toolCallId,
-                  toolName: params.toolName,
-                  status: params.status === 'failed' ? 'failed' : 'completed',
-                  requestContext: restoreRequestContext(
-                    initData.requestContextEntries,
-                    requestContext,
-                    getLiveRunRequestContext(registryEntry, runId, requestContext),
-                    scopeGrant,
-                  ),
-                });
-              }
-            } catch (error) {
-              resolveReconciliation({ error });
-              throw error;
-            }
-          },
-
-          onExecution: async (params: any) => {
-            // Called with `suspendedAt` once the task is stored as suspended.
-            if (!messageList) {
               if (params.suspendedAt) await publishBackgroundSuspension(params.suspendRequest);
-              return;
-            }
+            },
 
-            await applyBackgroundToolExecution({
-              params,
-              args: cleanedArgs,
-              messageList,
-              transformChunk: chunk =>
-                applyToolPayloadTransformToChunk(chunk, {
-                  policy: toolPayloadTransform,
-                  tools: toolsForTransform,
-                  logger: logger as any,
-                }),
-            });
-
-            // Flush to storage so the metadata update (especially an open suspension)
-            // is persisted. Unlike the regular agent which has a single long-lived
-            // messageList, the durable agent's workflow state is serialized before
-            // this async callback fires, so we must flush directly.
-            // A superseded execution skips the write. The hook runs outside this
-            // step (the background-task manager calls it), so the error is not
-            // rethrown: that would fail the task instead of stopping the step.
-            const threadId = state?.threadId;
-            if (saveQueueManager && threadId && !state?.memoryConfig?.readOnly) {
-              try {
-                await runFencedToClaim(claimFenceArgs(), () =>
-                  saveQueueManager.flushMessages(messageList, threadId, state.memoryConfig, {
-                    beforePersist: assertNotSuperseded,
-                  }),
-                );
-              } catch (error) {
-                if (!isExecutionFenceError(error)) throw error;
-                logger?.debug?.('[DurableAgent] Skipped background-task metadata flush: execution superseded', {
-                  runId,
-                  toolCallId: params.toolCallId,
-                });
-              }
-            }
-            if (params.suspendedAt) await publishBackgroundSuspension(params.suspendRequest);
-          },
-
-          onComplete: toolBgConfig?.onComplete ?? bgConfig?.onTaskComplete,
-          onFailed: toolBgConfig?.onFailed ?? bgConfig?.onTaskFailed,
-        }),
+            onComplete: toolBgConfig?.onComplete ?? bgConfig?.onTaskComplete,
+            onFailed: toolBgConfig?.onFailed ?? bgConfig?.onTaskFailed,
+          };
+        },
         // Fork (PF-4402): the hook closure cannot survive cross-process dispatch
         // or cold recovery — persist the requirement so a statically-resolved
         // executor fails closed instead of skipping revalidation.
@@ -4933,6 +4962,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               const tripwireProcessorDataParts = allProcessorDataParts();
               return {
                 ...typedInput,
+                ...resumeTarget,
                 resultBlocked: true,
                 tripwire,
                 ...(tripwireProcessorDataParts.length ? { processorDataParts: tripwireProcessorDataParts } : {}),
@@ -5119,6 +5149,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           const mappingProcessorDataParts = allProcessorDataParts();
           return {
             ...typedInput,
+            ...resumeTarget,
             scopeGrant: effectiveScopeGrant(),
             mappingError: serializeError(error),
             ...(mappingProcessorDataParts.length ? { processorDataParts: mappingProcessorDataParts } : {}),

@@ -340,10 +340,11 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
         // Suspended-tool run identity is framework-owned: drop any model-authored
         // value and restore only the id persisted in the suspension snapshot.
         delete args.suspendedToolRunId;
+        const isTaskResume = suspendData !== undefined;
         const suspendedToolRunId = resolveSuspendedToolRunId(
           (unwrapSuspendData(suspendData) as { suspendedToolRunId?: unknown } | undefined)?.suspendedToolRunId,
         );
-        if (resumeData !== undefined && suspendedToolRunId) {
+        if (isTaskResume && suspendedToolRunId) {
           args.suspendedToolRunId = suspendedToolRunId;
         }
         // The payload this task suspended with, so the resumed tool knows which
@@ -356,11 +357,13 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
             abortSignal: abortController.signal,
             onProgress,
             suspend: wrappedSuspend,
-            // On resume the runtime populates `resumeData`; undefined on
-            // the initial run.
+            // On resume the runtime sets `isResume: true` (even for payload-free
+            // `resume(taskId, undefined)`), alongside `resumeData` and the
+            // suspension snapshot's payload/run ID.
+            isResume: isTaskResume,
             resumeData,
-            suspendedToolRunId: resumeData !== undefined ? suspendedToolRunId : undefined,
-            suspendPayload: resumeData !== undefined ? suspendPayload : undefined,
+            suspendedToolRunId: isTaskResume ? suspendedToolRunId : undefined,
+            suspendPayload: isTaskResume ? suspendPayload : undefined,
           }),
         );
 

@@ -173,7 +173,8 @@ export function createDurableLLMMappingStep() {
               (backgroundTask.status === 'completed' || backgroundTask.status === 'failed') &&
               toolResults.some(
                 result =>
-                  result.toolCallId === part.toolInvocation.toolCallId &&
+                  (result.toolCallId === part.toolInvocation.toolCallId ||
+                    result.resumeTargetToolCallId === part.toolInvocation.toolCallId) &&
                   (
                     result.providerMetadata as
                       | { mastra?: { backgroundTask?: { taskId?: string; status?: string } } }
@@ -355,6 +356,12 @@ export function createDurableLLMMappingStep() {
           const terminalPart = terminalBackgroundParts.get(toolResult.toolCallId);
           if (backgroundTask?.status === 'running' && terminalPart && terminalPart.taskId === backgroundTask.taskId) {
             terminalPart.restore(messageList);
+            if (toolResult.resumeTargetToolCallId && toolResult.resumeTargetToolCallId !== toolResult.toolCallId) {
+              const targetPart = terminalBackgroundParts.get(toolResult.resumeTargetToolCallId);
+              if (targetPart && targetPart.taskId === backgroundTask.taskId) {
+                targetPart.restore(messageList);
+              }
+            }
             continue;
           }
           if (toolResult.mappingError) {
@@ -480,6 +487,12 @@ export function createDurableLLMMappingStep() {
           const settledPart = terminalBackgroundParts.get(toolResult.toolCallId);
           if (backgroundTask?.status === 'running' && settledPart && settledPart.taskId === backgroundTask.taskId) {
             settledPart.restore(messageList);
+            if (toolResult.resumeTargetToolCallId && toolResult.resumeTargetToolCallId !== toolResult.toolCallId) {
+              const targetPart = terminalBackgroundParts.get(toolResult.resumeTargetToolCallId);
+              if (targetPart && targetPart.taskId === backgroundTask.taskId) {
+                targetPart.restore(messageList);
+              }
+            }
             continue;
           }
 
