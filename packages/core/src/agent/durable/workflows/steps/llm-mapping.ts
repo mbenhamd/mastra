@@ -746,7 +746,8 @@ export function createDurableLLMMappingStep() {
           const interrupted = toolResults.some(
             result =>
               result.aborted ||
-              (result.error !== undefined && (result.runAborted === true || result.deadlineTimeout !== undefined)),
+              ((result.error !== undefined || result.mappingError !== undefined) &&
+                (result.runAborted === true || result.deadlineTimeout !== undefined)),
           );
           const termination = interrupted
             ? isMastraTimeoutError(abortReason)

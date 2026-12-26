@@ -16,10 +16,12 @@
  * but are resolved outcomes, not pending calls, and must keep their existing behaviour.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitterPubSub } from '../../../../events/event-emitter';
 import { captureOutcomeEvents } from '../../../../loop/test-utils/aimock/outcome-test-utils';
 import { MastraTimeoutError } from '../../../../loop/timeout';
 import { Mastra } from '../../../../mastra';
 import { SpanType } from '../../../../observability';
+import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import type { MastraDBMessage } from '../../../message-list';
 import { MessageList } from '../../../message-list';
 import { globalRunRegistry } from '../../run-registry';
@@ -683,8 +685,9 @@ describe('durable mapping step when the run stopped while a call settled', () =>
     });
     expect(preemptedAbortMap.runAborted).toBe(true);
 
-    // Cold worker with queued signal must stop on terminal signalPreempted without draining.
+    // Cold worker with pubsub + queued signal must stop on terminal signalPreempted without draining.
     const drainSpy = vi.fn(async () => [{ id: 'sig-1', text: 'late signal' }]);
+    const predicatePubsub = new EventEmitterPubSub();
     globalRunRegistry.set(RUN_ID, {
       runtimeBindingId: RUNTIME_BINDING_ID,
       drainPendingSignals: drainSpy,
@@ -705,7 +708,9 @@ describe('durable mapping step when the run stopped while a call settled', () =>
       getState: async () => ({}),
       setState: async () => {},
       requestContext: new Map(),
+      [PUBSUB_SYMBOL]: predicatePubsub,
     });
+    await predicatePubsub.close();
     expect(shouldContinuePreempted).toBe(false);
     expect(drainSpy).not.toHaveBeenCalled();
 
@@ -767,5 +772,40 @@ describe('durable mapping step when the run stopped while a call settled', () =>
     expect(throwingMapper).not.toHaveBeenCalled();
     expect(deniedOut.runAborted).toBe(true);
     expect(deniedOut.stepResult.isContinued).toBe(false);
+
+    // 8. MODEL_STEP span marks interrupted when mappingError occurs under a run abort.
+    const { observability: mappingObs, ended: mappingEnded } = captureOutcomeEvents();
+    const mappingSpanMastra = new Mastra({ observability: mappingObs });
+    const mappingObsInstance = mappingSpanMastra.observability!.getSelectedInstance({})!;
+    const mappingStepSpan = mappingObsInstance.startSpan({
+      type: SpanType.MODEL_STEP,
+      name: 'model-step-mapping-error',
+      outcome: null,
+    });
+    const mappingAbortCtrl = new AbortController();
+    mappingAbortCtrl.abort(new Error('aborted during mapping'));
+    globalRunRegistry.set(RUN_ID, { runtimeBindingId: RUNTIME_BINDING_ID, model: {} } as any, mappingSpanMastra);
+    try {
+      await runMappingStep(
+        [
+          {
+            toolCallId: SERVER_CALL_ID,
+            toolName: SERVER_TOOL,
+            args: SERVER_ARGS,
+            mappingError: { name: 'Error', message: 'mapper failed' },
+            runAborted: true,
+          },
+        ],
+        [{ toolCallId: SERVER_CALL_ID, toolName: SERVER_TOOL, args: SERVER_ARGS }],
+        {
+          mastra: mappingSpanMastra,
+          stepSpanData: mappingStepSpan.snapshot(),
+          abortSignal: mappingAbortCtrl.signal,
+        },
+      );
+      expect(mappingEnded(SpanType.MODEL_STEP)).toMatchObject([{ outcome: 'interrupted' }]);
+    } finally {
+      globalRunRegistry.delete(RUN_ID, mappingSpanMastra);
+    }
   });
 });

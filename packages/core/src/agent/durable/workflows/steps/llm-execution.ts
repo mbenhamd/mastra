@@ -758,6 +758,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
           modelRejectedBeforeStream = false,
           structuredOutputError = false,
           attemptUsage,
+          storedTranscript,
         }: {
           signalPreempted?: boolean;
           modelRejectedBeforeStream?: boolean;
@@ -765,6 +766,8 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
           structuredOutputError?: boolean;
           /** Usage of a model call that completed before the step failed; plain reports it. */
           attemptUsage?: any;
+          /** Reuse an already-persisted transcript snapshot when bailing after storeStepTranscript(). */
+          storedTranscript?: Awaited<ReturnType<typeof storeStepTranscript>>;
         } = {},
       ): Promise<DurableLLMStepOutput> => {
         ownership?.throwIfLost();
@@ -832,7 +835,7 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
         }
 
         return {
-          ...(await storeStepTranscript()),
+          ...(storedTranscript ?? (await storeStepTranscript())),
           text: '',
           toolCalls: [],
           stepResult: {
@@ -1175,14 +1178,39 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
             );
           }
         }
-        const totalTimeout = resolveTotalTimeoutAbort(
-          executionAbortSignalEarly,
+        const currentRunAbortSignal = (): AbortSignal | undefined => {
+          const liveSig = getBoundRunRegistryEntry(
+            runId,
+            typedInput.runtimeBindingId,
+            mastra as Mastra | undefined,
+          )?.abortSignal;
+          if (liveSig?.aborted) return liveSig;
+          if (executionAbortSignalEarly?.aborted) return executionAbortSignalEarly;
+          return liveSig ?? executionAbortSignalEarly;
+        };
+        const totalTimeoutBeforeStore = resolveTotalTimeoutAbort(
+          currentRunAbortSignal(),
           error instanceof Error ? error : undefined,
         );
-        if (totalTimeout) return emitFatalErrorBail(totalTimeout, modelId, { signalPreempted: true });
-        const preemptedByAbort = executionAbortSignalEarly?.aborted === true;
+        if (totalTimeoutBeforeStore) {
+          return emitFatalErrorBail(totalTimeoutBeforeStore, modelId, { signalPreempted: true });
+        }
+        const storedTranscript = await storeStepTranscript();
+        ownership?.throwIfLost();
+        const postStoreAbortSignal = currentRunAbortSignal();
+        const totalTimeoutAfterStore = resolveTotalTimeoutAbort(
+          postStoreAbortSignal,
+          error instanceof Error ? error : undefined,
+        );
+        if (totalTimeoutAfterStore) {
+          return emitFatalErrorBail(totalTimeoutAfterStore, modelId, {
+            signalPreempted: true,
+            storedTranscript,
+          });
+        }
+        const preemptedByAbort = postStoreAbortSignal?.aborted === true;
         return {
-          ...(await storeStepTranscript()),
+          ...storedTranscript,
           text: '',
           toolCalls: [],
           stepResult: {

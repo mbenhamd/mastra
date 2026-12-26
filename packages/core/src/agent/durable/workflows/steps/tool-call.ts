@@ -1604,6 +1604,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       // publishes the batch of the call the task was stored with. A resumed tool can suspend again
       // while that hook runs, and its batch waits for its own save.
       let capturingBackgroundSuspension: CapturedPublish[] | undefined;
+      let capturingDeferredBackgroundSuspension = false;
       const backgroundSuspensionBatches: { request: number; publishes: CapturedPublish[] }[] = [];
       const publishBackgroundSuspension = async (request: number | undefined) => {
         const index = backgroundSuspensionBatches.findIndex(batch => batch.request === request);
@@ -1665,8 +1666,14 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         (msg.content?.parts ?? []).some(
           part => part?.type === 'tool-invocation' && part.toolInvocation?.toolCallId === toolCallId,
         );
-      // A message whose approval/suspension metadata for `toolCallId` already belongs to a
-      // different run cannot be treated as this fresh call's own assistant message.
+      // A message whose approval/suspension metadata or stream parts for `toolCallId` already
+      // belong to a different run cannot be treated as this run's own assistant message.
+      const suspendDelegatedRunId =
+        suspendData &&
+        typeof suspendData === 'object' &&
+        typeof (suspendData as { suspendedToolRunId?: unknown }).suspendedToolRunId === 'string'
+          ? (suspendData as { suspendedToolRunId: string }).suspendedToolRunId
+          : undefined;
       const isForeignInvocationMessage = (msg: MastraDBMessage) => {
         const meta =
           typeof msg.content?.metadata === 'object' && msg.content.metadata !== null
@@ -1675,12 +1682,25 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         for (const key of ['pendingToolApprovals', 'suspendedTools'] as const) {
           const existing = meta?.[key]?.[toolCallId];
           const ownerRunId = existing?.originRunId ?? existing?.runId;
-          if (typeof ownerRunId === 'string' && ownerRunId !== runId) return true;
+          if (typeof ownerRunId === 'string' && ownerRunId !== runId && ownerRunId !== suspendDelegatedRunId) {
+            return true;
+          }
+        }
+        for (const part of msg.content?.parts ?? []) {
+          if (
+            (part?.type === 'data-tool-call-approval' || part?.type === 'data-tool-call-suspended') &&
+            (part.data as { toolCallId?: unknown })?.toolCallId === toolCallId
+          ) {
+            const data = part.data as { originRunId?: unknown; runId?: unknown };
+            const ownerRunId = typeof data.originRunId === 'string' ? data.originRunId : data.runId;
+            if (typeof ownerRunId === 'string' && ownerRunId !== runId && ownerRunId !== suspendDelegatedRunId) {
+              return true;
+            }
+          }
         }
         return false;
       };
-      const hasCurrentRunInvocation = (msg: MastraDBMessage) =>
-        hasInvocation(msg) && (workflowResumeData !== undefined || !isForeignInvocationMessage(msg));
+      const hasCurrentRunInvocation = (msg: MastraDBMessage) => hasInvocation(msg) && !isForeignInvocationMessage(msg);
       let recoveredOmSourceWriteGuard = agentOptions.observationalMemorySourceWriteGuard;
       const attachOmSourceWriteGuard = (list: MessageList) => {
         if (recoveredOmSourceWriteGuard) {
@@ -1698,7 +1718,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           perPage: false,
         });
         if (messageList) {
-          const invocation = [...messages].reverse().find(hasInvocation);
+          const invocation =
+            [...messages].reverse().find(hasCurrentRunInvocation) ?? [...messages].reverse().find(hasInvocation);
           if (invocation) messageList.add(invocation, 'memory');
         } else if (messages.length) {
           resumeMessageList = attachOmSourceWriteGuard(
@@ -1764,18 +1785,21 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         memoryStore: async () => memory?.storage.getStore('memory'),
       });
 
-      // Keep a replay copy of parts flushed before suspension so if cancellation wins after a
-      // successful pre-suspension flush, the returned step output still carries them for mapping.
+      // Keep a replay copy of parts flushed (or currently flushing) before suspension so if
+      // cancellation wins during or after a pre-suspension flush, the step output still carries them.
       const flushedProcessorDataParts: typeof processorDataParts = [];
+      const inFlightProcessorDataParts = new Set<(typeof processorDataParts)[number]>();
       const allProcessorDataParts = () =>
-        flushedProcessorDataParts.length || processorDataParts.length
-          ? [...flushedProcessorDataParts, ...processorDataParts]
+        flushedProcessorDataParts.length || inFlightProcessorDataParts.size || processorDataParts.length
+          ? [...flushedProcessorDataParts, ...inFlightProcessorDataParts, ...processorDataParts]
           : [];
 
       // Remote workers have no registry message list; persist updates through the recovered resume list.
       const doFlush = async (messagesToFlush = messageList ?? resumeMessageList, beforePersist = assertOwned) => {
         if (!messagesToFlush && processorDataParts.length) {
-          const invocation = [...(contextMessageList?.get.all.db() ?? [])].reverse().find(hasInvocation);
+          const invocation =
+            [...(contextMessageList?.get.all.db() ?? [])].reverse().find(hasCurrentRunInvocation) ??
+            [...(contextMessageList?.get.all.db() ?? [])].reverse().find(hasInvocation);
           if (invocation) {
             // Replayed context is not new output. Seed only the invocation that owns the
             // questions, so adding data parts marks that one message for persistence.
@@ -1818,36 +1842,48 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         }
         let flushedDataParts: typeof processorDataParts = [];
         if (messagesToFlush && processorDataParts.length) {
-          const invocation = [...messagesToFlush.get.all.db()].reverse().find(hasInvocation);
+          const invocation =
+            [...messagesToFlush.get.all.db()].reverse().find(hasCurrentRunInvocation) ??
+            [...messagesToFlush.get.all.db()].reverse().find(hasInvocation);
           if (invocation) {
             flushedDataParts = processorDataParts.splice(0);
             for (const part of flushedDataParts) {
+              inFlightProcessorDataParts.add(part);
               persistProcessorDataChunk(messagesToFlush, part.messageId ?? invocation.id, part);
             }
           }
         }
-        const flushed = await flushMessagesBeforeSuspension({
-          saveQueueManager,
-          messageList: messagesToFlush,
-          memory,
-          threadId: state?.threadId,
-          resourceId: state?.resourceId,
-          memoryConfig: state?.memoryConfig,
-          threadExists,
-          onThreadCreated: () => {
-            threadExists = true;
-          },
-          beforePersist,
-        });
+        let flushed = false;
+        try {
+          flushed = await flushMessagesBeforeSuspension({
+            saveQueueManager,
+            messageList: messagesToFlush,
+            memory,
+            threadId: state?.threadId,
+            resourceId: state?.resourceId,
+            memoryConfig: state?.memoryConfig,
+            threadExists,
+            onThreadCreated: () => {
+              threadExists = true;
+            },
+            beforePersist,
+          });
+        } finally {
+          for (const part of flushedDataParts) {
+            inFlightProcessorDataParts.delete(part);
+          }
+          if (!flushed && flushedDataParts.length) {
+            // Keep the parts for the mapping step to persist if this save did not land.
+            processorDataParts.unshift(...flushedDataParts);
+          } else if (flushed && flushedDataParts.length) {
+            flushedProcessorDataParts.push(...flushedDataParts);
+          }
+        }
         if (!flushed) {
           logger?.warn?.('Failed to persist messages before durable tool suspension', {
             runId,
             toolCallId,
           });
-          // Keep the parts for the mapping step to persist if this save did not land.
-          processorDataParts.unshift(...flushedDataParts);
-        } else if (flushedDataParts.length) {
-          flushedProcessorDataParts.push(...flushedDataParts);
         }
       };
 
@@ -2019,9 +2055,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           (!metadataMessageList || !metadataMessageList.get.all.db().some(hasCurrentRunInvocation)) &&
           contextMessageList
         ) {
-          const invocation =
-            [...contextMessageList.get.all.db()].reverse().find(hasCurrentRunInvocation) ??
-            [...contextMessageList.get.all.db()].reverse().find(hasInvocation);
+          const invocation = [...contextMessageList.get.all.db()].reverse().find(hasCurrentRunInvocation);
           if (invocation) {
             if (metadataMessageList) {
               metadataMessageList.add(invocation, 'memory');
@@ -2074,7 +2108,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           );
 
         const responseMessages = metadataMessageList.get.response.db();
-        const lastAssistantMessage = [...responseMessages].reverse().find(carriesToolCall);
+        const lastAssistantMessage = [...responseMessages]
+          .reverse()
+          .find(msg => carriesToolCall(msg) && !isForeignInvocationMessage(msg));
         if (lastAssistantMessage?.content) {
           let metadata: Record<string, any>;
           if (
@@ -2094,28 +2130,35 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         // The response view is empty: a sibling parallel tool call already
         // suspended and its pre-suspension flush drained the unsaved response
         // messages. Without a fallback this sibling's entry is silently lost
-        // and only the first suspension survives in persisted metadata. Merge
-        // the entry into the assistant message that carries this tool call via
-        // updateMessageMetadataByToolCallId, which also re-marks the message
-        // unsaved so the following flush persists this write too.
+        // and only the first suspension survives in persisted metadata. Mutate
+        // the exact selected non-foreign assistant message and mark it for resave
+        // so selection, persistence, and rollback always target the same message ID.
         const allMessages = metadataMessageList.get.all.db();
-        const target =
-          [...allMessages].reverse().find(msg => carriesToolCall(msg) && !isForeignInvocationMessage(msg)) ??
-          [...allMessages].reverse().find(carriesToolCall);
-        if (!target?.content || isForeignInvocationMessage(target)) {
+        const target = [...allMessages].reverse().find(msg => carriesToolCall(msg) && !isForeignInvocationMessage(msg));
+        if (!target?.content) {
           logger?.warn?.(
             `[DurableAgent] addToolMetadata could not find an assistant message for tool call ${toolCallId} (${toolName}); ${metadataKey} entry was not persisted.`,
           );
           return undefined;
         }
-        const existingMeta =
-          typeof target.content.metadata === 'object' && target.content.metadata !== null
-            ? (target.content.metadata as Record<string, any>)
-            : {};
-        const existingEntries = (existingMeta[metadataKey] ?? {}) as Record<string, any>;
-        metadataMessageList.updateMessageMetadataByToolCallId(toolCallId, {
-          [metadataKey]: { ...existingEntries, [toolCallId]: entry },
-        });
+        let metadata: Record<string, any>;
+        if (typeof target.content.metadata === 'object' && target.content.metadata !== null) {
+          metadata = target.content.metadata as Record<string, any>;
+        } else {
+          metadata = {};
+          target.content.metadata = metadata;
+        }
+        metadata[metadataKey] = {
+          ...((metadata[metadataKey] as Record<string, any> | undefined) ?? {}),
+          [toolCallId]: entry,
+        };
+        if (typeof metadataMessageList.markForResave === 'function') {
+          metadataMessageList.markForResave(target);
+        } else {
+          metadataMessageList.updateMessageMetadataByToolCallId(toolCallId, {
+            [metadataKey]: metadata[metadataKey],
+          });
+        }
         return { targetList: metadataMessageList, messageId: target.id, metadataKey, entry };
       };
 
@@ -2286,26 +2329,37 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
 
       // Authenticate durable resume evidence before reevaluating dynamic policy or dispatching work.
       if (hasInvalidSuspendEnvelope || (isApprovalResume && !hasValidApprovalDecision)) {
+        const validationAbortSig = getRunAbortSignal();
         return {
           ...typedInput,
           error: {
             name: 'DurableResumeValidationError',
             message: 'Durable tool resume evidence did not match the suspended tool call',
           },
+          ...runStopOf(validationAbortSig, validationAbortSig),
         };
       }
 
       if (isApprovalResume && approvalDecision?.editedArgs !== undefined) {
+        const validationAbortSig = getRunAbortSignal();
         return {
           ...typedInput,
           error: {
             name: 'DurableResumeValidationError',
             message: 'Edited approval arguments are not supported by durable agents',
           },
+          ...runStopOf(validationAbortSig, validationAbortSig),
         };
       }
 
       const resumeTarget = metadataToolCallId !== toolCallId ? { resumeTargetToolCallId: metadataToolCallId } : {};
+
+      const authenticatedOriginRunId =
+        typeof suspendRecord?.originRunId === 'string'
+          ? suspendRecord.originRunId
+          : typeof suspendRecord?.runId === 'string'
+            ? suspendRecord.runId
+            : undefined;
 
       // Upstream #27374: a decline of an approval the delegated sub-agent raised
       // mid-execution is the sub-agent's decision to act on, so it is forwarded to
@@ -2324,6 +2378,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               toolCallId,
               toolName,
               resumeSource: 'framework',
+              expectedOriginRunId: authenticatedOriginRunId ?? runId,
+              expectedType: 'approval',
               suspendData,
               messages: messageList?.get.all.db() ?? [],
             })
@@ -2892,8 +2948,14 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       const modelSuppliedSuspendedToolCallId = suspendedToolCallId;
 
       // Delegated identity is trusted only after it is tied to framework-persisted
-      // suspension state. The suspend payload remains the primary per-tool-call source.
-      const needsRunIdLookup = isResumableTool && (resumeData !== undefined || !!approvalGrant);
+      // suspension state. A pre-execution approval gate (`tool-gate`) must remain a fresh
+      // dispatch unless its authenticated envelope explicitly establishes a delegated suspension.
+      const isPreExecutionApprovalGate =
+        hasValidApprovalDecision &&
+        suspendRecord?.approvalSource !== 'tool-execution' &&
+        typeof suspendRecord?.suspendedToolRunId !== 'string';
+      const needsRunIdLookup =
+        isResumableTool && !isPreExecutionApprovalGate && (resumeData !== undefined || !!approvalGrant);
       // Nullish model data follows the framework resume path; false, 0, and empty strings remain valid model payloads.
       // A forwarded delegated decline always resolves from framework state (upstream #27374).
       const hasModelResumeData = resumeDataFromArgs != null && !isDelegatedDeclineResume;
@@ -2904,6 +2966,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             resumeSource: hasModelResumeData ? 'model' : 'framework',
             modelSuppliedSuspendedToolCallId: hasModelResumeData ? modelSuppliedSuspendedToolCallId : undefined,
             modelSuppliedSuspendedToolRunId: hasModelResumeData ? modelSuppliedSuspendedToolRunId : undefined,
+            expectedOriginRunId: hasModelResumeData ? authenticatedOriginRunId : (authenticatedOriginRunId ?? runId),
+            expectedType: isApprovalResume ? 'approval' : isResumingFromSuspension ? 'suspension' : undefined,
             suspendData,
             messages: messageList?.get.all.db() ?? [],
           })
@@ -2941,13 +3005,14 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 // the extracted claims (as the delegated lookup above does).
                 modelSuppliedSuspendedToolCallId,
                 modelSuppliedSuspendedToolRunId,
+                expectedOriginRunId: authenticatedOriginRunId,
                 suspendData,
                 messages: messageList?.get.all.db() ?? [],
               })
             : undefined;
         const cleanupTarget = isResumableTool
-          ? resolvedSuspensionIdentity
-          : (plainResumeIdentity ?? { toolCallId, toolName });
+          ? (resolvedSuspensionIdentity ?? { toolCallId: metadataToolCallId, toolName })
+          : (plainResumeIdentity ?? { toolCallId: metadataToolCallId, toolName });
         if (cleanupTarget) {
           await removeToolMetadata(
             { ...cleanupTarget, ...authenticatedRemoveScope() },
@@ -3186,9 +3251,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         beforePersist: typeof assertOwned,
       ) => {
         // Deferred background tasks intentionally outlive the foreground turn's abort signal;
-        // foreground in-execution suspensions must observe cancellation before suspending.
+        // foreground and awaited in-execution suspensions must observe cancellation before suspending.
         const activeSuspendAbortSignal = (): AbortSignal | undefined => {
-          if (capturingBackgroundSuspension) return undefined;
+          if (capturingDeferredBackgroundSuspension) return undefined;
           const runSig = getRunAbortSignal();
           if (runSig?.aborted) return runSig;
           return toolAbortSignal?.aborted ? toolAbortSignal : undefined;
@@ -3839,12 +3904,15 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                       // raised the memory fence, even when it lands after the ownership check (#30182).
                       const publishes: CapturedPublish[] = [];
                       capturingBackgroundSuspension = publishes;
+                      const prevDeferred = capturingDeferredBackgroundSuspension;
+                      capturingDeferredBackgroundSuspension = info.disposition !== 'awaited';
                       try {
                         await runFencedToClaim(claimFenceArgs(), () =>
                           suspendToolCall(data, options, assertSuspensionNotSuperseded),
                         );
                       } finally {
                         capturingBackgroundSuspension = undefined;
+                        capturingDeferredBackgroundSuspension = prevDeferred;
                       }
                       // Captured before the task is stored as suspended, which happens once the tool returns.
                       const request = await taskContext?.suspend?.(data, options);
@@ -3875,6 +3943,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           },
           onChunk: (chunk: any) => {
             if (!pubsub) return;
+            if (
+              info.disposition === 'awaited' &&
+              abortedInExecutionSuspend &&
+              chunk.type === 'background-task-failed'
+            ) {
+              return;
+            }
             try {
               const bgRunId = chunk.payload.runId;
               const completionChunks: ChunkType[] = [];
@@ -3958,6 +4033,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           },
 
           onResult: async (params: any) => {
+            if (info.disposition === 'awaited' && abortedInExecutionSuspend && params.status === 'failed') {
+              resolveReconciliation({});
+              return;
+            }
             if (!messageList) {
               if (info.disposition === 'awaited') {
                 const error = new Error('Cannot reconcile an awaited background task without a message list');
@@ -4156,12 +4235,21 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           try {
             completedTask = await bgOutcome.waitForCompletion({ abortSignal: toolAbortSignal, includeSuspended: true });
           } catch (error) {
-            if (!toolAbortSignal?.aborted || error !== toolAbortSignal.reason) throw error;
+            if (isExecutionFenceError(error)) throw error;
+            const liveSig = getRunAbortSignal();
+            const abortedWait =
+              (toolAbortSignal?.aborted && error === toolAbortSignal.reason) ||
+              (liveSig?.aborted && error === liveSig.reason) ||
+              abortedInExecutionSuspend !== undefined;
+            if (!abortedWait) throw error;
+            const retainedParts = allProcessorDataParts();
             return {
               ...typedInput,
               args: cleanedArgs,
               result: TOOL_ABORT_NOTICE,
               aborted: true,
+              ...(approvalGrant ?? {}),
+              ...(retainedParts.length ? { processorDataParts: retainedParts } : {}),
               ...liveRunStop(),
             };
           }
@@ -4185,6 +4273,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                   args: cleanedArgs,
                   result: TOOL_ABORT_NOTICE,
                   aborted: true,
+                  ...(approvalGrant ?? {}),
                   ...(retainedParts.length ? { processorDataParts: retainedParts } : {}),
                   ...liveRunStop(),
                 };
@@ -4201,6 +4290,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                     args: cleanedArgs,
                     result: TOOL_ABORT_NOTICE,
                     aborted: true,
+                    ...(approvalGrant ?? {}),
                     ...(retainedParts.length ? { processorDataParts: retainedParts } : {}),
                     ...liveRunStop(),
                   };
@@ -4214,6 +4304,21 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               result: bgOutcome.placeholder,
               providerMetadata: backgroundResultMetadata(bgOutcome.taskId, 'running'),
               ...(approvalGrant ?? {}),
+            };
+          }
+          if (
+            (completedTask.status === 'failed' || completedTask.status === 'cancelled') &&
+            (abortedInExecutionSuspend || toolAbortSignal?.aborted || getRunAbortSignal()?.aborted)
+          ) {
+            const retainedParts = allProcessorDataParts();
+            return {
+              ...typedInput,
+              args: cleanedArgs,
+              result: TOOL_ABORT_NOTICE,
+              aborted: true,
+              ...(approvalGrant ?? {}),
+              ...(retainedParts.length ? { processorDataParts: retainedParts } : {}),
+              ...liveRunStop(),
             };
           }
           // Cancellation deregisters the task context without calling onResult, so there is no reconciliation to await.
@@ -4233,6 +4338,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             );
           }
 
+          const awaitedProcessorDataParts = allProcessorDataParts();
           return {
             ...typedInput,
             args: cleanedArgs,
@@ -4267,7 +4373,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                   modelOutputComputed: true,
                 }
               : {}),
-            ...(processorDataParts.length ? { processorDataParts } : {}),
+            ...(awaitedProcessorDataParts.length ? { processorDataParts: awaitedProcessorDataParts } : {}),
+            ...liveRunStop(),
           };
         }
 
@@ -4275,6 +4382,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         const dispatchEntry = getReusableRunRegistryEntry(runId, runtimeBindingId, mastra as Mastra | undefined);
         if (dispatchEntry) recordBackgroundResult(dispatchEntry, bgOutcome.taskId, toolCallId, reconciliationComplete);
 
+        const deferredProcessorDataParts = allProcessorDataParts();
         if (bgOutcome.status === 'started') {
           // Return placeholder result so the LLM can continue
           return {
@@ -4283,6 +4391,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             result: bgOutcome.placeholder,
             providerMetadata: backgroundResultMetadata(bgOutcome.taskId, 'running'),
             ...(approvalGrant ?? {}),
+            ...(deferredProcessorDataParts.length ? { processorDataParts: deferredProcessorDataParts } : {}),
+            ...liveRunStop(),
           };
         }
         return {
@@ -4294,6 +4404,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           // the tool result (fork's inline resume path spread the grant; the
           // "preserves the grant" contract).
           ...(approvalGrant ?? {}),
+          ...(deferredProcessorDataParts.length ? { processorDataParts: deferredProcessorDataParts } : {}),
+          ...liveRunStop(),
         };
       }
 
@@ -4498,7 +4610,12 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           restoreRunAgentScopes(liveScopeContext, effectiveScopeGrant(), true);
         }
         if (outcome.status === 'error') {
-          if (abortedInExecutionSuspend || getRunAbortSignal()?.aborted) {
+          if (
+            !(outcome.error instanceof DurableOutputProcessorError) &&
+            !(outcome.error instanceof Error && outcome.error.name === 'FGADeniedError') &&
+            !isExecutionFenceError(outcome.error) &&
+            (abortedInExecutionSuspend || getRunAbortSignal()?.aborted)
+          ) {
             // In-execution suspension observed a live run abort even if `toolAbortSignal` was
             // stale or absent at dispatch time: settle as aborted rather than a recoverable error.
             const retainedParts = allProcessorDataParts();
@@ -4508,6 +4625,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               ...resumeTarget,
               result: TOOL_ABORT_NOTICE,
               aborted: true,
+              ...(approvalGrant ?? {}),
               ...(retainedParts.length ? { processorDataParts: retainedParts } : {}),
               ...liveRunStop(),
             };

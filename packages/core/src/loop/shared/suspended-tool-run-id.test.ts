@@ -450,4 +450,125 @@ describe('resolveFrameworkSuspendedToolIdentity', () => {
       type: 'approval',
     });
   });
+
+  it('scopes framework lookup by expectedOriginRunId and expectedType to avoid cross-run hijacking', () => {
+    const messages = [
+      assistantMessage({
+        pendingToolApprovals: {
+          'call-shared': {
+            version: 1,
+            originRunId: 'foreign-run',
+            stepId: 'toolCallStep',
+            toolCallId: 'call-shared',
+            parentToolName: 'agent-researcher',
+            runId: 'foreign-run',
+            delegatedRunId: 'foreign-inner-run',
+            type: 'approval',
+          },
+        },
+        suspendedTools: {
+          'call-shared': {
+            version: 1,
+            originRunId: 'current-run',
+            stepId: 'toolCallStep',
+            toolCallId: 'call-shared',
+            toolName: 'agent-researcher',
+            runId: 'current-run',
+            delegatedRunId: 'current-inner-susp',
+            type: 'suspension',
+          },
+        },
+      }),
+    ];
+
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-shared',
+        toolName: 'agent-researcher',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'current-run',
+        expectedType: 'approval',
+        messages,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'call-shared',
+        toolName: 'agent-researcher',
+        resumeSource: 'framework',
+        expectedOriginRunId: 'current-run',
+        expectedType: 'suspension',
+        messages,
+      }),
+    ).toEqual({
+      toolCallId: 'call-shared',
+      toolName: 'agent-researcher',
+      runId: 'current-inner-susp',
+      type: 'suspension',
+    });
+  });
+
+  it('disambiguates reused call IDs across runs on model resume using runId and expectedOriginRunId', () => {
+    const messages = [
+      assistantMessage({
+        suspendedTools: {
+          'shared-call': {
+            version: 1,
+            originRunId: 'run-1',
+            stepId: 'toolCallStep',
+            toolCallId: 'shared-call',
+            toolName: 'plainTool',
+            runId: 'run-1',
+            type: 'suspension',
+          },
+        },
+      }),
+      assistantMessage({
+        suspendedTools: {
+          'shared-call': {
+            version: 1,
+            originRunId: 'run-2',
+            stepId: 'toolCallStep',
+            toolCallId: 'shared-call',
+            toolName: 'plainTool',
+            runId: 'run-2',
+            type: 'suspension',
+          },
+        },
+      }),
+    ];
+
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'fresh-call',
+        toolName: 'plainTool',
+        resumeSource: 'model',
+        modelSuppliedSuspendedToolCallId: 'shared-call',
+        modelSuppliedSuspendedToolRunId: 'run-2',
+        messages,
+      }),
+    ).toEqual({
+      toolCallId: 'shared-call',
+      toolName: 'plainTool',
+      runId: 'run-2',
+      type: 'suspension',
+    });
+
+    expect(
+      resolveFrameworkSuspendedToolIdentity({
+        toolCallId: 'fresh-call',
+        toolName: 'plainTool',
+        resumeSource: 'model',
+        modelSuppliedSuspendedToolCallId: 'shared-call',
+        expectedOriginRunId: 'run-2',
+        messages,
+      }),
+    ).toEqual({
+      toolCallId: 'shared-call',
+      toolName: 'plainTool',
+      runId: 'run-2',
+      type: 'suspension',
+    });
+  });
 });

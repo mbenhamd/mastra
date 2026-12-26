@@ -11,6 +11,7 @@ import { Mastra } from '../../../../mastra';
 import { MockStore } from '../../../../storage';
 import { PUBSUB_SYMBOL } from '../../../../workflows/constants';
 import { MessageList } from '../../../message-list';
+import { createToolCallIdentityDigest } from '../../../tool-call-identity';
 import { ensureRemoteAbortListener, publishAbortRequest, RUN_DEADLINE_KEY } from '../../abort-transport';
 import { globalRunRegistry } from '../../run-registry';
 import type { RunRegistryEntry } from '../../types';
@@ -745,22 +746,27 @@ describe('durable tool-call remote abort listener', () => {
         'response',
       );
       const pendingSuspensionEvents: Array<() => Promise<void>> = [];
-      let flushCount = 0;
+      let queuedBeforeAbort = 0;
+      const origPush = pendingSuspensionEvents.push.bind(pendingSuspensionEvents);
+      pendingSuspensionEvents.push = (...items: Array<() => Promise<void>>) => {
+        const len = origPush(...items);
+        queuedBeforeAbort += items.length;
+        // Abort RIGHT AFTER the first suspension event closure is queued into pendingSuspensionEvents,
+        // so `dropQueuedPendingSuspensionEvents()` must actively splice it back out.
+        if (queuedBeforeAbort === 1) {
+          (entry as any).abortController = abortController;
+          (entry as any).abortSignal = abortController.signal;
+          abortController.abort(new Error('late live abort after queuing suspension callback'));
+        }
+        return len;
+      };
       const entry = {
         runtimeBindingId: 'binding-stale-sig',
         // No abortSignal at step start so captured `toolAbortSignal` is undefined; armed mid-step!
         messageList,
         pendingSuspensionEvents,
         saveQueueManager: {
-          flushMessages: vi.fn(async () => {
-            flushCount += 1;
-            if (flushCount === 1) {
-              // Arm and abort live registry entry AFTER pre-suspension flush succeeded:
-              (entry as any).abortController = abortController;
-              (entry as any).abortSignal = abortController.signal;
-              abortController.abort(new Error('late live abort after flush'));
-            }
-          }),
+          flushMessages: vi.fn(async () => {}),
         },
         tools: {
           lateAbortSuspend: {
@@ -795,6 +801,7 @@ describe('durable tool-call remote abort listener', () => {
           [PUBSUB_SYMBOL]: pubsub,
         });
         expect(suspend).not.toHaveBeenCalled();
+        expect(queuedBeforeAbort).toBeGreaterThan(0);
         expect(output.error).toBeUndefined();
         expect(output.aborted).toBe(true);
         expect(output.runAborted).toBe(true);
@@ -803,6 +810,783 @@ describe('durable tool-call remote abort listener', () => {
           expect.objectContaining({ type: 'data-progress', data: { step: 'before-suspend' } }),
         ]);
         expect(pendingSuspensionEvents).toHaveLength(0);
+      } finally {
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
+
+    it('observes cancellation during live awaited background ctx.suspend() without parking workflow', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const mastra = new Mastra({ logger: false, storage: new MockStore() });
+      const manager = new BackgroundTaskManager({ enabled: true });
+      await mastra.startWorkers();
+      manager.__registerMastra(mastra);
+      await manager.init(pubsub);
+
+      const messageList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      messageList.add(
+        {
+          id: 'msg-live-bg-susp',
+          role: 'assistant',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: 'call-live-bg-susp', toolName: 'liveBgSusp', args: {} },
+              },
+            ],
+          },
+        },
+        'response',
+      );
+      let flushCalls = 0;
+      const entry = {
+        runtimeBindingId: 'binding-live-bg-susp',
+        messageList,
+        backgroundTaskManager: manager,
+        backgroundTasksConfig: { enabled: true },
+        saveQueueManager: {
+          flushMessages: vi.fn(async () => {
+            flushCalls += 1;
+            if (flushCalls === 1) {
+              // Arm and abort live run signal during pre-suspension flush inside live awaited bg ctx.suspend():
+              (entry as any).abortController = abortController;
+              (entry as any).abortSignal = abortController.signal;
+              abortController.abort(new Error('cancelled during live awaited bg suspend'));
+            }
+          }),
+        },
+        tools: {
+          liveBgSusp: {
+            id: 'liveBgSusp',
+            backgroundConfig: { enabled: true, defaultDisposition: 'awaited' as const },
+            execute: async (_args: unknown, ctx: any) => {
+              return await ctx.suspend({ reason: 'live-awaited-pause' });
+            },
+          },
+        },
+        model: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(RUN_ID, entry, mastra);
+
+      try {
+        const step = createDurableToolCallStep();
+        const suspend = vi.fn();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: 'call-live-bg-susp', toolName: 'liveBgSusp', args: {} },
+          suspend,
+          mastra,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-live-bg-susp',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(suspend).not.toHaveBeenCalled();
+        expect(output.error).toBeUndefined();
+        expect(output.aborted).toBe(true);
+        expect(output.runAborted).toBe(true);
+        // Written suspension metadata was rolled back on abort.
+        const msg = messageList.get.all.db().find(m => m.id === 'msg-live-bg-susp');
+        expect((msg?.content.metadata as any)?.suspendedTools).toBeUndefined();
+      } finally {
+        globalRunRegistry.delete(RUN_ID, mastra);
+        await manager.shutdown();
+        await pubsub.close();
+        await mastra.stopWorkers();
+      }
+    });
+
+    it('retains non-transient processorDataParts when cancellation settles while pre-suspension flush is still in flight', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const messageList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      messageList.add(
+        {
+          id: 'msg-slow-flush',
+          role: 'assistant',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: 'call-slow-flush', toolName: 'slowFlushTool', args: {} },
+              },
+            ],
+          },
+        },
+        'response',
+      );
+      const releaseFlush = Promise.withResolvers<void>();
+      globalRunRegistry.set(RUN_ID, {
+        runtimeBindingId: 'binding-slow-flush',
+        abortController,
+        abortSignal: abortController.signal,
+        messageList,
+        saveQueueManager: {
+          flushMessages: vi.fn(async () => {
+            // Abort immediately while storage flush remains stalled beyond execute-tool-core's 250ms grace.
+            abortController.abort(new Error('cancelled during stalled pre-suspension flush'));
+            await releaseFlush.promise;
+          }),
+        },
+        tools: {
+          slowFlushTool: {
+            id: 'slowFlushTool',
+            execute: async (_args: unknown, ctx: any) => {
+              await ctx.outputWriter?.({ type: 'data-progress', data: { step: 'in-flight-flush' } });
+              return await ctx.suspend({ reason: 'pause' });
+            },
+          },
+        },
+        model: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const suspend = vi.fn();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: 'call-slow-flush', toolName: 'slowFlushTool', args: {} },
+          suspend,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-slow-flush',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(suspend).not.toHaveBeenCalled();
+        expect(output.aborted).toBe(true);
+        expect(output.runAborted).toBe(true);
+        expect(output.processorDataParts).toEqual([
+          expect.objectContaining({ type: 'data-progress', data: { step: 'in-flight-flush' } }),
+        ]);
+      } finally {
+        releaseFlush.resolve();
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
+
+    it('preserves result and serializes late deadlineTimeout on awaited completion and deferred background dispatch', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const mastra = new Mastra({ logger: false, storage: new MockStore() });
+      const manager = new BackgroundTaskManager({ enabled: true });
+      await mastra.startWorkers();
+      manager.__registerMastra(mastra);
+      await manager.init(pubsub);
+
+      // 1) Awaited completion where total deadline fires during onResult flush:
+      const awaitedAbort = new AbortController();
+      const awaitedList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      awaitedList.add(
+        {
+          id: 'msg-bg-awaited-late',
+          role: 'assistant',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: {
+                  state: 'call',
+                  toolCallId: 'call-bg-awaited-late',
+                  toolName: 'awaitedLate',
+                  args: {},
+                },
+              },
+            ],
+          },
+        },
+        'response',
+      );
+      const awaitedEntry = {
+        runtimeBindingId: 'binding-bg-awaited-late',
+        messageList: awaitedList,
+        backgroundTaskManager: manager,
+        backgroundTasksConfig: { enabled: true },
+        saveQueueManager: {
+          flushMessages: vi.fn(async () => {
+            (awaitedEntry as any).abortSignal = awaitedAbort.signal;
+            awaitedAbort.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 888 }));
+          }),
+        },
+        tools: {
+          awaitedLate: {
+            id: 'awaitedLate',
+            backgroundConfig: { enabled: true, defaultDisposition: 'awaited' as const },
+            execute: async () => ({ ok: true }),
+          },
+        },
+        model: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry;
+      globalRunRegistry.set(RUN_ID, awaitedEntry, mastra);
+
+      // 2) Deferred dispatch where total deadline fires right after dispatch:
+      const deferredAbort = new AbortController();
+      deferredAbort.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 999 }));
+      try {
+        const step = createDurableToolCallStep();
+        const awaitedOut = await (step as any).execute({
+          inputData: { toolCallId: 'call-bg-awaited-late', toolName: 'awaitedLate', args: {} },
+          suspend: vi.fn(),
+          mastra,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-bg-awaited-late',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(awaitedOut.result).toEqual({ ok: true });
+        expect(awaitedOut.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 888 });
+
+        globalRunRegistry.set(
+          RUN_ID,
+          {
+            runtimeBindingId: 'binding-bg-deferred-late',
+            abortController: deferredAbort,
+            abortSignal: deferredAbort.signal,
+            backgroundTaskManager: manager,
+            backgroundTasksConfig: { enabled: true },
+            saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+            tools: {
+              deferredLate: {
+                id: 'deferredLate',
+                backgroundConfig: { enabled: true, defaultDisposition: 'deferred' as const },
+                execute: async () => 'done',
+              },
+            },
+            model: {},
+            outputProcessors: [],
+            processorStates: new Map(),
+          } as unknown as RunRegistryEntry,
+          mastra,
+        );
+        const deferredOut = await (step as any).execute({
+          inputData: { toolCallId: 'call-bg-deferred-late', toolName: 'deferredLate', args: {} },
+          suspend: vi.fn(),
+          mastra,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-bg-deferred-late',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(deferredOut.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 999 });
+      } finally {
+        globalRunRegistry.delete(RUN_ID, mastra);
+        await manager.shutdown();
+        await pubsub.close();
+        await mastra.stopWorkers();
+      }
+    });
+
+    it('isolates pre-execution delegation approval, metadata mutation, workflow recall, and fresh-turn cleanup across reused toolCallIds', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const sharedCallId = 'call-reused-cross-run';
+      const args = { prompt: 'run fresh' };
+      const digest = createToolCallIdentityDigest({
+        toolCallId: sharedCallId,
+        toolName: 'agent-sub',
+        args,
+      });
+
+      // 1) Pre-execution approval gate (`tool-gate`) on `agent-sub` must dispatch fresh and NOT
+      //    pick up a foreign run's pending delegated approval sharing the same toolCallId/toolName.
+      const executedArgs: any[] = [];
+      const gateList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      gateList.add(
+        {
+          id: 'msg-foreign-delegation',
+          role: 'assistant',
+          createdAt: new Date(1000),
+          content: {
+            format: 2,
+            metadata: {
+              pendingToolApprovals: {
+                [sharedCallId]: {
+                  version: 1,
+                  originRunId: 'run-foreign',
+                  runId: 'run-foreign',
+                  delegatedRunId: 'inner-foreign-run',
+                  stepId: 'durable-tool-call',
+                  toolCallId: sharedCallId,
+                  toolName: 'innerTool',
+                  parentToolName: 'agent-sub',
+                  type: 'approval',
+                },
+              },
+            },
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: sharedCallId, toolName: 'agent-sub', args },
+              },
+            ],
+          },
+        },
+        'memory',
+      );
+      gateList.add(
+        {
+          id: 'msg-current-delegation',
+          role: 'assistant',
+          createdAt: new Date(2000),
+          content: {
+            format: 2,
+            metadata: {
+              pendingToolApprovals: {
+                [sharedCallId]: {
+                  version: 1,
+                  originRunId: RUN_ID,
+                  runId: RUN_ID,
+                  stepId: 'durable-tool-call',
+                  toolCallId: sharedCallId,
+                  toolName: 'agent-sub',
+                  identityDigest: digest,
+                  type: 'approval',
+                  approvalSource: 'tool-gate',
+                },
+              },
+            },
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: sharedCallId, toolName: 'agent-sub', args },
+              },
+            ],
+          },
+        },
+        'memory',
+      );
+
+      globalRunRegistry.set(RUN_ID, {
+        runtimeBindingId: 'binding-reused-gate',
+        messageList: gateList,
+        saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+        tools: {
+          'agent-sub': {
+            id: 'agent-sub',
+            execute: async (receivedArgs: any) => {
+              executedArgs.push(receivedArgs);
+              return 'fresh-dispatch-ok';
+            },
+          },
+        },
+        model: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const out = await (step as any).execute({
+          inputData: { toolCallId: sharedCallId, toolName: 'agent-sub', args },
+          resumeData: { approved: true },
+          suspendData: {
+            version: 1,
+            type: 'approval',
+            approvalSource: 'tool-gate',
+            runId: RUN_ID,
+            iterationCount: 0,
+            stepId: 'durable-tool-call',
+            toolCallId: sharedCallId,
+            toolName: 'agent-sub',
+            args,
+            identityDigest: digest,
+          },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-reused-gate',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(out.result).toBe('fresh-dispatch-ok');
+        expect(executedArgs).toHaveLength(1);
+        expect(executedArgs[0].suspendedToolRunId).toBeUndefined();
+        // Foreign approval stays intact while current run's approval was removed.
+        const foreignMsg = gateList.get.all.db().find(m => m.id === 'msg-foreign-delegation');
+        const currentMsg = gateList.get.all.db().find(m => m.id === 'msg-current-delegation');
+        expect((foreignMsg?.content.metadata as any)?.pendingToolApprovals?.[sharedCallId]?.delegatedRunId).toBe(
+          'inner-foreign-run',
+        );
+        expect((currentMsg?.content.metadata as any)?.pendingToolApprovals).toBeUndefined();
+
+        // 2) addToolMetadata fallback must mutate the selected current-run message even when a
+        //    newer foreign message with the same toolCallId sorts after it, and rollback clears only current.
+        const fallbackList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+        fallbackList.add(
+          {
+            id: 'msg-current-older-ts',
+            role: 'assistant',
+            createdAt: new Date(1000),
+            content: {
+              format: 2,
+              parts: [
+                {
+                  type: 'tool-invocation',
+                  toolInvocation: { state: 'call', toolCallId: sharedCallId, toolName: 'gatedTool', args: {} },
+                },
+              ],
+            },
+          },
+          'memory',
+        );
+        fallbackList.add(
+          {
+            id: 'msg-foreign-newer-ts',
+            role: 'assistant',
+            createdAt: new Date(5000),
+            content: {
+              format: 2,
+              metadata: {
+                pendingToolApprovals: {
+                  [sharedCallId]: {
+                    version: 1,
+                    originRunId: 'run-foreign',
+                    runId: 'run-foreign',
+                    toolCallId: sharedCallId,
+                    toolName: 'gatedTool',
+                    type: 'approval',
+                  },
+                },
+              },
+              parts: [
+                {
+                  type: 'tool-invocation',
+                  toolInvocation: { state: 'call', toolCallId: sharedCallId, toolName: 'gatedTool', args: {} },
+                },
+              ],
+            },
+          },
+          'memory',
+        );
+        const abortFallback = new AbortController();
+        let seenCurrentWrite = false;
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-fallback-order',
+          messageList: fallbackList,
+          saveQueueManager: {
+            flushMessages: vi.fn(async () => {
+              if (!seenCurrentWrite) {
+                const cur = fallbackList.get.all.db().find(m => m.id === 'msg-current-older-ts');
+                const foreign = fallbackList.get.all.db().find(m => m.id === 'msg-foreign-newer-ts');
+                seenCurrentWrite =
+                  (cur?.content.metadata as any)?.pendingToolApprovals?.[sharedCallId]?.originRunId === RUN_ID;
+                expect((foreign?.content.metadata as any)?.pendingToolApprovals?.[sharedCallId]?.originRunId).toBe(
+                  'run-foreign',
+                );
+                // Trigger abort after flush so clearWrittenToolMetadata must roll back ONLY current.
+                (globalRunRegistry.get(RUN_ID) as any).abortSignal = abortFallback.signal;
+                abortFallback.abort(new Error('abort after fallback write'));
+              }
+            }),
+          },
+          tools: {
+            gatedTool: { id: 'gatedTool', execute: async () => 'ok' },
+          },
+          model: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        const fallbackOut = await (step as any).execute({
+          inputData: { toolCallId: sharedCallId, toolName: 'gatedTool', args: {} },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-fallback-order',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(seenCurrentWrite).toBe(true);
+        expect(fallbackOut.aborted).toBe(true);
+        expect(
+          (fallbackList.get.all.db().find(m => m.id === 'msg-current-older-ts')?.content.metadata as any)
+            ?.pendingToolApprovals,
+        ).toBeUndefined();
+        expect(
+          (fallbackList.get.all.db().find(m => m.id === 'msg-foreign-newer-ts')?.content.metadata as any)
+            ?.pendingToolApprovals?.[sharedCallId]?.originRunId,
+        ).toBe('run-foreign');
+
+        // 3) Workflow resume on run-2 when local messageList holds only foreign run-1's message
+        //    must still recall run-2's message from memory and clear run-2's pending approval.
+        const staleWorkerList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+        staleWorkerList.add(
+          {
+            id: 'msg-run-1-only',
+            role: 'assistant',
+            createdAt: new Date(1000),
+            content: {
+              format: 2,
+              metadata: {
+                pendingToolApprovals: {
+                  [sharedCallId]: {
+                    version: 1,
+                    originRunId: 'run-1',
+                    runId: 'run-1',
+                    toolCallId: sharedCallId,
+                    toolName: 'gatedTool',
+                    type: 'approval',
+                  },
+                },
+              },
+              parts: [
+                {
+                  type: 'tool-invocation',
+                  toolInvocation: { state: 'call', toolCallId: sharedCallId, toolName: 'gatedTool', args: {} },
+                },
+              ],
+            },
+          },
+          'memory',
+        );
+        const run2Digest = createToolCallIdentityDigest({
+          toolCallId: sharedCallId,
+          toolName: 'gatedTool',
+          args: {},
+        });
+        const recalledRun2Msg = {
+          id: 'msg-run-2-recalled',
+          role: 'assistant' as const,
+          createdAt: new Date(2000),
+          content: {
+            format: 2 as const,
+            metadata: {
+              pendingToolApprovals: {
+                [sharedCallId]: {
+                  version: 1,
+                  originRunId: RUN_ID,
+                  runId: RUN_ID,
+                  stepId: 'durable-tool-call',
+                  toolCallId: sharedCallId,
+                  toolName: 'gatedTool',
+                  identityDigest: run2Digest,
+                  type: 'approval',
+                  approvalSource: 'tool-gate',
+                },
+              },
+            },
+            parts: [
+              {
+                type: 'tool-invocation' as const,
+                toolInvocation: { state: 'call' as const, toolCallId: sharedCallId, toolName: 'gatedTool', args: {} },
+              },
+            ],
+          },
+        };
+        const recallSpy = vi.fn(async () => ({ messages: [recalledRun2Msg] }));
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-recall-foreign',
+          messageList: staleWorkerList,
+          memory: { recall: recallSpy },
+          saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+          tools: { gatedTool: { id: 'gatedTool', execute: async () => 'recalled-ok' } },
+          model: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        const recallOut = await (step as any).execute({
+          inputData: { toolCallId: sharedCallId, toolName: 'gatedTool', args: {} },
+          resumeData: { approved: true },
+          suspendData: {
+            version: 1,
+            type: 'approval',
+            approvalSource: 'tool-gate',
+            runId: RUN_ID,
+            iterationCount: 0,
+            stepId: 'durable-tool-call',
+            toolCallId: sharedCallId,
+            toolName: 'gatedTool',
+            args: {},
+            identityDigest: run2Digest,
+          },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-recall-foreign',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(recallSpy).toHaveBeenCalledTimes(1);
+        expect(recallOut.result).toBe('recalled-ok');
+        expect(
+          (staleWorkerList.get.all.db().find(m => m.id === 'msg-run-2-recalled')?.content.metadata as any)
+            ?.pendingToolApprovals,
+        ).toBeUndefined();
+        expect(
+          (staleWorkerList.get.all.db().find(m => m.id === 'msg-run-1-only')?.content.metadata as any)
+            ?.pendingToolApprovals?.[sharedCallId]?.originRunId,
+        ).toBe('run-1');
+
+        // 4) Fresh-turn resume with two stored plain-tool suspensions sharing suspendedToolCallId
+        //    clears the authenticated latest original suspension (not the fresh provider call ID).
+        const freshTurnArgs = { q: 'x' };
+        const freshTurnDigest = createToolCallIdentityDigest({
+          toolCallId: sharedCallId,
+          toolName: 'plainSuspTool',
+          args: freshTurnArgs,
+        });
+        const freshList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+        freshList.add(
+          {
+            id: 'msg-plain-run-a',
+            role: 'assistant',
+            createdAt: new Date(1000),
+            content: {
+              format: 2,
+              metadata: {
+                suspendedTools: {
+                  [sharedCallId]: {
+                    version: 1,
+                    originRunId: 'run-plain-a',
+                    runId: 'run-plain-a',
+                    iterationCount: 0,
+                    stepId: 'durable-tool-call',
+                    toolCallId: sharedCallId,
+                    toolName: 'plainSuspTool',
+                    identityDigest: freshTurnDigest,
+                    type: 'suspension',
+                  },
+                },
+              },
+              parts: [
+                {
+                  type: 'tool-invocation',
+                  toolInvocation: {
+                    state: 'call',
+                    toolCallId: sharedCallId,
+                    toolName: 'plainSuspTool',
+                    args: freshTurnArgs,
+                  },
+                },
+              ],
+            },
+          },
+          'memory',
+        );
+        freshList.add(
+          {
+            id: 'msg-plain-run-b',
+            role: 'assistant',
+            createdAt: new Date(2000),
+            content: {
+              format: 2,
+              metadata: {
+                suspendedTools: {
+                  [sharedCallId]: {
+                    version: 1,
+                    originRunId: 'run-plain-b',
+                    runId: 'run-plain-b',
+                    iterationCount: 0,
+                    stepId: 'durable-tool-call',
+                    toolCallId: sharedCallId,
+                    toolName: 'plainSuspTool',
+                    identityDigest: freshTurnDigest,
+                    type: 'suspension',
+                  },
+                },
+              },
+              parts: [
+                {
+                  type: 'tool-invocation',
+                  toolInvocation: {
+                    state: 'call',
+                    toolCallId: sharedCallId,
+                    toolName: 'plainSuspTool',
+                    args: freshTurnArgs,
+                  },
+                },
+              ],
+            },
+          },
+          'memory',
+        );
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-fresh-turn-plain',
+          messageList: freshList,
+          saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+          tools: {
+            plainSuspTool: { id: 'plainSuspTool', execute: async () => 'resumed-plain-ok' },
+          },
+          model: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        const freshOut = await (step as any).execute({
+          inputData: {
+            toolCallId: 'new-provider-call-id',
+            toolName: 'plainSuspTool',
+            args: { ...freshTurnArgs, suspendedToolCallId: sharedCallId, resumeData: { answer: 'yes' } },
+          },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-fresh-turn-plain',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(freshOut.result).toBe('resumed-plain-ok');
+        expect(
+          (freshList.get.all.db().find(m => m.id === 'msg-plain-run-b')?.content.metadata as any)?.suspendedTools,
+        ).toBeUndefined();
+        expect(
+          (freshList.get.all.db().find(m => m.id === 'msg-plain-run-a')?.content.metadata as any)?.suspendedTools?.[
+            sharedCallId
+          ]?.originRunId,
+        ).toBe('run-plain-a');
       } finally {
         globalRunRegistry.delete(RUN_ID);
         await pubsub.close();
