@@ -371,5 +371,356 @@ describe('durable tool-call remote abort listener', () => {
         await pubsub.close();
       }
     });
+
+    it('identity-scoped approval reconciliation preserves another run’s reused toolCallId metadata', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const sharedToolCallId = 'call-reused-id';
+      const messageList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      // Earlier run's persisted assistant message using the SAME toolCallId:
+      messageList.add(
+        {
+          id: 'assistant-msg-earlier-run',
+          role: 'assistant',
+          createdAt: new Date(Date.now() - 10_000),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: sharedToolCallId, toolName: 'gatedReused', args: {} },
+              },
+            ],
+            metadata: {
+              pendingToolApprovals: {
+                [sharedToolCallId]: {
+                  version: 1,
+                  originRunId: 'earlier-run-id',
+                  runId: 'earlier-run-id',
+                  toolCallId: sharedToolCallId,
+                  toolName: 'gatedReused',
+                  type: 'approval',
+                  identityDigest: 'earlier-digest',
+                },
+              },
+            },
+          },
+        },
+        'memory',
+      );
+      // Separate turns with a user message so MessageList keeps both assistant messages distinct.
+      messageList.add(
+        {
+          id: 'user-msg-turn-2',
+          role: 'user',
+          createdAt: new Date(Date.now() - 5_000),
+          content: { format: 2, parts: [{ type: 'text', text: 'next turn' }] },
+        },
+        'memory',
+      );
+      // Current run's new assistant message reusing the same toolCallId:
+      messageList.add(
+        {
+          id: 'assistant-msg-current-run',
+          role: 'assistant',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: sharedToolCallId, toolName: 'gatedReused', args: {} },
+              },
+            ],
+          },
+        },
+        'response',
+      );
+
+      let flushCount = 0;
+      const saveQueueManager = {
+        flushMessages: vi.fn(async () => {
+          flushCount += 1;
+          if (flushCount === 1) {
+            abortController.abort(new Error('cancelled during reused-id approval flush'));
+          }
+        }),
+      };
+      globalRunRegistry.set(RUN_ID, {
+        runtimeBindingId: 'binding-reused-id',
+        abortController,
+        abortSignal: abortController.signal,
+        messageList,
+        saveQueueManager,
+        tools: { gatedReused: { id: 'gatedReused', requireApproval: true, execute: vi.fn() } },
+        model: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const suspend = vi.fn();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: sharedToolCallId, toolName: 'gatedReused', args: {} },
+          suspend,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-reused-id',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(suspend).not.toHaveBeenCalled();
+        expect(output.aborted).toBe(true);
+        expect(output.runAborted).toBe(true);
+        const earlierMsg = messageList.get.all.db().find(m => m.id === 'assistant-msg-earlier-run');
+        const currentMsg = messageList.get.all.db().find(m => m.id === 'assistant-msg-current-run');
+        // Earlier run's approval MUST survive untouched; current run's approval MUST be removed.
+        expect((earlierMsg?.content?.metadata as any)?.pendingToolApprovals?.[sharedToolCallId]?.originRunId).toBe(
+          'earlier-run-id',
+        );
+        expect((currentMsg?.content?.metadata as any)?.pendingToolApprovals).toBeUndefined();
+      } finally {
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
+
+    it('reconciles in-execution requireToolApproval metadata and does not suspend when cancelled during flush', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const messageList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      messageList.add(
+        {
+          id: 'assistant-msg-in-exec-approval',
+          role: 'assistant',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: 'call-in-exec', toolName: 'inExecApproval', args: {} },
+              },
+            ],
+          },
+        },
+        'response',
+      );
+      let flushCount = 0;
+      const flushedSnapshots: Array<Record<string, any> | undefined> = [];
+      const saveQueueManager = {
+        flushMessages: vi.fn(async (list: MessageList) => {
+          flushCount += 1;
+          const msg = list.get.all.db().find(m => m.id === 'assistant-msg-in-exec-approval');
+          flushedSnapshots.push(structuredClone(msg?.content?.metadata as Record<string, any> | undefined));
+          if (flushCount === 1) {
+            abortController.abort(new Error('cancelled during in-exec approval flush'));
+          }
+        }),
+      };
+      globalRunRegistry.set(RUN_ID, {
+        runtimeBindingId: 'binding-in-exec-abort',
+        abortController,
+        abortSignal: abortController.signal,
+        messageList,
+        saveQueueManager,
+        tools: {
+          inExecApproval: {
+            id: 'inExecApproval',
+            execute: async (_args: unknown, ctx: any) => {
+              return await ctx.suspend({ reason: 'need confirm' }, { requireToolApproval: true });
+            },
+          },
+        },
+        model: {},
+        outputProcessors: [],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const suspend = vi.fn();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: 'call-in-exec', toolName: 'inExecApproval', args: {} },
+          suspend,
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-in-exec-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(suspend).not.toHaveBeenCalled();
+        expect(output.aborted).toBe(true);
+        expect(output.runAborted).toBe(true);
+        expect(flushCount).toBe(2);
+        expect(flushedSnapshots[0]?.pendingToolApprovals?.['call-in-exec']).toBeDefined();
+        expect(flushedSnapshots[1]?.pendingToolApprovals).toBeUndefined();
+      } finally {
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
+
+    it('serializes runAborted on policy-denied and processor-tripwire returns when cancelled in flight', async () => {
+      const pubsub = new EventEmitterPubSub();
+      const abortController = new AbortController();
+      const { TripWire } = await import('../../../trip-wire');
+      const tripwireMsgList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+      tripwireMsgList.add(
+        {
+          id: 'assistant-msg-tripwire',
+          role: 'assistant',
+          createdAt: new Date(),
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: 'tool-invocation',
+                toolInvocation: { state: 'call', toolCallId: 'call-tripwire-abort', toolName: 'blockedTool', args: {} },
+              },
+            ],
+          },
+        },
+        'response',
+      );
+      globalRunRegistry.set(RUN_ID, {
+        runtimeBindingId: 'binding-tripwire-abort',
+        abortController,
+        abortSignal: abortController.signal,
+        messageList: tripwireMsgList,
+        tools: {
+          blockedTool: {
+            id: 'blockedTool',
+            execute: async () => ({ value: 'ok' }),
+          },
+        },
+        model: {},
+        saveQueueManager: {},
+        outputProcessors: [
+          {
+            id: 'abort-then-tripwire',
+            processToolResult: async () => {
+              abortController.abort(new Error('cancelled during processToolResult'));
+              throw new TripWire('blocked by processor');
+            },
+          },
+        ],
+        processorStates: new Map(),
+      } as unknown as RunRegistryEntry);
+
+      try {
+        const step = createDurableToolCallStep();
+        const output = await (step as any).execute({
+          inputData: { toolCallId: 'call-tripwire-abort', toolName: 'blockedTool', args: {} },
+          suspend: vi.fn(),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-tripwire-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: false },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({}),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(output.resultBlocked).toBe(true);
+        expect(output.tripwire?.reason).toBe('blocked by processor');
+        expect(output.runAborted).toBe(true);
+
+        // Policy-denied resume: cancelling while removing prior approval metadata MUST still
+        // serialize `runAborted: true` while preserving `disposition: 'denied'`.
+        const denyAbortController = new AbortController();
+        const denyMsgList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+        denyMsgList.add(
+          {
+            id: 'assistant-msg-deny-resume',
+            role: 'assistant',
+            createdAt: new Date(),
+            content: {
+              format: 2,
+              parts: [
+                {
+                  type: 'tool-invocation',
+                  toolInvocation: { state: 'call', toolCallId: 'call-deny-abort', toolName: 'deniedTool', args: {} },
+                },
+              ],
+            },
+          },
+          'response',
+        );
+        const { TOOL_PERMISSION_POLICY_KEY } = await import('../../../tool-permission-prefilter');
+        let denyFlushCount = 0;
+        globalRunRegistry.set(RUN_ID, {
+          runtimeBindingId: 'binding-deny-abort',
+          abortController: denyAbortController,
+          abortSignal: denyAbortController.signal,
+          messageList: denyMsgList,
+          saveQueueManager: {
+            flushMessages: vi.fn(async () => {
+              denyFlushCount += 1;
+              if (denyFlushCount === 2) {
+                denyAbortController.abort(new Error('cancelled during denied resume metadata removal'));
+              }
+            }),
+          },
+          tools: { deniedTool: { id: 'deniedTool', requireApproval: true, execute: vi.fn() } },
+          model: {},
+          outputProcessors: [],
+          processorStates: new Map(),
+        } as unknown as RunRegistryEntry);
+        let capturedSuspendPayload: any;
+        await (step as any).execute({
+          inputData: { toolCallId: 'call-deny-abort', toolName: 'deniedTool', args: {} },
+          suspend: vi.fn(payload => {
+            capturedSuspendPayload = payload;
+          }),
+          requestContext: new Map(),
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-deny-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({ messageListState: denyMsgList.serialize() }),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(capturedSuspendPayload).toBeDefined();
+        const denyReqCtx = new Map<string, unknown>([[TOOL_PERMISSION_POLICY_KEY, () => 'deny']]);
+        const denyOut = await (step as any).execute({
+          inputData: { toolCallId: 'call-deny-abort', toolName: 'deniedTool', args: {} },
+          suspend: vi.fn(),
+          resumeData: { approved: true, toolCallId: 'call-deny-abort' },
+          suspendData: capturedSuspendPayload,
+          requestContext: denyReqCtx,
+          getInitData: () => ({
+            runId: RUN_ID,
+            runtimeBindingId: 'binding-deny-abort',
+            agentId: 'agent-1',
+            options: { requireToolApproval: true },
+            state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+          }),
+          getState: async () => ({ messageListState: denyMsgList.serialize() }),
+          [PUBSUB_SYMBOL]: pubsub,
+        });
+        expect(denyOut.disposition).toBe('denied');
+        expect(denyOut.runAborted).toBe(true);
+      } finally {
+        globalRunRegistry.delete(RUN_ID);
+        await pubsub.close();
+      }
+    });
   });
 });

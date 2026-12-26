@@ -548,10 +548,10 @@ export function createDurableLLMMappingStep() {
       const recoverFromToolErrors =
         toolResults.some(r => r.error !== undefined) &&
         !TOOL_CALL_TERMINAL_FINISH_REASONS.has(llmOutput.stepResult.reason);
-      // A tool the total deadline aborted, possibly on another worker, ends the run as the deadline.
-      const deadlineTimeout = toolResults.find(r => r?.deadlineTimeout)?.deadlineTimeout;
-      // abort() stopped a tool, possibly on a worker the next step never hears from.
-      const runAborted = toolResults.some(r => r?.runAborted === true);
+      // A total deadline or abort from either the model step or a tool call, possibly on another
+      // worker, stops the run without draining signals or starting another model call.
+      const deadlineTimeout = llmOutput.deadlineTimeout ?? toolResults.find(r => r?.deadlineTimeout)?.deadlineTimeout;
+      const runAborted = llmOutput.stepResult.reason === 'abort' || toolResults.some(r => r?.runAborted === true);
       const runStopped = runAborted || deadlineTimeout !== undefined;
 
       // A pending client call ends the turn so the client can answer it. Without this the
@@ -729,9 +729,11 @@ export function createDurableLLMMappingStep() {
           const pendingPayload = llmOutput.stepFinishPayload as any;
           const signal = runAbortSignal ?? params.abortSignal;
           const abortReason = getAbortReason(signal);
-          // A late run abort does not change completed tool work. Only calls
-          // that actually observed cancellation interrupt this logical step.
-          const interrupted = toolResults.some(result => result.aborted);
+          // A late run abort does not change completed tool work. Calls that
+          // observed cancellation or total-deadline expiry interrupt this logical step.
+          const interrupted = toolResults.some(
+            result => result.aborted || result.runAborted === true || result.deadlineTimeout !== undefined,
+          );
           const termination = interrupted
             ? isMastraTimeoutError(abortReason)
               ? executionFailureTermination(abortReason)

@@ -1048,7 +1048,8 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       const abortReason = localAborted ? getAbortReason(rt.abortSignal) : undefined;
       const isLocalTotalTimeout = isMastraTimeoutError(abortReason) && abortReason.timeoutType === 'total';
       const isTotalTimeout = isLocalTotalTimeout || state.deadlineTimeout !== undefined;
-      const isRunAborted = (localAborted && !isLocalTotalTimeout) || state.runAborted === true;
+      const isRunAborted =
+        (localAborted && !isLocalTotalTimeout) || state.runAborted === true || state.lastStepResult?.reason === 'abort';
       if (isTotalTimeout || isRunAborted) {
         // A run-level budget expiry (`modelSettings.timeout.totalMs`, #21724)
         // is a failure, not a cancellation. If the budget expired between
@@ -1058,6 +1059,9 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
         // 'error'), after which this guard sees reason 'error' and stops the
         // loop keeping that reason intact.
         if (isTotalTimeout && state.lastStepResult?.reason !== 'error' && !initData.inputTripwire) {
+          if (isLocalTotalTimeout && !state.deadlineTimeout) {
+            state.deadlineTimeout = { timeoutType: 'total', timeoutMs: abortReason.timeoutMs };
+          }
           await emitStepFinish(true);
           return true;
         }

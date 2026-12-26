@@ -2375,7 +2375,8 @@ export class Memory extends MastraMemory {
             // memory persisted (while keeping `created === false` so preparation does not roll back).
             let receiptTouched = false;
             let receiptCreated = creationReceipt?.created ?? false;
-            let receiptStatus = creationReceipt?.status;
+            // Start fresh rather than seeding from a potentially reused caller receipt object.
+            let receiptStatus: 'created' | 'existing' | undefined;
             const probeReceipt: { created: boolean; status?: 'created' | 'existing' } | undefined = ifNotExists
               ? {
                   get created() {
@@ -2477,7 +2478,7 @@ export class Memory extends MastraMemory {
         }
         let receiptTouched = false;
         let receiptCreated = creationReceipt?.created ?? false;
-        let receiptStatus = creationReceipt?.status;
+        let receiptStatus: 'created' | 'existing' | undefined;
         const probeReceipt: { created: boolean; status?: 'created' | 'existing' } | undefined = ifNotExists
           ? {
               get created() {

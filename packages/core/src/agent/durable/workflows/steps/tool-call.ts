@@ -1940,6 +1940,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           : ((await restoreWorkerApprovalPolicy(mastra as Mastra | undefined, approvalRequestContext, logger)) ??
             agentOptions.requireToolApproval));
 
+      type WrittenToolMetadata = {
+        targetList: MessageList;
+        messageId: string;
+        metadataKey: 'suspendedTools' | 'pendingToolApprovals';
+        entry: Record<string, any>;
+      };
+
       // Add suspended-tool / pending-approval metadata to the last assistant
       // message so `extractSuspendedToolsFromMessages` can detect it on the
       // next turn (autoResumeSuspendedTools) or on page-refresh resume.
@@ -1955,7 +1962,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         delegatedToolName?: string;
         approvalToolName?: string;
         approvalArgs?: unknown;
-      }) => {
+      }): WrittenToolMetadata | undefined => {
         let metadataMessageList = messageList ?? resumeMessageList;
         if ((!metadataMessageList || !metadataMessageList.get.all.db().some(hasInvocation)) && contextMessageList) {
           const invocation = [...contextMessageList.get.all.db()].reverse().find(hasInvocation);
@@ -2025,7 +2032,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           }
           metadata[metadataKey] = metadata[metadataKey] || {};
           metadata[metadataKey][toolCallId] = entry;
-          return;
+          return { targetList: metadataMessageList, messageId: lastAssistantMessage.id, metadataKey, entry };
         }
 
         // The response view is empty: a sibling parallel tool call already
@@ -2041,7 +2048,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           logger?.warn?.(
             `[DurableAgent] addToolMetadata could not find an assistant message for tool call ${toolCallId} (${toolName}); ${metadataKey} entry was not persisted.`,
           );
-          return;
+          return undefined;
         }
         const existingMeta =
           typeof target.content.metadata === 'object' && target.content.metadata !== null
@@ -2051,6 +2058,38 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         metadataMessageList.updateMessageMetadataByToolCallId(toolCallId, {
           [metadataKey]: { ...existingEntries, [toolCallId]: entry },
         });
+        return { targetList: metadataMessageList, messageId: target.id, metadataKey, entry };
+      };
+
+      // Identity-scoped cleanup for metadata written by `addToolMetadata` during this attempt.
+      // Targets only the exact assistant message and entry written above so a reused `toolCallId`
+      // belonging to an earlier run on the same thread can never be erased.
+      const clearWrittenToolMetadata = async (
+        written: WrittenToolMetadata | undefined,
+        beforePersist: typeof assertOwned = assertOwned,
+      ) => {
+        if (!written) return;
+        const message = written.targetList.get.all.db().find(m => m.id === written.messageId && m.role === 'assistant');
+        if (!message) return;
+        const metadata =
+          typeof message.content.metadata === 'object' && message.content.metadata !== null
+            ? (message.content.metadata as Record<string, any>)
+            : undefined;
+        const entries = metadata?.[written.metadataKey] as Record<string, any> | undefined;
+        if (!entries || !Object.prototype.hasOwnProperty.call(entries, toolCallId)) return;
+        const current = entries[toolCallId] as Record<string, any> | undefined;
+        const matchesWritten =
+          current === written.entry ||
+          (current !== undefined &&
+            current.originRunId === written.entry.originRunId &&
+            current.runId === written.entry.runId &&
+            current.identityDigest === written.entry.identityDigest &&
+            current.type === written.entry.type);
+        if (!matchesWritten) return;
+        delete entries[toolCallId];
+        if (Object.keys(entries).length === 0) delete metadata![written.metadataKey];
+        written.targetList.markForResave(message);
+        await doFlush(written.targetList, beforePersist);
       };
 
       const removeToolMetadata = async (
@@ -2399,6 +2438,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           await removeToolMetadata({ toolCallId: metadataToolCallId, toolName }, 'suspension');
         }
         notifyToolDenied(permissionContext, { toolName, stage: 'action', toolCallId });
+        const postDenyAbortSignal = getRunAbortSignal();
         return {
           ...typedInput,
           args,
@@ -2407,6 +2447,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           result: unsupportedAskOnSuspensionResume
             ? `Tool "${toolName}" was not resumed because the session permission policy requires a new approval.`
             : `Tool "${toolName}" was denied by the session permission policy.`,
+          ...runStopOf(postDenyAbortSignal, postDenyAbortSignal),
         };
       }
 
@@ -2438,6 +2479,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         ...resumeTarget,
         result: TOOL_ABORT_NOTICE,
         aborted: true as const,
+        ...(processorDataParts.length ? { processorDataParts } : {}),
         ...runStopOf(sig, sig),
       });
 
@@ -2556,35 +2598,15 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         }
 
         // Add approval metadata to message before persisting
-        addToolMetadata({ type: 'approval', approvalSource: 'tool-gate', resumeSchema });
+        const writtenApproval = addToolMetadata({ type: 'approval', approvalSource: 'tool-gate', resumeSchema });
 
         // Flush messages before suspension
         await doFlush();
 
-        // Reconcile pending approval metadata if cancellation wins after persistence.
+        // Reconcile only the exact approval metadata written above if cancellation wins after persistence.
         const abortPersistedApproval = async (sig: AbortSignal) => {
           try {
-            const targetList = messageList ?? resumeMessageList;
-            if (targetList) {
-              const changedMessages = [];
-              for (const message of targetList.get.all.db()) {
-                if (message.role !== 'assistant') continue;
-                const metadata =
-                  typeof message.content.metadata === 'object' && message.content.metadata !== null
-                    ? (message.content.metadata as Record<string, any>)
-                    : undefined;
-                const entries = metadata?.pendingToolApprovals as Record<string, any> | undefined;
-                if (entries && Object.prototype.hasOwnProperty.call(entries, toolCallId)) {
-                  delete entries[toolCallId];
-                  if (Object.keys(entries).length === 0) delete metadata!.pendingToolApprovals;
-                  changedMessages.push(message);
-                }
-              }
-              if (changedMessages.length > 0) {
-                targetList.add(changedMessages, 'response');
-                await doFlush(targetList);
-              }
-            }
+            await clearWrittenToolMetadata(writtenApproval);
           } catch (cleanupError) {
             if (isExecutionFenceError(cleanupError)) throw cleanupError;
             logger?.warn?.(
@@ -3035,7 +3057,36 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         suspendOptions: SuspendOptions | undefined,
         beforePersist: typeof assertOwned,
       ) => {
-        wasSuspended = true;
+        // Deferred background tasks intentionally outlive the foreground turn's abort signal;
+        // foreground in-execution suspensions must observe cancellation before suspending.
+        const activeSuspendAbortSignal = (): AbortSignal | undefined => {
+          if (capturingBackgroundSuspension) return undefined;
+          const runSig = getRunAbortSignal();
+          if (runSig?.aborted) return runSig;
+          return toolAbortSignal?.aborted ? toolAbortSignal : undefined;
+        };
+        const abortInExecutionSuspend = async (sig: AbortSignal, written?: WrittenToolMetadata): Promise<never> => {
+          if (written) {
+            try {
+              await clearWrittenToolMetadata(written, beforePersist);
+            } catch (cleanupError) {
+              if (isExecutionFenceError(cleanupError)) throw cleanupError;
+              logger?.warn?.(
+                `[DurableAgent] Failed to reconcile in-execution ${written.metadataKey} metadata after abort for ${toolName}: ${cleanupError}`,
+              );
+            }
+          }
+          throw (
+            (sig as AbortSignal & { reason?: unknown }).reason ??
+            new DOMException('The operation was aborted.', 'AbortError')
+          );
+        };
+
+        const preSuspendCheck = activeSuspendAbortSignal();
+        if (preSuspendCheck) {
+          return await abortInExecutionSuspend(preSuspendCheck);
+        }
+
         // When a delegated sub-agent requests approval, the delegation tool
         // wrapper passes its inner suspended run id via `suspendOptions.runId`
         // (see the agent-tool wrapper's `suspend(..., { runId, isAgentSuspend })`).
@@ -3070,14 +3121,18 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
 
           // Tool is requesting approval during execution
           await stopGoalActivity({ agentId: initData.agentId, runId });
+          const afterGoalAbort = activeSuspendAbortSignal();
+          if (afterGoalAbort) return await abortInExecutionSuspend(afterGoalAbort);
 
           // What the tool passed along with its approval request, as a suspension carries its payload.
           // Not for a delegated pause: there the payload is the wrapper's copy of the sub-agent's
           // approval, whose args would be stored without their transcript transform.
           const approvalPayload = fromDelegate ? {} : await approvalSuspendPayload(suspendPayload);
+          const afterPayloadAbort = activeSuspendAbortSignal();
+          if (afterPayloadAbort) return await abortInExecutionSuspend(afterPayloadAbort);
 
           // Add approval metadata to message before persisting
-          addToolMetadata({
+          const writtenInExecApproval = addToolMetadata({
             type: 'approval',
             approvalSource: 'tool-execution',
             // Stored too, so a client can read it after a reload.
@@ -3090,6 +3145,8 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           });
 
           await doFlush(undefined, beforePersist);
+          const afterFlushAbort = activeSuspendAbortSignal();
+          if (afterFlushAbort) return await abortInExecutionSuspend(afterFlushAbort, writtenInExecApproval);
 
           if (pubsub) {
             const approvalChunk = await applyToolPayloadTransformToChunk(
@@ -3124,10 +3181,11 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 logger: logger as any,
               },
             );
+            const afterTransformAbort = activeSuspendAbortSignal();
+            if (afterTransformAbort) return await abortInExecutionSuspend(afterTransformAbort, writtenInExecApproval);
             await publishAfterPersist(target => publishApprovalPrompt(approvalChunk, target));
-          }
-
-          if (pubsub) {
+            const afterPromptAbort = activeSuspendAbortSignal();
+            if (afterPromptAbort) return await abortInExecutionSuspend(afterPromptAbort, writtenInExecApproval);
             await publishAfterPersist(target =>
               emitSuspendedEvent(target, runId, {
                 toolCallId,
@@ -3142,8 +3200,15 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             );
           }
 
+          const afterPublishAbort = activeSuspendAbortSignal();
+          if (afterPublishAbort) return await abortInExecutionSuspend(afterPublishAbort, writtenInExecApproval);
+
           await endSpansAsSuspended({ toolCallId, toolName: approvalToolName, reason: 'approval' });
 
+          const beforeSuspendAbort = activeSuspendAbortSignal();
+          if (beforeSuspendAbort) return await abortInExecutionSuspend(beforeSuspendAbort, writtenInExecApproval);
+
+          wasSuspended = true;
           return suspend(
             {
               version: 1,
@@ -3186,7 +3251,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         };
 
         // Add suspension metadata to message before persisting
-        addToolMetadata({
+        const writtenInExecSuspension = addToolMetadata({
           type: 'suspension',
           approval: approvalGrant?.approval,
           suspendPayload,
@@ -3197,6 +3262,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         });
 
         await doFlush(undefined, beforePersist);
+        const afterSuspendFlushAbort = activeSuspendAbortSignal();
+        if (afterSuspendFlushAbort) {
+          return await abortInExecutionSuspend(afterSuspendFlushAbort, writtenInExecSuspension);
+        }
 
         if (pubsub) {
           const suspensionChunk = await applyToolPayloadTransformToChunk(
@@ -3227,13 +3296,32 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
               logger: logger as any,
             },
           );
+          const afterSuspendTransformAbort = activeSuspendAbortSignal();
+          if (afterSuspendTransformAbort) {
+            return await abortInExecutionSuspend(afterSuspendTransformAbort, writtenInExecSuspension);
+          }
           // Marked processed: plain enqueues the suspension prompt past the output processors.
           await publishAfterPersist(target => emitChunkEvent(target, runId, suspensionChunk, finalMark));
+          const afterSuspendChunkAbort = activeSuspendAbortSignal();
+          if (afterSuspendChunkAbort) {
+            return await abortInExecutionSuspend(afterSuspendChunkAbort, writtenInExecSuspension);
+          }
           await publishAfterPersist(target => emitSuspendedEvent(target, runId, suspendedEventData));
+        }
+
+        const afterSuspendPublishAbort = activeSuspendAbortSignal();
+        if (afterSuspendPublishAbort) {
+          return await abortInExecutionSuspend(afterSuspendPublishAbort, writtenInExecSuspension);
         }
 
         await endSpansAsSuspended({ toolCallId, toolName, reason: 'suspension' });
 
+        const beforeGeneralSuspendAbort = activeSuspendAbortSignal();
+        if (beforeGeneralSuspendAbort) {
+          return await abortInExecutionSuspend(beforeGeneralSuspendAbort, writtenInExecSuspension);
+        }
+
+        wasSuspended = true;
         return suspend(
           {
             version: 1,
@@ -4433,11 +4521,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                   logger?.warn?.(`[DurableAgent] Failed to emit tripwire chunk for ${toolName}: ${emitError}`);
                 }
               }
+              const postTripwireAbortSignal = getRunAbortSignal();
               return {
                 ...typedInput,
                 resultBlocked: true,
                 tripwire,
                 ...(processorDataParts.length ? { processorDataParts } : {}),
+                ...runStopOf(postTripwireAbortSignal, postTripwireAbortSignal),
               };
             }
             // A non-tripwire processor failure must not kill the run in this

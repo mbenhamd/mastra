@@ -571,5 +571,73 @@ describe('durable mapping step when the run stopped while a call settled', () =>
     });
     expect(shouldContinueAfterBail).toBe(false);
     expect(timeoutState.lastStepResult.reason).toBe('error');
+
+    // 3. llm-execution fatal timeout bail stamps `deadlineTimeout` so mapping carries it cross-worker;
+    //    and llm-execution abort (`stepResult.reason === 'abort'`) sets `runAborted: true` in mapping
+    //    and stops a cold continuation predicate without draining stored signals.
+    expect(bailOut.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 100 });
+    const mappingStep = createDurableLLMMappingStep();
+    const mappedTimeout = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
+      inputData: {
+        llmOutput: {
+          ...bailOut,
+          messageListState: baseState.messageListState,
+        },
+        toolResults: [],
+        runId: RUN_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        state: baseState.state,
+      },
+      requestContext: new Map(),
+    });
+    expect(mappedTimeout.deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 100 });
+
+    const mappedLlmAbort = await (mappingStep as any).execute({
+      getState: async () => ({}),
+      getInitData: () => ({ runtimeBindingId: RUNTIME_BINDING_ID }),
+      inputData: {
+        llmOutput: {
+          messageListState: baseState.messageListState,
+          stepResult: { reason: 'abort', warnings: [], isContinued: false },
+          text: '',
+          toolCalls: [],
+        },
+        toolResults: [],
+        runId: RUN_ID,
+        agentId: AGENT_ID,
+        messageId: 'msg-1',
+        state: baseState.state,
+      },
+      requestContext: new Map(),
+    });
+    expect(mappedLlmAbort.runAborted).toBe(true);
+
+    // 4. Local total-deadline firing at the predicate stamps `state.deadlineTimeout` before
+    //    returning `true` so a cold worker running the next llm-execution still bails.
+    const localTimeoutCtrl = new AbortController();
+    localTimeoutCtrl.abort(new MastraTimeoutError({ timeoutType: 'total', timeoutMs: 250 }));
+    globalRunRegistry.set(RUN_ID, {
+      runtimeBindingId: RUNTIME_BINDING_ID,
+      abortSignal: localTimeoutCtrl.signal,
+    } as any);
+    const localTimeoutState = structuredClone(baseState);
+    const continueForLocalBail = await predicate({
+      inputData: localTimeoutState,
+      getInitData: () => ({
+        runId: RUN_ID,
+        runtimeBindingId: RUNTIME_BINDING_ID,
+        agentId: AGENT_ID,
+        options: {},
+        state: baseState.state,
+      }),
+      getState: async () => ({}),
+      setState: async () => {},
+      requestContext: new Map(),
+    });
+    expect(continueForLocalBail).toBe(true);
+    expect((localTimeoutState as any).deadlineTimeout).toEqual({ timeoutType: 'total', timeoutMs: 250 });
   });
 });

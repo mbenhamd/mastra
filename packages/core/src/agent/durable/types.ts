@@ -574,6 +574,8 @@ export interface DurableLLMStepOutput {
   timeToFirstTokenMs?: number;
   /** Outcome of a step that ended the run itself (fatal model failure or a tripwire), for the root spans */
   tracingTermination?: SpanTermination;
+  /** Set when the total deadline ended this LLM step; carried so any worker stops without draining signals */
+  deadlineTimeout?: { timeoutType: 'total'; timeoutMs: number };
 }
 
 /**

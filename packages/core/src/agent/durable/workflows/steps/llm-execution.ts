@@ -300,6 +300,8 @@ const durableLLMOutputSchema = z.object({
   response: responseRecordSchema.optional(),
   // Outcome of a step that ended the run itself, carried to the final step through the state
   tracingTermination: z.custom<SpanTermination>().optional(),
+  // Set when the total deadline ended this LLM step so any worker stops without draining signals
+  deadlineTimeout: baseIterationStateSchema.shape.deadlineTimeout,
 });
 
 /**
@@ -849,6 +851,9 @@ export function createDurableLLMExecutionStep(_options?: DurableLLMExecutionStep
           ...(recoveryToolCeiling ? { recoveryToolCeiling } : {}),
           modelSpanData: latestModelSpanData,
           tracingTermination,
+          ...(isMastraTimeoutError(fatalError) && fatalError.timeoutType === 'total'
+            ? { deadlineTimeout: { timeoutType: 'total' as const, timeoutMs: fatalError.timeoutMs } }
+            : {}),
         } satisfies DurableLLMStepOutput;
       };
 
