@@ -6,6 +6,7 @@
  * No `this`-coupling, no harness state — pure function over an input row.
  */
 import { resolveFilePartMediaTypeAndData } from '../../agent/message-list/prompt/image-utils';
+import { isSuppressedFeedbackMessage } from '../../agent/message-list/utils/feedback';
 import { mastraDBMessageToSignal, signalContentsToParts, signalContentsToText } from '../../agent/signals';
 import type { MastraDBMessage } from '../../agent/types';
 import { parseHarnessSubagentTerminalResult } from './terminal-subagent-result';
@@ -45,6 +46,12 @@ export interface StoredMessageRow {
     }>;
     metadata?: Record<string, unknown>;
   };
+}
+
+// Apply the same boundary as the live answer before conversion discards metadata.
+// Authored user content is never a framework continuation.
+export function isVisibleHistoryMessage(message: MastraDBMessage): boolean {
+  return message.role !== 'assistant' || !isSuppressedFeedbackMessage(message);
 }
 
 function getStringValue(value: unknown): string | undefined {
