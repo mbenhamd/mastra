@@ -11,8 +11,10 @@ import {
   toolSuspendPayload,
 } from '../../../../background-tasks/workflow-id';
 import { EventEmitterPubSub } from '../../../../events/event-emitter';
+import { readToolResultFromMessageList } from '../../../../loop/shared/read-tool-result';
 import { applyBackgroundToolResult } from '../../../../loop/shared/steps/background-task-result-core';
 import { MastraTimeoutError } from '../../../../loop/timeout';
+import { persistDeniedApproval } from '../../../../loop/workflows/agentic-execution/persist-denied-approval';
 import { Mastra } from '../../../../mastra';
 import { RequestContext } from '../../../../request-context';
 import { MockStore } from '../../../../storage';
@@ -3153,6 +3155,66 @@ describe('durable tool-call remote abort listener', () => {
             ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
           expect(untouchedForeign?.providerMetadata?.mastra?.backgroundTask?.taskId).toBe('foreign-task-1');
           expect(untouchedForeign?.toolInvocation?.result).toBe('keep-foreign-result');
+          const standaloneNewTask = foreignOnlyList.get.all
+            .db()
+            .filter(m => m.id !== 'msg-foreign-only')
+            .flatMap(m => m.content.parts ?? [])
+            .find((p: any) => p?.providerMetadata?.mastra?.backgroundTask?.taskId === 'new-task-2') as any;
+          expect(standaloneNewTask?.toolInvocation?.result).toBe('new-task-result');
+
+          // Also verify an unrelated completed synchronous invocation (no backgroundTask) is never overwritten:
+          const syncOnlyList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          syncOnlyList.add(
+            {
+              id: 'msg-sync-prior',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'result',
+                      toolCallId: 'call-reused-sync',
+                      toolName: 'boundTool',
+                      args: {},
+                      result: 'keep-sync-result',
+                    },
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          await applyBackgroundToolResult({
+            params: {
+              status: 'completed',
+              result: 'bg-task-new-result',
+              toolCallId: 'call-reused-sync',
+              toolName: 'boundTool',
+              runId: RUN_ID,
+              taskId: 'bg-task-sync-clash',
+            },
+            currentRunId: RUN_ID,
+            hasResumeData: false,
+            args: {},
+            messageList: syncOnlyList,
+            baseProviderMetadata: undefined,
+            flush: vi.fn(async () => {}),
+          });
+          const untouchedSync = syncOnlyList.get.all
+            .db()
+            .find(m => m.id === 'msg-sync-prior')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(untouchedSync?.toolInvocation?.result).toBe('keep-sync-result');
+          expect(untouchedSync?.providerMetadata?.mastra?.backgroundTask).toBeUndefined();
+          const appendedBgSync = syncOnlyList.get.all
+            .db()
+            .filter(m => m.id !== 'msg-sync-prior')
+            .flatMap(m => m.content.parts ?? [])
+            .find((p: any) => p?.providerMetadata?.mastra?.backgroundTask?.taskId === 'bg-task-sync-clash') as any;
+          expect(appendedBgSync?.toolInvocation?.result).toBe('bg-task-new-result');
 
           // (b) Authenticated target with prior suspended task T1 settled by new fresh-turn task T2:
           const t1t2List = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
@@ -3418,6 +3480,367 @@ describe('durable tool-call remote abort listener', () => {
           const arrEnv = suspendEnvelope(['item-1', 'item-2'], { ownerId: 'w1', startedAt: 11 }, 'child-wf-run-2');
           expect(toolSuspendPayload(arrEnv)).toEqual(['item-1', 'item-2']);
           expect(suspendedToolRunIdFromSuspendData(arrEnv)).toBe('child-wf-run-2');
+          const userKeyEnv = suspendEnvelope(
+            { suspendedToolRunId: 'user-value', ok: true },
+            { ownerId: 'w1', startedAt: 12 },
+          );
+          expect(toolSuspendPayload(userKeyEnv)).toEqual({ suspendedToolRunId: 'user-value', ok: true });
+          expect(suspendedToolRunIdFromSuspendData(userKeyEnv)).toBeUndefined();
+
+          // (e) Real durable tool-call step on a same-toolCallId fresh-turn resume retains
+          //     resumeTargetMessageId, and same-toolCallId T1->T2 settles both messages cleanly;
+          //     plus llm-mapping restores a fallback-UUID terminal result onto the current message,
+          //     readToolResultFromMessageList stops at a pending current call, and non-durable
+          //     persistDeniedApproval scopes same-toolCallId distinct-message declines.
+          const sameIdArgs = { q: 'same-id' };
+          const sameIdDigest = createToolCallIdentityDigest({
+            toolCallId: 'call-same-fresh',
+            toolName: 'sameIdTool',
+            args: sameIdArgs,
+          });
+          const sameIdList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          sameIdList.add(
+            {
+              id: 'msg-same-orig',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                metadata: {
+                  suspendedTools: {
+                    'call-same-fresh': {
+                      version: 1,
+                      originRunId: 'prior-run-same',
+                      runId: 'prior-run-same',
+                      iterationCount: 0,
+                      stepId: 'durable-tool-call',
+                      toolCallId: 'call-same-fresh',
+                      toolName: 'sameIdTool',
+                      identityDigest: sameIdDigest,
+                      type: 'suspension',
+                    },
+                  },
+                },
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'result',
+                      toolCallId: 'call-same-fresh',
+                      toolName: 'sameIdTool',
+                      args: sameIdArgs,
+                      result: { status: 'running', taskId: 'T1-same' },
+                    },
+                    providerMetadata: {
+                      mastra: { backgroundTask: { taskId: 'T1-same', status: 'running' } },
+                    } as any,
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          sameIdList.add(
+            {
+              id: 'msg-same-user',
+              role: 'user',
+              createdAt: new Date(1500),
+              content: { format: 2, parts: [{ type: 'text', text: 'go' }] },
+            },
+            'input',
+          );
+          sameIdList.add(
+            {
+              id: 'msg-same-new',
+              role: 'assistant',
+              createdAt: new Date(2000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-same-fresh',
+                      toolName: 'sameIdTool',
+                      args: sameIdArgs,
+                    },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          // Pending current call must stop readToolResultFromMessageList from reading the older turn's result:
+          expect(readToolResultFromMessageList(sameIdList, 'call-same-fresh')).toBeUndefined();
+
+          globalRunRegistry.set(RUN_ID, {
+            runtimeBindingId: 'binding-same-fresh',
+            messageList: sameIdList,
+            saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+            tools: { sameIdTool: { id: 'sameIdTool', execute: async () => 'same-id-sync-done' } },
+            model: wfStubModel,
+            outputProcessors: [],
+            processorStates: new Map(),
+          } as unknown as RunRegistryEntry);
+          const sameIdStepOut = await (step as any).execute({
+            inputData: {
+              toolCallId: 'call-same-fresh',
+              toolName: 'sameIdTool',
+              args: {
+                ...sameIdArgs,
+                suspendedToolCallId: 'call-same-fresh',
+                suspendedToolRunId: 'prior-run-same',
+                resumeData: { ok: true },
+              },
+            },
+            suspend: vi.fn(),
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-same-fresh',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          expect(sameIdStepOut.resumeTargetToolCallId).toBe('call-same-fresh');
+          expect(sameIdStepOut.resumeTargetMessageId).toBe('msg-same-orig');
+
+          // Same-toolCallId T1->T2 background settlement resolves BOTH msg-same-orig and msg-same-new:
+          await applyBackgroundToolResult({
+            params: {
+              status: 'completed',
+              result: 't2-same-settled',
+              toolCallId: 'call-same-fresh',
+              toolName: 'sameIdTool',
+              runId: RUN_ID,
+              taskId: 'T2-same',
+            },
+            currentRunId: RUN_ID,
+            hasResumeData: true,
+            args: sameIdArgs,
+            messageList: sameIdList,
+            baseProviderMetadata: undefined,
+            resumeTargetToolCallId: 'call-same-fresh',
+            resumeTargetMessageId: 'msg-same-orig',
+            flush: vi.fn(async () => {}),
+          });
+          const sameOrigSettled = sameIdList.get.all
+            .db()
+            .find(m => m.id === 'msg-same-orig')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          const sameNewSettled = sameIdList.get.all
+            .db()
+            .find(m => m.id === 'msg-same-new')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(sameOrigSettled?.providerMetadata?.mastra?.backgroundTask).toEqual({
+            taskId: 'T2-same',
+            status: 'completed',
+          });
+          expect(sameNewSettled?.providerMetadata?.mastra?.backgroundTask).toEqual({
+            taskId: 'T2-same',
+            status: 'completed',
+          });
+
+          // llm-mapping restores a fallback-UUID terminal part (absent from pre-tool snapshot) onto current messageId:
+          const fbSnapList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          fbSnapList.add(
+            {
+              id: 'msg-fb-current',
+              role: 'assistant',
+              createdAt: new Date(2000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-fb-uuid',
+                      toolName: 'boundTool',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          const fbLiveList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          fbLiveList.add(
+            {
+              id: 'msg-ephemeral-fallback-uuid',
+              role: 'assistant',
+              createdAt: new Date(2500),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'result',
+                      toolCallId: 'call-fb-uuid',
+                      toolName: 'boundTool',
+                      args: {},
+                      result: 'fallback-uuid-completed',
+                    },
+                    providerMetadata: {
+                      mastra: { backgroundTask: { taskId: 'task-fb-uuid', status: 'completed' } },
+                    } as any,
+                  },
+                ],
+              },
+            },
+            'response',
+            { merge: false },
+          );
+          const fbSnap = fbSnapList.serialize();
+          globalRunRegistry.set(
+            RUN_ID,
+            {
+              runtimeBindingId: 'binding-fb-uuid',
+              messageList: fbLiveList,
+              saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+              tools: { boundTool: { id: 'boundTool' } },
+              model: wfStubModel,
+              outputProcessors: [],
+              processorStates: new Map(),
+            } as unknown as RunRegistryEntry,
+            bgMastra,
+          );
+          const fbStateStore: Record<string, unknown> = { messageListState: fbSnap };
+          await (mappingStep as any).execute({
+            inputData: {
+              runId: RUN_ID,
+              agentId: 'agent-1',
+              messageId: 'msg-fb-current',
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+              llmOutput: {
+                messageListState: fbSnap,
+                stepResult: { reason: 'tool-calls', isContinued: true },
+                toolCalls: [{ toolCallId: 'call-fb-uuid', toolName: 'boundTool', args: {} }],
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+              toolResults: [
+                {
+                  toolCallId: 'call-fb-uuid',
+                  toolName: 'boundTool',
+                  args: {},
+                  result: { status: 'running', taskId: 'task-fb-uuid' },
+                  providerMetadata: {
+                    mastra: { backgroundTask: { taskId: 'task-fb-uuid', status: 'running' } },
+                  },
+                },
+              ],
+            },
+            mastra: bgMastra,
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-fb-uuid',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => fbStateStore,
+            setState: async (next: Record<string, unknown>) => {
+              Object.assign(fbStateStore, next);
+            },
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          const fbRestoredPart = fbLiveList.get.all
+            .db()
+            .find(m => m.id === 'msg-fb-current')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(fbRestoredPart?.providerMetadata?.mastra?.backgroundTask).toEqual({
+            taskId: 'task-fb-uuid',
+            status: 'completed',
+          });
+          expect(fbRestoredPart?.toolInvocation?.result).toBe('fallback-uuid-completed');
+
+          // Non-durable persistDeniedApproval scopes same-toolCallId distinct-message declines cleanly:
+          const deniedList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          deniedList.add(
+            {
+              id: 'msg-denied-orig',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-denied-same',
+                      toolName: 'sensitiveTool',
+                      args: { x: 1 },
+                    },
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          deniedList.add(
+            {
+              id: 'msg-denied-user',
+              role: 'user',
+              createdAt: new Date(1500),
+              content: { format: 2, parts: [{ type: 'text', text: 'no' }] },
+            },
+            'input',
+          );
+          deniedList.add(
+            {
+              id: 'msg-denied-new',
+              role: 'assistant',
+              createdAt: new Date(2000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-denied-same',
+                      toolName: 'sensitiveTool',
+                      args: { x: 1 },
+                    },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          persistDeniedApproval(
+            deniedList,
+            {
+              toolCallId: 'call-denied-same',
+              toolName: 'sensitiveTool',
+              args: { x: 1 },
+              resumeTargetToolCallId: 'call-denied-same',
+              resumeTargetMessageId: 'msg-denied-orig',
+              approval: { id: 'call-denied-same', approved: false, reason: 'User rejected' },
+            },
+            undefined,
+            () => 'generated-denied-id',
+            'msg-denied-new',
+          );
+          const origDeniedPart = deniedList.get.all
+            .db()
+            .find(m => m.id === 'msg-denied-orig')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          const newDeniedPart = deniedList.get.all
+            .db()
+            .find(m => m.id === 'msg-denied-new')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(origDeniedPart?.toolInvocation?.state).toBe('output-denied');
+          expect(newDeniedPart?.toolInvocation?.state).toBe('result');
+          expect(newDeniedPart?.toolInvocation?.result).toBe('User rejected');
         } finally {
           globalRunRegistry.delete(RUN_ID, bgMastra);
           await bgMgr.shutdown();

@@ -134,13 +134,16 @@ export async function applyBackgroundToolResult(deps: {
         | { taskId?: string; status?: string }
         | undefined;
       const isForeignTask = Boolean(backgroundTask && backgroundTask.taskId !== params.taskId);
+      const isPendingInvocation =
+        part.toolInvocation?.state === 'call' || part.toolInvocation?.state === 'partial-call';
       if (isPrimary) {
         // A part whose taskId differs belongs to a DIFFERENT dispatch — typically
         // an earlier (or newer) turn's invocation loaded from memory, because
         // providers reuse tool-call ids (e.g. `call_0`) across turns and this
-        // scan covers the whole thread history on both engines. Skip it; it is
-        // neither a conflict nor a valid write target for this task.
-        if (isForeignTask) {
+        // scan covers the whole thread history on both engines. Likewise, a
+        // completed/errored/denied invocation with no `backgroundTask` metadata
+        // belongs to an unrelated synchronous tool call, never this background task.
+        if (isForeignTask || (!backgroundTask && !isPendingInvocation)) {
           primaryForeignSeen = true;
         } else {
           primaryExists = true;
@@ -163,7 +166,7 @@ export async function applyBackgroundToolResult(deps: {
         // An authenticated target message may still carry the earlier suspended
         // background task's placeholder (T1) while this fresh-turn resume runs
         // under a new taskId (T2); never skip the authenticated target as foreign.
-        if (isForeignTask && !isAuthenticatedTargetMessage) continue;
+        if (!isAuthenticatedTargetMessage && (isForeignTask || (!backgroundTask && !isPendingInvocation))) continue;
         targetExists = true;
         if (backgroundTask && backgroundTask.taskId === params.taskId) {
           targetExactMessageId ??= message.id;

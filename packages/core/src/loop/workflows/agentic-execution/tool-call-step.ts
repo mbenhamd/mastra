@@ -562,7 +562,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
       };
 
       const removeToolMetadata = async (
-        target: { toolCallId?: string; toolName: string; runId?: string },
+        target: { toolCallId?: string; toolName: string; runId?: string; messageId?: string },
         type: 'suspension' | 'approval',
       ): Promise<Record<string, any> | undefined> => {
         const { saveQueueManager, memoryConfig, threadId } = _internal || {};
@@ -586,6 +586,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         let matchedEntry: Record<string, any> | undefined;
         for (const message of messageList.get.all.db()) {
           if (message.role !== 'assistant') continue;
+          if (target.messageId !== undefined && message.id !== target.messageId) continue;
 
           let messageChanged = false;
           const metadata =
@@ -760,6 +761,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
             settled as z.infer<typeof toolCallOutputSchema>,
             providerMetadata as ProviderMetadata | undefined,
             () => _internal?.generateId?.() ?? crypto.randomUUID(),
+            readScoped(scopeCtx, STEP_RESPONSE_MESSAGE_ID_KEY, 'stepResponseMessageId') as string | undefined,
           );
         if (processed) {
           try {
@@ -1567,8 +1569,20 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           // turn this provenance marker into resume authorization or a new approval envelope.
           verifiedApprovedArgs = structuredClone(args);
         }
+        const currentStepMessageId = readScoped(scopeCtx, STEP_RESPONSE_MESSAGE_ID_KEY, 'stepResponseMessageId') as
+          | string
+          | undefined;
+        const storedTargetMessageId = storedResumeMetadata?.messageId;
+        // Never bind `resumeTargetMessageId` to the current turn's own assistant message
+        // (e.g. when a same-callId model resume suspended a second time and resumed via
+        // the workflow boundary): otherwise `applyBackgroundToolResult` would reserve the
+        // current message exclusively for `isTarget` and scan older messages as primary.
         const authenticatedTargetMessageId =
-          isResumeToolCall || metadataToolCallId !== inputData.toolCallId ? storedResumeMetadata?.messageId : undefined;
+          (isResumeToolCall || metadataToolCallId !== inputData.toolCallId) &&
+          storedTargetMessageId !== undefined &&
+          storedTargetMessageId !== currentStepMessageId
+            ? storedTargetMessageId
+            : undefined;
         const hasDistinctResumeTarget =
           metadataToolCallId !== inputData.toolCallId ||
           (isResumeToolCall && authenticatedTargetMessageId !== undefined);
@@ -1590,7 +1604,14 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         // - undefined (no approval needed)
         // If needsApprovalFn exists, evaluate it with the tool args and context
         if (isApprovalResumeData && approvalDecision.approved === false) {
-          await removeToolMetadata({ toolCallId: metadataToolCallId, toolName: inputData.toolName }, 'approval');
+          await removeToolMetadata(
+            {
+              toolCallId: metadataToolCallId,
+              toolName: inputData.toolName,
+              ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+            },
+            'approval',
+          );
 
           return publishDeclinedApproval({
             ...inputData,
@@ -1633,7 +1654,14 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           try {
             validation = await validateInput(editedArgs, { backgroundRemoval: 'truthy' });
           } finally {
-            await removeToolMetadata({ toolCallId: metadataToolCallId, toolName: inputData.toolName }, 'approval');
+            await removeToolMetadata(
+              {
+                toolCallId: metadataToolCallId,
+                toolName: inputData.toolName,
+                ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+              },
+              'approval',
+            );
           }
           if (validation.error !== undefined) {
             return {
@@ -1666,12 +1694,20 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
 
         if (isApprovalResumeData) {
           retiredResumeEntry = await removeToolMetadata(
-            { toolCallId: metadataToolCallId, toolName: inputData.toolName },
+            {
+              toolCallId: metadataToolCallId,
+              toolName: inputData.toolName,
+              ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+            },
             'approval',
           );
         } else if (isKnownSuspensionResume) {
           retiredResumeEntry = await removeToolMetadata(
-            { toolCallId: metadataToolCallId, toolName: inputData.toolName },
+            {
+              toolCallId: metadataToolCallId,
+              toolName: inputData.toolName,
+              ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+            },
             'suspension',
           );
         }
@@ -2323,7 +2359,11 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           } else if (!isAnyResume) {
             // Remove approval metadata since we're resuming (either approved or declined)
             const clearedApproval = await removeToolMetadata(
-              { toolCallId: metadataToolCallId, toolName: inputData.toolName },
+              {
+                toolCallId: metadataToolCallId,
+                toolName: inputData.toolName,
+                ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+              },
               'approval',
             );
             const ackedApproval = clearedApproval ?? retiredResumeEntry;
@@ -2581,7 +2621,11 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
         if ((!approvalGated || isAnyResume) && resumeData != null) {
           // Single-target retirement: always retire the authenticated effective target established
           // before lookup. Never retire an independently resolved other call.
-          const cleanupTarget = { toolCallId: metadataToolCallId, toolName: inputData.toolName };
+          const cleanupTarget = {
+            toolCallId: metadataToolCallId,
+            toolName: inputData.toolName,
+            ...(storedTargetMessageId !== undefined ? { messageId: storedTargetMessageId } : {}),
+          };
           const cleanupType = resolvedSuspensionIdentity?.type ?? storedResumeMetadata?.type ?? 'suspension';
           const clearedEntry = (await removeToolMetadata(cleanupTarget, cleanupType)) ?? retiredResumeEntry;
           // Upstream #25491: model-supplied `resumeData` alone is not proof of a suspension;

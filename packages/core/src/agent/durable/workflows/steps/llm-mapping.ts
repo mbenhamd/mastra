@@ -163,8 +163,9 @@ export function createDurableLLMMappingStep() {
       }
       type CapturedTerminalBackgroundPart = {
         messageId?: string;
-        restore: (list: MessageList) => void;
-        restoreAs: (list: MessageList, targetToolCallId: string, targetMessageId?: string) => void;
+        restore: (list: MessageList) => boolean;
+        restoreAs: (list: MessageList, targetToolCallId: string, targetMessageId?: string) => boolean;
+        appendStandalone: (list: MessageList, targetToolCallId: string) => void;
         taskId: string;
       };
       const terminalBackgroundKey = (callId: string, taskId: string) => `${callId}\0${taskId}`;
@@ -201,7 +202,7 @@ export function createDurableLLMMappingStep() {
               )?.[capturedToolCallId];
               const entry: CapturedTerminalBackgroundPart = {
                 messageId: capturedMessageId,
-                restore: list => {
+                restore: list =>
                   list.updateToolInvocation(
                     part,
                     {
@@ -211,9 +212,8 @@ export function createDurableLLMMappingStep() {
                         : {}),
                     },
                     capturedMessageId !== undefined ? { messageId: capturedMessageId } : undefined,
-                  );
-                },
-                restoreAs: (list, targetToolCallId, targetMessageId) => {
+                  ),
+                restoreAs: (list, targetToolCallId, targetMessageId) =>
                   list.updateToolInvocation(
                     {
                       ...part,
@@ -227,6 +227,36 @@ export function createDurableLLMMappingStep() {
                       ...(backgroundTaskEntry ? { backgroundTasks: { [targetToolCallId]: backgroundTaskEntry } } : {}),
                     },
                     targetMessageId !== undefined ? { messageId: targetMessageId } : undefined,
+                  ),
+                appendStandalone: (list, targetToolCallId) => {
+                  list.add(
+                    [
+                      {
+                        id: crypto.randomUUID(),
+                        role: 'assistant' as const,
+                        createdAt: new Date(),
+                        content: {
+                          format: 2 as const,
+                          parts: [
+                            {
+                              ...part,
+                              toolInvocation: {
+                                ...part.toolInvocation,
+                                toolCallId: targetToolCallId,
+                              },
+                            },
+                          ],
+                          metadata: {
+                            mode: 'stream',
+                            ...(backgroundTaskEntry
+                              ? { backgroundTasks: { [targetToolCallId]: backgroundTaskEntry } }
+                              : {}),
+                          },
+                        },
+                      },
+                    ],
+                    'response',
+                    { merge: false },
                   );
                 },
                 taskId: capturedTaskId,
@@ -313,15 +343,17 @@ export function createDurableLLMMappingStep() {
             ? messageList.updateToolInvocation(part, undefined, { messageId: targetMessageId })
             : messageList.updateToolInvocation(part);
         if (updated) return;
-        messageList.add(
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            content: { format: 2, parts: [part] },
-            createdAt: new Date(),
-          },
-          'response',
-        );
+        const msg = {
+          id: crypto.randomUUID(),
+          role: 'assistant' as const,
+          content: { format: 2 as const, parts: [part] },
+          createdAt: new Date(),
+        };
+        if (targetMessageId !== undefined) {
+          messageList.add(msg, 'response', { merge: false });
+        } else {
+          messageList.add(msg, 'response');
+        }
       };
 
       // A pending client-side / HITL call: no result, no error, not provider-executed and
@@ -426,29 +458,36 @@ export function createDurableLLMMappingStep() {
         const allCaptured = [...primaryEntries, ...targetEntries];
         if (allCaptured.length === 0) return false;
 
+        const restoredEntries = new Set<CapturedTerminalBackgroundPart>();
         for (const entry of allCaptured) {
-          entry.restore(messageList);
+          if (entry.restore(messageList)) {
+            restoredEntries.add(entry);
+          }
         }
         const representative = allCaptured[0]!;
-        const primaryCaptured = primaryEntries.some(
-          entry =>
-            entry.messageId === messageId ||
-            (toolResult.resumeTargetMessageId === undefined && targetId !== toolResult.toolCallId),
+        const primaryRestoredOnCurrent = primaryEntries.some(
+          entry => restoredEntries.has(entry) && entry.messageId === messageId,
         );
-        if (!primaryCaptured) {
-          const scopeCurrentMessage =
-            targetId === toolResult.toolCallId && toolResult.resumeTargetMessageId !== undefined
-              ? messageId
-              : undefined;
-          representative.restoreAs(messageList, toolResult.toolCallId, scopeCurrentMessage);
+        if (!primaryRestoredOnCurrent) {
+          const updatedCurrent = representative.restoreAs(messageList, toolResult.toolCallId, messageId);
+          if (!updatedCurrent && !primaryEntries.some(entry => restoredEntries.has(entry))) {
+            // The live fallback message UUID wasn't in the pre-tool snapshot and the current
+            // message didn't match either: append an unmerged standalone assistant message so
+            // the completed result is never dropped or merged onto an unrelated turn.
+            representative.appendStandalone(messageList, toolResult.toolCallId);
+          }
         }
         if (targetId !== undefined) {
-          const targetCaptured = targetEntries.some(
+          const targetRestored = targetEntries.some(
             entry =>
-              toolResult.resumeTargetMessageId === undefined || entry.messageId === toolResult.resumeTargetMessageId,
+              restoredEntries.has(entry) &&
+              (toolResult.resumeTargetMessageId === undefined || entry.messageId === toolResult.resumeTargetMessageId),
           );
-          if (!targetCaptured) {
-            representative.restoreAs(messageList, targetId, toolResult.resumeTargetMessageId);
+          if (!targetRestored) {
+            const updatedTarget = representative.restoreAs(messageList, targetId, toolResult.resumeTargetMessageId);
+            if (!updatedTarget && toolResult.resumeTargetMessageId !== undefined) {
+              representative.appendStandalone(messageList, targetId);
+            }
           }
         }
         return true;

@@ -189,6 +189,8 @@ export async function resolveModelOutputAfterToolResultProcessors(deps: {
   tool: { toModelOutput?: (output: unknown) => unknown } | undefined;
   toolName: string;
   toolCallId: string;
+  /** Optional assistant message ID scoping processor readback when call IDs are reused. */
+  messageId?: string;
   /** The result the processors were given. */
   resultBeforeProcessors: unknown;
   /** `snapshotToolResult(resultBeforeProcessors)`, taken before the processors ran. */
@@ -202,7 +204,7 @@ export async function resolveModelOutputAfterToolResultProcessors(deps: {
   validationError?: ModelFacingValidationError;
   parentSpan?: ToolMappingParentSpan;
 }): Promise<Record<string, unknown> | undefined> {
-  const part = findCommittedToolInvocationPart(deps.messageList, deps.toolCallId);
+  const part = findCommittedToolInvocationPart(deps.messageList, deps.toolCallId, deps.messageId);
 
   const processorMastra = (part?.providerMetadata as { mastra?: Record<string, unknown> } | undefined)?.mastra;
   const { mastra: previousMastra, ...otherNamespaces } = deps.providerMetadata ?? {};
@@ -243,19 +245,20 @@ export async function resolveModelOutputAfterToolResultProcessors(deps: {
   });
 }
 
-function findCommittedToolInvocationPart(messageList: MessageList, toolCallId: string) {
+function findCommittedToolInvocationPart(messageList: MessageList, toolCallId: string, messageId?: string) {
   const messages = messageList.get.all.db();
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (!msg || msg.role !== 'assistant' || !msg.content?.parts) continue;
+    if (messageId !== undefined && msg.id !== messageId) continue;
     for (const part of msg.content.parts) {
-      if (
-        part?.type === 'tool-invocation' &&
-        part.toolInvocation?.toolCallId === toolCallId &&
-        part.toolInvocation.state === 'result'
-      ) {
+      if (part?.type !== 'tool-invocation' || part.toolInvocation?.toolCallId !== toolCallId) continue;
+      if (part.toolInvocation.state === 'result') {
         return part as typeof part & { toolInvocation: { result?: unknown } };
       }
+      // Stop at the newest matching invocation so a pending current call never
+      // reads back an older turn's committed result with a reused toolCallId.
+      return undefined;
     }
   }
   return undefined;
@@ -391,23 +394,44 @@ export function commitToolResult(deps: {
     : messageList.updateToolInvocation(resolvedPart);
 
   if (!updated && deps.fallbackAppend) {
-    messageList.add(
-      [
-        {
-          role: 'tool' as const,
-          content: [
-            {
-              type: 'tool-result' as const,
-              toolCallId: deps.toolCallId,
-              toolName,
-              result: outcome.kind === 'error' ? errorText : outcome.result,
-              isError: outcome.kind === 'error',
+    if (deps.messageId !== undefined) {
+      // A scoped messageId update missed (e.g. trimmed history): append an unmerged
+      // assistant invocation preserving providerMetadata so MessageList.add cannot
+      // merge a role:'tool' result onto an unrelated latest invocation sharing toolCallId.
+      messageList.add(
+        [
+          {
+            id: globalThis.crypto.randomUUID(),
+            role: 'assistant' as const,
+            createdAt: new Date(),
+            content: {
+              format: 2 as const,
+              parts: [resolvedPart],
             },
-          ],
-        },
-      ],
-      'response',
-    );
+          },
+        ],
+        'response',
+        { merge: false },
+      );
+    } else {
+      messageList.add(
+        [
+          {
+            role: 'tool' as const,
+            content: [
+              {
+                type: 'tool-result' as const,
+                toolCallId: deps.toolCallId,
+                toolName,
+                result: outcome.kind === 'error' ? errorText : outcome.result,
+                isError: outcome.kind === 'error',
+              },
+            ],
+          },
+        ],
+        'response',
+      );
+    }
   }
 
   return updated;

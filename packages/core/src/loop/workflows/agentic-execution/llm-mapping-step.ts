@@ -154,11 +154,12 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     stepNumber: number;
     steps: Array<StepResult<ToolSet>>;
     modelOutput?: unknown;
+    messageId?: string;
   }): Promise<{ ok: true; ran: boolean } | { ok: false; tripwire: TripWire }> {
     if (!processorRunner || !processorsSupportToolResult) {
       return { ok: true, ran: false };
     }
-    const { chunk, stepNumber, steps, modelOutput } = args;
+    const { chunk, stepNumber, steps, modelOutput, messageId } = args;
     try {
       await processorRunner.runProcessToolResult({
         steps,
@@ -180,7 +181,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
 
       // Sync any processor mutation back into the chunk so streaming clients see
       // the post-processor value, not the raw tool return.
-      const postProcessorResult = readToolResultFromMessageList(rest.messageList, chunk.payload.toolCallId);
+      const postProcessorResult = readToolResultFromMessageList(rest.messageList, chunk.payload.toolCallId, messageId);
       if (postProcessorResult !== undefined && postProcessorResult !== chunk.payload.result) {
         (chunk.payload as { result: unknown }).result = postProcessorResult;
       }
@@ -429,6 +430,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           stepNumber,
           steps,
           modelOutput: readModelOutput(providerMetadata),
+          messageId: initialResult.messageId,
         });
         if (!trResult.ok) return trResult;
         if (toolCall.providerExecuted || toolCall.aborted) return { ok: true, providerMetadata };
@@ -439,6 +441,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
               tool: mappingTool,
               toolName: toolCall.toolName,
               toolCallId: toolCall.toolCallId,
+              messageId: initialResult.messageId,
               resultBeforeProcessors,
               resultSnapshotBeforeProcessors,
               providerMetadata,
@@ -471,6 +474,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
             toolCall,
             toolCall.providerMetadata as ProviderMetadata | undefined,
             generateMessageId,
+            initialResult.messageId,
           );
           return;
         }
@@ -519,7 +523,7 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           restoredDeclineFailure ??= { error };
           return;
         }
-        persistDeniedApproval(rest.messageList, toolCall, providerMetadata, generateMessageId);
+        persistDeniedApproval(rest.messageList, toolCall, providerMetadata, generateMessageId, initialResult.messageId);
         if (!processed) return;
         try {
           await rest.options?.onChunk?.(processed);
@@ -547,15 +551,17 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
             ? rest.messageList.updateToolInvocation(part, undefined, updateOpts)
             : rest.messageList.updateToolInvocation(part);
           if (!updated) {
-            rest.messageList.add(
-              {
-                id: _internal?.generateId?.() ?? crypto.randomUUID(),
-                role: 'assistant',
-                content: { format: 2, parts: [part] },
-                createdAt: new Date(),
-              },
-              'response',
-            );
+            const fallbackMsg = {
+              id: _internal?.generateId?.() ?? crypto.randomUUID(),
+              role: 'assistant' as const,
+              content: { format: 2 as const, parts: [part] },
+              createdAt: new Date(),
+            };
+            if (targetMessageId !== undefined) {
+              rest.messageList.add(fallbackMsg, 'response', { merge: false });
+            } else {
+              rest.messageList.add(fallbackMsg, 'response');
+            }
           }
         };
         const resolvedToolCallId = toolCall.resumeTargetToolCallId ?? toolCall.toolCallId;
