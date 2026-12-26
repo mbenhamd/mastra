@@ -208,7 +208,7 @@ import type {
 } from './events';
 import type { Harness } from './harness';
 import type { StoredMessageRow } from './message-conversion';
-import { convertStoredMessageToHarnessMessage } from './message-conversion';
+import { convertStoredMessageToHarnessMessage, isVisibleHistoryMessage } from './message-conversion';
 import type {
   AddTaskInput,
   CheckInput,
@@ -11498,25 +11498,38 @@ export class Session {
     }
     if (limit === 0) return [];
 
-    // When `limit` is set, fetch the most recent N (DESC) and reverse to
-    // restore chronological order. Otherwise fetch the full thread history
-    // in natural order — mirrors the legacy harness's two-path behaviour.
-    if (limit !== undefined) {
-      const result = await memory.listMessages({
-        threadId: this.threadId,
-        resourceId: this.resourceId,
-        perPage: limit,
-        page: 0,
-        orderBy: { field: 'createdAt', direction: 'DESC' },
-      });
+    const thread = { threadId: this.threadId, resourceId: this.resourceId };
+    if (limit === undefined) {
+      const result = await memory.listMessages({ ...thread, perPage: false });
       return result.messages
-        .slice()
-        .reverse()
+        .filter(isVisibleHistoryMessage)
         .map(msg => convertStoredMessageToHarnessMessage(msg as unknown as StoredMessageRow));
     }
 
-    const result = await memory.listMessages({ threadId: this.threadId, resourceId: this.resourceId, perPage: false });
-    return result.messages.map(msg => convertStoredMessageToHarnessMessage(msg as unknown as StoredMessageRow));
+    // The limit counts visible messages. Read another bounded page only
+    // when continuation notes displaced part of the requested history.
+    // Anchor subsequent reads at the newest row already observed. A turn
+    // can append more feedback between reads, shifting an unbounded offset.
+    // Equal timestamps may still overlap, so count each message ID once.
+    const recent = new Map<string, HarnessMessage>();
+    let end: Date | undefined;
+    for (let page = 0; recent.size < limit; page++) {
+      const result = await memory.listMessages({
+        ...thread,
+        perPage: limit,
+        page,
+        orderBy: { field: 'createdAt', direction: 'DESC' },
+        ...(end ? { filter: { dateRange: { end } } } : {}),
+      });
+      for (const msg of result.messages) {
+        if (!isVisibleHistoryMessage(msg) || recent.has(msg.id)) continue;
+        recent.set(msg.id, convertStoredMessageToHarnessMessage(msg as unknown as StoredMessageRow));
+        if (recent.size === limit) break;
+      }
+      if (!result.hasMore || !result.messages[0]) break;
+      end ??= result.messages[0].createdAt;
+    }
+    return [...recent.values()].reverse();
   }
 
   /**
@@ -11685,10 +11698,17 @@ export class Session {
     let windowStartMs = bound.sinceOccurredAt;
     let windowExclusive = false;
     let beyondCursorCount = 0;
+    // Storage pages and timestamp boundaries include internal notes. Only
+    // caller-visible rows advance the timeline's lookahead.
+    const collect = (msg: (typeof rows)[number]) => {
+      if (!isVisibleHistoryMessage(msg)) return;
+      rows.push(msg);
+      if (bound.sinceOccurredAt === undefined || msgTs(msg) > bound.sinceOccurredAt) beyondCursorCount++;
+    };
     for (;;) {
       const first = await fetchPage(0, windowStartMs, windowExclusive);
-      let fetched = first.messages;
-      rows.push(...fetched);
+      const fetched = first.messages;
+      for (const msg of fetched) collect(msg);
       let exhausted = fetched.length < pageSize;
       if (!exhausted) {
         // Invariant 1: complete the trailing timestamp's cohort.
@@ -11698,7 +11718,7 @@ export class Session {
           let advanced = next.messages.length === 0;
           for (const msg of next.messages) {
             if (msgTs(msg) === boundaryMs) {
-              rows.push(msg);
+              collect(msg);
             } else {
               advanced = true;
               break;
@@ -11711,10 +11731,6 @@ export class Session {
         windowStartMs = boundaryMs;
         windowExclusive = true;
       }
-      beyondCursorCount =
-        bound.sinceOccurredAt === undefined
-          ? rows.length
-          : rows.reduce((n, msg) => (msgTs(msg) > bound.sinceOccurredAt! ? n + 1 : n), 0);
       if (exhausted || beyondCursorCount >= pageSize) break;
     }
     return rows.map(msg => convertStoredMessageToHarnessMessage(msg as unknown as StoredMessageRow));

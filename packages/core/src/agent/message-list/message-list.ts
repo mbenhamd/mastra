@@ -71,6 +71,7 @@ import type {
 import type { MastraToolInvocationPart } from './state/types';
 import type { AIV5Type, AIV5ResponseMessage, AIV6Type, MessageInput, MessageListInput } from './types';
 import { cloneKeepingFunctions } from './utils/clone-keeping-functions';
+import { isSuppressedFeedbackMessage } from './utils/feedback';
 import { dropCrossProviderExecutedParts, pruneOpenAICompactionHistory } from './utils/provider-compat';
 import { repairStoredToolModelOutput } from './utils/repair-stored-tool-model-output';
 import { dedupeResponseProviderItemParts, preserveResponseItemIdsOnMerge } from './utils/response-item-metadata';
@@ -3240,26 +3241,13 @@ export class MessageList {
   }
 
   /**
-   * A feedback note a loop injects so the model sees an instruction on its next
-   * turn (supervisor `onIterationComplete` feedback, network completion
-   * feedback). A failing completion report remains model-visible so the next
-   * iteration can improve, but it is never part of the caller's answer.
-   */
-  private static isSuppressedFeedbackMessage(message: MastraDBMessage): boolean {
-    const completionResult = message.content?.metadata?.completionResult as
-      | { passed?: boolean; suppressFeedback?: boolean }
-      | undefined;
-    return completionResult?.suppressFeedback === true || completionResult?.passed === false;
-  }
-
-  /**
    * Content emitted by this run after removing framework-only feedback
    * messages. Unlike a completed AI SDK StepResult, this projection stays
    * accurate when a suspended tool call resumes and when output processors
    * rewrite or remove the current response message.
    */
   public getCallerVisibleResponseContent(): AIV5Type.StepResult<any>['content'] {
-    const dbMessages = this.response.db().filter(message => !MessageList.isSuppressedFeedbackMessage(message));
+    const dbMessages = this.response.db().filter(message => !isSuppressedFeedbackMessage(message));
     const modelMessages = convertAIV5UIToModelMessages(
       this.toAIV5UIMessages(dbMessages, { transformToolPayloads: false }),
       this.messages,
@@ -3292,7 +3280,7 @@ export class MessageList {
    * written for the model rather than part of the answer.
    */
   public getFinalAssistantTurnText(): string {
-    const dbMessages = this.response.db().filter(message => !MessageList.isSuppressedFeedbackMessage(message));
+    const dbMessages = this.response.db().filter(message => !isSuppressedFeedbackMessage(message));
 
     // How many response messages the final turn spans.
     let turnMessageCount = dbMessages.length > 0 ? 1 : 0;

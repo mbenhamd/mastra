@@ -28,6 +28,28 @@ function userMessage(id: string, threadId: string, resourceId: string, text: str
   } as MastraDBMessage;
 }
 
+function assistantMessage(
+  id: string,
+  threadId: string,
+  resourceId: string,
+  text: string,
+  createdAt: Date,
+  metadata?: Record<string, unknown>,
+): MastraDBMessage {
+  return {
+    id,
+    role: 'assistant',
+    threadId,
+    resourceId,
+    createdAt,
+    content: {
+      format: 2,
+      parts: [{ type: 'text', text }],
+      ...(metadata ? { metadata } : {}),
+    },
+  } as MastraDBMessage;
+}
+
 describe('Session.getActivityTimeline() — session wiring (§5.1b.4)', () => {
   it('projects the durable thread log into message entries (stub is gone)', async () => {
     const { harness } = setupHarness();
@@ -164,6 +186,65 @@ describe('Session.getActivityTimeline() — session wiring (§5.1b.4)', () => {
       expect(seen).toHaveLength(14);
       expect(new Set(seen).size).toBe(14);
       expect(seen.slice(12)).toEqual(['later-0', 'later-1']);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('never counts hidden entries against the cursor when a timestamp spans many pages', async () => {
+    const { harness } = setupHarness();
+    const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+    try {
+      await seed(harness, [
+        ...Array.from({ length: 10 }, (_, i) =>
+          assistantMessage(`t${i}`, session.threadId, 'u1', `answer-${i}`, new Date(1000), {
+            completionResult: { suppressFeedback: i % 3 !== 0 },
+          }),
+        ),
+        userMessage('end', session.threadId, 'u1', 'follow-up', new Date(2000)),
+        assistantMessage('retry', session.threadId, 'u1', 'hidden', new Date(3000), {
+          completionResult: { passed: false },
+        }),
+      ]);
+      const first = await session.getActivityTimeline({ limit: 2 });
+      expect(first.entries.map(e => e.summary)).toEqual(['answer-0', 'answer-3']);
+      const second = await session.getActivityTimeline({ limit: 2, cursor: first.nextCursor });
+      expect(second.entries.map(e => e.summary)).toEqual(['answer-6', 'answer-9']);
+      const last = await session.getActivityTimeline({ limit: 2, cursor: second.nextCursor });
+      expect(last.entries.map(e => e.summary)).toEqual(['follow-up']);
+      expect(last.truncated).toBe(false);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('omits framework feedback from timeline pages while retaining ordinary identical text', async () => {
+    const { harness } = setupHarness();
+    const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+    try {
+      await seed(harness, [
+        userMessage('m1', session.threadId, 'u1', 'start', new Date(1000)),
+        assistantMessage('hidden-1', session.threadId, 'u1', 'Continue the review.', new Date(2000), {
+          completionResult: { suppressFeedback: true },
+          iterationFeedback: true,
+        }),
+        assistantMessage('ordinary', session.threadId, 'u1', 'Continue the review.', new Date(3000)),
+        assistantMessage('hidden-2', session.threadId, 'u1', 'internal nudge', new Date(4000), {
+          completionResult: { passed: false },
+        }),
+        assistantMessage('m2', session.threadId, 'u1', 'done', new Date(5000)),
+      ]);
+
+      const summaries: string[] = [];
+      let cursor: string | undefined;
+      for (let guard = 0; guard < 10; guard++) {
+        const page = await session.getActivityTimeline({ limit: 1, ...(cursor ? { cursor } : {}) });
+        summaries.push(...page.entries.filter(entry => entry.kind === 'message').map(entry => entry.summary ?? ''));
+        if (!page.truncated || !page.nextCursor) break;
+        cursor = page.nextCursor;
+      }
+
+      expect(summaries).toEqual(['start', 'Continue the review.', 'done']);
     } finally {
       await harness.shutdown();
     }

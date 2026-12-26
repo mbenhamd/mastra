@@ -13,7 +13,7 @@
  *   - graceful empty result when memory storage isn't configured
  *   - throws once the session is closed
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { MastraDBMessage } from '../../agent/types';
 
@@ -79,6 +79,28 @@ function makeAssistantWithToolCall(
           },
         },
       ],
+    },
+  } as MastraDBMessage;
+}
+
+function makeAssistantMessage(
+  id: string,
+  threadId: string,
+  resourceId: string,
+  text: string,
+  createdAt: Date,
+  metadata?: Record<string, unknown>,
+): MastraDBMessage {
+  return {
+    id,
+    role: 'assistant',
+    threadId,
+    resourceId,
+    createdAt,
+    content: {
+      format: 2,
+      parts: [{ type: 'text', text }],
+      ...(metadata ? { metadata } : {}),
     },
   } as MastraDBMessage;
 }
@@ -186,6 +208,130 @@ describe('Session.listMessages', () => {
     const session = await harness.session({ resourceId: 'r1', threadId: 'thread-limit' });
     const messages = await session.listMessages({ limit: 2 });
     expect(messages.map(m => m.id)).toEqual(['m3', 'm4']);
+  });
+
+  it('hides framework feedback from unlimited history while preserving identical ordinary text', async () => {
+    const { harness } = setupHarness();
+    await createHarnessOperatorThreadController(harness).create({
+      resourceId: 'r1',
+      threadId: 'thread-feedback-unlimited',
+      title: 't',
+    });
+    await seedMessages(harness, [
+      makeUserMessage('m1', 'thread-feedback-unlimited', 'r1', 'start', new Date('2026-05-10T00:00:00Z')),
+      makeAssistantMessage(
+        'hidden-1',
+        'thread-feedback-unlimited',
+        'r1',
+        'Continue the review.',
+        new Date('2026-05-10T00:00:01Z'),
+        { completionResult: { suppressFeedback: true }, iterationFeedback: true },
+      ),
+      makeAssistantMessage(
+        'ordinary',
+        'thread-feedback-unlimited',
+        'r1',
+        'Continue the review.',
+        new Date('2026-05-10T00:00:02Z'),
+      ),
+      makeAssistantMessage(
+        'hidden-2',
+        'thread-feedback-unlimited',
+        'r1',
+        'Another internal nudge.',
+        new Date('2026-05-10T00:00:03Z'),
+        { completionResult: { passed: false } },
+      ),
+      makeAssistantMessage('m2', 'thread-feedback-unlimited', 'r1', 'done', new Date('2026-05-10T00:00:04Z')),
+    ]);
+
+    const session = await harness.session({ resourceId: 'r1', threadId: 'thread-feedback-unlimited' });
+    expect((await session.listMessages()).map(m => m.id)).toEqual(['m1', 'ordinary', 'm2']);
+
+    const memory = await harness._internalTryGetMemoryStorage();
+    if (!memory) throw new Error('test setup expected memory storage');
+    const raw = await memory.listMessages({ threadId: 'thread-feedback-unlimited', resourceId: 'r1', perPage: false });
+    expect(raw.messages.map(message => message.id)).toEqual(['m1', 'hidden-1', 'ordinary', 'hidden-2', 'm2']);
+  });
+
+  it('limit counts contiguous caller-visible messages across hidden rows at the newest edge', async () => {
+    const { harness } = setupHarness();
+    await createHarnessOperatorThreadController(harness).create({
+      resourceId: 'r1',
+      threadId: 'thread-feedback-limit',
+      title: 't',
+    });
+    await seedMessages(harness, [
+      makeAssistantMessage('visible-1', 'thread-feedback-limit', 'r1', 'first', new Date('2026-05-10T00:00:00Z')),
+      makeAssistantMessage('hidden-1', 'thread-feedback-limit', 'r1', 'nudge one', new Date('2026-05-10T00:00:01Z'), {
+        completionResult: { suppressFeedback: true },
+      }),
+      makeAssistantMessage('visible-2', 'thread-feedback-limit', 'r1', 'second', new Date('2026-05-10T00:00:02Z')),
+      makeAssistantMessage('hidden-2', 'thread-feedback-limit', 'r1', 'nudge two', new Date('2026-05-10T00:00:03Z'), {
+        completionResult: { suppressFeedback: true },
+      }),
+      makeAssistantMessage('hidden-3', 'thread-feedback-limit', 'r1', 'nudge three', new Date('2026-05-10T00:00:04Z'), {
+        completionResult: { suppressFeedback: true },
+      }),
+      makeAssistantMessage('hidden-4', 'thread-feedback-limit', 'r1', 'nudge four', new Date('2026-05-10T00:00:05Z'), {
+        completionResult: { suppressFeedback: true },
+      }),
+    ]);
+
+    const session = await harness.session({ resourceId: 'r1', threadId: 'thread-feedback-limit' });
+    expect((await session.listMessages({ limit: 2 })).map(m => m.id)).toEqual(['visible-1', 'visible-2']);
+  });
+
+  it('does not repeat an answer when another recovery note arrives during a recent history read', async () => {
+    const { harness } = setupHarness();
+    try {
+      const session = await harness.session({ resourceId: 'r1', threadId: { fresh: true } });
+      const { threadId } = session;
+      const hidden = { completionResult: { suppressFeedback: true } };
+      await seedMessages(harness, [
+        makeAssistantMessage('answer-a', threadId, 'r1', 'first', new Date(1000)),
+        makeAssistantMessage('answer-b', threadId, 'r1', 'second', new Date(2000)),
+        makeAssistantMessage('note-a', threadId, 'r1', 'retry', new Date(3000), hidden),
+      ]);
+
+      const memory = await harness._internalTryGetMemoryStorage();
+      if (!memory) throw new Error('test setup expected memory storage');
+      const read = memory.listMessages.bind(memory);
+      vi.spyOn(memory, 'listMessages').mockImplementationOnce(async input => {
+        const firstPage = await read(input);
+        await seedMessages(harness, [makeAssistantMessage('note-b', threadId, 'r1', 'retry', new Date(4000), hidden)]);
+        return firstPage;
+      });
+
+      expect((await session.listMessages({ limit: 2 })).map(m => m.id)).toEqual(['answer-a', 'answer-b']);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
+  it('keeps user metadata and passed reports and stops when every remaining row is internal', async () => {
+    const { harness } = setupHarness();
+    try {
+      const session = await harness.session({ resourceId: 'r1', threadId: { fresh: true } });
+      const { threadId } = session;
+      const user = makeUserMessage('user', threadId, 'r1', 'my own feedback', new Date(1000));
+      user.content.metadata = { completionResult: { suppressFeedback: true, passed: false } };
+      await seedMessages(harness, [
+        makeAssistantMessage('hidden', threadId, 'r1', 'retry', new Date(3000), {
+          completionResult: { passed: false },
+        }),
+      ]);
+      expect(await session.listMessages({ limit: 1 })).toEqual([]);
+      expect((await session.getActivityTimeline({ limit: 1 })).entries).toEqual([]);
+
+      await seedMessages(harness, [
+        user,
+        makeAssistantMessage('answer', threadId, 'r1', 'done', new Date(2000), { completionResult: { passed: true } }),
+      ]);
+      expect((await session.listMessages({ limit: 2 })).map(m => m.id)).toEqual(['user', 'answer']);
+    } finally {
+      await harness.shutdown();
+    }
   });
 
   it('filters messages by the session resource when thread ids overlap', async () => {
