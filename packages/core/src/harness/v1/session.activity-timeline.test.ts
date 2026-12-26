@@ -218,50 +218,53 @@ describe('Session.getActivityTimeline() — session wiring (§5.1b.4)', () => {
     }
   });
 
-  it.each(['distinct', 'shared'] as const)(
-    'bounds storage calls across hidden rows with %s timestamps',
-    async timestamps => {
-      const { harness } = setupHarness();
-      const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
-      try {
-        await seed(harness, [
-          ...Array.from({ length: 200 }, (_, i) =>
-            assistantMessage(
-              `hidden-${i}`,
-              session.threadId,
-              'u1',
-              `retry-${i}`,
-              new Date(timestamps === 'shared' ? 1000 : 1000 + i),
-              {
-                completionResult: { suppressFeedback: true },
-              },
-            ),
+  it.each([
+    ['distinct', 200],
+    ['shared', 200],
+    ['distinct', 1200],
+    ['shared', 1200],
+  ] as const)('bounds storage calls across %s timestamps with %i hidden rows', async (timestamps, hiddenCount) => {
+    const { harness } = setupHarness();
+    const session = await harness.session({ resourceId: 'u1', threadId: { fresh: true } });
+    try {
+      await seed(harness, [
+        ...Array.from({ length: hiddenCount }, (_, i) =>
+          assistantMessage(
+            `hidden-${i}`,
+            session.threadId,
+            'u1',
+            `retry-${i}`,
+            new Date(timestamps === 'shared' ? 1000 : 1000 + i),
+            {
+              completionResult: { suppressFeedback: true },
+            },
           ),
-          userMessage('visible-1', session.threadId, 'u1', 'visible answer', new Date(2000)),
-          userMessage('visible-2', session.threadId, 'u1', 'next answer', new Date(3000)),
-        ]);
+        ),
+        userMessage('visible-1', session.threadId, 'u1', 'visible answer', new Date(3000)),
+        userMessage('visible-2', session.threadId, 'u1', 'next answer', new Date(4000)),
+      ]);
 
-        const memory = await harness._internalTryGetMemoryStorage();
-        if (!memory) throw new Error('test setup expected memory storage');
-        const listSpy = vi.spyOn(memory, 'listMessages');
+      const memory = await harness._internalTryGetMemoryStorage();
+      if (!memory) throw new Error('test setup expected memory storage');
+      const listSpy = vi.spyOn(memory, 'listMessages');
 
-        const first = await session.getActivityTimeline({ limit: 1 });
+      const first = await session.getActivityTimeline({ limit: 1 });
 
-        expect(first.entries.map(entry => entry.summary)).toEqual(['visible answer']);
-        expect(first.truncated).toBe(true);
-        expect(listSpy).toHaveBeenCalled();
-        expect(listSpy.mock.calls.length).toBeLessThan(20);
-        for (const [args] of listSpy.mock.calls) {
-          expect(args.includeTotal).toBe(false);
-        }
-        const last = await session.getActivityTimeline({ limit: 1, cursor: first.nextCursor });
-        expect(last.entries.map(entry => entry.summary)).toEqual(['next answer']);
-        expect(last.truncated).toBe(false);
-      } finally {
-        await harness.shutdown();
+      expect(first.entries.map(entry => entry.summary)).toEqual(['visible answer']);
+      expect(first.truncated).toBe(true);
+      expect(listSpy).toHaveBeenCalled();
+      expect(listSpy.mock.calls.length).toBeLessThan(20);
+      for (const [args] of listSpy.mock.calls) {
+        expect(args.includeTotal).toBe(false);
+        expect(args.perPage).toBeLessThanOrEqual(501);
       }
-    },
-  );
+      const last = await session.getActivityTimeline({ limit: 1, cursor: first.nextCursor });
+      expect(last.entries.map(entry => entry.summary)).toEqual(['next answer']);
+      expect(last.truncated).toBe(false);
+    } finally {
+      await harness.shutdown();
+    }
+  });
 
   it('completes tied visible entries after crossing hidden rows, then continues beyond that timestamp', async () => {
     const { harness } = setupHarness();
