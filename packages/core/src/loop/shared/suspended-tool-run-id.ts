@@ -96,6 +96,8 @@ function candidateFromEntry(
     (typeof value.delegatedRunId === 'string' && value.delegatedRunId.length > 0) ||
     (!fromMetadata &&
       type === 'suspension' &&
+      typeof value.originRunId === 'string' &&
+      value.originRunId.length > 0 &&
       typeof value.runId === 'string' &&
       value.runId.length > 0 &&
       value.runId !== value.originRunId);
@@ -209,7 +211,8 @@ export function resolveFrameworkSuspendedToolIdentity({
       candidate =>
         candidate.toolName === toolName &&
         (!expectedType || candidate.type === expectedType) &&
-        (!requireDelegatedRunId || candidate.hasDelegatedRunId) &&
+        (!requireDelegatedRunId ||
+          (candidate.hasDelegatedRunId && (!expectedOriginRunId || candidate.runId !== expectedOriginRunId))) &&
         (!expectedOriginRunId || !candidate.originRunId || candidate.originRunId === expectedOriginRunId),
     ),
   );

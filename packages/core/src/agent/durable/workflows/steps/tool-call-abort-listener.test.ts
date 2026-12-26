@@ -1878,13 +1878,6 @@ describe('durable tool-call remote abort listener', () => {
                 throw new RunFenceConflictError(fence, 'saveMessages');
               },
             },
-            fenceMappingTool: {
-              id: 'fenceMappingTool',
-              execute: async () => ({ ok: true }),
-              toModelOutput: () => {
-                throw new RunFenceConflictError(fence, 'mapOutput');
-              },
-            },
           },
           model: {},
           saveQueueManager: {},
@@ -2083,7 +2076,8 @@ describe('durable tool-call remote abort listener', () => {
               args: {
                 ...bgDelArgs,
                 suspendedToolCallId: 'call-bg-delegated',
-                suspendedToolRunId: 'outer-bg-parent',
+                // Supply the child delegatedRunId (matching auto-resume-system-message prompt):
+                suspendedToolRunId: 'inner-bg-child-run',
                 resumeData: { approved: 'bg-yes' },
               },
             },
@@ -2101,10 +2095,217 @@ describe('durable tool-call remote abort listener', () => {
             [PUBSUB_SYMBOL]: pubsub,
           });
           expect(bgDelOut.result).toBe('resumed-bg-child-ok');
+          expect(bgDelOut.resumeTargetToolCallId).toBe('call-bg-delegated');
           expect(bgChildCalls).toHaveLength(1);
           expect(bgChildCalls[0].args.suspendedToolRunId).toBe('inner-bg-child-run');
           expect(bgChildCalls[0].ctx.suspendedToolRunId).toBe('inner-bg-child-run');
           expect(bgChildCalls[0].ctx.resumeData).toEqual({ approved: 'bg-yes' });
+
+          // 10) Awaited background task throwing RunFenceConflictError must persist error.id,
+          //     suppress tool-error chunk/history writes, and rethrow the fence error (no retry).
+          let bgFenceAttempts = 0;
+          const bgFenceList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          bgFenceList.add(
+            {
+              id: 'msg-bg-fence',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: { state: 'call', toolCallId: 'call-bg-fence', toolName: 'bgFenceTool', args: {} },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          const bgFenceTool = makeCoreTool(
+            createTool({
+              id: 'bgFenceTool',
+              description: 'Awaited bg tool that hits RunFenceConflictError',
+              execute: async () => {
+                bgFenceAttempts += 1;
+                throw new RunFenceConflictError(fence, 'bgWrite');
+              },
+            }),
+            { name: 'bgFenceTool', model: undefined },
+          ) as any;
+          bgFenceTool.backgroundConfig = { enabled: true, defaultDisposition: 'awaited', maxRetries: 2 };
+          globalRunRegistry.set(
+            RUN_ID,
+            {
+              runtimeBindingId: 'binding-bg-fence',
+              messageList: bgFenceList,
+              backgroundTaskManager: bgMgr,
+              backgroundTasksConfig: { enabled: true },
+              saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+              tools: { bgFenceTool },
+              model: {},
+              outputProcessors: [],
+              processorStates: new Map(),
+            } as unknown as RunRegistryEntry,
+            bgMastra,
+          );
+          await expect(
+            (step as any).execute({
+              inputData: { toolCallId: 'call-bg-fence', toolName: 'bgFenceTool', args: {} },
+              suspend: vi.fn(),
+              mastra: bgMastra,
+              requestContext: new Map(),
+              getInitData: () => ({
+                runId: RUN_ID,
+                runtimeBindingId: 'binding-bg-fence',
+                agentId: 'agent-1',
+                options: { requireToolApproval: false },
+                state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+              }),
+              getState: async () => ({}),
+              [PUBSUB_SYMBOL]: pubsub,
+            }),
+          ).rejects.toMatchObject({ id: 'STORAGE_RUN_FENCE_CONFLICT' });
+          expect(bgFenceAttempts).toBe(1);
+          // onResult must have suppressed writing a tool-error into messageList:
+          const bgFencePart = bgFenceList.get.all
+            .db()
+            .find(m => m.id === 'msg-bg-fence')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(bgFencePart?.toolInvocation?.state).toBe('call');
+
+          // 11) Resumable workflow-* tool with outer-only suspendedTools (no delegatedRunId)
+          //     fails closed with DurableResumeValidationError without removing original metadata,
+          //     while authenticated workflow-* resume(undefined) resolves suspendedToolRunId.
+          const wfArgs = { inputData: { step: 1 } };
+          const wfDigest = createToolCallIdentityDigest({
+            toolCallId: 'call-wf-outer-only',
+            toolName: 'workflow-child',
+            args: wfArgs,
+          });
+          const wfList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          wfList.add(
+            {
+              id: 'msg-wf-outer-only',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                metadata: {
+                  suspendedTools: {
+                    'call-wf-outer-only': {
+                      version: 1,
+                      originRunId: RUN_ID,
+                      runId: RUN_ID,
+                      iterationCount: 0,
+                      stepId: 'durable-tool-call',
+                      toolCallId: 'call-wf-outer-only',
+                      toolName: 'workflow-child',
+                      identityDigest: wfDigest,
+                      type: 'suspension',
+                    },
+                  },
+                },
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-wf-outer-only',
+                      toolName: 'workflow-child',
+                      args: wfArgs,
+                    },
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          const wfCalls: any[] = [];
+          globalRunRegistry.set(RUN_ID, {
+            runtimeBindingId: 'binding-wf-delegated',
+            messageList: wfList,
+            saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+            tools: {
+              'workflow-child': {
+                id: 'workflow-child',
+                execute: async (received: any) => {
+                  wfCalls.push(received);
+                  return 'wf-resumed-ok';
+                },
+              },
+            },
+            model: {},
+            outputProcessors: [],
+            processorStates: new Map(),
+          } as unknown as RunRegistryEntry);
+          const wfOuterOnlyOut = await (step as any).execute({
+            inputData: { toolCallId: 'call-wf-outer-only', toolName: 'workflow-child', args: wfArgs },
+            resumeData: undefined,
+            suspendData: {
+              version: 1,
+              type: 'suspension',
+              originRunId: RUN_ID,
+              runId: RUN_ID,
+              iterationCount: 0,
+              stepId: 'durable-tool-call',
+              toolCallId: 'call-wf-outer-only',
+              toolName: 'workflow-child',
+              args: wfArgs,
+              identityDigest: wfDigest,
+            },
+            suspend: vi.fn(),
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-wf-delegated',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          expect(wfOuterOnlyOut.error?.name).toBe('DurableResumeValidationError');
+          expect(wfCalls).toHaveLength(0);
+          expect(
+            (wfList.get.all.db().find(m => m.id === 'msg-wf-outer-only')?.content.metadata as any)?.suspendedTools?.[
+              'call-wf-outer-only'
+            ],
+          ).toBeDefined();
+
+          const wfUndefOut = await (step as any).execute({
+            inputData: { toolCallId: 'call-wf-outer-only', toolName: 'workflow-child', args: wfArgs },
+            resumeData: undefined,
+            suspendData: {
+              version: 1,
+              type: 'suspension',
+              originRunId: RUN_ID,
+              runId: RUN_ID,
+              suspendedToolRunId: 'inner-wf-child-run',
+              iterationCount: 0,
+              stepId: 'durable-tool-call',
+              toolCallId: 'call-wf-outer-only',
+              toolName: 'workflow-child',
+              args: wfArgs,
+              identityDigest: wfDigest,
+            },
+            suspend: vi.fn(),
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-wf-delegated',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          expect(wfUndefOut.error).toBeUndefined();
+          expect(wfUndefOut.result).toBe('wf-resumed-ok');
+          expect(wfCalls).toHaveLength(1);
+          expect(wfCalls[0].suspendedToolRunId).toBe('inner-wf-child-run');
         } finally {
           globalRunRegistry.delete(RUN_ID, bgMastra);
           await bgMgr.shutdown();

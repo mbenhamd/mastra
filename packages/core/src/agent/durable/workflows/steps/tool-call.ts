@@ -1958,12 +1958,17 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         suspendRecord.toolCallId === metadataToolCallId &&
         suspendRecord.toolName === toolName;
       // Owner decision 2026-12-18 (PF-11637): the model's run id is optional evidence, as upstream and
-      // the plain loop step treat it. Supplied, it must match the stored suspension. Absent, only a
-      // `suspension` record whose own run ids agree qualifies, never an approval: consent stays boundary-only.
+      // the plain loop step treat it. Supplied, it must match the stored suspension (either its outer
+      // run ID or its persisted `delegatedRunId`, which `auto-resume-system-message` exposes to the model).
+      // Absent, only a `suspension` record whose own run ids agree qualifies, never an approval: consent stays boundary-only.
       const hasMatchingFreshTurnRunId =
         suppliedSuspendedToolRunId !== undefined
-          ? suspendRecord?.originRunId === suppliedSuspendedToolRunId &&
-            suspendRecord.runId === suppliedSuspendedToolRunId
+          ? (suspendRecord?.originRunId === suppliedSuspendedToolRunId &&
+              suspendRecord.runId === suppliedSuspendedToolRunId) ||
+            (typeof suspendRecord?.delegatedRunId === 'string' &&
+              suspendRecord.delegatedRunId.length > 0 &&
+              suspendRecord.originRunId === suspendRecord.runId &&
+              suspendRecord.delegatedRunId === suppliedSuspendedToolRunId)
           : suspensionType === 'suspension' &&
             typeof suspendRecord?.runId === 'string' &&
             suspendRecord.runId.length > 0 &&
@@ -3922,10 +3927,15 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                       ? { ...taskArgs, suspendedToolRunId: effectiveBgSuspendedToolRunId }
                       : taskArgs;
                   const effectiveBgResumeContext =
-                    taskContext?.resumeData !== undefined
+                    taskContext?.resumeData !== undefined || taskContext?.suspendPayload !== undefined
                       ? { resumeData: taskContext.resumeData, suspendPayload: taskContext.suspendPayload }
                       : isResumingFromSuspension || isDelegatedApprovalResume
-                        ? { resumeData }
+                        ? {
+                            resumeData,
+                            ...(suspendRecord?.suspendPayload !== undefined
+                              ? { suspendPayload: suspendRecord.suspendPayload }
+                              : {}),
+                          }
                         : {};
                   return tool.execute!(effectiveBgTaskArgs, {
                     ...toolOptions,
@@ -4003,9 +4013,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           onChunk: (chunk: any) => {
             if (!pubsub) return;
             if (
-              info.disposition === 'awaited' &&
-              abortedInExecutionSuspend &&
-              chunk.type === 'background-task-failed'
+              chunk.type === 'background-task-failed' &&
+              ((info.disposition === 'awaited' && abortedInExecutionSuspend) ||
+                isExecutionFenceError(chunk.payload?.error))
             ) {
               return;
             }
@@ -4092,7 +4102,10 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           },
 
           onResult: async (params: any) => {
-            if (info.disposition === 'awaited' && abortedInExecutionSuspend && params.status === 'failed') {
+            if (
+              params.status === 'failed' &&
+              ((info.disposition === 'awaited' && abortedInExecutionSuspend) || isExecutionFenceError(params.error))
+            ) {
               resolveReconciliation({});
               return;
             }
@@ -4298,6 +4311,14 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           const liveRunReason = getRunAbortSignal()?.reason;
           if (isExecutionFenceError(liveRunReason)) throw liveRunReason;
         };
+        const throwPersistedFenceError = (
+          taskError: { id?: string; name?: string; message?: string } | undefined,
+        ): never => {
+          const fenceErr = new Error(taskError?.message ?? 'Background task execution fenced');
+          (fenceErr as { id?: string }).id = taskError?.id;
+          fenceErr.name = taskError?.name ?? 'RunFenceConflictError';
+          throw fenceErr;
+        };
         if (bgOutcome.disposition === 'awaited') {
           let completedTask: Awaited<ReturnType<typeof bgOutcome.waitForCompletion>>;
           try {
@@ -4305,6 +4326,15 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           } catch (error) {
             if (isExecutionFenceError(error)) throw error;
             throwIfExecutionFenceAbort();
+            // A fence failure may have persisted between polls right before an abort rejected
+            // `waitForCompletion`; inspect the stored task so ownership loss is never downgraded.
+            const storedTask =
+              typeof bgManager?.getTask === 'function'
+                ? await bgManager.getTask(bgOutcome.taskId).catch(() => undefined)
+                : undefined;
+            if (storedTask?.status === 'failed' && isExecutionFenceError(storedTask.error)) {
+              throwPersistedFenceError(storedTask.error);
+            }
             const liveSig = getRunAbortSignal();
             const abortedWait =
               (toolAbortSignal?.aborted && error === toolAbortSignal.reason) ||
@@ -4315,6 +4345,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             return {
               ...typedInput,
               args: cleanedArgs,
+              ...resumeTarget,
               result: TOOL_ABORT_NOTICE,
               aborted: true,
               ...(approvalGrant ?? {}),
@@ -4342,6 +4373,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                 return {
                   ...typedInput,
                   args: cleanedArgs,
+                  ...resumeTarget,
                   result: TOOL_ABORT_NOTICE,
                   aborted: true,
                   ...(approvalGrant ?? {}),
@@ -4360,6 +4392,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                   return {
                     ...typedInput,
                     args: cleanedArgs,
+                    ...resumeTarget,
                     result: TOOL_ABORT_NOTICE,
                     aborted: true,
                     ...(approvalGrant ?? {}),
@@ -4373,16 +4406,14 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             return {
               ...typedInput,
               args: cleanedArgs,
+              ...resumeTarget,
               result: bgOutcome.placeholder,
               providerMetadata: backgroundResultMetadata(bgOutcome.taskId, 'running'),
               ...(approvalGrant ?? {}),
             };
           }
           if (completedTask.status === 'failed' && isExecutionFenceError(completedTask.error)) {
-            const fenceErr = new Error(completedTask.error?.message ?? 'Background task execution fenced');
-            (fenceErr as { id?: string }).id = completedTask.error?.id;
-            fenceErr.name = completedTask.error?.name ?? 'RunFenceConflictError';
-            throw fenceErr;
+            throwPersistedFenceError(completedTask.error);
           }
           if (
             (completedTask.status === 'failed' || completedTask.status === 'cancelled') &&
@@ -4393,6 +4424,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
             return {
               ...typedInput,
               args: cleanedArgs,
+              ...resumeTarget,
               result: TOOL_ABORT_NOTICE,
               aborted: true,
               ...(approvalGrant ?? {}),
@@ -4421,6 +4453,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           return {
             ...typedInput,
             args: cleanedArgs,
+            ...resumeTarget,
             // Upstream #27482: normalize a void result to null like executeToolCall does, so the loop continues.
             result: completedTask.result === undefined ? null : storedToolResult(completedTask.result),
             providerMetadata: withToolResultStatusProviderMetadata({
@@ -4467,6 +4500,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           return {
             ...typedInput,
             args: cleanedArgs,
+            ...resumeTarget,
             result: bgOutcome.placeholder,
             providerMetadata: backgroundResultMetadata(bgOutcome.taskId, 'running'),
             ...(approvalGrant ?? {}),
@@ -4477,6 +4511,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         return {
           ...typedInput,
           args: cleanedArgs,
+          ...resumeTarget,
           result: bgOutcome.placeholder,
           providerMetadata: backgroundResultMetadata(bgOutcome.taskId, 'running'),
           // Fork (PF-4402): an in-tool approval resume must keep its grant on

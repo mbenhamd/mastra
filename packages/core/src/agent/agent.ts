@@ -9452,7 +9452,9 @@ export class Agent<
               // Use a unique runId for every fresh workflow delegation. Only a run ID
               // resolved by the framework from persisted suspension state may select an
               // existing run; model-authored arguments never control run identity.
-              const shouldResumeWorkflow = resumeData !== undefined && !!suspendedToolRunId;
+              // Resume whenever the framework resolved an authenticated suspended run ID
+              // (including `resume(runId, undefined)`), matching `shouldResumeSubAgent`.
+              const shouldResumeWorkflow = !!suspendedToolRunId;
               runIdToUse = shouldResumeWorkflow ? suspendedToolRunId : globalThis.crypto.randomUUID();
               this.logger.debug('Executing workflow as tool', {
                 agent: this.name,
