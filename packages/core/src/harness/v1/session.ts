@@ -144,7 +144,11 @@ import type { Workspace } from '../../workspace';
 
 // §5.1 stable-hash canonicalization (centralized in ./canonical-json). Admission hashing here
 // always validates caller-reachable input, so the checked variant is bound to the local name.
-import { ACTIVITY_TIMELINE_MAX_LIMIT, activityTimelineMessageReadBound, buildActivityTimeline } from './activity-timeline';
+import {
+  ACTIVITY_TIMELINE_MAX_LIMIT,
+  activityTimelineMessageReadBound,
+  buildActivityTimeline,
+} from './activity-timeline';
 import type { ActivityTimelineSessionInput } from './activity-timeline';
 import { assertJsonValue, jsonValuesEqual, sha256CanonicalJsonChecked as sha256CanonicalJson } from './canonical-json';
 // §5.1k / §6.4 plan-task session operations (TM-3/TM-4): the live session is the
