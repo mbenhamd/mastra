@@ -2736,6 +2736,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
               }
             };
 
+            let bgTaskSuspended = false;
             return {
               // Fork: lets the manager run a queued awaited nested dispatch inline
               // when its own ancestor holds the saturated reservation.
@@ -2748,11 +2749,17 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     abortSignal?: AbortSignal;
                     onProgress?: (chunk: BackgroundTaskProgressChunk) => Promise<void>;
                     suspend?: (data?: unknown, options?: SuspendOptions) => Promise<void>;
+                    isResume?: boolean;
                     resumeData?: unknown;
                     suspendedToolRunId?: string;
                     suspendPayload?: unknown;
                   },
                 ) => {
+                  const isBgTaskResume =
+                    bgTaskSuspended ||
+                    opts?.isResume === true ||
+                    opts?.resumeData !== undefined ||
+                    opts?.suspendPayload !== undefined;
                   if (typeof onBeforeToolExecution === 'function') {
                     let attemptDecision: 'allow' | 'deny' | void;
                     try {
@@ -2764,7 +2771,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                         // even when this attempt itself carries no resumeData —
                         // e.g. an approved call dispatched into background
                         // execution for the first time.
-                        isResume: isAnyResume || opts?.resumeData !== undefined,
+                        isResume: isAnyResume || isBgTaskResume,
                         policyDecision: toolPermissionPolicy,
                       });
                     } catch {
@@ -2791,6 +2798,15 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                       );
                     }
                   }
+                  const effectiveBgSuspendedToolRunId =
+                    opts?.suspendedToolRunId ?? (!isBgTaskResume ? toolOptions.suspendedToolRunId : undefined);
+                  const effectiveBgArgs =
+                    effectiveBgSuspendedToolRunId && bgArgs && typeof bgArgs === 'object'
+                      ? { ...bgArgs, suspendedToolRunId: effectiveBgSuspendedToolRunId }
+                      : bgArgs;
+                  const effectiveBgResumeContext = isBgTaskResume
+                    ? { resumeData: opts?.resumeData, suspendPayload: opts?.suspendPayload }
+                    : {};
                   // Override the agent loop's `suspend`/`resumeData` (which
                   // would suspend the AGENT run via tool-call-approval) with
                   // the bg-task workflow's, so calling `suspend()` from the
@@ -2801,7 +2817,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
                     abortSignal: opts?.abortSignal ?? options?.abortSignal,
                     execute: background =>
-                      resolvedTool.execute!(bgArgs, {
+                      resolvedTool.execute!(effectiveBgArgs, {
                         ...toolOptions,
                         isBackgroundTask: true,
                         background,
@@ -2812,16 +2828,16 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                           invocationKind: isAgentTool ? 'agent' : 'tool',
                           disposition: info.disposition === 'awaited' ? 'awaited' : 'deferred',
                         },
-                        ...(opts?.resumeData !== undefined
-                          ? { resumeData: opts.resumeData, suspendPayload: opts.suspendPayload }
-                          : {}),
+                        ...effectiveBgResumeContext,
                         // Framework-resolved delegated run id recovered from persisted
                         // suspension state (#23739) — never the model-authored one.
-                        suspendedToolRunId: opts?.suspendedToolRunId,
+                        suspendedToolRunId: effectiveBgSuspendedToolRunId,
                         suspend: async (data?: unknown, options?: SuspendOptions) => {
                           await toolOptions.suspend?.(data, options);
                           parentStepSuspended = true;
-                          return opts?.suspend?.(data, options);
+                          const suspendResult = await opts?.suspend?.(data, options);
+                          if (opts?.suspend) bgTaskSuspended = true;
+                          return suspendResult;
                         },
                         outputWriter: async (chunk: any) => {
                           await opts?.onProgress?.(chunk);
@@ -2985,6 +3001,7 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
                     args: verifiedApprovedArgs ?? args,
                     messageList,
                     approvalGrant: approvalGrant as Record<string, unknown> | undefined,
+                    resumeTargetToolCallId,
                     baseProviderMetadata,
                     transformForTranscript: async result => {
                       const transformCarrier = await applyToolPayloadTransformToChunk(

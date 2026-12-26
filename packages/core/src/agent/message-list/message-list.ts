@@ -2627,18 +2627,20 @@ export class MessageList {
   public updateToolInvocation(
     inputPart: Extract<MastraMessagePart, { type: 'tool-invocation' }>,
     metadata?: Record<string, unknown>,
-    options?: { replaceArgs?: boolean },
+    options?: { replaceArgs?: boolean; messageId?: string },
   ): boolean {
     if (!inputPart.toolInvocation?.toolCallId) {
       return false;
     }
     const toolCallId = inputPart.toolInvocation.toolCallId;
+    const targetMessageId = options?.messageId;
 
     // Pass 1: exact toolCallId match. Covers client tools and well-behaved
     // providers where the call and result share an id.
     for (let m = this.messages.length - 1; m >= 0; m--) {
       const msg = this.messages[m]!;
       if (msg.role !== 'assistant' || !msg.content?.parts) continue;
+      if (targetMessageId !== undefined && msg.id !== targetMessageId) continue;
 
       for (let i = 0; i < msg.content.parts.length; i++) {
         const part = msg.content.parts[i];
@@ -2647,6 +2649,13 @@ export class MessageList {
           return true;
         }
       }
+    }
+
+    if (targetMessageId !== undefined) {
+      this.logger?.warn(
+        `updateToolInvocation: no matching tool call found for toolCallId=${toolCallId} in messageId=${targetMessageId}`,
+      );
+      return false;
     }
 
     // Pass 2 (fallback): some providers (e.g. @ai-sdk/google `file_search`

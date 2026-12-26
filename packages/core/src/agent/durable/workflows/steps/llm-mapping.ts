@@ -45,6 +45,7 @@ import type {
 import { leavesOutputProcessorsToCaller } from '../../utils/call-output-processors';
 import { rebuildRunToolsFromMastra, resolveRuntimeDependencies } from '../../utils/resolve-runtime';
 import { readMessageListState, storeMessageListState } from '../shared/message-list-state';
+import { retireToolMetadataEntries } from '../shared/retire-tool-metadata';
 import { loadRunConstants } from '../shared/run-constants';
 import { responseRecordSchema } from '../shared/schemas';
 import { toolCallsRunSideBySide } from '../shared/tool-call-concurrency';
@@ -160,7 +161,14 @@ export function createDurableLLMMappingStep() {
         }
         registryEntry = getReusableRunRegistryEntry(_runId, durableInitData.runtimeBindingId, mastra);
       }
-      const terminalBackgroundParts = new Map<string, { restore: (list: MessageList) => void; taskId: string }>();
+      const terminalBackgroundParts = new Map<
+        string,
+        {
+          restore: (list: MessageList) => void;
+          restoreAs: (list: MessageList, targetToolCallId: string, targetMessageId?: string) => void;
+          taskId: string;
+        }
+      >();
       const captureTerminalBackgroundParts = () => {
         for (const message of registryEntry?.messageList?.get.all.db() ?? []) {
           for (const part of message.content.parts) {
@@ -184,16 +192,39 @@ export function createDurableLLMMappingStep() {
                     ?.backgroundTask?.status === 'running',
               )
             ) {
-              const toolCallId = part.toolInvocation.toolCallId;
+              const capturedToolCallId = part.toolInvocation.toolCallId;
+              const capturedMessageId = message.id;
               const backgroundTaskEntry = (
                 message.content.metadata?.backgroundTasks as Record<string, unknown> | undefined
-              )?.[toolCallId];
-              terminalBackgroundParts.set(toolCallId, {
+              )?.[capturedToolCallId];
+              terminalBackgroundParts.set(capturedToolCallId, {
                 restore: list => {
-                  list.updateToolInvocation(part, {
-                    mode: 'stream',
-                    ...(backgroundTaskEntry ? { backgroundTasks: { [toolCallId]: backgroundTaskEntry } } : {}),
-                  });
+                  list.updateToolInvocation(
+                    part,
+                    {
+                      mode: 'stream',
+                      ...(backgroundTaskEntry
+                        ? { backgroundTasks: { [capturedToolCallId]: backgroundTaskEntry } }
+                        : {}),
+                    },
+                    capturedMessageId !== undefined ? { messageId: capturedMessageId } : undefined,
+                  );
+                },
+                restoreAs: (list, targetToolCallId, targetMessageId) => {
+                  list.updateToolInvocation(
+                    {
+                      ...part,
+                      toolInvocation: {
+                        ...part.toolInvocation,
+                        toolCallId: targetToolCallId,
+                      },
+                    },
+                    {
+                      mode: 'stream',
+                      ...(backgroundTaskEntry ? { backgroundTasks: { [targetToolCallId]: backgroundTaskEntry } } : {}),
+                    },
+                    targetMessageId !== undefined ? { messageId: targetMessageId } : undefined,
+                  );
                 },
                 taskId: backgroundTask.taskId as string,
               });
@@ -213,6 +244,17 @@ export function createDurableLLMMappingStep() {
           resourceId: state.resourceId,
         })
       ).deserialize(snapshot);
+      // Deserializing the pre-tool snapshot can resurrect suspendedTools / pendingToolApprovals
+      // that an authenticated tool-call resume/decline already retired. Re-apply those retirements
+      // before restoring terminal background results or committing step outputs.
+      for (const toolResult of toolResults) {
+        for (const retired of toolResult.retiredToolMetadata ?? []) {
+          const { changedMessages } = retireToolMetadataEntries(messageList, retired);
+          for (const changed of changedMessages) {
+            messageList.markForResave(changed);
+          }
+        }
+      }
       for (const { restore } of terminalBackgroundParts.values()) {
         restore(messageList);
       }
@@ -344,6 +386,37 @@ export function createDurableLLMMappingStep() {
         }
       }
 
+      const restoreTerminalBackgroundResult = (
+        toolResult: DurableToolCallOutput,
+        backgroundTask: { taskId?: string; status?: string } | undefined,
+      ): boolean => {
+        if (backgroundTask?.status !== 'running' || !backgroundTask.taskId) return false;
+        captureTerminalBackgroundParts();
+        const primary = terminalBackgroundParts.get(toolResult.toolCallId);
+        const matchingPrimary = primary?.taskId === backgroundTask.taskId ? primary : undefined;
+        const targetId =
+          toolResult.resumeTargetToolCallId && toolResult.resumeTargetToolCallId !== toolResult.toolCallId
+            ? toolResult.resumeTargetToolCallId
+            : undefined;
+        const target = targetId ? terminalBackgroundParts.get(targetId) : undefined;
+        const matchingTarget = target?.taskId === backgroundTask.taskId ? target : undefined;
+        if (!matchingPrimary && !matchingTarget) return false;
+
+        if (matchingPrimary) {
+          matchingPrimary.restore(messageList);
+        } else if (matchingTarget) {
+          matchingTarget.restoreAs(messageList, toolResult.toolCallId);
+        }
+        if (targetId) {
+          if (matchingTarget) {
+            matchingTarget.restore(messageList);
+          } else if (matchingPrimary) {
+            matchingPrimary.restoreAs(messageList, targetId, toolResult.resumeTargetMessageId);
+          }
+        }
+        return true;
+      };
+
       if (toolResults.length > 0) {
         const runStopped = toolResults.some(result => result.deadlineTimeout || result.runAborted);
         for (const toolResult of toolResults) {
@@ -352,16 +425,7 @@ export function createDurableLLMMappingStep() {
               | { mastra?: { backgroundTask?: { taskId?: string; status?: string } } }
               | undefined
           )?.mastra?.backgroundTask;
-          captureTerminalBackgroundParts();
-          const terminalPart = terminalBackgroundParts.get(toolResult.toolCallId);
-          if (backgroundTask?.status === 'running' && terminalPart && terminalPart.taskId === backgroundTask.taskId) {
-            terminalPart.restore(messageList);
-            if (toolResult.resumeTargetToolCallId && toolResult.resumeTargetToolCallId !== toolResult.toolCallId) {
-              const targetPart = terminalBackgroundParts.get(toolResult.resumeTargetToolCallId);
-              if (targetPart && targetPart.taskId === backgroundTask.taskId) {
-                targetPart.restore(messageList);
-              }
-            }
+          if (restoreTerminalBackgroundResult(toolResult, backgroundTask)) {
             continue;
           }
           if (toolResult.mappingError) {
@@ -483,16 +547,7 @@ export function createDurableLLMMappingStep() {
           }
 
           // A mapper may have yielded while a background result settled.
-          captureTerminalBackgroundParts();
-          const settledPart = terminalBackgroundParts.get(toolResult.toolCallId);
-          if (backgroundTask?.status === 'running' && settledPart && settledPart.taskId === backgroundTask.taskId) {
-            settledPart.restore(messageList);
-            if (toolResult.resumeTargetToolCallId && toolResult.resumeTargetToolCallId !== toolResult.toolCallId) {
-              const targetPart = terminalBackgroundParts.get(toolResult.resumeTargetToolCallId);
-              if (targetPart && targetPart.taskId === backgroundTask.taskId) {
-                targetPart.restore(messageList);
-              }
-            }
+          if (restoreTerminalBackgroundResult(toolResult, backgroundTask)) {
             continue;
           }
 

@@ -199,19 +199,25 @@ export function buildBackgroundTaskWorkflow(manager: BackgroundTaskManager) {
         if (current?.status !== 'running' || current.ownerId !== manager.ownerId) {
           return { taskId, done: true };
         }
-        // Agent-as-tool delegations carry the nested sub-agent's runId in
-        // `suspendOptions.runId` (with `isAgentSuspend: true`), never in the
-        // suspend payload. The resume path below restores it from the step's
-        // persisted `suspendData.suspendedToolRunId`, so bridge it into the
-        // engine suspend data here. Keep the user-facing `suspendPayload`
-        // stored by the manager untouched — this only augments the internal snapshot.
-        const agentRunId =
-          suspendOptions?.isAgentSuspend && typeof suspendOptions.runId === 'string' ? suspendOptions.runId : undefined;
-        const engineData = !agentRunId
+        // Agent-as-tool and workflow-as-tool delegations carry the nested child's
+        // runId in `suspendOptions.runId` (sub-agents also set `isAgentSuspend: true`;
+        // workflow wrappers pass `runId` without that flag), never in the suspend
+        // payload. The resume path below restores it from the step's persisted
+        // `suspendData.suspendedToolRunId`, so bridge it into the engine suspend
+        // data here. Keep the user-facing `suspendPayload` stored by the manager
+        // untouched — this only augments the internal snapshot.
+        const delegatedRunId =
+          (suspendOptions?.isAgentSuspend || task.toolName.startsWith('workflow-')) &&
+          typeof suspendOptions?.runId === 'string' &&
+          suspendOptions.runId.length > 0 &&
+          suspendOptions.runId !== taskId
+            ? suspendOptions.runId
+            : undefined;
+        const engineData = !delegatedRunId
           ? data
           : data && typeof data === 'object'
-            ? { ...(data as Record<string, unknown>), suspendedToolRunId: agentRunId }
-            : { suspendedToolRunId: agentRunId };
+            ? { ...(data as Record<string, unknown>), suspendedToolRunId: delegatedRunId }
+            : { suspendedToolRunId: delegatedRunId };
         // Named by the attempt this step started (its claim's owner and
         // `startedAt`). Crash recovery restores only a suspension saved by the
         // attempt the task still names, so an answered or superseded one is

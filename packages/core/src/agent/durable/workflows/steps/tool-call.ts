@@ -160,6 +160,7 @@ import type {
   DurableAgenticWorkflowInput,
   DurableToolCallOutput,
   DurableLLMStepOutput,
+  RetiredToolMetadataEntry,
   SerializableDurableOptions,
   SerializableToolMetadata,
   AgentSuspendedEventData,
@@ -195,6 +196,7 @@ import {
 } from '../shared/background-results';
 import { calculateAccumulatedUsage, carriedSpanClocks } from '../shared/iteration-state';
 import { readMessageListState } from '../shared/message-list-state';
+import { retireToolMetadataEntries } from '../shared/retire-tool-metadata';
 import { loadRunConstants } from '../shared/run-constants';
 import { responseRecordSchema } from '../shared/schemas';
 import type { AccumulatedUsage, BaseIterationState } from '../shared/schemas';
@@ -258,8 +260,20 @@ const serializedErrorSchema = z.object({
     .optional(),
 });
 
+const retiredToolMetadataSchema = z.object({
+  type: z.enum(['suspension', 'approval']),
+  toolCallId: z.string().optional(),
+  toolName: z.string(),
+  runId: z.string().optional(),
+  originRunId: z.string().optional(),
+  delegatedRunId: z.string().optional(),
+  identityDigest: z.string().optional(),
+});
+
 const durableToolCallOutputSchema = durableToolCallInputSchema.extend({
   resumeTargetToolCallId: z.string().optional(),
+  resumeTargetMessageId: z.string().optional(),
+  retiredToolMetadata: z.array(retiredToolMetadataSchema).optional(),
   result: z.any().optional(),
   serverExecuted: z.boolean().optional(),
   // This call wrote a tripwire part to the run's produced thread stream (set by withExecutionFence)
@@ -1891,7 +1905,9 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
       // A model-generated resume happens in a new workflow run, so its workflow
       // suspendData cannot authenticate the earlier call. Read only the exact original
       // call ID from persisted assistant metadata; never fall back by tool name.
-      const getStoredSuspendRecord = (originalToolCallId: string): Record<string, unknown> | undefined => {
+      const getStoredSuspendRecordEntry = (
+        originalToolCallId: string,
+      ): { record: Record<string, unknown>; messageId?: string } | undefined => {
         if (!messageList) return undefined;
         const assistantMessages = [...messageList.get.all.db()]
           .reverse()
@@ -1904,7 +1920,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           for (const metadataKey of ['pendingToolApprovals', 'suspendedTools'] as const) {
             const entry = metadata?.[metadataKey]?.[originalToolCallId];
             if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-              return entry as Record<string, unknown>;
+              return { record: entry as Record<string, unknown>, messageId: message.id };
             }
           }
 
@@ -1918,7 +1934,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
           });
           const partData = part && 'data' in part ? part.data : undefined;
           if (partData && typeof partData === 'object' && !Array.isArray(partData)) {
-            return partData as Record<string, unknown>;
+            return { record: partData as Record<string, unknown>, messageId: message.id };
           }
         }
         return undefined;
@@ -1939,15 +1955,18 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         workflowResumeData === undefined &&
         workflowSuspendRecord === undefined &&
         !modelClaimedSuspendedIdentity &&
-        getStoredSuspendRecord(toolCallId) === undefined &&
+        getStoredSuspendRecordEntry(toolCallId) === undefined &&
         parseToolApprovalDecision(resumeDataFromArgs) === undefined
       ) {
         resumeDataFromArgs = undefined;
         resumeData = undefined;
         isFreshTurnResume = false;
       }
-      const storedSuspendRecord =
-        isFreshTurnResume && suspendedToolCallId ? getStoredSuspendRecord(suspendedToolCallId) : undefined;
+      const storedSuspendEntry =
+        isFreshTurnResume && suspendedToolCallId ? getStoredSuspendRecordEntry(suspendedToolCallId) : undefined;
+      const storedSuspendRecord = storedSuspendEntry?.record;
+      const resumeTargetMessageId =
+        isFreshTurnResume && metadataToolCallId !== toolCallId ? storedSuspendEntry?.messageId : undefined;
       const suspendRecord = isFreshTurnResume ? storedSuspendRecord : workflowSuspendRecord;
       const suspensionType = suspendRecord?.type;
       const hasKnownSuspendType = suspensionType === 'approval' || suspensionType === 'suspension';
@@ -2199,6 +2218,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         await doFlush(written.targetList, beforePersist);
       };
 
+      const retiredToolMetadata: RetiredToolMetadataEntry[] = [];
       const removeToolMetadata = async (
         target: {
           toolCallId?: string;
@@ -2210,71 +2230,13 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         },
         type: 'suspension' | 'approval',
       ) => {
+        retiredToolMetadata.push({ type, ...target });
         if (!resumeMessageList) return;
 
-        const metadataKey = type === 'suspension' ? 'suspendedTools' : 'pendingToolApprovals';
-        const expectedPartType = type === 'suspension' ? 'data-tool-call-suspended' : 'data-tool-call-approval';
-        const entryMatches = (entry: any, fallbackToolCallId?: string): boolean => {
-          const entryToolCallId = typeof entry?.toolCallId === 'string' ? entry.toolCallId : fallbackToolCallId;
-          const entryToolName = entry?.parentToolName ?? entry?.toolName;
-          const entryRunId = type === 'approval' ? entry?.delegatedRunId : (entry?.delegatedRunId ?? entry?.runId);
-          if (target.toolCallId) {
-            if (entryToolCallId !== target.toolCallId) return false;
-            const entryOriginRunId = typeof entry?.originRunId === 'string' ? entry.originRunId : undefined;
-            const entryRawRunId = typeof entry?.runId === 'string' ? entry.runId : undefined;
-            if (target.originRunId) {
-              if (entryOriginRunId) {
-                if (entryOriginRunId !== target.originRunId) return false;
-              } else if (entryRawRunId) {
-                const matchesOuter = entryRawRunId === target.originRunId;
-                const matchesDelegated = Boolean(target.delegatedRunId && entryRawRunId === target.delegatedRunId);
-                if (!matchesOuter && !matchesDelegated) return false;
-              }
-            }
-            if (
-              target.identityDigest &&
-              typeof entry?.identityDigest === 'string' &&
-              entry.identityDigest !== target.identityDigest
-            ) {
-              return false;
-            }
-            return true;
-          }
-          return entryToolName === target.toolName && !!target.runId && entryRunId === target.runId;
-        };
-
-        const changedMessages = [];
-        let matchedEntry: Record<string, any> | undefined;
-        for (const message of resumeMessageList.get.all.db()) {
-          if (message.role !== 'assistant') continue;
-
-          let messageChanged = false;
-          const metadata =
-            typeof message.content.metadata === 'object' && message.content.metadata !== null
-              ? (message.content.metadata as Record<string, any>)
-              : undefined;
-          const entries = metadata?.[metadataKey] as Record<string, any> | undefined;
-          if (entries) {
-            for (const [key, entry] of Object.entries(entries)) {
-              if (entryMatches(entry, key)) {
-                matchedEntry ??= { ...entry, toolCallId: entry?.toolCallId ?? key };
-                delete entries[key];
-                messageChanged = true;
-              }
-            }
-            if (Object.keys(entries).length === 0) delete metadata![metadataKey];
-          }
-
-          message.content.parts = message.content.parts?.map(part => {
-            if (part.type !== expectedPartType || !entryMatches(part.data)) return part;
-            matchedEntry ??= { ...(part.data as Record<string, any>) };
-            if ((part.data as { resumed?: boolean }).resumed) return part;
-            messageChanged = true;
-            return { ...part, data: { ...(part.data as any), resumed: true } };
-          });
-
-          if (messageChanged) changedMessages.push(message);
-        }
+        const { changedMessages, matchedEntry } = retireToolMetadataEntries(resumeMessageList, {
+          type,
+          ...target,
+        });
 
         if (changedMessages.length > 0) {
           resumeMessageList.add(changedMessages, 'response');
@@ -2358,7 +2320,22 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
         };
       }
 
-      const resumeTarget = metadataToolCallId !== toolCallId ? { resumeTargetToolCallId: metadataToolCallId } : {};
+      const resumeTarget: {
+        resumeTargetToolCallId?: string;
+        resumeTargetMessageId?: string;
+        retiredToolMetadata?: RetiredToolMetadataEntry[];
+      } =
+        metadataToolCallId !== toolCallId
+          ? {
+              resumeTargetToolCallId: metadataToolCallId,
+              ...(resumeTargetMessageId ? { resumeTargetMessageId } : {}),
+            }
+          : {};
+      // Expose retired entries dynamically whenever `...resumeTarget` is spread into a step return.
+      Object.defineProperty(resumeTarget, 'retiredToolMetadata', {
+        enumerable: true,
+        get: () => (retiredToolMetadata.length > 0 ? retiredToolMetadata : undefined),
+      });
 
       const authenticatedOriginRunId =
         typeof suspendRecord?.originRunId === 'string'
@@ -3953,7 +3930,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                           hasCustomApprovalResumeData
                         ? {
                             resumeData,
-                            ...(initialBgSuspendPayload !== undefined
+                            ...(isResumingFromSuspension && initialBgSuspendPayload !== undefined
                               ? { suspendPayload: initialBgSuspendPayload }
                               : {}),
                           }
@@ -4222,6 +4199,7 @@ export function createDurableToolCallStep(options: CreateDurableToolCallStepOpti
                     generateId: mastra ? () => (mastra as Mastra).generateId() : undefined,
                     logger: logger as any,
                     resumeTargetToolCallId: metadataToolCallId !== toolCallId ? metadataToolCallId : undefined,
+                    resumeTargetMessageId,
                     flush,
                   });
                 await applyTo(messageList, async () => {

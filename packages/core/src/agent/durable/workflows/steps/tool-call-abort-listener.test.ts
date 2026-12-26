@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BackgroundTaskManager } from '../../../../background-tasks/manager';
 import { EventEmitterPubSub } from '../../../../events/event-emitter';
+import { applyBackgroundToolResult } from '../../../../loop/shared/steps/background-task-result-core';
 import { MastraTimeoutError } from '../../../../loop/timeout';
 import { Mastra } from '../../../../mastra';
 import { RequestContext } from '../../../../request-context';
@@ -21,6 +22,7 @@ import { ensureRemoteAbortListener, publishAbortRequest, RUN_DEADLINE_KEY } from
 import { globalRunRegistry } from '../../run-registry';
 import { emitChunkEvent } from '../../stream-adapter';
 import type { RunRegistryEntry } from '../../types';
+import { createDurableLLMMappingStep } from './llm-mapping';
 import { createDurableToolCallStep } from './tool-call';
 
 vi.mock('../../stream-adapter', () => ({
@@ -2635,6 +2637,460 @@ describe('durable tool-call remote abort listener', () => {
             },
             { timeout: 3000 },
           );
+
+          // 14) Real Agent.listWorkflowTools workflow-* wrapper running in background must persist
+          //     its child runId across multiple suspensions (including payload-free resume(undefined))
+          //     and call run.resume() instead of restarting run.start().
+          let bgWfResumeCount = 0;
+          const bgWfStartSpy = vi.fn(async () => ({
+            status: 'suspended',
+            suspended: [['step-1']],
+            suspendPayload: { ask: 'wf-first' },
+            steps: { 'step-1': { status: 'suspended', suspendPayload: { ask: 'wf-first' } } },
+          }));
+          const bgWfResumePayloads: unknown[] = [];
+          const bgWfResumeSpy = vi.fn(async ({ resumeData: rd }: { resumeData?: unknown }) => {
+            bgWfResumeCount += 1;
+            bgWfResumePayloads.push(rd);
+            if (bgWfResumeCount === 1) {
+              return {
+                status: 'suspended',
+                suspended: [['step-2']],
+                suspendPayload: { ask: 'wf-second' },
+                steps: { 'step-2': { status: 'suspended', suspendPayload: { ask: 'wf-second' } } },
+              };
+            }
+            return { status: 'success', result: 'wf-bg-completed' };
+          });
+          const bgWfCreatedRunIds: string[] = [];
+          const bgChildWorkflow = {
+            id: 'bgchild',
+            description: 'Background child workflow',
+            steps: { 'step-1': {}, 'step-2': {} },
+            createRun: vi.fn(async ({ runId: childRunId }: { runId: string }) => {
+              bgWfCreatedRunIds.push(childRunId);
+              return {
+                runId: childRunId,
+                start: bgWfStartSpy,
+                resume: bgWfResumeSpy,
+                cancel: vi.fn(async () => {}),
+              };
+            }),
+          };
+          const bgWfAgent = new Agent({
+            id: 'bg-wf-agent',
+            name: 'bg-wf-agent',
+            instructions: 'test',
+            model: wfStubModel,
+            workflows: { bgchild: bgChildWorkflow as any },
+          });
+          const bgWfTools = await (bgWfAgent as any).listWorkflowTools({
+            runId: RUN_ID,
+            requestContext: new RequestContext(),
+            methodType: 'generate',
+            getModel: async () => wfStubModel,
+            getMemory: async () => undefined,
+          });
+          (bgWfTools['workflow-bgchild'] as any).backgroundConfig = {
+            enabled: true,
+            defaultDisposition: 'deferred',
+          };
+          const bgWfList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          bgWfList.add(
+            {
+              id: 'msg-bg-wf',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-bg-wf',
+                      toolName: 'workflow-bgchild',
+                      args: { inputData: { x: 1 } },
+                    },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          globalRunRegistry.set(
+            RUN_ID,
+            {
+              runtimeBindingId: 'binding-bg-wf',
+              messageList: bgWfList,
+              backgroundTaskManager: bgMgr,
+              backgroundTasksConfig: { enabled: true },
+              saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+              tools: bgWfTools,
+              model: wfStubModel,
+              outputProcessors: [],
+              processorStates: new Map(),
+            } as unknown as RunRegistryEntry,
+            bgMastra,
+          );
+          const bgWfOut = await (step as any).execute({
+            inputData: {
+              toolCallId: 'call-bg-wf',
+              toolName: 'workflow-bgchild',
+              args: { inputData: { x: 1 } },
+            },
+            suspend: vi.fn(),
+            mastra: bgMastra,
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-bg-wf',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => ({}),
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          const bgWfTaskId = (bgWfOut.providerMetadata as any)?.mastra?.backgroundTask?.taskId as string;
+          expect(bgWfTaskId).toBeTruthy();
+          await vi.waitFor(async () => expect((await bgMgr.getTask(bgWfTaskId))?.status).toBe('suspended'), {
+            timeout: 3000,
+          });
+          expect(bgWfStartSpy).toHaveBeenCalledTimes(1);
+          expect(bgWfCreatedRunIds).toHaveLength(1);
+          const originalChildRunId = bgWfCreatedRunIds[0]!;
+
+          // First resume with payload -> resumes the SAME child run ID and suspends a second time:
+          await bgMgr.resume(bgWfTaskId, { step1: 'yes' });
+          await vi.waitFor(
+            async () => {
+              const t = await bgMgr.getTask(bgWfTaskId);
+              expect(t?.status).toBe('suspended');
+              expect(bgWfResumeCount).toBe(1);
+            },
+            { timeout: 3000 },
+          );
+          expect(bgWfStartSpy).toHaveBeenCalledTimes(1);
+          expect(bgWfCreatedRunIds).toEqual([originalChildRunId, originalChildRunId]);
+
+          // Second resume with undefined payload -> STILL resumes the SAME child run ID (no restart!):
+          await bgMgr.resume(bgWfTaskId, undefined);
+          await vi.waitFor(async () => expect((await bgMgr.getTask(bgWfTaskId))?.status).toBe('completed'), {
+            timeout: 3000,
+          });
+          expect(bgWfStartSpy).toHaveBeenCalledTimes(1);
+          expect(bgWfResumeSpy).toHaveBeenCalledTimes(2);
+          expect(bgWfResumePayloads).toEqual([{ step1: 'yes' }, undefined]);
+          expect(bgWfCreatedRunIds).toEqual([originalChildRunId, originalChildRunId, originalChildRunId]);
+
+          // 15) Target-bound background settlement, idempotency without primary, and detached
+          //     pre-resume snapshot retirement through the actual durable llm-mapping step.
+          const boundList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          boundList.add(
+            {
+              id: 'msg-auth-orig',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                metadata: {
+                  suspendedTools: {
+                    'call-shared-target': {
+                      version: 1,
+                      originRunId: 'prior-run-bound',
+                      runId: 'prior-run-bound',
+                      toolCallId: 'call-shared-target',
+                      toolName: 'boundTool',
+                      type: 'suspension',
+                    },
+                  },
+                },
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-shared-target',
+                      toolName: 'boundTool',
+                      args: {},
+                    },
+                  },
+                  {
+                    type: 'data-tool-call-suspended',
+                    data: {
+                      version: 1,
+                      originRunId: 'prior-run-bound',
+                      runId: 'prior-run-bound',
+                      toolCallId: 'call-shared-target',
+                      toolName: 'boundTool',
+                      type: 'suspension',
+                    },
+                  } as any,
+                ],
+              },
+            },
+            'memory',
+          );
+          boundList.add(
+            {
+              id: 'msg-user-between',
+              role: 'user',
+              createdAt: new Date(1500),
+              content: { format: 2, parts: [{ type: 'text', text: 'next' }] },
+            },
+            'input',
+          );
+          // A newer unrelated dispatch reusing the same call ID with a DIFFERENT taskId:
+          boundList.add(
+            {
+              id: 'msg-newer-unrelated',
+              role: 'assistant',
+              createdAt: new Date(2000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'result',
+                      toolCallId: 'call-shared-target',
+                      toolName: 'boundTool',
+                      args: {},
+                      result: { status: 'running', taskId: 'unrelated-task-999' },
+                    },
+                    providerMetadata: {
+                      mastra: { backgroundTask: { taskId: 'unrelated-task-999', status: 'running' } },
+                    } as any,
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          const boundFlush = vi.fn(async () => {});
+          // Target-only settlement (primary call-fresh-999 is not in boundList yet, e.g. cross-worker):
+          await applyBackgroundToolResult({
+            params: {
+              status: 'completed',
+              result: 'auth-target-settled',
+              toolCallId: 'call-fresh-999',
+              toolName: 'boundTool',
+              runId: RUN_ID,
+              taskId: 'task-bound-1',
+            },
+            currentRunId: RUN_ID,
+            hasResumeData: true,
+            args: {},
+            messageList: boundList,
+            baseProviderMetadata: undefined,
+            resumeTargetToolCallId: 'call-shared-target',
+            resumeTargetMessageId: 'msg-auth-orig',
+            flush: boundFlush,
+          });
+          expect(boundFlush).toHaveBeenCalledTimes(1);
+          // Authenticated original message settled; newer unrelated dispatch untouched!
+          const authOrigPart = boundList.get.all
+            .db()
+            .find(m => m.id === 'msg-auth-orig')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          const unrelatedPart = boundList.get.all
+            .db()
+            .find(m => m.id === 'msg-newer-unrelated')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(authOrigPart?.providerMetadata?.mastra?.backgroundTask).toEqual({
+            taskId: 'task-bound-1',
+            status: 'completed',
+          });
+          expect(authOrigPart?.toolInvocation?.result).toBe('auth-target-settled');
+          expect(unrelatedPart?.providerMetadata?.mastra?.backgroundTask).toEqual({
+            taskId: 'unrelated-task-999',
+            status: 'running',
+          });
+
+          // Redelivery with target already settled and primary absent must be a no-op (idempotent):
+          await applyBackgroundToolResult({
+            params: {
+              status: 'completed',
+              result: 'auth-target-settled',
+              toolCallId: 'call-fresh-999',
+              toolName: 'boundTool',
+              runId: RUN_ID,
+              taskId: 'task-bound-1',
+            },
+            currentRunId: RUN_ID,
+            hasResumeData: true,
+            args: {},
+            messageList: boundList,
+            baseProviderMetadata: undefined,
+            resumeTargetToolCallId: 'call-shared-target',
+            resumeTargetMessageId: 'msg-auth-orig',
+            flush: boundFlush,
+          });
+          expect(boundFlush).toHaveBeenCalledTimes(1);
+
+          // Now run actual durable llm-mapping with a detached pre-resume snapshot that STILL has
+          // suspendedTools['call-shared-target'] and call-fresh-999 in state:'call', while
+          // registryEntry.messageList only had the target (`call-shared-target`) settled:
+          const preResumeSnapshotList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          preResumeSnapshotList.add(
+            {
+              id: 'msg-auth-orig',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                metadata: {
+                  suspendedTools: {
+                    'call-shared-target': {
+                      version: 1,
+                      originRunId: 'prior-run-bound',
+                      runId: 'prior-run-bound',
+                      toolCallId: 'call-shared-target',
+                      toolName: 'boundTool',
+                      type: 'suspension',
+                    },
+                  },
+                },
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-shared-target',
+                      toolName: 'boundTool',
+                      args: {},
+                    },
+                  },
+                  {
+                    type: 'data-tool-call-suspended',
+                    data: {
+                      version: 1,
+                      originRunId: 'prior-run-bound',
+                      runId: 'prior-run-bound',
+                      toolCallId: 'call-shared-target',
+                      toolName: 'boundTool',
+                      type: 'suspension',
+                    },
+                  } as any,
+                ],
+              },
+            },
+            'memory',
+          );
+          preResumeSnapshotList.add(
+            {
+              id: 'msg-user-fresh',
+              role: 'user',
+              createdAt: new Date(1500),
+              content: { format: 2, parts: [{ type: 'text', text: 'resume now' }] },
+            },
+            'input',
+          );
+          preResumeSnapshotList.add(
+            {
+              id: 'msg-fresh-turn',
+              role: 'assistant',
+              createdAt: new Date(2000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-fresh-999',
+                      toolName: 'boundTool',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+            'response',
+          );
+          const preResumeSnapshot = preResumeSnapshotList.serialize();
+          globalRunRegistry.set(
+            RUN_ID,
+            {
+              runtimeBindingId: 'binding-mapping-bound',
+              messageList: boundList,
+              saveQueueManager: { flushMessages: vi.fn(async () => {}) },
+              tools: { boundTool: { id: 'boundTool' } },
+              model: wfStubModel,
+              outputProcessors: [],
+              processorStates: new Map(),
+            } as unknown as RunRegistryEntry,
+            bgMastra,
+          );
+          const mappingStep = createDurableLLMMappingStep();
+          const mappingStateStore: Record<string, unknown> = { messageListState: preResumeSnapshot };
+          await (mappingStep as any).execute({
+            inputData: {
+              runId: RUN_ID,
+              agentId: 'agent-1',
+              messageId: 'msg-fresh-turn',
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+              llmOutput: {
+                messageListState: preResumeSnapshot,
+                stepResult: { reason: 'tool-calls', isContinued: true },
+                toolCalls: [{ toolCallId: 'call-fresh-999', toolName: 'boundTool', args: {} }],
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              },
+              toolResults: [
+                {
+                  toolCallId: 'call-fresh-999',
+                  toolName: 'boundTool',
+                  args: {},
+                  resumeTargetToolCallId: 'call-shared-target',
+                  resumeTargetMessageId: 'msg-auth-orig',
+                  retiredToolMetadata: [
+                    {
+                      type: 'suspension',
+                      toolCallId: 'call-shared-target',
+                      toolName: 'boundTool',
+                      originRunId: 'prior-run-bound',
+                    },
+                  ],
+                  result: { status: 'running', taskId: 'task-bound-1' },
+                  providerMetadata: {
+                    mastra: { backgroundTask: { taskId: 'task-bound-1', status: 'running' } },
+                  },
+                },
+              ],
+            },
+            mastra: bgMastra,
+            requestContext: new Map(),
+            getInitData: () => ({
+              runId: RUN_ID,
+              runtimeBindingId: 'binding-mapping-bound',
+              agentId: 'agent-1',
+              options: { requireToolApproval: false },
+              state: { threadId: 'thread-1', resourceId: 'user-1', threadExists: true },
+            }),
+            getState: async () => mappingStateStore,
+            setState: async (next: Record<string, unknown>) => {
+              Object.assign(mappingStateStore, next);
+            },
+            [PUBSUB_SYMBOL]: pubsub,
+          });
+          // Detached snapshot's suspendedTools must be retired and data part marked resumed: true!
+          const mappedOrigMsg = boundList.get.all.db().find(m => m.id === 'msg-auth-orig');
+          expect((mappedOrigMsg?.content.metadata as any)?.suspendedTools).toBeUndefined();
+          const mappedSuspendedPart = mappedOrigMsg?.content.parts?.find(
+            (p: any) => p?.type === 'data-tool-call-suspended',
+          ) as any;
+          expect(mappedSuspendedPart?.data?.resumed).toBe(true);
+          // BOTH call-shared-target AND call-fresh-999 must be completed (never overwritten to 'running'):
+          const mappedOrigTool = mappedOrigMsg?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          const mappedFreshTool = boundList.get.all
+            .db()
+            .find(m => m.id === 'msg-fresh-turn')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(mappedOrigTool?.providerMetadata?.mastra?.backgroundTask?.status).toBe('completed');
+          expect(mappedOrigTool?.toolInvocation?.result).toBe('auth-target-settled');
+          expect(mappedFreshTool?.providerMetadata?.mastra?.backgroundTask?.status).toBe('completed');
+          expect(mappedFreshTool?.toolInvocation?.result).toBe('auth-target-settled');
         } finally {
           globalRunRegistry.delete(RUN_ID, bgMastra);
           await bgMgr.shutdown();

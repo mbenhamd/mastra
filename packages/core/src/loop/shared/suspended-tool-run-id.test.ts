@@ -584,7 +584,7 @@ describe('resolveFrameworkSuspendedToolIdentity', () => {
               type: 'suspension',
               toolCallId: 'call-deleg',
               toolName: 'workflow-child',
-              runId: 'outer-run',
+              runId: 'unanchored-run',
             },
           },
         ],

@@ -628,6 +628,21 @@ export interface DurableToolCallInput {
 }
 
 /**
+ * Authenticated suspension/approval metadata target retired by a durable tool-call step.
+ * Propagated across the step boundary so `llm-mapping` also retires it when deserializing
+ * a pre-resume workflow snapshot.
+ */
+export interface RetiredToolMetadataEntry {
+  type: 'suspension' | 'approval';
+  toolCallId?: string;
+  toolName: string;
+  runId?: string;
+  originRunId?: string;
+  delegatedRunId?: string;
+  identityDigest?: string;
+}
+
+/**
  * Output from a single tool call step
  */
 export interface DurableToolCallOutput extends DurableToolCallInput {
@@ -636,6 +651,14 @@ export interface DurableToolCallOutput extends DurableToolCallInput {
    * The current call still receives a provider result; persistence resolves both calls.
    */
   resumeTargetToolCallId?: string;
+  /**
+   * Assistant message ID holding the authenticated `resumeTargetToolCallId` invocation.
+   */
+  resumeTargetMessageId?: string;
+  /**
+   * Authenticated suspension/approval metadata entries retired during this tool call step.
+   */
+  retiredToolMetadata?: RetiredToolMetadataEntry[];
   /** Result from tool execution */
   result?: unknown;
   /** Whether the result came from a successful server-side tool execution. */
