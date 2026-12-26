@@ -53,7 +53,7 @@ export interface TaskAttempt {
 }
 
 interface SuspendEnvelope {
-  [SUSPEND_ENVELOPE_KEY]: 1 | 2;
+  [SUSPEND_ENVELOPE_KEY]: 1;
   /** The attempt that saved the suspension. */
   attempt: TaskAttempt;
   data: unknown;
@@ -65,9 +65,12 @@ interface SuspendEnvelope {
 }
 
 function isSuspendEnvelope(suspendData: unknown): suspendData is SuspendEnvelope {
-  if (typeof suspendData !== 'object' || suspendData === null) return false;
-  const version = (suspendData as Record<string, unknown>)[SUSPEND_ENVELOPE_KEY];
-  return (version === 1 || version === 2) && isTaskAttempt((suspendData as Record<string, unknown>).attempt);
+  return (
+    typeof suspendData === 'object' &&
+    suspendData !== null &&
+    (suspendData as Record<string, unknown>)[SUSPEND_ENVELOPE_KEY] === 1 &&
+    isTaskAttempt((suspendData as Record<string, unknown>).attempt)
+  );
 }
 
 function isTaskAttempt(value: unknown): value is TaskAttempt {
@@ -81,7 +84,7 @@ function isTaskAttempt(value: unknown): value is TaskAttempt {
 
 export function suspendEnvelope(data: unknown, attempt: TaskAttempt, suspendedToolRunId?: string): SuspendEnvelope {
   return {
-    [SUSPEND_ENVELOPE_KEY]: 2,
+    [SUSPEND_ENVELOPE_KEY]: 1,
     attempt,
     data,
     ...(suspendedToolRunId ? { suspendedToolRunId } : {}),
@@ -95,18 +98,14 @@ export function unwrapSuspendData(suspendData: unknown): unknown {
 
 /**
  * Delegated child run ID carried in the background suspension snapshot.
- * Version 2 envelopes store the framework bridge exclusively on the envelope
- * property (`suspendedToolRunId`), never reading user payloads; version 1 and
- * un-enveloped legacy snapshots fall back to `data.suspendedToolRunId`.
+ * Envelopes carrying the dedicated top-level `suspendedToolRunId` bridge read
+ * that property directly (preserving primitive, array, and user-keyed payloads
+ * verbatim); envelopes without a top-level bridge and un-enveloped legacy
+ * snapshots fall back to `data.suspendedToolRunId`.
  */
 export function suspendedToolRunIdFromSuspendData(suspendData: unknown): unknown {
-  if (isSuspendEnvelope(suspendData)) {
-    if (suspendData[SUSPEND_ENVELOPE_KEY] === 2) {
-      return suspendData.suspendedToolRunId;
-    }
-    if (suspendData.suspendedToolRunId !== undefined) {
-      return suspendData.suspendedToolRunId;
-    }
+  if (isSuspendEnvelope(suspendData) && suspendData.suspendedToolRunId !== undefined) {
+    return suspendData.suspendedToolRunId;
   }
   const data = unwrapSuspendData(suspendData);
   return data && typeof data === 'object' ? (data as { suspendedToolRunId?: unknown }).suspendedToolRunId : undefined;
@@ -114,12 +113,12 @@ export function suspendedToolRunIdFromSuspendData(suspendData: unknown): unknown
 
 /**
  * What the tool suspended with, from the attempt step's suspend data.
- * Version 2 envelopes keep `data` untouched beside `suspendedToolRunId`; legacy
- * v1 / un-enveloped snapshots embedded `suspendedToolRunId` inside an object
- * payload, which is still stripped back off for backward compatibility.
+ * Envelopes with a top-level `suspendedToolRunId` bridge keep `data` untouched;
+ * legacy snapshots without the top-level bridge embedded `suspendedToolRunId`
+ * inside an object payload, which is still stripped back off.
  */
 export function toolSuspendPayload(suspendData: unknown): unknown {
-  if (isSuspendEnvelope(suspendData) && suspendData[SUSPEND_ENVELOPE_KEY] === 2) {
+  if (isSuspendEnvelope(suspendData) && suspendData.suspendedToolRunId !== undefined) {
     return suspendData.data;
   }
   const data = unwrapSuspendData(suspendData);

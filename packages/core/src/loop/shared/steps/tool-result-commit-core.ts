@@ -363,10 +363,31 @@ export function commitToolResult(deps: {
         args: deps.toolArgs,
         approval: outcome.approval,
       },
+      ...(deps.providerMetadata ? { providerMetadata: deps.providerMetadata } : {}),
     };
-    return updateOptions
+    const updatedDenied = updateOptions
       ? messageList.updateToolInvocation(deniedPart, undefined, updateOptions)
       : messageList.updateToolInvocation(deniedPart);
+    if (!updatedDenied && deps.fallbackAppend && deps.messageId !== undefined) {
+      // Preserve an authenticated denial when its scoped message is absent from
+      // history without merging onto a newer unrelated invocation sharing toolCallId.
+      messageList.add(
+        [
+          {
+            id: globalThis.crypto.randomUUID(),
+            role: 'assistant' as const,
+            createdAt: new Date(),
+            content: {
+              format: 2 as const,
+              parts: [deniedPart],
+            },
+          },
+        ],
+        'response',
+        { merge: false },
+      );
+    }
+    return updatedDenied;
   }
 
   // Nullish, not truthy: a failure-hook may deliberately replace the error

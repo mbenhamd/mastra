@@ -154,12 +154,11 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
     stepNumber: number;
     steps: Array<StepResult<ToolSet>>;
     modelOutput?: unknown;
-    messageId?: string;
   }): Promise<{ ok: true; ran: boolean } | { ok: false; tripwire: TripWire }> {
     if (!processorRunner || !processorsSupportToolResult) {
       return { ok: true, ran: false };
     }
-    const { chunk, stepNumber, steps, modelOutput, messageId } = args;
+    const { chunk, stepNumber, steps, modelOutput } = args;
     try {
       await processorRunner.runProcessToolResult({
         steps,
@@ -180,8 +179,11 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
       });
 
       // Sync any processor mutation back into the chunk so streaming clients see
-      // the post-processor value, not the raw tool return.
-      const postProcessorResult = readToolResultFromMessageList(rest.messageList, chunk.payload.toolCallId, messageId);
+      // the post-processor value, not the raw tool return. Rely on the shared
+      // newest-matching-invocation pending stop (matching unscoped processor
+      // writes) rather than hard-filtering by `initialResult.messageId`, which
+      // can differ after signal interjection rotation, message merging, or OM sealing.
+      const postProcessorResult = readToolResultFromMessageList(rest.messageList, chunk.payload.toolCallId);
       if (postProcessorResult !== undefined && postProcessorResult !== chunk.payload.result) {
         (chunk.payload as { result: unknown }).result = postProcessorResult;
       }
@@ -430,7 +432,6 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
           stepNumber,
           steps,
           modelOutput: readModelOutput(providerMetadata),
-          messageId: initialResult.messageId,
         });
         if (!trResult.ok) return trResult;
         if (toolCall.providerExecuted || toolCall.aborted) return { ok: true, providerMetadata };
@@ -441,7 +442,6 @@ export function createLLMMappingStep<Tools extends ToolSet = ToolSet, OUTPUT = u
               tool: mappingTool,
               toolName: toolCall.toolName,
               toolCallId: toolCall.toolCallId,
-              messageId: initialResult.messageId,
               resultBeforeProcessors,
               resultSnapshotBeforeProcessors,
               providerMetadata,

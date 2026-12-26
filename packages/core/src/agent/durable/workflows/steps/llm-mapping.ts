@@ -470,7 +470,14 @@ export function createDurableLLMMappingStep() {
         );
         if (!primaryRestoredOnCurrent) {
           const updatedCurrent = representative.restoreAs(messageList, toolResult.toolCallId, messageId);
-          if (!updatedCurrent && !primaryEntries.some(entry => restoredEntries.has(entry))) {
+          // When primary and target share the same toolCallId, a restored entry on
+          // `resumeTargetMessageId` must not suppress recording the missing current call.
+          const primaryRestoredElsewhere = primaryEntries.some(
+            entry =>
+              restoredEntries.has(entry) &&
+              (toolResult.resumeTargetMessageId === undefined || entry.messageId !== toolResult.resumeTargetMessageId),
+          );
+          if (!updatedCurrent && !primaryRestoredElsewhere) {
             // The live fallback message UUID wasn't in the pre-tool snapshot and the current
             // message didn't match either: append an unmerged standalone assistant message so
             // the completed result is never dropped or merged onto an unrelated turn.
@@ -559,6 +566,7 @@ export function createDurableLLMMappingStep() {
               messageId: toolResult.resumeTargetMessageId,
               toolName: toolResult.toolName,
               toolArgs: toolResult.args,
+              fallbackAppend: true,
             });
             if (hasDistinctDeniedTarget) {
               persistInvocation(

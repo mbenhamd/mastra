@@ -13,6 +13,7 @@ import {
 import { EventEmitterPubSub } from '../../../../events/event-emitter';
 import { readToolResultFromMessageList } from '../../../../loop/shared/read-tool-result';
 import { applyBackgroundToolResult } from '../../../../loop/shared/steps/background-task-result-core';
+import { commitToolResult } from '../../../../loop/shared/steps/tool-result-commit-core';
 import { MastraTimeoutError } from '../../../../loop/timeout';
 import { persistDeniedApproval } from '../../../../loop/workflows/agentic-execution/persist-denied-approval';
 import { Mastra } from '../../../../mastra';
@@ -3483,9 +3484,10 @@ describe('durable tool-call remote abort listener', () => {
           const userKeyEnv = suspendEnvelope(
             { suspendedToolRunId: 'user-value', ok: true },
             { ownerId: 'w1', startedAt: 12 },
+            'child-wf-run-3',
           );
           expect(toolSuspendPayload(userKeyEnv)).toEqual({ suspendedToolRunId: 'user-value', ok: true });
-          expect(suspendedToolRunIdFromSuspendData(userKeyEnv)).toBeUndefined();
+          expect(suspendedToolRunIdFromSuspendData(userKeyEnv)).toBe('child-wf-run-3');
 
           // (e) Real durable tool-call step on a same-toolCallId fresh-turn resume retains
           //     resumeTargetMessageId, and same-toolCallId T1->T2 settles both messages cleanly;
@@ -3841,6 +3843,56 @@ describe('durable tool-call remote abort listener', () => {
           expect(origDeniedPart?.toolInvocation?.state).toBe('output-denied');
           expect(newDeniedPart?.toolInvocation?.state).toBe('result');
           expect(newDeniedPart?.toolInvocation?.result).toBe('User rejected');
+
+          // Scoped commitToolResult denied fallback preserves decision without merging onto unrelated message:
+          const scopedDeniedList = new MessageList({ threadId: 'thread-1', resourceId: 'user-1' });
+          scopedDeniedList.add(
+            {
+              id: 'msg-other-call',
+              role: 'assistant',
+              createdAt: new Date(1000),
+              content: {
+                format: 2,
+                parts: [
+                  {
+                    type: 'tool-invocation',
+                    toolInvocation: {
+                      state: 'call',
+                      toolCallId: 'call-missing-denied',
+                      toolName: 'sensitiveTool',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+            'memory',
+          );
+          const deniedUpdated = commitToolResult({
+            messageList: scopedDeniedList,
+            outcome: {
+              kind: 'denied',
+              approval: { id: 'call-missing-denied', approved: false, reason: 'Denied on trimmed msg' },
+            },
+            toolCallId: 'call-missing-denied',
+            messageId: 'msg-trimmed-away',
+            toolName: 'sensitiveTool',
+            toolArgs: {},
+            fallbackAppend: true,
+          });
+          expect(deniedUpdated).toBe(false);
+          const untouchedOther = scopedDeniedList.get.all
+            .db()
+            .find(m => m.id === 'msg-other-call')
+            ?.content.parts?.find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(untouchedOther?.toolInvocation?.state).toBe('call');
+          const fallbackDenied = scopedDeniedList.get.all
+            .db()
+            .filter(m => m.id !== 'msg-other-call')
+            .flatMap(m => m.content.parts ?? [])
+            .find((p: any) => p?.type === 'tool-invocation') as any;
+          expect(fallbackDenied?.toolInvocation?.state).toBe('output-denied');
+          expect(fallbackDenied?.toolInvocation?.approval?.reason).toBe('Denied on trimmed msg');
         } finally {
           globalRunRegistry.delete(RUN_ID, bgMastra);
           await bgMgr.shutdown();

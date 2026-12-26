@@ -1574,18 +1574,21 @@ export function createToolCallStep<Tools extends ToolSet = ToolSet, OUTPUT = und
           | undefined;
         const storedTargetMessageId = storedResumeMetadata?.messageId;
         // Never bind `resumeTargetMessageId` to the current turn's own assistant message
-        // (e.g. when a same-callId model resume suspended a second time and resumed via
-        // the workflow boundary): otherwise `applyBackgroundToolResult` would reserve the
-        // current message exclusively for `isTarget` and scan older messages as primary.
+        // (including when a same-callId model resume suspended a second time and resumed via
+        // the workflow boundary, where `currentStepMessageId` is absent because llmExecutionStep
+        // was skipped): otherwise `applyBackgroundToolResult` would reserve the current message
+        // exclusively for `isTarget` and `persistDeniedApproval` would overwrite its denial.
+        const isFreshTurnSameCallIdResume =
+          !hasAuthoritativeWorkflowResumeData && isResumeToolCall && storedResumeMetadata?.originRunId !== runId;
         const authenticatedTargetMessageId =
-          (isResumeToolCall || metadataToolCallId !== inputData.toolCallId) &&
+          (isFreshTurnSameCallIdResume || metadataToolCallId !== inputData.toolCallId) &&
           storedTargetMessageId !== undefined &&
           storedTargetMessageId !== currentStepMessageId
             ? storedTargetMessageId
             : undefined;
         const hasDistinctResumeTarget =
           metadataToolCallId !== inputData.toolCallId ||
-          (isResumeToolCall && authenticatedTargetMessageId !== undefined);
+          (isFreshTurnSameCallIdResume && authenticatedTargetMessageId !== undefined);
         const resumeTarget: {
           resumeTargetToolCallId?: string;
           resumeTargetMessageId?: string;
