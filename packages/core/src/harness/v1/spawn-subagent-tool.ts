@@ -77,8 +77,9 @@ export function createSpawnSubagentTool(parent: Session) {
   if (typeIds.length === 0) return undefined;
 
   const description =
-    'Delegate a focused task to a specialized subagent. The subagent runs ' +
-    'independently with a constrained toolset, then returns a verified structured outcome. ' +
+    'Delegate one focused task to an inline specialist with limited tools. This call waits for a verified outcome. ' +
+    'For independent tasks that can safely overlap, issue separate calls in the same step, even for the same type. ' +
+    'Wait for prerequisites before assigning dependent work. ' +
     'Available agent types:\n' +
     formatSubagentTypeList(typeIds, id => harness._getSubagentType(id));
 

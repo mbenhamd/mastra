@@ -34,7 +34,7 @@ import {
   HARNESS_SUBAGENT_OUTCOME_REPORT_TOOL_ID,
 } from './terminal-subagent-result';
 
-function completedOutcome(summary: string) {
+function workerOutcome(summary: string, outcome: 'completed' | 'blocked' = 'completed') {
   return {
     status: 'success' as const,
     items: [
@@ -44,9 +44,12 @@ function completedOutcome(summary: string) {
         status: 'success' as const,
         value: {
           kind: HARNESS_SUBAGENT_OUTCOME_REPORT_KIND,
-          outcome: 'completed',
+          outcome,
           summary,
           evidence: [{ kind: 'analysis', description: 'Verified by the control-tool fixture' }],
+          ...(outcome === 'blocked'
+            ? { issue: { code: 'missing_source', message: 'Supply the original paper', retryable: true } }
+            : {}),
         },
       },
     ],
@@ -72,7 +75,7 @@ function buildHarness(db: InMemoryDB, subagents: Record<string, unknown> = subag
   const parentAgent = new MockAgent({ id: 'parent-agent' });
   const childAgent = new MockAgent({
     id: 'child-agent',
-    defaultOutput: { terminalToolResult: completedOutcome('Worker finished the survey') },
+    defaultOutput: { terminalToolResult: workerOutcome('Worker finished the survey') },
   });
   const harness = new Harness({
     agents: { 'parent-agent': parentAgent, 'child-agent': childAgent } as any,
@@ -124,13 +127,14 @@ async function delegateHeldChild(
   content: string,
   summary = `${content}: done`,
   taskBody?: string,
+  outcome?: 'completed' | 'blocked',
 ) {
   let releaseChild!: () => void;
   const runsBefore = childAgent.streamCalls.length;
   childAgent.enqueueRun({
     holdUntil: new Promise<void>(r => (releaseChild = r)),
     finishReason: 'stop',
-    terminalToolResult: completedOutcome(summary),
+    terminalToolResult: workerOutcome(summary, outcome),
   });
   const tools = createPlanTaskTools(parent);
   const task = (await tools[TASK_ADD_TOOL_ID]!.execute!({ content } as any, toolCtx)) as any;
@@ -721,6 +725,8 @@ type ResultPageRow = {
   settledBefore: number[];
   /** Children (by index) released while the call runs. */
   settledDuring: number[];
+  /** Child that reports a missing source instead of completing. */
+  blocked?: number;
   /** Children (by index) whose stored result gets a tool trace once settled. */
   traced?: number[];
   call: (ids: string[]) => Record<string, unknown>;
@@ -814,6 +820,27 @@ const resultPageRows: ResultPageRow[] = [
     shortened: false,
   },
   {
+    // PF-12172: both results are named, but only one can fit in full.
+    name: 'wait keeps a newly settled report in full ahead of an older named report',
+    summaries: [largeSummary('old', 40 * 1024), largeSummary('new', 40 * 1024)],
+    settledBefore: [0],
+    settledDuring: [1],
+    call: ids => ({ action: 'wait', subagentSessionIds: ids, timeoutMs: 5_000 }),
+    expected: { 0: 'preview', 1: 'full' },
+    shortened: true,
+  },
+  {
+    // PF-12172: an offset also includes earlier settlements that can fill the page with previews.
+    name: 'wait with an offset keeps a newly settled blocker visible among older previews',
+    summaries: many(16, i => largeSummary(`child-${i}`, 40 * 1024)),
+    settledBefore: many(15, i => i),
+    settledDuring: [15],
+    blocked: 15,
+    call: () => ({ action: 'wait', offset: 0, timeoutMs: 5_000 }),
+    expected: { 0: 'preview', 14: 'omitted', 15: 'preview' },
+    shortened: true,
+  },
+  {
     name: 'wait naming three large children over the budget: the first is full, the rest are previews',
     summaries: many(3, i => largeSummary(`child-${i}`, 40_000)),
     settledBefore: [0, 1, 2],
@@ -876,7 +903,14 @@ describe('subagent control tool — bounded result page', () => {
       const children: Array<{ childId: string; releaseChild: () => void; summary: string }> = [];
       try {
         for (const [index, summary] of row.summaries.entries()) {
-          const child = await delegateHeldChild(parent, childAgent, row.taskContent ?? `job ${index}`, summary);
+          const child = await delegateHeldChild(
+            parent,
+            childAgent,
+            row.taskContent ?? `job ${index}`,
+            summary,
+            undefined,
+            row.blocked === index ? 'blocked' : 'completed',
+          );
           children.push({ ...child, summary });
         }
         const settled = async (index: number) =>
@@ -895,10 +929,20 @@ describe('subagent control tool — bounded result page', () => {
         expect(output.isError).toBeUndefined();
         if (!row.overBudgetSingle) expect(utf8Length(output)).toBeLessThanOrEqual(64 * 1024);
         const views: any[] = output.subagents ?? output.settledSubagents;
+        if (row.settledDuring.length > 0) {
+          expect(output.timedOut).toBe(false);
+          expect(views.map(view => view.subagentSessionId)).toEqual(children.map(child => child.childId));
+        }
         for (const [index, expected] of Object.entries(row.expected)) {
           const child = children[Number(index)]!;
           const view = views.find(candidate => candidate.subagentSessionId === child.childId);
           expect(view, `child ${index}`).toBeDefined();
+          if (row.blocked === Number(index)) {
+            expect(view).toMatchObject({
+              status: 'blocked',
+              result: { status: 'error', issue: { code: 'missing_source', retryable: true } },
+            });
+          }
           if (expected === 'full') {
             expect(view.result.text).toBe(child.summary);
             expect(view.result.textTruncated).toBe(false);
@@ -916,6 +960,10 @@ describe('subagent control tool — bounded result page', () => {
           } else {
             expect(view.result).toBeUndefined();
             expect(view.resultOmitted).toBe(true);
+          }
+          if (expected !== 'full') {
+            const recovered = await run({ action: 'status', subagentSessionId: child.childId });
+            expect(recovered.subagents[0].result.text).toBe(child.summary);
           }
         }
         // The case is real only if the full result alone is over the page budget.
@@ -2594,7 +2642,7 @@ describe('isTurnActive — user turns while a delegated child runs (real agent l
     const parentAgent = new Agent({ id: 'parent-agent', name: 'parent-agent', instructions: 'coordinate', model });
     const childAgent = new MockAgent({
       id: 'child-agent',
-      defaultOutput: { terminalToolResult: completedOutcome('Worker finished') },
+      defaultOutput: { terminalToolResult: workerOutcome('Worker finished') },
     });
     const harness = new Harness({
       agents: { 'parent-agent': parentAgent, 'child-agent': childAgent } as any,
@@ -2614,7 +2662,7 @@ describe('isTurnActive — user turns while a delegated child runs (real agent l
     childAgent.enqueueRun({
       holdUntil: new Promise<void>(r => (release = r)),
       finishReason: 'stop',
-      terminalToolResult: completedOutcome(summary),
+      terminalToolResult: workerOutcome(summary),
     });
     return release;
   }
@@ -2808,7 +2856,7 @@ describe('returned inline subagents — real agent loop', () => {
     });
     const childAgent = new MockAgent({
       id: 'child-agent',
-      defaultOutput: { terminalToolResult: completedOutcome('Worker finished') },
+      defaultOutput: { terminalToolResult: workerOutcome('Worker finished') },
     });
     const harness = new Harness({
       agents: { 'parent-agent': parentAgent, 'child-agent': childAgent } as any,

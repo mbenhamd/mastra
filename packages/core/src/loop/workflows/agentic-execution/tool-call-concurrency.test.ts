@@ -428,6 +428,36 @@ describe('resolveEmittedToolCallConcurrency', () => {
     expect(concurrency).toBe(1);
   });
 
+  it('only exempts an unregistered provider-executed call under the called strategy', async () => {
+    const search = { toolName: 'web_search', providerExecuted: true };
+    const batch = {
+      strategy: 'called' as const,
+      configuredConcurrency: 2,
+      tools: { read: {} },
+      toolCalls: [search, { toolName: 'read' }, { toolName: 'read' }],
+    };
+    await expect(resolveEmittedToolCallConcurrency(batch)).resolves.toBe(2);
+    await expect(resolveEmittedToolCallConcurrency({ ...batch, strategy: 'available' })).resolves.toBe(1);
+    await expect(
+      resolveEmittedToolCallConcurrency({
+        ...batch,
+        toolCalls: [...batch.toolCalls, { toolName: 'missing', providerExecuted: false }],
+      }),
+    ).resolves.toBe(1);
+    await expect(
+      resolveEmittedToolCallConcurrency({
+        ...batch,
+        permissionPolicy: name => (name === 'web_search' ? 'ask' : 'allow'),
+      }),
+    ).resolves.toBe(1);
+    await expect(
+      resolveEmittedToolCallConcurrency({ ...batch, tools: { ...batch.tools, web_search: { requireApproval: true } } }),
+    ).resolves.toBe(1);
+    await expect(
+      resolveEmittedToolCallConcurrency({ ...batch, tools: { read: { hasSuspendSchema: true } } }),
+    ).resolves.toBe(1);
+  });
+
   it('forces sequential when a function policy returns true', async () => {
     const concurrency = await resolveEmittedToolCallConcurrency({
       ...base,

@@ -160,6 +160,59 @@ describe('Harness subagent outcome terminal contract', () => {
     expect(new TextEncoder().encode(JSON.stringify(eventResult)).byteLength).toBeLessThanOrEqual(8 * 1024);
   });
 
+  describe('evidence previews', () => {
+    // PF-12172: clipping either URL would identify a different source shared by both workers.
+    it('never turns a long reference into a different source', () => {
+      const prefix = 'https://papers.example/'.padEnd(256, 'a');
+      const source = { kind: 'source', description: 'Results, section 2' };
+      for (const suffix of ['', '/methods', '/appendix']) {
+        const evidence = [{ ...source, reference: prefix + suffix }];
+        const full = summarizeHarnessSubagentResult({
+          terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence })),
+        });
+        const preview = summarizeHarnessSubagentEventResult(full);
+
+        expect(preview.evidence).toEqual(suffix === '' ? evidence : [source]);
+        expect(preview.evidenceTruncated).toBe(suffix === '' ? undefined : true);
+        expect(full.evidence).toEqual(evidence);
+      }
+    });
+
+    it('signals a shortened description even when the only source still fits', () => {
+      const source = { kind: 'source', reference: 'doi:10.1234/abc', description: 'a'.repeat(255) };
+      const full = summarizeHarnessSubagentResult({
+        terminalToolResult: outcomeEnvelope(
+          outcomeReport('completed', { evidence: [{ ...source, description: source.description + '📖' }] }),
+        ),
+      });
+      const preview = summarizeHarnessSubagentEventResult(full);
+
+      expect(preview.evidence).toEqual([source]);
+      expect(preview.evidenceTruncated).toBe(true);
+      expect(summarizeHarnessSubagentEventResult(preview).evidenceTruncated).toBe(true);
+    });
+
+    it.each([false, true])('keeps only receipts with exact tool names (another receipt available: %s)', another => {
+      const name = 'é'.repeat(128);
+      const large = { toolName: name + 'x', toolCallId: 'original', status: 'success' as const };
+      const small = { toolName: name, toolCallId: 'other', status: 'success' as const };
+      const receipts = another ? [large, small] : [large];
+      const evidence = receipts.map(receipt => ({ ...receipt, kind: 'tool-result', description: 'Read the paper' }));
+      const full = summarizeHarnessSubagentResult(
+        withHarnessSubagentToolReceipts(
+          { terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence })) },
+          receipts,
+        ),
+      );
+      const preview = summarizeHarnessSubagentEventResult(full);
+
+      expect(preview.evidence).toEqual(another ? [evidence[1]] : []);
+      expect(preview.evidenceTruncated).toBe(true);
+      expect(harnessSubagentResultSummarySchema.safeParse(preview).success).toBe(true);
+      expect(full.evidence).toEqual(evidence);
+    });
+  });
+
   it('projects completed reports as success and blocked reports as explicit error outcomes', () => {
     const completed = summarizeHarnessSubagentResult({
       // A successful terminal tool ends the provider step with tool-calls on

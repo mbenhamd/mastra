@@ -398,19 +398,23 @@ function boundResults(
   fullResultIds: ReadonlySet<string>,
   namedOne: string | undefined,
   continuation?: Continuation,
-  required: ReadonlySet<string> = new Set(),
+  newlySettled: ReadonlySet<string> = new Set(),
+  until: 'all' | 'any' = 'all',
 ): SubagentControlOutput {
   if (namedOne !== undefined && views.every(view => view.subagentSessionId === namedOne)) {
     return build(list => [...list]);
   }
+  // Both waits prefer fresh results within a page. Only "any" can move
+  // children onto the page, so "all" keeps its stable offset progression.
+  const required = until === 'any' ? newlySettled : new Set<string>();
   // Room for the shortening notice is reserved only once something must be
   // shortened: an output whose full results fit as they are carries no notice.
-  const unshortened = fitResults(build, views, views, fullResultIds, continuation, false, required);
+  const unshortened = fitResults(build, views, views, fullResultIds, continuation, false, newlySettled);
   if (unshortened !== undefined) return unshortened;
   // A whole page that drops a required child's result is not taken: leaving
   // out other children comes first.
   for (const candidate of [views, views.map(shortTask)]) {
-    const whole = fitResults(build, views, candidate, fullResultIds, continuation, true, required);
+    const whole = fitResults(build, views, candidate, fullResultIds, continuation, true, newlySettled);
     if (whole !== undefined && !omitsRequiredResult(whole, required)) return whole;
   }
   // A required child (one whose settlement ended an `until: "any"` wait) comes
@@ -431,7 +435,7 @@ function boundResults(
   let best: SubagentControlOutput | undefined;
   while (low <= high) {
     const keep = Math.floor((low + high) / 2);
-    const fitted = fitResults(build, views, ordered.slice(0, keep), fullResultIds, continuation, true, required);
+    const fitted = fitResults(build, views, ordered.slice(0, keep), fullResultIds, continuation, true, newlySettled);
     if (fitted === undefined || (keep > 1 && omitsRequiredResult(fitted, required))) {
       high = keep - 1;
     } else {
@@ -470,7 +474,7 @@ function omitsRequiredResult(output: SubagentControlOutput, required: ReadonlySe
  * preview), or no result when even that does not fit. The second pass
  * upgrades children in `fullResultIds` to their full result, in order, while
  * the budget allows, so one large result never starves the previews of the
- * others. Both passes serve the `required` children first.
+ * others. Both passes serve newly settled children first.
  */
 function fitResults(
   build: (place: PlaceViews) => SubagentControlOutput,
@@ -478,8 +482,8 @@ function fitResults(
   kept: readonly SubagentView[],
   fullResultIds: ReadonlySet<string>,
   continuation: Continuation,
-  reserveNotice = true,
-  required: ReadonlySet<string> = new Set(),
+  reserveNotice: boolean,
+  newlySettled: ReadonlySet<string>,
 ): SubagentControlOutput | undefined {
   const keptIds = new Set(kept.map(view => view.subagentSessionId));
   const leftOut = views.filter(view => !keptIds.has(view.subagentSessionId)).map(view => view.subagentSessionId);
@@ -504,10 +508,10 @@ function fitResults(
   if (remaining < 0) return undefined;
   const fitted = new Map<string, SubagentView>();
   const upgrades: Array<{ full: SubagentView; previewBytes: number }> = [];
-  // Required children take the budget first, then the rest in output order.
+  // Change only who gets the bytes. placeWith preserves the requested order.
   const byPriority = [
-    ...kept.filter(view => required.has(view.subagentSessionId)),
-    ...kept.filter(view => !required.has(view.subagentSessionId)),
+    ...kept.filter(view => newlySettled.has(view.subagentSessionId)),
+    ...kept.filter(view => !newlySettled.has(view.subagentSessionId)),
   ];
   for (const view of byPriority) {
     if (view.result === undefined) continue;
@@ -947,8 +951,12 @@ export function createSubagentControlTool(parent: Session) {
     const namedOne = fullResultIds.size === 1 ? childIds![0] : undefined;
     let runningAtStart: ReadonlySet<string> | undefined;
     const output = (extra: { timedOut: boolean; aborted?: true }): SubagentControlOutput => {
+      const newlySettled = new Set<string>();
       for (const view of lastSettled) {
-        if (runningAtStart?.has(view.subagentSessionId) === true) fullResultIds.add(view.subagentSessionId);
+        if (runningAtStart?.has(view.subagentSessionId)) {
+          newlySettled.add(view.subagentSessionId);
+          fullResultIds.add(view.subagentSessionId);
+        }
       }
       return boundResults(
         place => ({
@@ -961,16 +969,8 @@ export function createSubagentControlTool(parent: Session) {
         fullResultIds,
         namedOne,
         childIds === undefined ? { action: 'wait', position } : undefined,
-        // The children whose settlement ended an `until: "any"` wait come first
-        // in its output; those past what the budget keeps are paged like the
-        // rest, through the hint, and may then appear again on a later page.
-        until === 'any'
-          ? new Set(
-              lastSettled
-                .filter(view => runningAtStart?.has(view.subagentSessionId) === true)
-                .map(view => view.subagentSessionId),
-            )
-          : undefined,
+        newlySettled,
+        until,
       );
     };
     for (;;) {
@@ -1207,9 +1207,9 @@ export function createSubagentControlTool(parent: Session) {
       'subagentSessionId to read it. ' +
       '`wait` blocks until the named subagents (or every running one) settle, or the timeout passes, and ' +
       'returns those settled and those still running; with `until: "any"` it returns once one of them has ' +
-      'settled. The subagents that settled during the call come first in the output; when they do not all ' +
-      'fit, the rest are left for a later page and `resultsHint` gives the offset to read them (they may ' +
-      'then appear again on a later page). If the first status read ' +
+      'settled. Newly settled results get priority within the page. With `until: "any"`, the subagents ' +
+      'that woke the wait also get priority for inclusion on the page and may appear again on a later ' +
+      'page. If the first status read ' +
       'stalls, wait fails with ' +
       '`harness.storage` (retry it); if a later read stalls past the timeout, the lists are the statuses from ' +
       'its last completed read and may be stale. ' +

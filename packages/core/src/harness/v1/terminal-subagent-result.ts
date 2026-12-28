@@ -729,6 +729,32 @@ function fitSummaryText(summary: HarnessSubagentResultSummary, maxBytes: number)
   return jsonBytes(fitted) <= maxBytes ? fitted : { ...fitted, text: '', textTruncated: true };
 }
 
+/** An identifier prefix can name another source or tool. Only prose may be shortened. */
+function previewEventEvidence(items: readonly HarnessSubagentOutcomeEvidence[]) {
+  const evidence: HarnessSubagentOutcomeEvidence[] = [];
+  const encoder = new TextEncoder();
+  const limit = MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES;
+  const exact = (value: string | undefined) =>
+    value !== undefined && encoder.encode(value).byteLength <= limit ? value : undefined;
+  let shortened = false;
+  for (const { toolName, reference, description, ...rest } of items) {
+    if (evidence.length >= MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_ITEMS) break;
+    const name = exact(toolName);
+    // A tool result requires the real tool name. Try the next item if it cannot fit.
+    if (rest.kind === 'tool-result' && name === undefined) continue;
+    const ref = exact(reference);
+    const excerpt = truncateUtf8(description, limit, '');
+    shortened ||= excerpt.truncated || name !== toolName || ref !== reference;
+    evidence.push({
+      ...rest,
+      description: excerpt.value,
+      ...(name === undefined ? {} : { toolName: name }),
+      ...(ref === undefined ? {} : { reference: ref }),
+    });
+  }
+  return { evidence, ...(shortened || evidence.length < items.length ? { evidenceTruncated: true } : {}) };
+}
+
 /**
  * Derive the replay/activity event view from the already-sanitized tool result.
  * The parent tool retains up to 48 KiB for model continuation, while lifecycle
@@ -747,16 +773,6 @@ export function summarizeHarnessSubagentEventResult(
     ...eventSummary
   } = summary;
   const text = truncateUtf8(summary.text, MAX_HARNESS_SUBAGENT_EVENT_TEXT_BYTES);
-  const evidence = summary.evidence?.slice(0, MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_ITEMS).map(item => ({
-    ...item,
-    description: truncateUtf8(item.description, MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES, '').value,
-    ...(item.toolName === undefined
-      ? {}
-      : { toolName: truncateUtf8(item.toolName, MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES, '').value }),
-    ...(item.reference === undefined
-      ? {}
-      : { reference: truncateUtf8(item.reference, MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES, '').value }),
-  }));
   const issue =
     summary.issue === undefined
       ? undefined
@@ -780,10 +796,7 @@ export function summarizeHarnessSubagentEventResult(
     ...eventSummary,
     text: text.value,
     textTruncated: summary.textTruncated || text.truncated,
-    ...(evidence === undefined ? {} : { evidence }),
-    ...(summary.evidence !== undefined && summary.evidence.length > (evidence?.length ?? 0)
-      ? { evidenceTruncated: true }
-      : {}),
+    ...(summary.evidence === undefined ? {} : previewEventEvidence(summary.evidence)),
     ...(issue === undefined ? {} : { issue }),
     ...(error === undefined ? {} : { error }),
   };

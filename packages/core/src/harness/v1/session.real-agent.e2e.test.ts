@@ -9088,21 +9088,31 @@ describe('Harness v1 real-agent E2E — S15 nested subagent depth>1', () => {
 // ===========================================================================
 // S16 — TWO subagents from one parent: events de-multiplex by subagentSessionId.
 //
-// A real parent spawns TWO subagents back-to-back. The UI keys child progress
+// A real parent spawns TWO subagents in separate steps or together. The UI keys child progress
 // off `subagentSessionId`; this asserts the two children's events are cleanly
 // de-multiplexed with NO cross-attribution (each child's text only carries its
 // own session id).
 // ===========================================================================
 
 describe('Harness v1 real-agent E2E — S16 two subagents de-multiplex by subagentSessionId', () => {
-  it('two real subagents spawned from one parent keep their events attributed to their own subagentSessionId', async () => {
+  it.each(['separate steps', 'one step with provider search'])('keeps child events separate in %s', async mode => {
+    const mixedBatch = mode === 'one step with provider search';
+    const started: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
     const makeChild = (id: string, text: string) => {
       let childCall = 0;
       const continueAfterSummary = createTool({
         id: 'continueAfterSummary',
         description: 'Acknowledge the visible specialist summary before the terminal report.',
         inputSchema: z.object({}),
-        execute: async () => ({ acknowledged: true }),
+        execute: async () => {
+          if (mixedBatch) {
+            started.push(id);
+            await gate;
+          }
+          return { acknowledged: true };
+        },
       });
       const model = new MockLanguageModelV2({
         doStream: async () => {
@@ -9138,31 +9148,36 @@ describe('Harness v1 real-agent E2E — S16 two subagents de-multiplex by subage
     const childA = makeChild('child-a', 'alpha');
     const childB = makeChild('child-b', 'beta');
 
-    // Parent: spawn A (call-1), spawn B (call-2), final text (call-3).
+    // PF-12172: the provider runs web_search itself. There is deliberately no local tool by that name.
+    const search = { toolName: 'web_search', toolCallId: 'provider-search', providerExecuted: true };
+    const spawns = [
+      { toolCallId: 'parent-spawn-a', input: JSON.stringify({ agentType: 'alpha', task: 'Task A.' }) },
+      { toolCallId: 'parent-spawn-b', input: JSON.stringify({ agentType: 'beta', task: 'Task B.' }) },
+    ];
     let parentCall = 0;
     const parentModel = new MockLanguageModelV2({
       doStream: async () => {
         parentCall++;
-        if (parentCall === 1) {
+        if (mixedBatch && parentCall === 1) {
           return {
             rawCall: { rawPrompt: null, rawSettings: {} },
             warnings: [],
-            stream: toolCallStream(
-              'parent-spawn-a',
-              'spawn_subagent',
-              JSON.stringify({ agentType: 'alpha', task: 'Task A.' }),
-            ),
+            stream: convertArrayToReadableStream([
+              { type: 'stream-start', warnings: [] },
+              { type: 'response-metadata', id: 'id-mixed', modelId: 'mock-model-id', timestamp: new Date(0) },
+              { type: 'tool-call', ...search, input: '{}' },
+              { type: 'tool-result', ...search, result: { hits: 1 } },
+              ...spawns.map(spawn => ({ type: 'tool-call', toolName: 'spawn_subagent', ...spawn })),
+              { type: 'finish', finishReason: 'tool-calls', usage: testUsage },
+            ]),
           };
         }
-        if (parentCall === 2) {
+        const spawn = spawns[parentCall - 1];
+        if (!mixedBatch && spawn) {
           return {
             rawCall: { rawPrompt: null, rawSettings: {} },
             warnings: [],
-            stream: toolCallStream(
-              'parent-spawn-b',
-              'spawn_subagent',
-              JSON.stringify({ agentType: 'beta', task: 'Task B.' }),
-            ),
+            stream: toolCallStream(spawn.toolCallId, 'spawn_subagent', spawn.input),
           };
         }
         return {
@@ -9177,6 +9192,7 @@ describe('Harness v1 real-agent E2E — S16 two subagents de-multiplex by subage
       name: 'parent-agent',
       instructions: 'spawn two subagents',
       model: parentModel,
+      defaultOptions: mixedBatch ? { toolCallConcurrency: { strategy: 'called', limit: 3 } } : {},
     });
 
     const harness = new Harness({
@@ -9190,6 +9206,7 @@ describe('Harness v1 real-agent E2E — S16 two subagents de-multiplex by subage
       defaultModeId: 'default',
       subagents: {
         maxDepth: 2,
+        maxConcurrent: 2,
         types: {
           alpha: {
             agentId: 'child-a',
@@ -9214,8 +9231,23 @@ describe('Harness v1 real-agent E2E — S16 two subagents de-multiplex by subage
       const events: HarnessEvent[] = [];
       session.subscribe(e => events.push(e));
 
-      const result = (await session.message({ content: 'spawn two' })) as any;
+      const turn = session.message({ content: 'spawn two' });
+      if (mixedBatch) {
+        // Both actual tool bodies must start before either child can finish.
+        try {
+          await expect.poll(() => [...started].sort(), { timeout: 5000 }).toEqual(['child-a', 'child-b']);
+        } finally {
+          release();
+          await turn;
+        }
+      }
+      const result = (await turn) as any;
       expect(result.text).toBe('both spawned');
+      if (mixedBatch) {
+        const ids = ['provider-search', 'parent-spawn-a', 'parent-spawn-b'];
+        expect(result.toolCalls.map((call: any) => call.payload.toolCallId)).toEqual(ids);
+        expect(result.toolResults.map((item: any) => item.payload.toolCallId)).toEqual(ids);
+      }
 
       // Two distinct subagent_start events, one per child, distinct sessions.
       const subStarts = events.filter(e => e.type === 'subagent_start') as Array<{
