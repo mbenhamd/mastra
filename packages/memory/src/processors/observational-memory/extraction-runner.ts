@@ -40,6 +40,7 @@ function shouldRetryEmptyStructuredObject(
 export async function extractStructuredValues(opts: {
   agent: Agent<any, any, any, any>;
   source: ExtractorSource;
+  modelSettings?: AgentExecutionOptions['modelSettings'];
   providerOptions?: ProviderOptions;
   extractors?: readonly Extractor<any>[];
   memory?: AgentMemoryOption;
@@ -95,7 +96,8 @@ ${extractorInstructions}${priorLines.length > 0 ? `\n\n## Prior Extracted Values
   ) => {
     const output = await opts.agent.stream(prompt, {
       structuredOutput: { schema, ...(jsonPromptInjection ? { jsonPromptInjection } : {}) },
-      // Extraction is a separate model call. Keep the stage's provider routing on every attempt.
+      // Extraction is a separate model call. Keep the stage's output budget, temperature and routing on every attempt.
+      ...(opts.modelSettings ? { modelSettings: opts.modelSettings } : {}),
       ...(opts.providerOptions
         ? { providerOptions: opts.providerOptions as AgentExecutionOptions['providerOptions'] }
         : {}),

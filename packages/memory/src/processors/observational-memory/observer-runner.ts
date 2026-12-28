@@ -490,6 +490,7 @@ export class ObserverRunner {
       agent,
       source: 'observer',
       extractors: activeExtractors,
+      modelSettings: this.observationConfig.modelSettings,
       providerOptions: this.observationConfig.providerOptions,
       memory: attemptMemory,
       priorExtractedValues: options?.priorExtractedValues,

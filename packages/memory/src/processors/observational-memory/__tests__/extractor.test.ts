@@ -1092,13 +1092,18 @@ describe.each(['observer', 'reflector'] as const)('%s structured extraction prov
   const reflection = {
     openrouter: { provider: { only: ['reflector'], allow_fallbacks: false }, reasoning: { effort: 'medium' } },
   };
+  const observationSettings = { maxOutputTokens: 512, temperature: 0 };
+  const reflectionSettings = { maxOutputTokens: 1024, temperature: 0.2 };
   const expected = stage === 'observer' ? observation : reflection;
+  const expectedSettings = stage === 'observer' ? observationSettings : reflectionSettings;
   const extracted = { profile: { color: 'blue' } };
 
   function setup(...responses: (string | Error | AbortController)[]) {
     const replies = ['<observations>\n- User prefers blue.\n</observations>', ...responses];
     const model = new MockLanguageModelV2({
       provider: 'openrouter',
+      // Use a model that the capability registry allows to receive temperature.
+      modelId: 'openai/gpt-4.1-mini',
       doStream: async () => {
         const reply = replies.shift();
         if (reply instanceof AbortController) {
@@ -1127,8 +1132,8 @@ describe.each(['observer', 'reflector'] as const)('%s structured extraction prov
     ];
     const om = new ObservationalMemory({
       storage: new InMemoryMemory({ db: new InMemoryDB() }),
-      observation: { model, extract, providerOptions: observation },
-      reflection: { model, extract, providerOptions: reflection },
+      observation: { model, extract, providerOptions: observation, modelSettings: observationSettings },
+      reflection: { model, extract, providerOptions: reflection, modelSettings: reflectionSettings },
     });
     const run = (signal?: AbortSignal) =>
       stage === 'observer'
@@ -1153,6 +1158,9 @@ describe.each(['observer', 'reflector'] as const)('%s structured extraction prov
       expect(model.doStreamCalls.slice(1).map(call => call.responseFormat?.type)).toEqual(extractionFormats);
       expect(model.doStreamCalls.map(call => call.providerOptions?.openrouter)).toEqual(
         Array(1 + extractionFormats.length).fill(expected.openrouter),
+      );
+      expect(model.doStreamCalls.map(({ maxOutputTokens, temperature }) => ({ maxOutputTokens, temperature }))).toEqual(
+        Array(1 + extractionFormats.length).fill(expectedSettings),
       );
     }
     return { run, expectRequests };
