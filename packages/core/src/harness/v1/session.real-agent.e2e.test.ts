@@ -9891,6 +9891,102 @@ describe('Harness v1 real-agent E2E — S21 reasoning_delta streams (GAP-B)', ()
 // ===========================================================================
 
 describe('Harness v1 real-agent E2E — S22 empty final synthesis', () => {
+  it.each([
+    { provider: 'mock', modelId: 'accepts-prefill' },
+    { provider: 'google.generative-ai', modelId: 'gemini-3.5-flash-lite' },
+  ])('streams and saves only the answer when recovering after tool use ($modelId)', async ({ provider, modelId }) => {
+    let providerCalls = 0;
+    let toolExecutions = 0;
+    let recoveryTail: unknown;
+    const applyChange = createTool({
+      id: 'applyChange',
+      description: 'Apply one test change.',
+      inputSchema: z.object({}),
+      execute: async () => {
+        toolExecutions += 1;
+        return { applied: true };
+      },
+    });
+    const answer = 'Applied the change.';
+    const model = new MockLanguageModelV2({
+      provider,
+      modelId,
+      doStream: async ({ prompt }) => {
+        providerCalls += 1;
+        if (providerCalls === 3) recoveryTail = prompt.slice(-2);
+        const last = prompt.at(-1);
+        // A model that treats trailing assistant text as prefill can return
+        // the internal recovery note verbatim (PF-12172).
+        const prefill =
+          last?.role === 'assistant' ? last.content.flatMap(part => (part.type === 'text' ? [part.text] : [])) : [];
+        return {
+          rawCall: { rawPrompt: null, rawSettings: {} },
+          warnings: [],
+          stream:
+            providerCalls === 1
+              ? toolCallStream('apply-1', 'applyChange', '{}')
+              : providerCalls === 2
+                ? convertArrayToReadableStream([
+                    { type: 'stream-start', warnings: [] },
+                    { type: 'reasoning-start', id: 'r' },
+                    { type: 'reasoning-delta', id: 'r', delta: 'The change succeeded.' },
+                    { type: 'reasoning-end', id: 'r' },
+                    { type: 'finish', finishReason: 'other', usage: testUsage },
+                  ])
+                : textStream(prefill.length ? prefill : [answer]),
+        };
+      },
+    });
+    const storage = new InMemoryStore();
+    const agent = new Agent({
+      id: 'default',
+      name: 'default',
+      instructions: 'Apply the change and report the result.',
+      model,
+      tools: { applyChange },
+      memory: new MockMemory({ storage }),
+    });
+    const harness = new Harness({
+      agents: { default: agent },
+      storage,
+      modes: [{ id: 'default', agentId: 'default' }],
+      defaultModeId: 'default',
+    });
+    try {
+      const session = await harness.session({ resourceId: 'u-prefill', threadId: { fresh: true } });
+      const deltas: string[] = [];
+      session.subscribe(event => {
+        if (event.type === 'text_delta') deltas.push(event.delta);
+      });
+      const result = await session.message({ content: 'apply it' });
+
+      expect(providerCalls).toBe(3);
+      expect(toolExecutions).toBe(1);
+      expect(deltas.join('')).toBe(answer);
+      expect(result.text).toBe(answer);
+      // The instruction still reaches the model, with just one continuation
+      // even when the provider already rejects assistant prefill.
+      expect(recoveryTail).toMatchObject([
+        {
+          role: 'assistant',
+          content: expect.arrayContaining([
+            expect.objectContaining({ type: 'text', text: expect.stringMatching(/\S/) }),
+          ]),
+        },
+        { role: 'user' },
+      ]);
+      const history = (await session.listMessages()).flatMap(message =>
+        message.content.flatMap(part => (part.type === 'text' ? [[message.role, part.text]] : [])),
+      );
+      expect(history).toEqual([
+        ['user', 'apply it'],
+        ['assistant', answer],
+      ]);
+    } finally {
+      await harness.shutdown();
+    }
+  });
+
   it('adds one execution-free response step that keeps the configured tool schemas and hooks', async () => {
     let providerCalls = 0;
     let toolExecutions = 0;

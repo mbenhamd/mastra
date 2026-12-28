@@ -1,6 +1,7 @@
 import type { LanguageModelV2Prompt, LanguageModelV2CallWarning } from '@ai-sdk/provider-v5';
 import type { StepResult } from '@internal/ai-sdk-v5';
 import type { Agent } from '../agent';
+import { AGENT_RESPONSE_RECOVERY_STEP } from '../agent/merge-execution-options';
 import type { MastraDBMessage, MessageInput } from '../agent/message-list';
 import { MessageList, messagesAreEqual } from '../agent/message-list';
 import { getProcessorCall, recordDataPart } from '../agent/message-list/processor-writes';
@@ -63,7 +64,11 @@ import {
 } from './span-payload';
 import type { ProcessorStepOutput } from './step-schema';
 import { isFailedStreamChunk, REPROCESS_PART_KEY, takeHeldParts } from './stream-reprocess';
-import { needsTrailingAssistantGuard, TrailingAssistantGuard } from './trailing-assistant-guard';
+import {
+  guardResponseRecoveryFeedback,
+  needsTrailingAssistantGuard,
+  TrailingAssistantGuard,
+} from './trailing-assistant-guard';
 import type {
   CachedLLMStepChunk,
   CachedLLMStepResponse,
@@ -2551,6 +2556,11 @@ export class ProcessorRunner {
     // Signals already published need their tracking stored before the model request, on every exit.
     try {
       await this.runInputStepProcessors(args, processors, stepInput, observabilityContext, stateSignalBatch);
+      // Protect the framework's recovery note after prepareStep admits recovery.
+      // The provider guard may already have supplied the continuation.
+      if (AGENT_RESPONSE_RECOVERY_STEP in stepInput && stepInput[AGENT_RESPONSE_RECOVERY_STEP] === true) {
+        guardResponseRecoveryFeedback(args.messageList);
+      }
     } catch (error) {
       await stateSignalBatch?.flush().catch(flushError => {
         this.logger.error('Failed to save state signal tracking after an input step processor failed', {

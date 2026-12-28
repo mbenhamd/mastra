@@ -1,4 +1,5 @@
 import type { MastraDBMessage, MessageList } from '../agent/message-list';
+import { isSuppressedFeedbackMessage } from '../agent/message-list/utils/feedback';
 import {
   isMaybeAnthropicWithoutAssistantPrefill,
   isMaybeGoogleWithoutTrailingModelTurn,
@@ -84,6 +85,30 @@ function endsOnModelTurn(message: MastraDBMessage, pendingCallsDropped: boolean)
   return false;
 }
 
+function continuationAfter(lastMessage: MastraDBMessage, text: string): MastraDBMessage {
+  // MessageList may have nudged the previous message ahead of wall-clock time.
+  const lastCreatedAt = new Date(lastMessage.createdAt).getTime();
+  const createdAt = new Date(Math.max(Date.now(), (Number.isNaN(lastCreatedAt) ? 0 : lastCreatedAt) + 1));
+  return {
+    id: globalThis.crypto.randomUUID(),
+    role: 'user',
+    content: {
+      format: 2,
+      parts: [{ type: 'text', text }],
+      metadata: { [TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY]: true },
+    },
+    createdAt,
+  };
+}
+
+/** A model that accepts assistant prefill can echo a recovery instruction as its answer. */
+export function guardResponseRecoveryFeedback(messageList: MessageList): void {
+  const last = messageList.get.all.db().at(-1);
+  if (!last || !isSuppressedFeedbackMessage(last) || !endsOnModelTurn(last, messageList.dropsIncompleteToolCalls))
+    return;
+  messageList.add(continuationAfter(last, 'Continue.'), 'context');
+}
+
 /**
  * Guards against requests that would end on an assistant message for providers
  * that reject that shape.
@@ -126,22 +151,10 @@ export class TrailingAssistantGuard implements Processor<'trailing-assistant-gua
     const lastMessage = messages[messages.length - 1];
     if (!lastMessage || !endsOnModelTurn(lastMessage, messageList?.dropsIncompleteToolCalls ?? true)) return;
 
-    // MessageList orders by createdAt and may have nudged the trailing assistant
-    // message ahead of wall-clock time to keep it after its predecessor. Timestamp
-    // strictly after it so the appended turn cannot sort before the message it guards.
-    const lastCreatedAt = new Date(lastMessage.createdAt).getTime();
-    const createdAt = new Date(Math.max(Date.now(), (Number.isNaN(lastCreatedAt) ? 0 : lastCreatedAt) + 1));
-
-    const continuation: MastraDBMessage = {
-      id: globalThis.crypto.randomUUID(),
-      role: 'user',
-      content: {
-        format: 2,
-        parts: [{ type: 'text', text: willUseResponseFormat ? 'Generate the structured response.' : 'Continue.' }],
-        metadata: { [TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY]: true },
-      },
-      createdAt,
-    };
+    const continuation = continuationAfter(
+      lastMessage,
+      willUseResponseFormat ? 'Generate the structured response.' : 'Continue.',
+    );
 
     // The synthetic turn exists only to satisfy the provider on this request. Adding it as
     // `context` keeps it in the prompt but out of the messages memory persists, so threads
