@@ -721,6 +721,10 @@ type ResultPageRow = {
   summaries: string[];
   /** Task content for every child (defaults to a short label). */
   taskContent?: string;
+  /** Instructions supplied when delegating each task. */
+  taskBody?: string;
+  /** The result choices cannot improve even if the task is shortened. */
+  keepTask?: boolean;
   /** Children (by index) settled before the call. */
   settledBefore: number[];
   /** Children (by index) released while the call runs. */
@@ -841,6 +845,39 @@ const resultPageRows: ResultPageRow[] = [
     shortened: true,
   },
   {
+    // PF-12172: the task descriptions alone can crowd a new blocker off an otherwise complete page.
+    name: 'wait shows a new blocker when it shortens long tasks on an offset page',
+    summaries: many(16, i => largeSummary(`child-${i}`, 40 * 1024)),
+    taskBody: '調査'.repeat(250),
+    settledBefore: many(6, i => i),
+    settledDuring: many(10, i => i + 6),
+    blocked: 15,
+    call: () => ({ action: 'wait', offset: 0, timeoutMs: 5_000 }),
+    expected: { 15: 'preview' },
+    shortened: true,
+  },
+  {
+    name: 'wait returns a new report in full when it shortens long tasks on an offset page',
+    summaries: many(6, i => largeSummary(`child-${i}`, 38 * 1024)),
+    taskBody: '調査'.repeat(250),
+    settledBefore: many(5, i => i),
+    settledDuring: [5],
+    call: () => ({ action: 'wait', offset: 0, timeoutMs: 5_000 }),
+    expected: { 0: 'preview', 4: 'preview', 5: 'full' },
+    shortened: true,
+  },
+  {
+    name: 'wait keeps long tasks if shortening them cannot fit another new report',
+    summaries: many(2, i => largeSummary(`child-${i}`, 40 * 1024)),
+    taskBody: '調査'.repeat(250),
+    keepTask: true,
+    settledBefore: [],
+    settledDuring: [0, 1],
+    call: ids => ({ action: 'wait', subagentSessionIds: ids, timeoutMs: 5_000 }),
+    expected: { 0: 'full', 1: 'preview' },
+    shortened: true,
+  },
+  {
     name: 'wait naming three large children over the budget: the first is full, the rest are previews',
     summaries: many(3, i => largeSummary(`child-${i}`, 40_000)),
     settledBefore: [0, 1, 2],
@@ -908,7 +945,7 @@ describe('subagent control tool — bounded result page', () => {
             childAgent,
             row.taskContent ?? `job ${index}`,
             summary,
-            undefined,
+            row.taskBody,
             row.blocked === index ? 'blocked' : 'completed',
           );
           children.push({ ...child, summary });
@@ -937,6 +974,7 @@ describe('subagent control tool — bounded result page', () => {
           const child = children[Number(index)]!;
           const view = views.find(candidate => candidate.subagentSessionId === child.childId);
           expect(view, `child ${index}`).toBeDefined();
+          if (row.keepTask) expect(view.task).toBe(row.taskBody);
           if (row.blocked === Number(index)) {
             expect(view).toMatchObject({
               status: 'blocked',

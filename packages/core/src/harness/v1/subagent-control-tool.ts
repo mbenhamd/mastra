@@ -411,18 +411,20 @@ function boundResults(
   // shortened: an output whose full results fit as they are carries no notice.
   const unshortened = fitResults(build, views, views, fullResultIds, continuation, false, newlySettled);
   if (unshortened !== undefined) return unshortened;
-  // A whole page that drops a required child's result is not taken: leaving
-  // out other children comes first.
-  for (const candidate of [views, views.map(shortTask)]) {
-    const whole = fitResults(build, views, candidate, fullResultIds, continuation, true, newlySettled);
-    if (whole !== undefined && !omitsRequiredResult(whole, required)) return whole;
+  // Keep the same page and shorten task text only if that buys more fresh
+  // results, or the same number of results with more of them in full.
+  const short = views.map(shortTask);
+  let whole = fitResults(build, views, views, fullResultIds, continuation, true, newlySettled);
+  if (whole === undefined || (newlySettled.size > 0 && short.some((view, index) => view !== views[index]))) {
+    const compact = fitResults(build, views, short, fullResultIds, continuation, true, newlySettled);
+    if (whole === undefined || (compact && improvesFreshResults(whole, compact, newlySettled))) whole = compact;
   }
+  if (whole !== undefined && !omitsRequiredResult(whole, required)) return whole;
   // A required child (one whose settlement ended an `until: "any"` wait) comes
   // first, wherever it sits; the page is the longest prefix of required-then-
   // rest that keeps every required result it holds. Required children past
   // that prefix are left out like any other (the hint reads them), so a burst
   // of settlements too large for one page still returns at least one child.
-  const short = views.map(shortTask);
   const ordered = [
     ...short.filter(view => required.has(view.subagentSessionId)),
     ...short.filter(view => !required.has(view.subagentSessionId)),
@@ -451,6 +453,22 @@ function boundResults(
       resultsHint: `${views.length} subagents were left out of this output. Call subagent with action "wait" and at most ${SUBAGENT_CONTROL_MAX_WAIT_TARGETS} subagentSessionIds at a time.`,
     }
   );
+}
+
+function improvesFreshResults(
+  current: SubagentControlOutput,
+  candidate: SubagentControlOutput,
+  newlySettled: ReadonlySet<string>,
+): boolean {
+  const coverage = (page: SubagentControlOutput) => {
+    const shown = (page.settledSubagents ?? []).filter(
+      view => view.result !== undefined && newlySettled.has(view.subagentSessionId),
+    );
+    return { shown: shown.length, full: shown.filter(view => !view.resultPreview).length };
+  };
+  const before = coverage(current);
+  const after = coverage(candidate);
+  return after.shown > before.shown || (after.shown === before.shown && after.full > before.full);
 }
 
 /** Whether `output` left out the result of a `required` child. */

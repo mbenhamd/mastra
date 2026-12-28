@@ -737,21 +737,28 @@ function previewEventEvidence(items: readonly HarnessSubagentOutcomeEvidence[]) 
   const exact = (value: string | undefined) =>
     value !== undefined && encoder.encode(value).byteLength <= limit ? value : undefined;
   let shortened = false;
+  let fallback: HarnessSubagentOutcomeEvidence | undefined;
   for (const { toolName, reference, description, ...rest } of items) {
     if (evidence.length >= MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_ITEMS) break;
     const name = exact(toolName);
     // A tool result requires the real tool name. Try the next item if it cannot fit.
     if (rest.kind === 'tool-result' && name === undefined) continue;
     const ref = exact(reference);
+    // When the first usable item's reference is too long, keep its description
+    // in reserve and look for the first item with an exact reference.
+    if (fallback !== undefined && ref === undefined) continue;
     const excerpt = truncateUtf8(description, limit, '');
     shortened ||= excerpt.truncated || name !== toolName || ref !== reference;
-    evidence.push({
+    const item = {
       ...rest,
       description: excerpt.value,
       ...(name === undefined ? {} : { toolName: name }),
       ...(ref === undefined ? {} : { reference: ref }),
-    });
+    };
+    if (reference !== undefined && ref === undefined) fallback = item;
+    else evidence.push(item);
   }
+  if (evidence.length === 0 && fallback !== undefined) evidence.push(fallback);
   return { evidence, ...(shortened || evidence.length < items.length ? { evidenceTruncated: true } : {}) };
 }
 

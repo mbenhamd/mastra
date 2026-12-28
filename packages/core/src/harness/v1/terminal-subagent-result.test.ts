@@ -178,6 +178,28 @@ describe('Harness subagent outcome terminal contract', () => {
       }
     });
 
+    it('keeps an exact source reference when the first one cannot fit', () => {
+      const long = { kind: 'source', description: 'Paper A', reference: 'https://papers.example/'.padEnd(300, 'a') };
+      const paper = { kind: 'source', description: 'Paper B', reference: 'doi:10.1234/abc' };
+      const analysis = { kind: 'analysis', description: 'Compared the methods' };
+      const later = { kind: 'source', description: 'Paper C', reference: 'doi:10.1234/def' };
+      for (const [evidence, expected] of [
+        [[long, analysis, paper, later], paper],
+        [[analysis, paper], analysis],
+        [[paper, later], paper],
+        [[long, analysis], { kind: 'source', description: 'Paper A' }],
+      ] as const) {
+        const full = summarizeHarnessSubagentResult({
+          terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence })),
+        });
+        const preview = summarizeHarnessSubagentEventResult(full);
+
+        expect(preview.evidence).toEqual([expected]);
+        expect(preview.evidenceTruncated).toBe(true);
+        expect(full.evidence).toEqual(evidence);
+      }
+    });
+
     it('signals a shortened description even when the only source still fits', () => {
       const source = { kind: 'source', reference: 'doi:10.1234/abc', description: 'a'.repeat(255) };
       const full = summarizeHarnessSubagentResult({
