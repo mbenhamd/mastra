@@ -2,4 +2,6 @@
 '@mastra/core': patch
 ---
 
-Fixed unnecessary serialization of independent tools alongside provider-executed searches. Harness waits now prioritize newly finished workers while preserving result order. Evidence previews indicate omitted details and keep source identifiers exact. Fixed an issue where models could echo internal Harness instructions when recovering from an empty reply after tool use.
+Fixed a bug in the `called` strategy that made independent tools run one at a time when the provider also ran a search.
+
+Harness waits now prioritize results from newly finished workers while keeping the requested order. Evidence previews flag omitted details and show only complete source identifiers. Fixed a bug that could expose internal instructions when Harness retried an empty reply after tool use.
