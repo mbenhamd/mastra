@@ -761,6 +761,7 @@ export class ReflectorRunner {
       agent,
       source: 'reflector',
       extractors: activeExtractors,
+      providerOptions: this.reflectionConfig.providerOptions,
       memory: attemptMemory,
       priorExtractedValues,
       requestContext: internalRequestContext,

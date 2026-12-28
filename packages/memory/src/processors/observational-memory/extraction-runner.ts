@@ -1,4 +1,4 @@
-import type { Agent, AgentMemoryOption } from '@mastra/core/agent';
+import type { Agent, AgentExecutionOptions, AgentMemoryOption } from '@mastra/core/agent';
 import { coreFeatures } from '@mastra/core/features';
 import type { ObservabilityContext } from '@mastra/core/observability';
 import type { RequestContext } from '@mastra/core/request-context';
@@ -8,6 +8,7 @@ import type { Extractor, ExtractorSource } from './extractor';
 import { buildExtractorPriorLines } from './extractor';
 import { hasAbortInChain, isTransientLLMError, RETRY_CONFIG, withRetry } from './retry';
 import type { OnAttemptActivity } from './retry';
+import type { ProviderOptions } from './types';
 
 export interface StructuredExtractionResult {
   values: Record<string, unknown>;
@@ -39,6 +40,7 @@ function shouldRetryEmptyStructuredObject(
 export async function extractStructuredValues(opts: {
   agent: Agent<any, any, any, any>;
   source: ExtractorSource;
+  providerOptions?: ProviderOptions;
   extractors?: readonly Extractor<any>[];
   memory?: AgentMemoryOption;
   priorExtractedValues?: Record<string, unknown>;
@@ -93,6 +95,10 @@ ${extractorInstructions}${priorLines.length > 0 ? `\n\n## Prior Extracted Values
   ) => {
     const output = await opts.agent.stream(prompt, {
       structuredOutput: { schema, ...(jsonPromptInjection ? { jsonPromptInjection } : {}) },
+      // Extraction is a separate model call. Keep the stage's provider routing on every attempt.
+      ...(opts.providerOptions
+        ? { providerOptions: opts.providerOptions as AgentExecutionOptions['providerOptions'] }
+        : {}),
       ...(opts.memory ? { memory: opts.memory } : {}),
       abortSignal,
       onChunk: onActivity,
