@@ -372,8 +372,8 @@ import type { CompressionLevel } from './reflector-agent';
 import { isReflectionApplied, ReflectorRunner } from './reflector-runner';
 import { isOmReproCaptureEnabled, writeObserverExchangeReproCapture } from './repro-capture';
 import { RETRY_CONFIG } from './retry';
-import { updateThreadFromObservationalMemory } from './storage-compat';
 import { samePartExceptTokenEstimate } from './same-part-content';
+import { updateThreadFromObservationalMemory } from './storage-compat';
 import {
   calculateDynamicThreshold,
   calculateProjectedMessageRemoval,
@@ -1181,7 +1181,8 @@ export class ObservationalMemory {
     const resolved = {
       ...tiered,
       model: (await this.resolveModelFunction(tiered.model, options?.requestContext)) as
-        ResolvedInvocationModel | 'auto',
+        | ResolvedInvocationModel
+        | 'auto',
     };
     if (resolved.model !== 'auto') {
       return resolved as InvocationModelResolution<ResolvedInvocationModel>;

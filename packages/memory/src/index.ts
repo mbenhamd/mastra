@@ -125,12 +125,12 @@ import {
 import type { ThreadBranchSegment } from './branching/query';
 import { queryReachableVectorResults } from './branching/semantic-recall';
 import type { ObservationalMemory, ObservationalMemoryConfig } from './processors/observational-memory';
+import { withDurableObservationCursor } from './processors/observational-memory/message-utils';
+import { remapObservationalMemoryRecord } from './processors/observational-memory/remap-record';
 import {
   updateResourceFromObservationalMemory,
   updateThreadFromObservationalMemory,
 } from './processors/observational-memory/storage-compat';
-import { withDurableObservationCursor } from './processors/observational-memory/message-utils';
-import { remapObservationalMemoryRecord } from './processors/observational-memory/remap-record';
 import { summarizeConversation, SUMMARIZE_THREAD_DEFAULTS } from './processors/observational-memory/summarize';
 import type {
   SummarizeConversationOptions,

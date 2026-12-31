@@ -1,6 +1,7 @@
 import { MockLanguageModelV2, convertArrayToReadableStream } from '@internal/ai-sdk-v5/test';
 import { Agent } from '@mastra/core/agent';
 import { coreFeatures } from '@mastra/core/features';
+import { InMemoryDB, InMemoryMemory } from '@mastra/core/storage';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -23,6 +24,7 @@ import {
   stripExtractorSections,
   validateExtractorList,
 } from '../extractor';
+import { ObservationalMemory } from '../observational-memory';
 import { RETRY_CONFIG } from '../retry';
 import { WorkingMemoryExtractor } from '../working-memory-extractor';
 
@@ -1080,6 +1082,127 @@ describe('Extractor', () => {
       extractor => extractor.slug === 'thread-title',
     );
     expect(titleExtractor?.instructions).toContain('same language');
+  });
+});
+
+describe.each(['observer', 'reflector'] as const)('%s structured extraction provider options', stage => {
+  const observation = {
+    openrouter: { provider: { only: ['observer'], allow_fallbacks: false }, reasoning: { effort: 'low' } },
+  };
+  const reflection = {
+    openrouter: { provider: { only: ['reflector'], allow_fallbacks: false }, reasoning: { effort: 'medium' } },
+  };
+  const observationSettings = { maxOutputTokens: 512, temperature: 0 };
+  const reflectionSettings = { maxOutputTokens: 1024, temperature: 0.2 };
+  const expected = stage === 'observer' ? observation : reflection;
+  const expectedSettings = stage === 'observer' ? observationSettings : reflectionSettings;
+  const extracted = { profile: { color: 'blue' } };
+
+  function setup(...responses: (string | Error | AbortController)[]) {
+    const replies = ['<observations>\n- User prefers blue.\n</observations>', ...responses];
+    const model = new MockLanguageModelV2({
+      provider: 'openrouter',
+      // Use a model that the capability registry allows to receive temperature.
+      modelId: 'openai/gpt-4.1-mini',
+      doStream: async () => {
+        const reply = replies.shift();
+        if (reply instanceof AbortController) {
+          reply.abort();
+          throw reply.signal.reason;
+        }
+        if (reply instanceof Error) throw reply;
+        if (reply === undefined) throw new Error('Unexpected extra request');
+        return {
+          stream: convertArrayToReadableStream([
+            { type: 'text-start', id: 'text' },
+            { type: 'text-delta', id: 'text', delta: reply },
+            { type: 'text-end', id: 'text' },
+            { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ]),
+        };
+      },
+    });
+    const extract = [
+      new Extractor({
+        name: 'Profile',
+        instructions: 'Extract the preferred color.',
+        schema: z.object({ color: z.string().optional() }),
+        retryStructuredExtractionOnEmptyObject: true,
+      }),
+    ];
+    const om = new ObservationalMemory({
+      storage: new InMemoryMemory({ db: new InMemoryDB() }),
+      observation: { model, extract, providerOptions: observation, modelSettings: observationSettings },
+      reflection: { model, extract, providerOptions: reflection, modelSettings: reflectionSettings },
+    });
+    const run = (signal?: AbortSignal) =>
+      stage === 'observer'
+        ? om.observer.call(
+            undefined,
+            [
+              {
+                id: 'color',
+                threadId: 'thread',
+                role: 'user',
+                type: 'text',
+                createdAt: new Date(),
+                content: { format: 2, parts: [{ type: 'text', text: 'I prefer blue.' }] },
+              },
+            ],
+            signal,
+          )
+        : om.reflector.call('- The user prefers blue over any other color.', undefined, undefined, undefined, signal);
+    function expectRequests(...extractionFormats: ('json' | undefined)[]) {
+      // The stage request precedes extraction. Native extraction requests a JSON response
+      // format, while the prompt fallback sends the schema in the messages instead.
+      expect(model.doStreamCalls.slice(1).map(call => call.responseFormat?.type)).toEqual(extractionFormats);
+      expect(model.doStreamCalls.map(call => call.providerOptions?.openrouter)).toEqual(
+        Array(1 + extractionFormats.length).fill(expected.openrouter),
+      );
+      expect(model.doStreamCalls.map(({ maxOutputTokens, temperature }) => ({ maxOutputTokens, temperature }))).toEqual(
+        Array(1 + extractionFormats.length).fill(expectedSettings),
+      );
+    }
+    return { run, expectRequests };
+  }
+
+  // PF-12183: the first request honored routing restrictions but follow-ups silently dropped them.
+  it.each([
+    { path: 'native extraction', retries: [], formats: ['json'] },
+    {
+      path: 'native retry after rate limiting',
+      retries: [Object.assign(new Error('Rate limited'), { statusCode: 429 })],
+      formats: ['json', 'json'],
+    },
+    {
+      path: 'JSON fallback after unsupported native output',
+      retries: [new Error('Unsupported response format')],
+      formats: ['json', undefined],
+    },
+    { path: 'JSON fallback after empty output', retries: ['{}'], formats: ['json', undefined] },
+    { path: 'JSON fallback after an empty profile', retries: ['{"profile":{}}'], formats: ['json', undefined] },
+  ] as const)('keeps the stage provider restrictions during $path', async ({ retries, formats }) => {
+    const { run, expectRequests } = setup(...retries, JSON.stringify(extracted));
+    const result = await run();
+    expect(result.extractedValues).toEqual(extracted);
+    expect(result.extractionFailures ?? []).toEqual([]);
+    expectRequests(...formats);
+  });
+
+  it('keeps observations and reports the failure when both extraction requests fail', async () => {
+    const { run, expectRequests } = setup(new Error('Native output rejected'), new Error('JSON output rejected'));
+    const result = await run();
+    expect(result.observations).toContain('User prefers blue.');
+    expect(result.extractedValues?.profile).toBeUndefined();
+    expect(result.extractionFailures).toEqual([{ slug: 'profile', error: expect.any(String) }]);
+    expectRequests('json', undefined);
+  });
+
+  it('propagates cancellation during extraction without sending a fallback request', async () => {
+    const controller = new AbortController();
+    const { run, expectRequests } = setup(controller);
+    await expect(run(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expectRequests('json');
   });
 });
 

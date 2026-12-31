@@ -224,25 +224,29 @@ export class ObserverRunner {
     return agent;
   }
 
-  /**
-   * Extract a router-style model ID (`provider/model`) from a model config.
-   * Handles strings, LanguageModel objects, and function-based models.
-   */
+  /** Inspect a dynamic selection before deciding whether it is one model or a fallback list. */
+  private async resolveModelForInspection(
+    model: ConcreteObservationModel,
+    requestContext?: RequestContext,
+  ): Promise<ConcreteObservationModel | undefined> {
+    if (typeof model !== 'function') return model;
+    if (!requestContext) return undefined;
+    try {
+      return (await model({ requestContext })) as ConcreteObservationModel;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Extract a router-style model ID (provider/model) when the selected model has one. */
   private async extractModelRouterId(
     model: ConcreteObservationModel,
     requestContext?: RequestContext,
   ): Promise<string | undefined> {
     if (typeof model === 'string') return model;
-
-    // Function-based model — resolve it with requestContext to get the actual model
     if (typeof model === 'function') {
-      if (!requestContext) return undefined;
-      try {
-        const resolved = await model({ requestContext });
-        return this.extractModelRouterId(resolved as ConcreteObservationModel, requestContext);
-      } catch {
-        return undefined;
-      }
+      const resolved = await this.resolveModelForInspection(model, requestContext);
+      return resolved === undefined ? undefined : this.extractModelRouterId(resolved, requestContext);
     }
 
     // LanguageModel object — check for provider/modelId properties
@@ -265,6 +269,11 @@ export class ObserverRunner {
   ): Promise<ObserverAttachmentFilter> {
     const raw = this.observationConfig.observeAttachments;
     if (raw !== 'auto') return raw;
+
+    if (typeof model === 'function') {
+      const resolved = await this.resolveModelForInspection(model, requestContext);
+      return resolved === undefined ? true : this.resolveAttachmentFilter(resolved, requestContext);
+    }
 
     // A fallback list can hand the observation to any of its models, so all of them must take attachments.
     // A model that can't be identified counts as taking them.
@@ -481,6 +490,8 @@ export class ObserverRunner {
       agent,
       source: 'observer',
       extractors: activeExtractors,
+      modelSettings: this.observationConfig.modelSettings,
+      providerOptions: this.observationConfig.providerOptions,
       memory: attemptMemory,
       priorExtractedValues: options?.priorExtractedValues,
       requestContext: internalRequestContext,
