@@ -1228,7 +1228,8 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
               format: 2,
             },
           } as any,
-          'response',
+          // Only the reserved response call needs this instruction. Ordinary hook feedback keeps its history.
+          hookResult?.continue === true && hookResult[AGENT_RESPONSE_RECOVERY_CONTINUATION] ? 'context' : 'response',
         );
         // Re-serialize the updated messageList into wherever the transcript
         // lives (workflow state or the iteration payload, #26221).
@@ -1412,6 +1413,7 @@ export class DurableAgenticLoopBuilder extends BaseAgenticLoopBuilder {
       if (canUseRecoveryTurn && canRunAnotherTurn) {
         // The shared ladder already granted turns under the ordinary ceiling;
         // grant the response-only turn past it.
+        if (hookResult?.feedback) injectFeedback(hookResult.feedback);
         isFinal = false;
         if (state.lastStepResult) {
           state.lastStepResult.isContinued = true;

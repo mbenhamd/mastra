@@ -1,9 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
 
+import { AGENT_RESPONSE_RECOVERY_STEP } from '../agent/merge-execution-options';
 import { MessageList } from '../agent/message-list';
 import type { MastraDBMessage } from '../agent/message-list';
-import { TrailingAssistantGuard } from './trailing-assistant-guard';
+import { noopLogger } from '../logger';
+import { PrepareStepProcessor } from './processors/prepare-step';
+import { ProcessorRunner } from './runner';
+import {
+  guardResponseRecoveryFeedback,
+  removeTrailingAssistantGuardContinuations,
+  TrailingAssistantGuard,
+} from './trailing-assistant-guard';
 import type { ProcessInputStepArgs } from './index';
 
 const createMessage = (role: 'user' | 'assistant', text: string): MastraDBMessage => ({
@@ -331,5 +339,324 @@ describe('TrailingAssistantGuard', () => {
     const result = guard.processInputStep(makeArgs({ messages: [] }));
 
     expect(result).toBeUndefined();
+  });
+});
+
+describe('Response recovery after tool work', () => {
+  const note = 'Report the result of the completed action.';
+  async function prepare(
+    tail: MastraDBMessage,
+    {
+      recover = true,
+      filterIncompleteToolCalls = true,
+      sameRecord = false,
+      blankAfter = false,
+      beforeFeedback = false,
+      model = gemini2,
+      structuredOutput = undefined as ProcessInputStepArgs['structuredOutput'],
+    } = {},
+  ) {
+    const messageList = new MessageList({ threadId: 'test-thread', filterIncompleteToolCalls });
+    messageList.add(createMessage('user', 'Apply the change.'), 'input');
+    if (beforeFeedback && !sameRecord) messageList.add(tail, 'response', { merge: false });
+    const feedback = createMessage('assistant', note);
+    feedback.content.metadata = { iterationFeedback: true, completionResult: { suppressFeedback: true } };
+    messageList.add(feedback, 'response', { merge: false });
+    const runner = new ProcessorRunner({
+      agentName: 'reporter',
+      logger: noopLogger,
+      inputProcessors: [
+        {
+          id: 'step-context',
+          processInputStep({ messageList, messages }) {
+            if (sameRecord) {
+              const note = messages.find(message => message.id === feedback.id)!;
+              note.content.metadata = { ...note.content.metadata, ...tail.content.metadata };
+              if (beforeFeedback) note.content.parts.unshift(...tail.content.parts);
+              else note.content.parts.push(...tail.content.parts);
+              if (blankAfter) {
+                messageList.add(createMessage('user', ' '), 'context', { merge: false });
+              }
+              return { messageList };
+            }
+            if (!beforeFeedback)
+              messageList.add({ ...tail, createdAt: new Date(Date.now() + 5000) }, 'context', { merge: false });
+          },
+        },
+        new PrepareStepProcessor({
+          prepareStep: () => (recover ? { activeTools: [], [AGENT_RESPONSE_RECOVERY_STEP]: true } : undefined),
+        }),
+      ],
+    });
+    await runner.runProcessInputStep({ messageList, stepNumber: 2, steps: [], model, structuredOutput });
+    return messageList;
+  }
+
+  const abandonedCall = () => {
+    const pending = createMessage('assistant', 'abandoned call');
+    pending.content.parts = [
+      {
+        type: 'tool-invocation',
+        toolInvocation: { state: 'call', toolCallId: 'call-1', toolName: 'applyChange', args: {} },
+      },
+    ];
+    return pending;
+  };
+
+  // PF-12172: a processor can append a progress record after the recovery note.
+  // The provider never receives that record, so the note would be assistant prefill.
+  it.each(['aiV5', 'aiV6', 'aiV7'] as const)(
+    'keeps recovery instructions out of %s prefill when context disappears',
+    async version => {
+      const marker = createMessage('assistant', 'boundary');
+      marker.content.parts = [{ type: 'step-start' }];
+      const progress = createMessage('assistant', 'progress');
+      progress.content.parts = [{ type: 'data-progress', data: { step: 2 } }];
+      const copiedMarker = {
+        ...marker,
+        content: { ...marker.content, metadata: { completionResult: { suppressFeedback: true } } },
+      };
+      for (const tail of [marker, copiedMarker, progress, abandonedCall(), createMessage('user', ' ')]) {
+        const list = await prepare(tail);
+        const prompt = await list.get.all[version].llmPrompt();
+        expect(prompt.slice(-2), tail.id).toMatchObject([
+          { role: 'assistant', content: [{ type: 'text', text: note }] },
+          { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+        ]);
+        expect(list.drainUnsavedMessages().flatMap(message => message.content.parts)).not.toContainEqual(
+          expect.objectContaining({ type: 'text', text: 'Continue.' }),
+        );
+      }
+    },
+  );
+
+  it.each([false, true])('guards a provider result only if dropped (same record %s)', async sameRecord => {
+    for (const provider of ['openai.responses', 'google.generative-ai']) {
+      const result = createMessage('assistant', 'search result');
+      result.content.metadata = { provider };
+      result.content.parts = [
+        {
+          type: 'tool-invocation',
+          providerExecuted: true,
+          toolInvocation: {
+            state: 'result',
+            toolCallId: 'search-1',
+            toolName: 'web_search',
+            args: {},
+            result: { hits: 3 },
+          },
+        },
+      ];
+      const list = await prepare(result, { sameRecord });
+      const prompt = await list.get.all.aiV5.llmPrompt({ targetProvider: 'google.generative-ai' });
+      if (provider === 'google.generative-ai') {
+        expect(prompt.at(-1)?.content).toEqual(
+          expect.arrayContaining([expect.objectContaining({ type: 'tool-result', toolCallId: 'search-1' })]),
+        );
+      } else {
+        expect(prompt.slice(-2)).toMatchObject([
+          { role: 'assistant', content: [{ type: 'text', text: note }] },
+          { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+        ]);
+      }
+    }
+  });
+
+  const deferredCall = () => {
+    const pending = abandonedCall();
+    pending.content.metadata = { provider: 'google.generative-ai' };
+    pending.content.parts = [
+      {
+        type: 'tool-invocation',
+        providerExecuted: true,
+        toolInvocation: { state: 'call', toolCallId: 'search-1', toolName: 'web_search', args: { query: 'evidence' } },
+      },
+    ];
+    return pending;
+  };
+
+  it.each([true, false])(
+    'does not revive an orphan in a preceding record (filterIncompleteToolCalls %s)',
+    async filterIncompleteToolCalls => {
+      // Only a call on the last surviving assistant record can be deferred.
+      const options = { beforeFeedback: true, filterIncompleteToolCalls };
+      const target = { targetProvider: 'google.generative-ai' };
+      const before = await prepare(deferredCall(), { ...options, recover: false });
+      const list = await prepare(deferredCall(), options);
+      for (const version of ['aiV5', 'aiV6', 'aiV7'] as const) {
+        const previous = await before.get.all[version].llmPrompt(target);
+        const expected = [
+          { role: 'user', content: [{ type: 'text', text: 'Apply the change.' }] },
+          { role: 'assistant', content: [{ type: 'text', text: note }] },
+        ];
+        expect(previous).toMatchObject(expected);
+        expect(await list.get.all[version].llmPrompt(target)).toMatchObject([
+          ...expected,
+          { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+        ]);
+      }
+    },
+  );
+
+  it.each([true, false])(
+    'keeps a live provider call before recovery text (filterIncompleteToolCalls %s)',
+    async filterIncompleteToolCalls => {
+      const options = { sameRecord: true, beforeFeedback: true, filterIncompleteToolCalls };
+      const target = { targetProvider: 'google.generative-ai' };
+      const before = await prepare(deferredCall(), { ...options, recover: false });
+      const previous = await before.get.all.aiV5.llmPrompt(target);
+      const expectedCall = {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool-call',
+            toolName: 'web_search',
+            toolCallId: 'search-1',
+            input: { query: 'evidence' },
+            providerExecuted: true,
+          },
+        ],
+      };
+      expect(previous.slice(-2)).toMatchObject([
+        expectedCall,
+        { role: 'assistant', content: [{ type: 'text', text: note }] },
+      ]);
+
+      const list = await prepare(deferredCall(), options);
+      for (const version of ['aiV5', 'aiV6', 'aiV7'] as const) {
+        const prompt = await list.get.all[version].llmPrompt(target);
+        expect(prompt).toMatchObject([
+          { role: 'user', content: [{ type: 'text', text: 'Apply the change.' }] },
+          expectedCall,
+          { role: 'assistant', content: [{ type: 'text', text: note }] },
+          { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+        ]);
+      }
+      const ids = before.get.all.db().map(message => message.id);
+      expect(list.drainUnsavedMessages().map(message => message.id)).toEqual(ids);
+      removeTrailingAssistantGuardContinuations(list);
+      expect(list.get.all.db().map(message => message.id)).toEqual(ids);
+      expect((await list.get.all.aiV5.llmPrompt(target)).slice(-2)).toMatchObject([
+        expectedCall,
+        { role: 'assistant', content: [{ type: 'text', text: note }] },
+      ]);
+    },
+  );
+
+  it.each([
+    { provider: 'google.generative-ai', model: gemini3, structuredOutput: undefined, text: 'Continue.' },
+    {
+      provider: 'anthropic.messages',
+      model: makeArgs().model,
+      structuredOutput: makeArgs().structuredOutput,
+      text: 'Generate the structured response.',
+    },
+  ])(
+    'retains the deferred call exactly once when $provider has already appended a continuation',
+    async ({ provider, model, structuredOutput, text }) => {
+      const pending = deferredCall();
+      pending.content.metadata = { provider };
+      const list = await prepare(pending, { sameRecord: true, beforeFeedback: true, model, structuredOutput });
+      // The guard is retried on the same list if building the prompt fails.
+      guardResponseRecoveryFeedback(list, model);
+      for (const version of ['aiV5', 'aiV6', 'aiV7'] as const) {
+        expect(await list.get.all[version].llmPrompt({ targetProvider: provider })).toMatchObject([
+          { role: 'user', content: [{ type: 'text', text: 'Apply the change.' }] },
+          {
+            role: 'assistant',
+            content: [
+              {
+                type: 'tool-call',
+                toolName: 'web_search',
+                toolCallId: 'search-1',
+                input: { query: 'evidence' },
+                providerExecuted: true,
+              },
+            ],
+          },
+          { role: 'assistant', content: [{ type: 'text', text: note }] },
+          { role: 'user', content: [{ type: 'text', text }] },
+        ]);
+      }
+      removeTrailingAssistantGuardContinuations(list);
+      expect(list.get.all.db().map(message => message.role)).toEqual(['user', 'assistant']);
+    },
+  );
+
+  it('treats a new user turn as authored even if it carries continuation metadata', async () => {
+    const list = new MessageList({ threadId: 'test-thread', filterIncompleteToolCalls: true });
+    const pending = deferredCall();
+    pending.content.metadata = { provider: 'google.generative-ai' };
+    const next = createMessage('user', 'Continue.');
+    next.content.metadata = { trailingAssistantGuardContinuation: true };
+    list.add(createMessage('user', 'Apply the change.'), 'input');
+    list.add(pending, 'response', { merge: false });
+    list.add(next, 'input', { merge: false });
+    expect(await list.get.all.aiV5.llmPrompt({ targetProvider: 'google.generative-ai' })).toMatchObject([
+      { role: 'user', content: [{ type: 'text', text: 'Apply the change.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+    ]);
+  });
+
+  it('restores a pending provider call when adding recovery context fails, then allows a retry', async () => {
+    const list = await prepare(deferredCall(), { recover: false, sameRecord: true, beforeFeedback: true });
+    const target = { targetProvider: 'google.generative-ai' };
+    const previous = await list.get.all.aiV5.llmPrompt(target);
+    const add = list.add.bind(list);
+    const interrupted = vi.spyOn(list, 'add').mockImplementationOnce((...args) => {
+      add(...args);
+      throw new Error('interrupted context insertion');
+    });
+    try {
+      expect(() => guardResponseRecoveryFeedback(list, gemini2)).toThrow('interrupted context insertion');
+    } finally {
+      interrupted.mockRestore();
+    }
+    expect(await list.get.all.aiV5.llmPrompt(target)).toEqual(previous);
+    guardResponseRecoveryFeedback(list, gemini2);
+    expect(await list.get.all.aiV5.llmPrompt(target)).toMatchObject([
+      ...previous,
+      { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+    ]);
+  });
+
+  it('does not reintroduce a deferred call the target provider cannot consume', async () => {
+    const pending = deferredCall();
+    pending.content.metadata = { provider: 'anthropic.messages' };
+    const list = await prepare(pending, { sameRecord: true, beforeFeedback: true });
+    const prompt = await list.get.all.aiV5.llmPrompt({ targetProvider: 'google.generative-ai' });
+    expect(prompt).toMatchObject([
+      { role: 'user', content: [{ type: 'text', text: 'Apply the change.' }] },
+      { role: 'assistant', content: [{ type: 'text', text: note }] },
+      { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+    ]);
+  });
+
+  it('projects a deferred provider call and a later blank user turn together', async () => {
+    const list = await prepare(deferredCall(), { sameRecord: true, blankAfter: true });
+    const prompt = await list.get.all.aiV5.llmPrompt({ targetProvider: 'google.generative-ai' });
+    expect(prompt.slice(-2)).toMatchObject([
+      { role: 'assistant', content: [{ type: 'text', text: note }] },
+      { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+    ]);
+  });
+
+  it('preserves a suspended tool turn when the caller keeps incomplete calls', async () => {
+    const list = await prepare(abandonedCall(), { filterIncompleteToolCalls: false });
+    expect((await list.get.all.aiV5.llmPrompt()).at(-1)?.role).toBe('tool');
+  });
+
+  it('keeps a later visible instruction and ordinary assistant prefill intact', async () => {
+    for (const role of ['user', 'assistant'] as const) {
+      const list = await prepare(createMessage(role, 'Later visible context.'));
+      expect((await list.get.all.aiV5.llmPrompt()).at(-1)).toMatchObject({
+        role,
+        content: [{ type: 'text', text: 'Later visible context.' }],
+      });
+    }
+    const tail = createMessage('assistant', 'progress');
+    tail.content.parts = [{ type: 'step-start' }];
+    const ordinary = await prepare(tail, { recover: false });
+    expect((await ordinary.get.all.aiV5.llmPrompt()).at(-1)?.role).toBe('assistant');
   });
 });

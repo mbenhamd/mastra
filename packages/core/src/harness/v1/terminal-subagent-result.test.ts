@@ -160,6 +160,353 @@ describe('Harness subagent outcome terminal contract', () => {
     expect(new TextEncoder().encode(JSON.stringify(eventResult)).byteLength).toBeLessThanOrEqual(8 * 1024);
   });
 
+  describe('evidence previews', () => {
+    // PF-12172: clipping either URL would identify a different source shared by both workers.
+    it('never turns a long reference into a different source', () => {
+      const prefix = 'https://papers.example/'.padEnd(256, 'a');
+      const source = { kind: 'source', description: 'Results, section 2' };
+      for (const suffix of ['', '/methods', '/appendix']) {
+        const evidence = [{ ...source, reference: prefix + suffix }];
+        const full = summarizeHarnessSubagentResult({
+          terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence })),
+        });
+        const preview = summarizeHarnessSubagentEventResult(full);
+
+        expect(preview.evidence).toEqual(suffix === '' ? evidence : [source]);
+        expect(preview.evidenceTruncated).toBe(suffix === '' ? undefined : true);
+        expect(full.evidence).toEqual(evidence);
+      }
+    });
+
+    it('keeps an exact source reference when the first one cannot fit', () => {
+      const long = { kind: 'source', description: 'Paper A', reference: 'https://papers.example/'.padEnd(300, 'a') };
+      const paper = { kind: 'source', description: 'Paper B', reference: 'doi:10.1234/abc' };
+      const analysis = { kind: 'analysis', description: 'Compared the methods' };
+      const later = { kind: 'source', description: 'Paper C', reference: 'doi:10.1234/def' };
+      for (const [evidence, expected] of [
+        [[long, analysis, paper, later], paper],
+        [[analysis, paper], analysis],
+        [[paper, later], paper],
+        [[long, analysis], { kind: 'source', description: 'Paper A' }],
+      ] as const) {
+        const full = summarizeHarnessSubagentResult({
+          terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence })),
+        });
+        const preview = summarizeHarnessSubagentEventResult(full);
+
+        expect(preview.evidence).toEqual([expected]);
+        expect(preview.evidenceTruncated).toBe(true);
+        expect(full.evidence).toEqual(evidence);
+      }
+    });
+
+    it('keeps the actionable issue and the exact source when JSON escaping consumes the event budget', () => {
+      const labels = (count: number) =>
+        JSON.stringify(Array.from({ length: count }, (_, i) => String.fromCharCode(65 + (i % 26))));
+      const evidence = [
+        { kind: 'source', description: 'First reading', reference: 'https://example.org/a/'.padEnd(300, 'a') },
+        { kind: 'source', description: labels(63), reference: 'https://example.org/b/'.padEnd(256, 'b') },
+      ];
+      const issue = { code: 'missing_source', message: labels(127), retryable: true };
+      const summary = labels(948);
+      const full = summarizeHarnessSubagentResult({
+        finishReason: 'tool-calls',
+        terminalToolResult: outcomeEnvelope(outcomeReport('blocked', { summary, issue, evidence })),
+      });
+      const event = summarizeHarnessSubagentEventResult(full);
+
+      expect(event).toMatchObject({
+        status: 'error',
+        outcome: 'blocked',
+        issue,
+        textTruncated: true,
+        evidenceTruncated: true,
+        evidence: [evidence[1]],
+      });
+      expect(event.text.startsWith('["A","B"')).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+      expect(summarizeHarnessSubagentEventResult(event)).toEqual(event);
+      expect(full).toMatchObject({ text: summary, textTruncated: false, issue, evidence });
+    });
+
+    it('keeps an exact receipt ahead of a source stripped of its identifier', () => {
+      const receipt = { toolName: 'read_paper', toolCallId: 'read-17', status: 'success' as const };
+      const tool = { kind: 'tool-result', description: 'Checked the methods', ...receipt };
+      const source = { kind: 'source', description: 'Paper A', reference: 'https://example.org/'.padEnd(300, 'a') };
+      const full = summarizeHarnessSubagentResult(
+        withHarnessSubagentToolReceipts(
+          {
+            terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence: [source, tool] })),
+          },
+          [receipt],
+        ),
+      );
+      expect(summarizeHarnessSubagentEventResult(full)).toMatchObject({ evidence: [tool], evidenceTruncated: true });
+      expect(full.evidence).toEqual([source, tool]);
+    });
+
+    it.each(['界'.repeat(1_024), '\u0001'.repeat(1_024)])(
+      'never shortens an oversized receipt ID into a different call',
+      toolCallId => {
+        const receipt = { toolName: 'read_paper', toolCallId, status: 'success' as const };
+        const tool = { kind: 'tool-result', description: 'Checked the methods', ...receipt };
+        const source = { kind: 'source', description: 'Appendix', reference: 'doi:10.1234/abc' };
+        const full = summarizeHarnessSubagentResult(
+          withHarnessSubagentToolReceipts(
+            {
+              terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence: [tool, source] })),
+            },
+            [receipt],
+          ),
+        );
+        expect(summarizeHarnessSubagentEventResult(full)).toMatchObject({
+          evidence: [source],
+          evidenceTruncated: true,
+        });
+        expect(full.evidence).toEqual([tool, source]);
+      },
+    );
+
+    function escapedMetadataSummary(text: string, message = '\u0002'.repeat(512)) {
+      const code = '\u0001'.repeat(256);
+      const issue = { code, message, retryable: true };
+      const source = { kind: 'source', description: '\u0003'.repeat(256), reference: 'doi:10.1234/abc' };
+      const full = summarizeHarnessSubagentResult({
+        finishReason: code,
+        terminalToolResult: outcomeEnvelope(outcomeReport('blocked', { summary: text, issue, evidence: [source] })),
+      });
+      return { code, issue, source, full };
+    }
+
+    it.each(['Supply the original paper', 'Supply the original paper to check its methods.'])(
+      'keeps actionable messages after dropping oversized evidence: %s',
+      message => {
+        const { code, issue, source, full } = escapedMetadataSummary('X', message);
+        const event = summarizeHarnessSubagentEventResult({ ...full, finishReason: 'tool-calls' });
+
+        expect(event).toMatchObject({
+          issue,
+          error: { code, message, messageTruncated: false },
+          evidence: [],
+          evidenceTruncated: true,
+          text: 'X',
+          textTruncated: false,
+        });
+        expect(harnessSubagentResultSummarySchema.safeParse(event).success).toBe(true);
+        expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+        expect(summarizeHarnessSubagentEventResult(event)).toEqual(event);
+        expect(full).toMatchObject({ issue, evidence: [source] });
+      },
+    );
+
+    it('keeps actionable issue details before evidence even when the evidence fits with markers', () => {
+      const issue = {
+        code: 'missing_source',
+        message: 'Supply the original paper' + '\u0002'.repeat(480),
+        retryable: true,
+      };
+      const source = { kind: 'source', description: '\u0003'.repeat(256), reference: 'doi:10.1234/abc' };
+      const full = summarizeHarnessSubagentResult({
+        finishReason: 'tool-calls',
+        terminalToolResult: outcomeEnvelope(outcomeReport('blocked', { summary: 'X', issue, evidence: [source] })),
+      });
+      const event = summarizeHarnessSubagentEventResult(full);
+
+      expect(event).toMatchObject({
+        issue,
+        error: { code: issue.code, messageTruncated: true },
+        evidence: [],
+        evidenceTruncated: true,
+        finishReason: 'tool-calls',
+        text: 'X',
+        textTruncated: false,
+      });
+      expect(harnessSubagentResultSummarySchema.safeParse(event).success).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+      expect(summarizeHarnessSubagentEventResult(event)).toEqual(event);
+      expect(full).toMatchObject({
+        issue,
+        error: { message: issue.message, messageTruncated: false },
+        evidence: [source],
+      });
+    });
+
+    it.each(['tool-calls', '\u0001'.repeat(256)])(
+      'retains a complete issue and a short reference before an oversized transport label (case %#)',
+      finishReason => {
+        const issue = {
+          code: 'missing_source',
+          message: 'Supply the original paper' + '\u0002'.repeat(480),
+          retryable: true,
+        };
+        const source = { kind: 'source', description: 'Paper A', reference: 'doi:10.1234/abc' };
+        const full = summarizeHarnessSubagentResult({
+          finishReason,
+          terminalToolResult: outcomeEnvelope(outcomeReport('blocked', { summary: 'X', issue, evidence: [source] })),
+        });
+        const event = summarizeHarnessSubagentEventResult(full);
+
+        expect(event).toMatchObject({
+          issue,
+          error: { code: issue.code, messageTruncated: true },
+          evidence: [source],
+          finishReason:
+            finishReason === 'tool-calls' ? finishReason : expect.stringContaining('[truncated by Harness]'),
+          text: 'X',
+          textTruncated: false,
+        });
+        expect(event.evidenceTruncated).toBeUndefined();
+        expect(harnessSubagentResultSummarySchema.safeParse(event).success).toBe(true);
+        expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+        expect(summarizeHarnessSubagentEventResult(event)).toEqual(event);
+        expect(full).toMatchObject({
+          issue,
+          finishReason,
+          error: { message: issue.message, messageTruncated: false },
+          evidence: [source],
+        });
+      },
+    );
+
+    it.each([true, false])('keeps a fitting source beside a blocked issue (large evidence first %s)', largeFirst => {
+      const issue = {
+        code: 'missing_source',
+        message: 'Supply the original paper' + '\u0002'.repeat(480),
+        retryable: true,
+      };
+      const large = { kind: 'source', description: '\u0003'.repeat(256), reference: 'doi:10.1234/abc' };
+      const small = { kind: 'source', description: 'Paper B', reference: 'doi:10.1234/def' };
+      const evidence = largeFirst ? [large, small] : [small, large];
+      const full = summarizeHarnessSubagentResult({
+        finishReason: 'tool-calls',
+        terminalToolResult: outcomeEnvelope(outcomeReport('blocked', { summary: 'X', issue, evidence })),
+      });
+
+      const event = summarizeHarnessSubagentEventResult(full);
+      expect(event).toMatchObject({
+        status: 'error',
+        outcome: 'blocked',
+        issue,
+        evidence: [small],
+        evidenceTruncated: true,
+        text: 'X',
+        textTruncated: false,
+      });
+      expect(harnessSubagentResultSummarySchema.safeParse(event).success).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+      expect(summarizeHarnessSubagentEventResult(event)).toEqual(event);
+      expect(full.evidence).toEqual(evidence);
+    });
+
+    it('never trades a short summary for evidence at adjacent escaped-metadata boundaries', () => {
+      const text = 'Read section two.';
+      const source = { kind: 'source' as const, description: 'a'.repeat(257), reference: 'doi:10.1234/abc' };
+      const { full } = escapedMetadataSummary(text);
+      let retained = 0;
+      for (let length = 1; length <= 512; length++) {
+        const message = 'x'.repeat(length);
+        const summary = {
+          ...full,
+          finishReason: 'tool-calls',
+          issue: { ...full.issue!, message },
+          error: { ...full.error!, message },
+          evidence: [source],
+        };
+        const event = summarizeHarnessSubagentEventResult(summary);
+        if (event.evidence?.length) retained++;
+        expect(event).toMatchObject({ text, textTruncated: false, issue: summary.issue, evidenceTruncated: true });
+        expect(harnessSubagentResultSummarySchema.safeParse(event).success).toBe(true);
+        expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+        expect(summarizeHarnessSubagentEventResult(event)).toEqual(event);
+        expect(summary.evidence[0]?.description).toHaveLength(257);
+      }
+      expect(retained).toBeGreaterThan(0);
+      expect(retained).toBeLessThan(512);
+    });
+
+    it.each(['X', 'Read section two before proceeding.'])(
+      'keeps the complete summary "%s" when metadata shrinks',
+      text => {
+        const { full } = escapedMetadataSummary(text);
+        for (const textTruncated of [false, true]) {
+          const event = summarizeHarnessSubagentEventResult({ ...full, textTruncated });
+          expect(event).toMatchObject({ text, textTruncated, error: { messageTruncated: true } });
+          expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+        }
+      },
+    );
+
+    it('accounts for the extra byte in false at the serialized preview limit', () => {
+      const { full } = escapedMetadataSummary('X');
+      const metadata = { ...summarizeHarnessSubagentEventResult(full), text: '', textTruncated: false };
+      const text = 'a'.repeat(4 * 1024 - Buffer.byteLength(JSON.stringify(metadata)));
+      const exact = summarizeHarnessSubagentEventResult({ ...full, text });
+      expect(exact).toMatchObject({ text, textTruncated: false });
+      expect(Buffer.byteLength(JSON.stringify(exact))).toBe(4 * 1024);
+
+      const over = summarizeHarnessSubagentEventResult({ ...full, text: text + 'b' });
+      expect(over.textTruncated).toBe(true);
+      expect(over.text).not.toBe(text + 'b');
+      expect(Buffer.byteLength(JSON.stringify(over))).toBeLessThanOrEqual(4 * 1024);
+    });
+
+    it('preserves the error and a readable prefix even when escaped metadata fills the preview', () => {
+      const text = 'Read section two. ' + '📖'.repeat(1_200);
+      const { code, issue, source, full } = escapedMetadataSummary(text);
+      const event = summarizeHarnessSubagentEventResult(full);
+
+      expect(harnessSubagentResultSummarySchema.safeParse(event).success).toBe(true);
+      expect(event).toMatchObject({
+        status: 'error',
+        outcome: 'blocked',
+        issue: { code, retryable: true, message: expect.stringContaining('[truncated by Harness]') },
+        finishReason: expect.stringContaining('[truncated by Harness]'),
+        error: { code, messageTruncated: true },
+        textTruncated: true,
+        evidenceTruncated: true,
+      });
+      expect(event.text).toContain('Read section two.');
+      expect(event.text).not.toContain('\ufffd');
+      expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+      expect(summarizeHarnessSubagentEventResult(event)).toEqual(event);
+      expect(full).toMatchObject({ text, issue, evidence: [source] });
+    });
+
+    it('signals a shortened description even when the only source still fits', () => {
+      const source = { kind: 'source', reference: 'doi:10.1234/abc', description: 'a'.repeat(255) };
+      const full = summarizeHarnessSubagentResult({
+        terminalToolResult: outcomeEnvelope(
+          outcomeReport('completed', { evidence: [{ ...source, description: source.description + '📖' }] }),
+        ),
+      });
+      const preview = summarizeHarnessSubagentEventResult(full);
+
+      expect(preview.evidence).toEqual([source]);
+      expect(preview.evidenceTruncated).toBe(true);
+      expect(summarizeHarnessSubagentEventResult(preview).evidenceTruncated).toBe(true);
+    });
+
+    it.each([false, true])('keeps only receipts with exact tool names (another receipt available: %s)', another => {
+      const name = 'é'.repeat(128);
+      const large = { toolName: name + 'x', toolCallId: 'original', status: 'success' as const };
+      const small = { toolName: name, toolCallId: 'other', status: 'success' as const };
+      const receipts = another ? [large, small] : [large];
+      const evidence = receipts.map(receipt => ({ ...receipt, kind: 'tool-result', description: 'Read the paper' }));
+      const full = summarizeHarnessSubagentResult(
+        withHarnessSubagentToolReceipts(
+          { terminalToolResult: outcomeEnvelope(outcomeReport('completed', { evidence })) },
+          receipts,
+        ),
+      );
+      const preview = summarizeHarnessSubagentEventResult(full);
+
+      expect(preview.evidence).toEqual(another ? [evidence[1]] : []);
+      expect(preview.evidenceTruncated).toBe(true);
+      expect(harnessSubagentResultSummarySchema.safeParse(preview).success).toBe(true);
+      expect(full.evidence).toEqual(evidence);
+    });
+  });
+
   it('projects completed reports as success and blocked reports as explicit error outcomes', () => {
     const completed = summarizeHarnessSubagentResult({
       // A successful terminal tool ends the provider step with tool-calls on

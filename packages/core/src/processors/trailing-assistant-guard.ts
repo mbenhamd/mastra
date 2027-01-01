@@ -1,4 +1,10 @@
-import type { MastraDBMessage, MessageList } from '../agent/message-list';
+import { dropCrossProviderExecutedParts, MessageList } from '../agent/message-list';
+import type { MastraDBMessage } from '../agent/message-list';
+import {
+  TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY,
+  isTrailingAssistantGuardContinuation,
+  isSuppressedFeedbackMessage,
+} from '../agent/message-list/utils/feedback';
 import {
   isMaybeAnthropicWithoutAssistantPrefill,
   isMaybeGoogleWithoutTrailingModelTurn,
@@ -7,18 +13,14 @@ import type { Processor, ProcessInputStepArgs, ProcessInputStepResult } from './
 
 const SETTLED_TOOL_STATES = new Set(['result', 'output-error']);
 
-/** Metadata key that marks the synthetic user turn appended by {@link TrailingAssistantGuard}. */
-export const TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY = 'trailingAssistantGuardContinuation';
-
-/** Whether `message` is the synthetic user turn appended by {@link TrailingAssistantGuard}. */
-export function isTrailingAssistantGuardContinuation(message: MastraDBMessage): boolean {
-  return message.content.metadata?.[TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY] === true;
-}
+export {
+  TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY,
+  isTrailingAssistantGuardContinuation,
+} from '../agent/message-list/utils/feedback';
 
 /**
- * Drop the guard's synthetic user turn once the step's prompt has been built. It only has
- * to reach the provider; left in the list it sits between the trailing assistant message
- * and the reply, so the reply is saved as a separate assistant message (#27520).
+ * Drop request-only turns once the step's prompt has been built. Leaving a continuation
+ * in the list would separate the trailing assistant message from its reply (#27520).
  */
 export function removeTrailingAssistantGuardContinuations(messageList: MessageList): void {
   const ids = messageList.get.all
@@ -84,6 +86,69 @@ function endsOnModelTurn(message: MastraDBMessage, pendingCallsDropped: boolean)
   return false;
 }
 
+function continuationAfter(lastMessage: MastraDBMessage, text: string): MastraDBMessage {
+  // MessageList may have nudged the previous message ahead of wall-clock time.
+  const lastCreatedAt = new Date(lastMessage.createdAt).getTime();
+  const createdAt = new Date(Math.max(Date.now(), (Number.isNaN(lastCreatedAt) ? 0 : lastCreatedAt) + 1));
+  return {
+    id: globalThis.crypto.randomUUID(),
+    role: 'user',
+    content: {
+      format: 2,
+      parts: [{ type: 'text', text }],
+      metadata: { [TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY]: true },
+    },
+    createdAt,
+  };
+}
+
+/** A model that accepts assistant prefill can echo a recovery instruction as its answer. */
+export function guardResponseRecoveryFeedback(messageList: MessageList, model: unknown): void {
+  const messages = messageList.get.all.db();
+  const last = messages.at(-1);
+  if (!last || isTrailingAssistantGuardContinuation(last)) return;
+  const index = messages.findLastIndex(
+    message =>
+      isSuppressedFeedbackMessage(message) &&
+      message.role === 'assistant' &&
+      message.content.parts.some(part => part.type === 'text' && part.text.trim().length > 0),
+  );
+  const feedback = messages[index];
+  if (!feedback) return;
+
+  // A processor can add a result to the note itself or as a later record.
+  // Project both through the shared provider conversion without changing the live list.
+  const provider = model && typeof model === 'object' && 'provider' in model ? model.provider : undefined;
+  function promptTurns(records: MastraDBMessage[]) {
+    const tail = new MessageList({ filterIncompleteToolCalls: messageList.dropsIncompleteToolCalls });
+    tail.add(
+      records.map(message => ({ ...message, content: { ...message.content } })),
+      'memory',
+      { merge: false },
+    );
+    return dropCrossProviderExecutedParts(
+      tail.get.all.aiV5.prompt(),
+      tail.get.all.db(),
+      typeof provider === 'string' ? provider : undefined,
+    ).filter(message => message.content.length > 0);
+  }
+
+  if (index + 1 < messages.length && promptTurns(messages.slice(index + 1)).length) return;
+  // A later blank user turn is filtered itself but still closes a deferred
+  // provider call on the note. Convert the complete suffix to see that effect.
+  const prompt = promptTurns(messages.slice(index));
+  const turn = prompt.at(-1);
+  if (turn?.role !== 'assistant' || (typeof turn.content !== 'string' && turn.content.at(-1)?.type !== 'text')) return;
+  const continuation = continuationAfter(last, 'Continue.');
+  try {
+    messageList.add(continuation, 'context', { merge: false });
+  } catch (error) {
+    // Undo a partially committed context insertion before retrying.
+    messageList.removeByIds([continuation.id]);
+    throw error;
+  }
+}
+
 /**
  * Guards against requests that would end on an assistant message for providers
  * that reject that shape.
@@ -126,22 +191,10 @@ export class TrailingAssistantGuard implements Processor<'trailing-assistant-gua
     const lastMessage = messages[messages.length - 1];
     if (!lastMessage || !endsOnModelTurn(lastMessage, messageList?.dropsIncompleteToolCalls ?? true)) return;
 
-    // MessageList orders by createdAt and may have nudged the trailing assistant
-    // message ahead of wall-clock time to keep it after its predecessor. Timestamp
-    // strictly after it so the appended turn cannot sort before the message it guards.
-    const lastCreatedAt = new Date(lastMessage.createdAt).getTime();
-    const createdAt = new Date(Math.max(Date.now(), (Number.isNaN(lastCreatedAt) ? 0 : lastCreatedAt) + 1));
-
-    const continuation: MastraDBMessage = {
-      id: globalThis.crypto.randomUUID(),
-      role: 'user',
-      content: {
-        format: 2,
-        parts: [{ type: 'text', text: willUseResponseFormat ? 'Generate the structured response.' : 'Continue.' }],
-        metadata: { [TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY]: true },
-      },
-      createdAt,
-    };
+    const continuation = continuationAfter(
+      lastMessage,
+      willUseResponseFormat ? 'Generate the structured response.' : 'Continue.',
+    );
 
     // The synthetic turn exists only to satisfy the provider on this request. Adding it as
     // `context` keeps it in the prompt but out of the messages memory persists, so threads

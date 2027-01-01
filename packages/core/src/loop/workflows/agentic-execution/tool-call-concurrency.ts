@@ -236,7 +236,7 @@ export async function resolveEmittedToolCallConcurrency({
   logger,
   ...args
 }: Parameters<typeof resolveToolCallConcurrency>[0] & {
-  toolCalls: readonly { toolCallId?: string; toolName: string; args?: unknown }[];
+  toolCalls: readonly { toolCallId?: string; toolName: string; args?: unknown; providerExecuted?: boolean }[];
   approvalVerdicts?: Map<string, boolean>;
   /**
    * Fork: the full `{ required, reasons }` requirement per emitted call, so the
@@ -282,7 +282,9 @@ export async function resolveEmittedToolCallConcurrency({
         findProviderToolByName(args.tools, toolCall.toolName) ||
         Object.values(args.tools || {}).find(t => 'id' in t && t.id === toolCall.toolName);
       if (!tool) {
-        return true;
+        // The tool-call step skips provider-executed calls. A missing local
+        // definition for one cannot suspend its siblings under 'called'.
+        return args.strategy !== 'called' || toolCall.providerExecuted !== true;
       }
       if ((tool as { hasSuspendSchema?: unknown }).hasSuspendSchema) {
         return true;

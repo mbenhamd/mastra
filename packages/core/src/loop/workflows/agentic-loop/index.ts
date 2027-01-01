@@ -409,10 +409,11 @@ export function createAgenticLoopWorkflow<Tools extends ToolSet = ToolSet, OUTPU
 
           try {
             const iterationResult = await rest.onIterationComplete(iterationContext);
+            const responseRecoveryRequested =
+              iterationResult?.continue === true && iterationResult[AGENT_RESPONSE_RECOVERY_CONTINUATION] === true;
             const reservesResponseRecovery =
               !customStopWhenMatched &&
-              iterationResult?.continue === true &&
-              iterationResult[AGENT_RESPONSE_RECOVERY_CONTINUATION] === true &&
+              responseRecoveryRequested &&
               rest.maxSteps !== undefined &&
               rest.recoveryMaxSteps !== undefined &&
               accumulatedSteps.length >= rest.maxSteps &&
@@ -446,7 +447,7 @@ export function createAgenticLoopWorkflow<Tools extends ToolSet = ToolSet, OUTPU
                       format: 2,
                     },
                   } as MastraDBMessage,
-                  'response',
+                  responseRecoveryRequested ? 'context' : 'response',
                 );
 
                 if (iterationResult.continue === false) {
@@ -502,7 +503,7 @@ export function createAgenticLoopWorkflow<Tools extends ToolSet = ToolSet, OUTPU
                           format: 2,
                         },
                       } as MastraDBMessage,
-                      'response',
+                      responseRecoveryRequested ? 'context' : 'response',
                     );
                   }
                   // `turnContinues`: unlike the signal path above, nothing from the

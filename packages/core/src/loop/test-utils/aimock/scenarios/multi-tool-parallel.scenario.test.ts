@@ -12,6 +12,7 @@
  * - Next turn receives all results in the messages array
  */
 
+import { createOpenAI } from '@ai-sdk/openai-v5';
 import { stepCountIs } from '@internal/ai-sdk-v5';
 import { it, expect } from 'vitest';
 import { z } from 'zod/v4';
@@ -22,6 +23,7 @@ import {
   describeForAllEngines,
   isDurableEngineVariant,
 } from '../aimock-scenario';
+import { SCENARIO_MODEL_ID } from '../types';
 
 describeForAllEngines('AIMock loop scenario: multi-tool parallel execution', engine => {
   const getMock = useLoopScenarioAimock();
@@ -140,6 +142,104 @@ describeForAllEngines('AIMock loop scenario: multi-tool parallel execution', eng
     expect(text).toContain('alice');
     expect(text).toContain('bob');
     expect(text).toContain('charlie');
+  });
+
+  // PF-12172: the provider supplies web_search without a local tool registration.
+  it('keeps both branch results paired with their calls when a hosted search shares the step', async () => {
+    const llm = getMock();
+    // AIMock normalizes Responses input to chat messages, dropping the hosted search.
+    const inputs: unknown[][] = [];
+    const openai = createOpenAI({
+      apiKey: 'aimock-test-key',
+      baseURL: `${llm.url.replace(/\/+$/, '')}/v1`,
+      fetch: async (url, init) => {
+        if (typeof init?.body !== 'string') throw new Error('Expected a JSON request body');
+        inputs.push(JSON.parse(init.body).input);
+        return fetch(url, init);
+      },
+    });
+
+    const started: string[] = [];
+    const finished: string[] = [];
+    let releaseEast!: () => void;
+    let releaseWest!: () => void;
+    const east = new Promise<void>(resolve => (releaseEast = resolve));
+    const west = new Promise<void>(resolve => (releaseWest = resolve));
+    const stock = createTool({
+      id: 'stock',
+      description: 'Check how many copies of Dune a branch has',
+      inputSchema: z.object({ branch: z.enum(['east', 'west']) }),
+      execute: async ({ branch }) => {
+        started.push(branch);
+        await (branch === 'east' ? east : west);
+        finished.push(branch);
+        return branch === 'east' ? '3 copies' : '7 copies';
+      },
+    });
+
+    const running = runLoopScenario({
+      engine,
+      llm,
+      model: () => openai.responses(SCENARIO_MODEL_ID),
+      // Stateless replay sends the actual search and function calls on the wire.
+      providerOptions: { openai: { store: false } },
+      defaultOptions: { toolCallConcurrency: { strategy: 'called', limit: 3 } },
+      prompt: 'Check the catalog and both branches for Dune.',
+      tools: { stock },
+      maxSteps: 2,
+      fixtures: mock => {
+        mock.on(
+          { endpoint: 'chat', sequenceIndex: 0 },
+          {
+            webSearches: ['Dune library catalog'],
+            toolCalls: [
+              { id: 'call_east', name: 'stock', arguments: { branch: 'east' } },
+              { id: 'call_west', name: 'stock', arguments: { branch: 'west' } },
+            ],
+          },
+        );
+        mock.on({ endpoint: 'chat', hasToolResult: true }, { content: 'East has 3 copies. West has 7.' });
+      },
+    });
+
+    try {
+      await expect.poll(() => [...started].sort(), { timeout: 5000 }).toEqual(['east', 'west']);
+      releaseWest();
+      await expect.poll(() => finished, { timeout: 5000 }).toEqual(['west']);
+    } finally {
+      releaseWest();
+      releaseEast();
+      await running;
+    }
+
+    const { output, requests } = await running;
+    expect(finished).toEqual(['west', 'east']);
+    expect(await output.text).toBe('East has 3 copies. West has 7.');
+    const calls = (await output.toolCalls).map(call => call.payload);
+    expect(calls).toMatchObject([
+      { toolCallId: expect.any(String), toolName: 'web_search', providerExecuted: true },
+      { toolCallId: 'call_east', toolName: 'stock', args: { branch: 'east' } },
+      { toolCallId: 'call_west', toolName: 'stock', args: { branch: 'west' } },
+    ]);
+    const searchId = calls[0]!.toolCallId;
+    const action = { type: 'search', query: 'Dune library catalog' };
+    // Durable streams may expose results in completion order. Each call still has exactly one result.
+    const results = await output.toolResults;
+    expect(results).toHaveLength(3);
+    const byId = new Map(results.map(({ payload }) => [payload.toolCallId, payload]));
+    expect(byId.get(searchId)).toMatchObject({ toolName: 'web_search', providerExecuted: true, result: { action } });
+    expect(byId.get('call_east')).toMatchObject({ toolName: 'stock', result: '3 copies' });
+    expect(byId.get('call_west')).toMatchObject({ toolName: 'stock', result: '7 copies' });
+
+    expect(requests.map(request => request.path)).toEqual(['/v1/responses', '/v1/responses']);
+    expect(inputs[1]).toMatchObject([
+      ...inputs[0]!,
+      { type: 'web_search_call', id: searchId, status: 'completed', action },
+      { type: 'function_call', call_id: 'call_east', name: 'stock', arguments: '{"branch":"east"}' },
+      { type: 'function_call', call_id: 'call_west', name: 'stock', arguments: '{"branch":"west"}' },
+      { type: 'function_call_output', call_id: 'call_east', output: '3 copies' },
+      { type: 'function_call_output', call_id: 'call_west', output: '7 copies' },
+    ]);
   });
 
   it('handles mixed success and failure in parallel tool calls', async () => {

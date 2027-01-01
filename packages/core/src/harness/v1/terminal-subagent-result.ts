@@ -28,7 +28,6 @@ const MAX_HARNESS_SUBAGENT_LABEL_LENGTH = 256;
 const MAX_HARNESS_SUBAGENT_EVIDENCE_DESCRIPTION_LENGTH = 2 * 1024;
 const MAX_HARNESS_SUBAGENT_EVIDENCE_REFERENCE_LENGTH = 2 * 1024;
 const MAX_HARNESS_SUBAGENT_EVIDENCE_ITEMS = 24;
-const MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_ITEMS = 1;
 const MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES = 256;
 const MAX_HARNESS_SUBAGENT_EVENT_ISSUE_TEXT_BYTES = 512;
 const MAX_HARNESS_SUBAGENT_TOOL_RECEIPTS = 4_096;
@@ -729,6 +728,114 @@ function fitSummaryText(summary: HarnessSubagentResultSummary, maxBytes: number)
   return jsonBytes(fitted) <= maxBytes ? fitted : { ...fitted, text: '', textTruncated: true };
 }
 
+/** An identifier prefix can name another source or tool. Only prose may be shortened. */
+function previewEventEvidence(
+  items: readonly HarnessSubagentOutcomeEvidence[],
+  fits?: (item: HarnessSubagentOutcomeEvidence) => boolean,
+) {
+  const limit = MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES;
+  // The wire carries escaped JSON. Discount only the enclosing quotes.
+  const exact = (value: string | undefined) =>
+    value !== undefined && jsonBytes(value) - 2 <= limit ? value : undefined;
+  let fallback: HarnessSubagentOutcomeEvidence | undefined;
+  for (const { toolName, reference, description, ...rest } of items) {
+    const name = exact(toolName);
+    // A receipt with a missing or shortened ID could identify a different call.
+    if (exact(rest.toolCallId) !== rest.toolCallId) continue;
+    if (rest.kind === 'tool-result' && name === undefined) continue;
+    const ref = exact(reference);
+    // There is room for one preview. After losing a source reference, look
+    // for an exact reference or a verifiable receipt before falling back.
+    if (fallback !== undefined && ref === undefined && (rest.kind !== 'tool-result' || !rest.toolCallId)) continue;
+    const excerpt = truncateUtf8(description, limit, '');
+    const item = {
+      ...rest,
+      description: excerpt.value,
+      ...(name === undefined ? {} : { toolName: name }),
+      ...(ref === undefined ? {} : { reference: ref }),
+    };
+    if (fits && !fits(item)) continue;
+    if (reference !== undefined && ref === undefined) {
+      fallback ??= item;
+      continue;
+    }
+    return {
+      evidence: [item],
+      ...(items.length > 1 || excerpt.truncated || name !== toolName ? { evidenceTruncated: true } : {}),
+    };
+  }
+  return { evidence: fallback ? [fallback] : [], ...(items.length ? { evidenceTruncated: true } : {}) };
+}
+
+/** Leave room for the event envelope, even when JSON escaping expands the preview. */
+function fitEventPreview(
+  preview: HarnessSubagentResultSummary,
+  evidence: readonly HarnessSubagentOutcomeEvidence[] | undefined,
+): HarnessSubagentResultSummary {
+  const limit = MAX_HARNESS_SUBAGENT_EVENT_TEXT_BYTES;
+  if (jsonBytes(preview) <= limit) return preview;
+  const head = { ...preview, text: '', textTruncated: true };
+  // Reserve a short summary (or a readable prefix) before packing metadata.
+  // Restoring false for textTruncated takes one more byte than true.
+  const textCost = jsonBytes(preview.text) - 2 + (preview.textTruncated ? 0 : 1);
+  const metadataLimit = limit - Math.min(256, textCost);
+  if (jsonBytes(head) > metadataLimit) {
+    // Start with exact status, codes, retryability and bounded omission
+    // markers. Two fully escaped codes alone can occupy 3 KiB. Refill
+    // whole fields by priority rather than truncating an identifier.
+    const marker = HARNESS_SUBAGENT_TEXT_TRUNCATION_MARKER;
+    if (head.evidence?.length) {
+      head.evidence = [];
+      head.evidenceTruncated = true;
+    }
+    delete head.usage;
+    if (jsonBytes(head.finishReason) > jsonBytes(marker)) head.finishReason = marker;
+    if (head.error) {
+      const shortened = { ...head.error, message: marker, messageTruncated: true };
+      if (jsonBytes(shortened) < jsonBytes(head.error)) head.error = shortened;
+    }
+    if (head.issue && jsonBytes(head.issue.message) > jsonBytes(marker))
+      head.issue = { ...head.issue, message: marker };
+
+    const restore = (fields: Partial<HarnessSubagentResultSummary>) => {
+      if (jsonBytes({ ...head, ...fields }) <= metadataLimit) Object.assign(head, fields);
+    };
+    if (preview.issue) restore({ issue: preview.issue });
+    if (preview.error) restore({ error: preview.error });
+    restore({ finishReason: preview.finishReason });
+    if (preview.evidence?.length) {
+      restore({ evidence: preview.evidence, evidenceTruncated: preview.evidenceTruncated });
+      // JSON escaping can make one candidate much more expensive than the
+      // next. Use the same identifier checks when choosing an alternative.
+      if (!head.evidence?.length && evidence && evidence.length > 1) {
+        const alternative = previewEventEvidence(
+          evidence,
+          item => jsonBytes({ ...head, evidence: [item] }) <= metadataLimit,
+        );
+        head.evidence = alternative.evidence;
+      }
+    }
+    if (preview.usage) restore({ usage: preview.usage });
+    const restored = { ...head, text: preview.text, textTruncated: preview.textTruncated };
+    if (jsonBytes(restored) <= limit) return restored;
+  }
+  // A raw-byte excess can be larger than the entire original string. Find
+  // the longest prefix that fits instead of losing all the readable text.
+  const available = limit - jsonBytes(head);
+  let low = jsonBytes(HARNESS_SUBAGENT_TEXT_TRUNCATION_MARKER) - 2;
+  // Only test strict prefixes. Serializing true instead of false can otherwise buy one byte.
+  let high = Math.min(available, new TextEncoder().encode(preview.text).byteLength - 1);
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = truncateUtf8(preview.text, mid).value;
+    if (jsonBytes(candidate) - 2 <= available) {
+      head.text = candidate;
+      low = mid + 1;
+    } else high = mid - 1;
+  }
+  return head;
+}
+
 /**
  * Derive the replay/activity event view from the already-sanitized tool result.
  * The parent tool retains up to 48 KiB for model continuation, while lifecycle
@@ -747,16 +854,6 @@ export function summarizeHarnessSubagentEventResult(
     ...eventSummary
   } = summary;
   const text = truncateUtf8(summary.text, MAX_HARNESS_SUBAGENT_EVENT_TEXT_BYTES);
-  const evidence = summary.evidence?.slice(0, MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_ITEMS).map(item => ({
-    ...item,
-    description: truncateUtf8(item.description, MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES, '').value,
-    ...(item.toolName === undefined
-      ? {}
-      : { toolName: truncateUtf8(item.toolName, MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES, '').value }),
-    ...(item.reference === undefined
-      ? {}
-      : { reference: truncateUtf8(item.reference, MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES, '').value }),
-  }));
   const issue =
     summary.issue === undefined
       ? undefined
@@ -780,18 +877,11 @@ export function summarizeHarnessSubagentEventResult(
     ...eventSummary,
     text: text.value,
     textTruncated: summary.textTruncated || text.truncated,
-    ...(evidence === undefined ? {} : { evidence }),
-    ...(summary.evidence !== undefined && summary.evidence.length > (evidence?.length ?? 0)
-      ? { evidenceTruncated: true }
-      : {}),
+    ...(summary.evidence === undefined ? {} : previewEventEvidence(summary.evidence)),
     ...(issue === undefined ? {} : { issue }),
     ...(error === undefined ? {} : { error }),
   };
-  // A budget stop's event keeps its whole serialized summary inside the 4 KiB
-  // event budget, not only its text.
-  return projected.budgetExhausted === undefined
-    ? projected
-    : fitSummaryText(projected, MAX_HARNESS_SUBAGENT_EVENT_TEXT_BYTES);
+  return fitEventPreview(projected, summary.evidence);
 }
 
 function isBoundedAnswerText(text: string): boolean {
