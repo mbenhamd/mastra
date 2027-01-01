@@ -267,15 +267,46 @@ describe('Harness subagent outcome terminal contract', () => {
       },
     );
 
-    it('preserves the error and a readable prefix even when escaped metadata fills the preview', () => {
+    function escapedMetadataSummary(text: string) {
       const code = '\u0001'.repeat(256);
       const issue = { code, message: '\u0002'.repeat(512), retryable: true };
-      const text = 'Read section two. ' + '📖'.repeat(1_200);
       const source = { kind: 'source', description: '\u0003'.repeat(256), reference: 'doi:10.1234/abc' };
       const full = summarizeHarnessSubagentResult({
         finishReason: code,
         terminalToolResult: outcomeEnvelope(outcomeReport('blocked', { summary: text, issue, evidence: [source] })),
       });
+      return { code, issue, source, full };
+    }
+
+    it.each(['X', 'Read section two before proceeding.'])(
+      'keeps the complete summary "%s" when metadata shrinks',
+      text => {
+        const { full } = escapedMetadataSummary(text);
+        for (const textTruncated of [false, true]) {
+          const event = summarizeHarnessSubagentEventResult({ ...full, textTruncated });
+          expect(event).toMatchObject({ text, textTruncated, error: { messageTruncated: true } });
+          expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThanOrEqual(4 * 1024);
+        }
+      },
+    );
+
+    it('accounts for the extra byte in false at the serialized preview limit', () => {
+      const { full } = escapedMetadataSummary('X');
+      const metadata = { ...summarizeHarnessSubagentEventResult(full), text: '', textTruncated: false };
+      const text = 'a'.repeat(4 * 1024 - Buffer.byteLength(JSON.stringify(metadata)));
+      const exact = summarizeHarnessSubagentEventResult({ ...full, text });
+      expect(exact).toMatchObject({ text, textTruncated: false });
+      expect(Buffer.byteLength(JSON.stringify(exact))).toBe(4 * 1024);
+
+      const over = summarizeHarnessSubagentEventResult({ ...full, text: text + 'b' });
+      expect(over.textTruncated).toBe(true);
+      expect(over.text).not.toBe(text + 'b');
+      expect(Buffer.byteLength(JSON.stringify(over))).toBeLessThanOrEqual(4 * 1024);
+    });
+
+    it('preserves the error and a readable prefix even when escaped metadata fills the preview', () => {
+      const text = 'Read section two. ' + '📖'.repeat(1_200);
+      const { code, issue, source, full } = escapedMetadataSummary(text);
       const event = summarizeHarnessSubagentEventResult(full);
 
       expect(harnessSubagentResultSummarySchema.safeParse(event).success).toBe(true);

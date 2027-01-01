@@ -340,7 +340,10 @@ describe('TrailingAssistantGuard', () => {
 
 describe('Response recovery after tool work', () => {
   const note = 'Report the result of the completed action.';
-  async function prepare(tail: MastraDBMessage, { recover = true, filterIncompleteToolCalls = true } = {}) {
+  async function prepare(
+    tail: MastraDBMessage,
+    { recover = true, filterIncompleteToolCalls = true, sameRecord = false } = {},
+  ) {
     const messageList = new MessageList({ threadId: 'test-thread', filterIncompleteToolCalls });
     messageList.add(createMessage('user', 'Apply the change.'), 'input');
     const feedback = createMessage('assistant', note);
@@ -352,7 +355,13 @@ describe('Response recovery after tool work', () => {
       inputProcessors: [
         {
           id: 'step-context',
-          processInputStep({ messageList }) {
+          processInputStep({ messageList, messages }) {
+            if (sameRecord) {
+              const note = messages.find(message => message.id === feedback.id)!;
+              note.content.metadata = { ...note.content.metadata, ...tail.content.metadata };
+              note.content.parts.push(...tail.content.parts);
+              return { messageList };
+            }
             messageList.add({ ...tail, createdAt: new Date(Date.now() + 5000) }, 'context', { merge: false });
           },
         },
@@ -385,7 +394,11 @@ describe('Response recovery after tool work', () => {
       marker.content.parts = [{ type: 'step-start' }];
       const progress = createMessage('assistant', 'progress');
       progress.content.parts = [{ type: 'data-progress', data: { step: 2 } }];
-      for (const tail of [marker, progress, abandonedCall(), createMessage('user', ' ')]) {
+      const copiedMarker = {
+        ...marker,
+        content: { ...marker.content, metadata: { completionResult: { suppressFeedback: true } } },
+      };
+      for (const tail of [marker, copiedMarker, progress, abandonedCall(), createMessage('user', ' ')]) {
         const list = await prepare(tail);
         const prompt = await list.get.all[version].llmPrompt();
         expect(prompt.slice(-2), tail.id).toMatchObject([
@@ -399,7 +412,7 @@ describe('Response recovery after tool work', () => {
     },
   );
 
-  it('guards only when a later provider-owned result is dropped on a model switch', async () => {
+  it.each([false, true])('guards a provider result only if dropped (same record %s)', async sameRecord => {
     for (const provider of ['openai.responses', 'google.generative-ai']) {
       const result = createMessage('assistant', 'search result');
       result.content.metadata = { provider };
@@ -416,7 +429,7 @@ describe('Response recovery after tool work', () => {
           },
         },
       ];
-      const list = await prepare(result);
+      const list = await prepare(result, { sameRecord });
       const prompt = await list.get.all.aiV5.llmPrompt({ targetProvider: 'google.generative-ai' });
       if (provider === 'google.generative-ai') {
         expect(prompt.at(-1)?.content).toEqual(

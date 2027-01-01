@@ -779,12 +779,16 @@ function fitEventPreview(preview: HarnessSubagentResultSummary): HarnessSubagent
       head.evidenceTruncated = true;
     }
     if (head.issue && jsonBytes(head) > limit) delete head.issue;
+    // Metadata reduction can leave room for the original text, even when it is shorter than the marker.
+    const restored = { ...head, text: preview.text, textTruncated: preview.textTruncated };
+    if (jsonBytes(restored) <= limit) return restored;
   }
   // A raw-byte excess can be larger than the entire original string. Find
   // the longest prefix that fits instead of losing all the readable text.
   const available = limit - jsonBytes(head);
   let low = jsonBytes(HARNESS_SUBAGENT_TEXT_TRUNCATION_MARKER) - 2;
-  let high = Math.min(available, new TextEncoder().encode(preview.text).byteLength);
+  // Only test strict prefixes. Serializing true instead of false can otherwise buy one byte.
+  let high = Math.min(available, new TextEncoder().encode(preview.text).byteLength - 1);
   while (low <= high) {
     const mid = Math.floor((low + high) / 2);
     const candidate = truncateUtf8(preview.text, mid).value;

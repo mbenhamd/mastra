@@ -107,28 +107,35 @@ export function guardResponseRecoveryFeedback(messageList: MessageList, model: u
   const messages = messageList.get.all.db();
   const last = messages.at(-1);
   if (!last || isTrailingAssistantGuardContinuation(last)) return;
-  const index = messages.findLastIndex(isSuppressedFeedbackMessage);
+  const index = messages.findLastIndex(
+    message =>
+      isSuppressedFeedbackMessage(message) &&
+      message.role === 'assistant' &&
+      message.content.parts.some(part => part.type === 'text'),
+  );
   const feedback = messages[index];
-  if (!feedback || !endsOnModelTurn(feedback, messageList.dropsIncompleteToolCalls)) return;
+  if (!feedback) return;
 
-  if (feedback !== last) {
-    // All three provider prompt formats use the v5 conversion. A step marker,
-    // progress update or abandoned call after the note may produce no turn.
-    // Convert only the suffix, leaving the live list and any real prefill intact.
+  // A processor can add a result to the note itself or as a later record.
+  // Project both through the shared provider conversion without changing the live list.
+  const provider = model && typeof model === 'object' && 'provider' in model ? model.provider : undefined;
+  function lastPromptTurn(records: MastraDBMessage[]) {
     const tail = new MessageList({ filterIncompleteToolCalls: messageList.dropsIncompleteToolCalls });
     tail.add(
-      messages.slice(index + 1).map(message => ({ ...message, content: { ...message.content } })),
+      records.map(message => ({ ...message, content: { ...message.content } })),
       'memory',
       { merge: false },
     );
-    const provider = model && typeof model === 'object' && 'provider' in model ? model.provider : undefined;
-    const prompt = dropCrossProviderExecutedParts(
+    return dropCrossProviderExecutedParts(
       tail.get.all.aiV5.prompt(),
       tail.get.all.db(),
       typeof provider === 'string' ? provider : undefined,
-    );
-    if (prompt.some(message => message.content.length > 0)) return;
+    ).findLast(message => message.content.length > 0);
   }
+
+  if (feedback !== last && lastPromptTurn(messages.slice(index + 1))) return;
+  const turn = lastPromptTurn([feedback]);
+  if (turn?.role !== 'assistant' || (typeof turn.content !== 'string' && turn.content.at(-1)?.type !== 'text')) return;
   messageList.add(continuationAfter(last, 'Continue.'), 'context');
 }
 
