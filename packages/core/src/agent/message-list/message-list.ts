@@ -3016,7 +3016,12 @@ export class MessageList {
       return { appended: false };
     }
 
-    if (MessageMerger.isSealed(lastMsg)) {
+    // A response-recovery note is transient context. Attaching the step marker
+    // would promote it to a response and replay it on later turns.
+    if (
+      MessageMerger.isSealed(lastMsg) ||
+      (this.stateManager.isContextMessage(lastMsg) && isSuppressedFeedbackMessage(lastMsg))
+    ) {
       return { appended: false };
     }
 

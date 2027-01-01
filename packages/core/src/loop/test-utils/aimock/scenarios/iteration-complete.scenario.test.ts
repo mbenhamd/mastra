@@ -1,8 +1,10 @@
 import { it, expect } from 'vitest';
 import { z } from 'zod/v4';
+import { MockMemory } from '../../../../memory/mock';
 import type { OutputProcessor, Processor } from '../../../../processors';
 import { createTool } from '../../../../tools';
 import { runLoopScenario, useLoopScenarioAimock, describeForAllEngines } from '../aimock-scenario';
+import type { LoopScenarioResult } from '../types';
 import type { IterationCompleteContext } from '../../../../agent';
 import {
   AGENT_RESPONSE_RECOVERY_CONTINUATION,
@@ -597,6 +599,65 @@ describeForAllEngines(
       expect(JSON.stringify((await output.getFullOutput()).steps)).not.toContain('call_update_2');
     });
 
+    const thread = { threadId: 'recovery-thread', resourceId: 'recovery-user' };
+
+    async function expectRecoveryTurn(
+      first: LoopScenarioResult,
+      memory: MockMemory,
+      callId: string,
+      feedback: string,
+      answer: string,
+    ) {
+      // PF-12172: only the recovery request gets the note, exactly once, followed by a user turn.
+      const messages = first.requests.at(-1)?.body?.messages ?? [];
+      expect(messages.flatMap(message => message.tool_calls ?? []).map(call => call.id)).toEqual([callId]);
+      expect(messages.filter(message => message.role === 'tool').map(message => message.tool_call_id)).toEqual([
+        callId,
+      ]);
+      expect(messages.slice(-4)).toMatchObject([
+        { role: 'assistant', tool_calls: [{ id: callId }] },
+        { role: 'tool', tool_call_id: callId },
+        { role: 'assistant', content: feedback },
+        { role: 'user', content: 'Continue.' },
+      ]);
+      expect(JSON.stringify(messages.slice(0, -3))).not.toContain(feedback);
+      expect(await first.output.text).toBe(answer);
+      expect(first.chunks?.flatMap(chunk => (chunk.type === 'text-delta' ? [chunk.payload.text] : [])).join('')).toBe(
+        answer,
+      );
+
+      const saved = JSON.stringify((await memory.recall({ ...thread, perPage: false })).messages);
+      expect(saved).toContain(answer);
+      expect(saved).not.toContain(feedback);
+      expect(saved).not.toContain('Continue.');
+
+      const llm = getMock();
+      llm.clearRequests();
+      llm.clearFixtures();
+      llm.resetMatchCounts();
+      const prompt = 'What did you just do?';
+      const next = await runLoopScenario({
+        engine,
+        llm,
+        memory,
+        ...thread,
+        prompt,
+        // Inline the earlier answer so the journal shows the text behind the Responses API item reference.
+        providerOptions: { openai: { store: false } },
+        fixtures: mock => mock.on({ endpoint: 'chat' }, { content: 'Follow-up answer.' }),
+      });
+      expect(next.requests).toHaveLength(1);
+      const history = next.requests[0]?.body?.messages ?? [];
+      expect(history.slice(-3)).toMatchObject([
+        { role: 'tool', tool_call_id: callId },
+        { role: 'assistant', content: answer },
+        { role: 'user', content: prompt },
+      ]);
+      expect(JSON.stringify(history)).not.toContain(feedback);
+      expect(JSON.stringify(history)).not.toContain('Continue.');
+      expect(await next.output.text).toBe('Follow-up answer.');
+    }
+
     it('uses a hook-forced continuation as the only call beyond maxSteps', async () => {
       let responseOnly = false;
       let toolExecutions = 0;
@@ -611,7 +672,10 @@ describeForAllEngines(
         },
       });
 
-      const { requests, chunks } = await runLoopScenario({
+      const memory = new MockMemory();
+      const first = await runLoopScenario({
+        memory,
+        ...thread,
         engine,
         llm: getMock(),
         prompt: 'Run the capped action and report it.',
@@ -644,14 +708,15 @@ describeForAllEngines(
       });
 
       expect(toolExecutions).toBe(1);
-      expect(requests).toHaveLength(2);
-      expect(requests[1]?.body?.tools ?? []).toHaveLength(0);
-      const text = (chunks ?? [])
-        .filter(chunk => chunk.type === 'text-delta')
-        .map((chunk: any) => chunk.payload?.text ?? '')
-        .join('');
-      expect(text).toContain('The capped action succeeded.');
-      expect(text).not.toContain('UNEXPECTED_THIRD_CALL');
+      expect(first.requests).toHaveLength(2);
+      expect(first.requests[1]?.body?.tools ?? []).toHaveLength(0);
+      await expectRecoveryTurn(
+        first,
+        memory,
+        'capped-call',
+        'Report the completed result without tools.',
+        'The capped action succeeded.',
+      );
     });
 
     it('never lets the recovery step advertise more tools than the step before it', async () => {
@@ -668,9 +733,13 @@ describeForAllEngines(
         execute: async () => ({ ok: true }),
       });
 
-      const { requests } = await runLoopScenario({
+      const memory = new MockMemory();
+      const first = await runLoopScenario({
+        memory,
+        ...thread,
         engine,
         llm: getMock(),
+        collectChunks: true,
         prompt: 'Stage the change, then answer.',
         tools: { stage_change: stageTool },
         maxSteps: 20,
@@ -703,6 +772,7 @@ describeForAllEngines(
         },
       });
 
+      const { requests } = first;
       expect(requests).toHaveLength(3);
       expect(requests[0]?.body?.tools ?? []).toHaveLength(1);
       // Upstream #26232: `toolChoice: 'none'` keeps the definitions but no tool is callable.
@@ -710,6 +780,7 @@ describeForAllEngines(
       expect(requests[1]?.body?.tool_choice).toBe('none');
       // The recovery step is bounded by what the previous request let the model call: nothing.
       expect(requests[2]?.body?.tools ?? []).toHaveLength(0);
+      await expectRecoveryTurn(first, memory, 'stage-1', 'Report the result.', 'Staged.');
     });
 
     it.each([

@@ -9,18 +9,17 @@ import type { Processor, ProcessInputStepArgs, ProcessInputStepResult } from './
 
 const SETTLED_TOOL_STATES = new Set(['result', 'output-error']);
 
-/** Metadata key that marks the synthetic user turn appended by {@link TrailingAssistantGuard}. */
+/** Metadata key that marks a request-only turn added by the trailing assistant guards. */
 export const TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY = 'trailingAssistantGuardContinuation';
 
-/** Whether `message` is the synthetic user turn appended by {@link TrailingAssistantGuard}. */
+/** Whether `message` is a request-only turn added by the trailing assistant guards. */
 export function isTrailingAssistantGuardContinuation(message: MastraDBMessage): boolean {
   return message.content.metadata?.[TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY] === true;
 }
 
 /**
- * Drop the guard's synthetic user turn once the step's prompt has been built. It only has
- * to reach the provider; left in the list it sits between the trailing assistant message
- * and the reply, so the reply is saved as a separate assistant message (#27520).
+ * Drop request-only turns once the step's prompt has been built. Leaving a continuation
+ * in the list would separate the trailing assistant message from its reply (#27520).
  */
 export function removeTrailingAssistantGuardContinuations(messageList: MessageList): void {
   const ids = messageList.get.all
@@ -119,7 +118,7 @@ export function guardResponseRecoveryFeedback(messageList: MessageList, model: u
   // A processor can add a result to the note itself or as a later record.
   // Project both through the shared provider conversion without changing the live list.
   const provider = model && typeof model === 'object' && 'provider' in model ? model.provider : undefined;
-  function lastPromptTurn(records: MastraDBMessage[]) {
+  function promptTurns(records: MastraDBMessage[]) {
     const tail = new MessageList({ filterIncompleteToolCalls: messageList.dropsIncompleteToolCalls });
     tail.add(
       records.map(message => ({ ...message, content: { ...message.content } })),
@@ -130,13 +129,58 @@ export function guardResponseRecoveryFeedback(messageList: MessageList, model: u
       tail.get.all.aiV5.prompt(),
       tail.get.all.db(),
       typeof provider === 'string' ? provider : undefined,
-    ).findLast(message => message.content.length > 0);
+    ).filter(message => message.content.length > 0);
   }
 
-  if (feedback !== last && lastPromptTurn(messages.slice(index + 1))) return;
-  const turn = lastPromptTurn([feedback]);
+  if (feedback !== last && promptTurns(messages.slice(index + 1)).length) return;
+  // A later blank user turn is filtered itself but still closes a deferred
+  // provider call on the note. Convert the complete suffix to see that effect.
+  const prompt = promptTurns(messages.slice(index));
+  const turn = prompt.at(-1);
   if (turn?.role !== 'assistant' || (typeof turn.content !== 'string' && turn.content.at(-1)?.type !== 'text')) return;
-  messageList.add(continuationAfter(last, 'Continue.'), 'context');
+  const continuation = continuationAfter(last, 'Continue.');
+  const suffix = [continuation];
+
+  // The new user turn closes deferred provider calls on the note. Carry only
+  // calls that survived the original projection into the final assistant turn.
+  // Both context records disappear once the request is built.
+  const calls = new Set<string>();
+  for (const message of prompt) {
+    if (message.role !== 'assistant' || typeof message.content === 'string') continue;
+    for (const part of message.content) {
+      if (part.type === 'tool-call' && part.providerExecuted) calls.add(part.toolCallId);
+    }
+  }
+  const pending = feedback.content.parts.filter(
+    part =>
+      part.type === 'tool-invocation' &&
+      part.providerExecuted &&
+      part.toolInvocation.state === 'call' &&
+      calls.has(part.toolInvocation.toolCallId),
+  );
+  if (pending.length) {
+    suffix.push({
+      id: globalThis.crypto.randomUUID(),
+      role: 'assistant',
+      createdAt: new Date(continuation.createdAt.getTime() + 1),
+      content: {
+        format: 2,
+        metadata: {
+          provider: feedback.content.metadata?.provider,
+          [TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY]: true,
+        },
+        parts: pending.map(part => ({ ...part })),
+      },
+    });
+  }
+  // An interrupted write must not leave the synthetic user turn shielding
+  // a half-built suffix from the next attempt.
+  try {
+    messageList.add(suffix, 'context', { merge: false });
+  } catch (error) {
+    messageList.removeByIds(suffix.map(message => message.id));
+    throw error;
+  }
 }
 
 /**
