@@ -1,10 +1,11 @@
+import { createGoogleGenerativeAI } from '@ai-sdk/google-v5';
 import { it, expect } from 'vitest';
 import { z } from 'zod/v4';
 import { MockMemory } from '../../../../memory/mock';
 import type { OutputProcessor, Processor } from '../../../../processors';
 import { createTool } from '../../../../tools';
 import { runLoopScenario, useLoopScenarioAimock, describeForAllEngines } from '../aimock-scenario';
-import type { LoopScenarioResult } from '../types';
+import type { LoopScenarioResult, RunLoopScenarioOptions } from '../types';
 import type { IterationCompleteContext } from '../../../../agent';
 import {
   AGENT_RESPONSE_RECOVERY_CONTINUATION,
@@ -626,8 +627,19 @@ describeForAllEngines(
         answer,
       );
 
-      const saved = JSON.stringify((await memory.recall({ ...thread, perPage: false })).messages);
-      expect(saved).toContain(answer);
+      await expectRecoveryHistory(memory, feedback, answer, callId);
+    }
+
+    async function expectRecoveryHistory(
+      memory: MockMemory,
+      feedback: string,
+      answer: string,
+      callId?: string,
+      model?: RunLoopScenarioOptions['model'],
+    ) {
+      const { messages: recalled } = await memory.recall({ ...thread, perPage: false });
+      const saved = JSON.stringify(recalled);
+      if (answer) expect(saved).toContain(answer);
       expect(saved).not.toContain(feedback);
       expect(saved).not.toContain('Continue.');
 
@@ -639,24 +651,112 @@ describeForAllEngines(
       const next = await runLoopScenario({
         engine,
         llm,
+        model,
         memory,
         ...thread,
-        prompt,
+        // MessageList can advance the transcript beyond the wall clock while
+        // ordering parts in one millisecond. Date the next turn after that reply.
+        prompt: {
+          ...thread,
+          id: 'follow-up-user',
+          role: 'user',
+          createdAt: new Date(Math.max(Date.now(), ...recalled.map(m => new Date(m.createdAt).getTime())) + 1),
+          content: { format: 2, parts: [{ type: 'text', text: prompt }] },
+        },
         // Inline the earlier answer so the journal shows the text behind the Responses API item reference.
         providerOptions: { openai: { store: false } },
         fixtures: mock => mock.on({ endpoint: 'chat' }, { content: 'Follow-up answer.' }),
       });
       expect(next.requests).toHaveLength(1);
       const history = next.requests[0]?.body?.messages ?? [];
-      expect(history.slice(-3)).toMatchObject([
-        { role: 'tool', tool_call_id: callId },
-        { role: 'assistant', content: answer },
-        { role: 'user', content: prompt },
-      ]);
+      if (callId) expect(history.at(-3)).toMatchObject({ role: 'tool', tool_call_id: callId });
+      if (answer) expect(history.at(-2)).toMatchObject({ role: 'assistant', content: answer });
+      else expect(history.some(message => message.role === 'assistant')).toBe(false);
+      expect(history.at(-1)).toMatchObject({ role: 'user', content: prompt });
       expect(JSON.stringify(history)).not.toContain(feedback);
       expect(JSON.stringify(history)).not.toContain('Continue.');
       expect(await next.output.text).toBe('Follow-up answer.');
+      return history;
     }
+
+    // PF-12172: a removed draft leaves the note at the tail during rotation.
+    // Signals rotate again, and an empty reply can leave a step marker there for model attribution.
+    it.each(['plain', 'reminder', 'step marker'] as const)(
+      'keeps the recovery instruction out of history after a processor removes the draft (%s)',
+      async mode => {
+        const memory = new MockMemory();
+        const feedback = 'Replace the discarded draft without calling another tool.';
+        const answer = mode === 'step marker' ? '' : 'Your delivery is confirmed.';
+        let confirmed = false;
+        let recovering = false;
+        const check = createTool({
+          id: 'check',
+          description: 'Check the delivery',
+          inputSchema: z.object({}),
+          execute: async () => ({ confirmed: true }),
+        });
+        const discardDraft: OutputProcessor = {
+          id: 'discard-draft',
+          processOutputStep({ messages }) {
+            return messages.filter(m => !m.content.parts.some(p => p.type === 'text' && p.text === 'Internal draft'));
+          },
+        };
+        const prepareRecovery: Processor = {
+          id: 'prepare-recovery',
+          async processInputStep({ messages, sendSignal }) {
+            if (!recovering) return;
+            if (mode === 'reminder') await sendSignal?.({ type: 'reactive', contents: 'Delivered at noon.' });
+            if (mode === 'step marker') {
+              return messages.map(message => {
+                if (message.role !== 'assistant') return message;
+                const parts = [...message.content.parts, { type: 'step-start' as const }];
+                return { ...message, content: { ...message.content, parts } };
+              });
+            }
+          },
+        };
+        const first = await runLoopScenario({
+          engine,
+          llm: getMock(),
+          memory,
+          ...thread,
+          prompt: 'Confirm my delivery.',
+          tools: { check },
+          maxSteps: 4,
+          recoveryMaxSteps: 1,
+          inputProcessors: [prepareRecovery],
+          outputProcessors: [discardDraft],
+          prepareStep: () => (recovering ? { [AGENT_RESPONSE_RECOVERY_STEP]: true } : undefined),
+          onIterationComplete: (context: IterationCompleteContext) => {
+            if (recovering) return { continue: false };
+            confirmed ||= context.toolResults.length > 0;
+            if (confirmed && context.isFinal && !context.text.trim()) {
+              recovering = true;
+              return { continue: true, feedback, [AGENT_RESPONSE_RECOVERY_CONTINUATION]: true };
+            }
+            return undefined;
+          },
+          fixtures: mock => {
+            mock.on(
+              { endpoint: 'chat', sequenceIndex: 0 },
+              { toolCalls: [{ id: 'delivery', name: 'check', arguments: {} }] },
+            );
+            mock.on({ endpoint: 'chat', sequenceIndex: 1 }, { content: 'Internal draft' });
+            mock.on({ endpoint: 'chat', sequenceIndex: 2 }, { content: answer });
+          },
+        });
+
+        expect(first.requests).toHaveLength(3);
+        const recovery = first.requests[2]?.body?.messages ?? [];
+        expect(JSON.stringify(recovery.slice(0, -2))).not.toContain(feedback);
+        expect(recovery.slice(-2)).toMatchObject([
+          { role: 'assistant', content: feedback },
+          { role: 'user', content: mode === 'reminder' ? expect.stringContaining('Delivered at noon.') : 'Continue.' },
+        ]);
+        expect(await first.output.text).toBe(answer);
+        await expectRecoveryHistory(memory, feedback, answer);
+      },
+    );
 
     it('uses a hook-forced continuation as the only call beyond maxSteps', async () => {
       let responseOnly = false;
@@ -941,6 +1041,108 @@ describeForAllEngines(
           chunk => chunk.type.startsWith('tool-') && (chunk as any).payload?.toolCallId === 'call_create_2',
         ),
       ).toBe(false);
+    });
+
+    it.each([
+      ['gemini-2.5-flash', 'separate'],
+      ['gemini-2.5-flash', 'no feedback'],
+      ['gemini-2.5-flash', 'inline progress'],
+      ['gemini-2.5-flash', 'trailing progress'],
+      ['gemini-2.5-flash', 'inherited progress'],
+      ['gemini-2.5-flash', 'inherited blank progress'],
+      ['gemini-3-flash', 'merged'],
+      ['gemini-3-flash', 'separate'],
+      ['gemini-3-flash', 'no feedback'],
+    ])('keeps a pending provider call on %s (%s)', async (modelId, mode) => {
+      const llm = getMock();
+      const gemini = createGoogleGenerativeAI({
+        apiKey: 'aimock-test-key',
+        baseURL: `${llm.url.replace(/\/+$/, '')}/v1beta`,
+      });
+      const feedback = 'Explain the calculation status.';
+      const memory = new MockMemory();
+      // Gemini 2.5 allows assistant prefill. The two unmodified histories differ only by the hook's feedback.
+      const model = () => gemini(modelId);
+      let pendingId: string | undefined;
+      // Model a history processor that combines adjacent assistant messages. Keep
+      // the SDK's own deferred call and provider alongside the recovery note.
+      const decorate: Processor = {
+        id: 'decorate-recovery-note',
+        processInputStep({ messages, messageList }) {
+          const previous = messages.at(-2);
+          const note = messages.at(-1);
+          if (previous?.role !== 'assistant' || note?.role !== 'assistant') return;
+          if (mode.includes('progress')) {
+            const progress = { type: 'data-progress' as const, data: { step: 2 } };
+            if (mode === 'inline progress') note.content.parts.push(progress);
+            else
+              messageList.add(
+                {
+                  id: 'recovery-progress',
+                  role: 'assistant',
+                  content: {
+                    format: 2,
+                    parts: mode === 'inherited blank progress' ? [progress, { type: 'text', text: ' ' }] : [progress],
+                    metadata: mode.startsWith('inherited') ? { ...note.content.metadata } : undefined,
+                  },
+                  createdAt: new Date(note.createdAt.getTime() + 1),
+                },
+                'context',
+                { merge: false },
+              );
+            return { messageList };
+          }
+          note.content.parts.unshift(...previous.content.parts);
+          note.content.metadata = { ...note.content.metadata, provider: previous.content.metadata?.provider };
+          messageList.removeByIds([previous.id]);
+          return { messageList };
+        },
+      };
+
+      const { output, requests } = await runLoopScenario({
+        engine,
+        llm,
+        model,
+        memory,
+        ...thread,
+        tools: { code_execution: gemini.tools.codeExecution({}) },
+        prompt: 'Calculate 2 + 3.',
+        maxSteps: 1,
+        recoveryMaxSteps: 1,
+        inputProcessors: mode === 'merged' || mode.includes('progress') ? [decorate] : undefined,
+        prepareStep: () => (pendingId ? { [AGENT_RESPONSE_RECOVERY_STEP]: true } : undefined),
+        onIterationComplete: (context: IterationCompleteContext) => {
+          if (!context.isFinal || pendingId) return;
+          pendingId = context.toolCalls.find(call => call.name === 'code_execution')?.id;
+          return {
+            continue: true,
+            feedback: mode === 'no feedback' ? undefined : feedback,
+            [AGENT_RESPONSE_RECOVERY_CONTINUATION]: true,
+          };
+        },
+        fixtures: mock => {
+          // The provider emitted executable code but no execution result.
+          const parts = [{ executableCode: { language: 'PYTHON', code: 'print(2+3)' } }];
+          const events = [{ candidates: [{ index: 0, content: { role: 'model', parts }, finishReason: 'STOP' }] }];
+          mock.on({ sequenceIndex: 0 }, { raw: { wire: 'gemini', events } });
+          mock.on({ sequenceIndex: 1 }, { content: 'Calculation pending.' });
+        },
+      });
+
+      expect(requests).toHaveLength(2);
+      expect(pendingId).toBeTruthy();
+      const messages = requests[1]?.body?.messages ?? [];
+      expect(messages.flatMap(message => message.tool_calls ?? []).map(call => call.id)).toEqual([pendingId]);
+      expect(messages.some(message => message.role === 'tool')).toBe(false);
+      const noteCount = mode === 'no feedback' ? 0 : 1;
+      expect(messages.filter(message => message.content === feedback)).toHaveLength(noteCount);
+      expect(messages.filter(message => message.content === 'Continue.')).toHaveLength(noteCount);
+      if (noteCount) expect(messages.at(-1)).toMatchObject({ role: 'user', content: 'Continue.' });
+      expect(await output.text).toBe('Calculation pending.');
+
+      // A genuine user turn closes the pending call, even on the same provider.
+      const history = await expectRecoveryHistory(memory, feedback, 'Calculation pending.', undefined, model);
+      expect(history.flatMap(message => message.tool_calls ?? [])).toHaveLength(0);
     });
 
     it('does not continue when the recovery hook aborts the run', async () => {

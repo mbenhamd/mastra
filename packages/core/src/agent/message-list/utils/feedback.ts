@@ -12,3 +12,11 @@ export function isSuppressedFeedbackMessage(message: MastraDBMessage): boolean {
     | undefined;
   return completionResult?.suppressFeedback === true || completionResult?.passed === false;
 }
+
+/** Metadata key that marks a request-only turn added by the trailing assistant guards. */
+export const TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY = 'trailingAssistantGuardContinuation';
+
+/** Whether `message` is a request-only turn added by the trailing assistant guards. */
+export function isTrailingAssistantGuardContinuation(message: MastraDBMessage): boolean {
+  return message.content.metadata?.[TRAILING_ASSISTANT_GUARD_CONTINUATION_KEY] === true;
+}

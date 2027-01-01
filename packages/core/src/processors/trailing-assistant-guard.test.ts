@@ -352,6 +352,8 @@ describe('Response recovery after tool work', () => {
       sameRecord = false,
       blankAfter = false,
       beforeFeedback = false,
+      model = gemini2,
+      structuredOutput = undefined as ProcessInputStepArgs['structuredOutput'],
     } = {},
   ) {
     const messageList = new MessageList({ threadId: 'test-thread', filterIncompleteToolCalls });
@@ -386,7 +388,7 @@ describe('Response recovery after tool work', () => {
         }),
       ],
     });
-    await runner.runProcessInputStep({ messageList, stepNumber: 2, steps: [], model: gemini2 });
+    await runner.runProcessInputStep({ messageList, stepNumber: 2, steps: [], model, structuredOutput });
     return messageList;
   }
 
@@ -525,9 +527,9 @@ describe('Response recovery after tool work', () => {
         const prompt = await list.get.all[version].llmPrompt(target);
         expect(prompt).toMatchObject([
           { role: 'user', content: [{ type: 'text', text: 'Apply the change.' }] },
+          expectedCall,
           { role: 'assistant', content: [{ type: 'text', text: note }] },
           { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
-          expectedCall,
         ]);
       }
       const ids = before.get.all.db().map(message => message.id);
@@ -540,6 +542,61 @@ describe('Response recovery after tool work', () => {
       ]);
     },
   );
+
+  it.each([
+    { provider: 'google.generative-ai', model: gemini3, structuredOutput: undefined, text: 'Continue.' },
+    {
+      provider: 'anthropic.messages',
+      model: makeArgs().model,
+      structuredOutput: makeArgs().structuredOutput,
+      text: 'Generate the structured response.',
+    },
+  ])(
+    'retains the deferred call exactly once when $provider has already appended a continuation',
+    async ({ provider, model, structuredOutput, text }) => {
+      const pending = deferredCall();
+      pending.content.metadata = { provider };
+      const list = await prepare(pending, { sameRecord: true, beforeFeedback: true, model, structuredOutput });
+      // The guard is retried on the same list if building the prompt fails.
+      guardResponseRecoveryFeedback(list, model);
+      for (const version of ['aiV5', 'aiV6', 'aiV7'] as const) {
+        expect(await list.get.all[version].llmPrompt({ targetProvider: provider })).toMatchObject([
+          { role: 'user', content: [{ type: 'text', text: 'Apply the change.' }] },
+          {
+            role: 'assistant',
+            content: [
+              {
+                type: 'tool-call',
+                toolName: 'web_search',
+                toolCallId: 'search-1',
+                input: { query: 'evidence' },
+                providerExecuted: true,
+              },
+            ],
+          },
+          { role: 'assistant', content: [{ type: 'text', text: note }] },
+          { role: 'user', content: [{ type: 'text', text }] },
+        ]);
+      }
+      removeTrailingAssistantGuardContinuations(list);
+      expect(list.get.all.db().map(message => message.role)).toEqual(['user', 'assistant']);
+    },
+  );
+
+  it('treats a new user turn as authored even if it carries continuation metadata', async () => {
+    const list = new MessageList({ threadId: 'test-thread', filterIncompleteToolCalls: true });
+    const pending = deferredCall();
+    pending.content.metadata = { provider: 'google.generative-ai' };
+    const next = createMessage('user', 'Continue.');
+    next.content.metadata = { trailingAssistantGuardContinuation: true };
+    list.add(createMessage('user', 'Apply the change.'), 'input');
+    list.add(pending, 'response', { merge: false });
+    list.add(next, 'input', { merge: false });
+    expect(await list.get.all.aiV5.llmPrompt({ targetProvider: 'google.generative-ai' })).toMatchObject([
+      { role: 'user', content: [{ type: 'text', text: 'Apply the change.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+    ]);
+  });
 
   it('restores a pending provider call when adding recovery context fails, then allows a retry', async () => {
     const list = await prepare(deferredCall(), { recover: false, sameRecord: true, beforeFeedback: true });
@@ -557,9 +614,9 @@ describe('Response recovery after tool work', () => {
     }
     expect(await list.get.all.aiV5.llmPrompt(target)).toEqual(previous);
     guardResponseRecoveryFeedback(list, gemini2);
-    expect((await list.get.all.aiV5.llmPrompt(target)).slice(-2)).toMatchObject([
+    expect(await list.get.all.aiV5.llmPrompt(target)).toMatchObject([
+      ...previous,
       { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
-      previous.at(-2)!,
     ]);
   });
 

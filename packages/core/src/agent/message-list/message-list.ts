@@ -71,7 +71,7 @@ import type {
 import type { MastraToolInvocationPart } from './state/types';
 import type { AIV5Type, AIV5ResponseMessage, AIV6Type, MessageInput, MessageListInput } from './types';
 import { cloneKeepingFunctions } from './utils/clone-keeping-functions';
-import { isSuppressedFeedbackMessage } from './utils/feedback';
+import { isSuppressedFeedbackMessage, isTrailingAssistantGuardContinuation } from './utils/feedback';
 import { dropCrossProviderExecutedParts, pruneOpenAICompactionHistory } from './utils/provider-compat';
 import { repairStoredToolModelOutput } from './utils/repair-stored-tool-model-output';
 import { dedupeResponseProviderItemParts, preserveResponseItemIdsOnMerge } from './utils/response-item-metadata';
@@ -1198,6 +1198,49 @@ export class MessageList {
     return this.filterIncompleteToolCalls;
   }
 
+  private convertPromptMessages(messages: MastraDBMessage[]): AIV5Type.ModelMessage[] {
+    const convert = (records: MastraDBMessage[]) =>
+      convertAIV5UIToModelMessages(
+        this.toAIV5UIMessages(records, { transformToolPayloads: false }),
+        records,
+        this.promptConversionMode,
+      );
+
+    // Request-only recovery text and a provider guard are not new turns in
+    // the real transcript. Converting either alongside that transcript makes
+    // its last deferred call look orphaned. Keep both in wire order, and
+    // never separate authored input or a feedback record with its own tools.
+    const last = this.messages.at(-1);
+    const guarded =
+      last?.role === 'user' &&
+      last.id === messages.at(-1)?.id &&
+      isTrailingAssistantGuardContinuation(last) &&
+      this.stateManager.isContextMessage(last);
+    const end = messages.length - (guarded ? 1 : 0);
+    let boundary = end;
+    for (let i = end - 1; i >= 0; i--) {
+      const source = this.messages[i];
+      if (source?.role !== 'assistant' || source.id !== messages[i]?.id || !this.stateManager.isContextMessage(source))
+        break;
+      // Preserve mixed records as a single transaction. Progress metadata can
+      // travel in the note itself or as a separate provider-invisible record.
+      if (
+        source.content.parts.some(part => part.type === 'tool-invocation' || part.type === 'data-terminal-tool-result')
+      )
+        break;
+      if (isSuppressedFeedbackMessage(source)) {
+        // A processor can copy the note's metadata onto subsequent progress
+        // records. Keep walking to include the instruction that owns them.
+        boundary = i;
+        continue;
+      }
+      if (convert([messages[i]!]).length) break;
+    }
+    return boundary === messages.length
+      ? convert(messages)
+      : [...convert(messages.slice(0, boundary)), ...convert(messages.slice(boundary))];
+  }
+
   private getMessagesForModelPrompt(): MastraDBMessage[] {
     return this.messages.flatMap(message => {
       if ((message.role as string) === 'signal') {
@@ -1737,11 +1780,7 @@ export class MessageList {
           this.messages,
         );
         const promptMessages = this.getMessagesForModelPrompt();
-        const modelMessages = convertAIV5UIToModelMessages(
-          this.toAIV5UIMessages(promptMessages, { transformToolPayloads: false }),
-          promptMessages,
-          this.promptConversionMode,
-        );
+        const modelMessages = this.convertPromptMessages(promptMessages);
 
         return [...systemMessages, ...modelMessages];
       },
@@ -1769,11 +1808,7 @@ export class MessageList {
         },
       ): Promise<LanguageModelV2Prompt> => {
         const promptMessages = this.getMessagesForModelPrompt().map(withUnavailableAttachmentPlaceholders);
-        const modelMessages = convertAIV5UIToModelMessages(
-          this.toAIV5UIMessages(promptMessages, { transformToolPayloads: false }),
-          promptMessages,
-          this.promptConversionMode,
-        );
+        const modelMessages = this.convertPromptMessages(promptMessages);
 
         const storedModelOutputs = new Map<string, unknown>();
         for (const dbMsg of this.messages) {
@@ -3016,12 +3051,7 @@ export class MessageList {
       return { appended: false };
     }
 
-    // A response-recovery note is transient context. Attaching the step marker
-    // would promote it to a response and replay it on later turns.
-    if (
-      MessageMerger.isSealed(lastMsg) ||
-      (this.stateManager.isContextMessage(lastMsg) && isSuppressedFeedbackMessage(lastMsg))
-    ) {
+    if (MessageMerger.isSealed(lastMsg) || this.#isContextFeedback(lastMsg)) {
       return { appended: false };
     }
 
@@ -3239,6 +3269,12 @@ export class MessageList {
     return StepContentExtractor.convertPartsToContent(parts, 'step', this.response.aiV5.stepContent);
   }
 
+  // A processor can remove the response, leaving a recovery note at the tail.
+  // It already prevents merging. Stamping it would promote it to saved history.
+  #isContextFeedback(message: MastraDBMessage): boolean {
+    return this.stateManager.isContextMessage(message) && isSuppressedFeedbackMessage(message);
+  }
+
   /** Sealing is not optional: a moved id whose boundary is missing folds the next response into the previous row. */
   public rotateResponseMessageId(sealMessageId?: string): string {
     if (!this.markResponseMessageBoundary(sealMessageId)) this.markResponseMessageBoundary();
@@ -3327,7 +3363,7 @@ export class MessageList {
       ? this.messages.find(message => message.id === messageId)
       : [...this.messages].reverse().find(message => message.role === 'assistant');
 
-    if (!message || message.role !== 'assistant') {
+    if (!message || message.role !== 'assistant' || this.#isContextFeedback(message)) {
       return false;
     }
 
@@ -3354,7 +3390,7 @@ export class MessageList {
       return false;
     }
 
-    if (MessageMerger.isSealed(lastMsg)) {
+    if (MessageMerger.isSealed(lastMsg) || this.#isContextFeedback(lastMsg)) {
       return false;
     }
 
