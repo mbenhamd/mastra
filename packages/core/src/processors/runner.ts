@@ -2559,7 +2559,7 @@ export class ProcessorRunner {
       // Protect the framework's recovery note after prepareStep admits recovery.
       // The provider guard may already have supplied the continuation.
       if (AGENT_RESPONSE_RECOVERY_STEP in stepInput && stepInput[AGENT_RESPONSE_RECOVERY_STEP] === true) {
-        guardResponseRecoveryFeedback(args.messageList);
+        guardResponseRecoveryFeedback(args.messageList, stepInput.model);
       }
     } catch (error) {
       await stateSignalBatch?.flush().catch(flushError => {

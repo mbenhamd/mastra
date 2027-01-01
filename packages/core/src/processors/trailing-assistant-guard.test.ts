@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod/v4';
 
+import { AGENT_RESPONSE_RECOVERY_STEP } from '../agent/merge-execution-options';
 import { MessageList } from '../agent/message-list';
 import type { MastraDBMessage } from '../agent/message-list';
+import { noopLogger } from '../logger';
+import { PrepareStepProcessor } from './processors/prepare-step';
+import { ProcessorRunner } from './runner';
 import { TrailingAssistantGuard } from './trailing-assistant-guard';
 import type { ProcessInputStepArgs } from './index';
 
@@ -331,5 +335,118 @@ describe('TrailingAssistantGuard', () => {
     const result = guard.processInputStep(makeArgs({ messages: [] }));
 
     expect(result).toBeUndefined();
+  });
+});
+
+describe('Response recovery after tool work', () => {
+  const note = 'Report the result of the completed action.';
+  async function prepare(tail: MastraDBMessage, { recover = true, filterIncompleteToolCalls = true } = {}) {
+    const messageList = new MessageList({ threadId: 'test-thread', filterIncompleteToolCalls });
+    messageList.add(createMessage('user', 'Apply the change.'), 'input');
+    const feedback = createMessage('assistant', note);
+    feedback.content.metadata = { iterationFeedback: true, completionResult: { suppressFeedback: true } };
+    messageList.add(feedback, 'response');
+    const runner = new ProcessorRunner({
+      agentName: 'reporter',
+      logger: noopLogger,
+      inputProcessors: [
+        {
+          id: 'step-context',
+          processInputStep({ messageList }) {
+            messageList.add({ ...tail, createdAt: new Date(Date.now() + 5000) }, 'context', { merge: false });
+          },
+        },
+        new PrepareStepProcessor({
+          prepareStep: () => (recover ? { activeTools: [], [AGENT_RESPONSE_RECOVERY_STEP]: true } : undefined),
+        }),
+      ],
+    });
+    await runner.runProcessInputStep({ messageList, stepNumber: 2, steps: [], model: gemini2 });
+    return messageList;
+  }
+
+  const abandonedCall = () => {
+    const pending = createMessage('assistant', 'abandoned call');
+    pending.content.parts = [
+      {
+        type: 'tool-invocation',
+        toolInvocation: { state: 'call', toolCallId: 'call-1', toolName: 'applyChange', args: {} },
+      },
+    ];
+    return pending;
+  };
+
+  // PF-12172: a processor can append a progress record after the recovery note.
+  // The provider never receives that record, so the note would be assistant prefill.
+  it.each(['aiV5', 'aiV6', 'aiV7'] as const)(
+    'keeps recovery instructions out of %s prefill when context disappears',
+    async version => {
+      const marker = createMessage('assistant', 'boundary');
+      marker.content.parts = [{ type: 'step-start' }];
+      const progress = createMessage('assistant', 'progress');
+      progress.content.parts = [{ type: 'data-progress', data: { step: 2 } }];
+      for (const tail of [marker, progress, abandonedCall(), createMessage('user', ' ')]) {
+        const list = await prepare(tail);
+        const prompt = await list.get.all[version].llmPrompt();
+        expect(prompt.slice(-2), tail.id).toMatchObject([
+          { role: 'assistant', content: [{ type: 'text', text: note }] },
+          { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+        ]);
+        expect(list.drainUnsavedMessages().flatMap(message => message.content.parts)).not.toContainEqual(
+          expect.objectContaining({ type: 'text', text: 'Continue.' }),
+        );
+      }
+    },
+  );
+
+  it('guards only when a later provider-owned result is dropped on a model switch', async () => {
+    for (const provider of ['openai.responses', 'google.generative-ai']) {
+      const result = createMessage('assistant', 'search result');
+      result.content.metadata = { provider };
+      result.content.parts = [
+        {
+          type: 'tool-invocation',
+          providerExecuted: true,
+          toolInvocation: {
+            state: 'result',
+            toolCallId: 'search-1',
+            toolName: 'web_search',
+            args: {},
+            result: { hits: 3 },
+          },
+        },
+      ];
+      const list = await prepare(result);
+      const prompt = await list.get.all.aiV5.llmPrompt({ targetProvider: 'google.generative-ai' });
+      if (provider === 'google.generative-ai') {
+        expect(prompt.at(-1)?.content).toEqual(
+          expect.arrayContaining([expect.objectContaining({ type: 'tool-result', toolCallId: 'search-1' })]),
+        );
+      } else {
+        expect(prompt.slice(-2)).toMatchObject([
+          { role: 'assistant', content: [{ type: 'text', text: note }] },
+          { role: 'user', content: [{ type: 'text', text: 'Continue.' }] },
+        ]);
+      }
+    }
+  });
+
+  it('preserves a suspended tool turn when the caller keeps incomplete calls', async () => {
+    const list = await prepare(abandonedCall(), { filterIncompleteToolCalls: false });
+    expect((await list.get.all.aiV5.llmPrompt()).at(-1)?.role).toBe('tool');
+  });
+
+  it('keeps a later visible instruction and ordinary assistant prefill intact', async () => {
+    for (const role of ['user', 'assistant'] as const) {
+      const list = await prepare(createMessage(role, 'Later visible context.'));
+      expect((await list.get.all.aiV5.llmPrompt()).at(-1)).toMatchObject({
+        role,
+        content: [{ type: 'text', text: 'Later visible context.' }],
+      });
+    }
+    const tail = createMessage('assistant', 'progress');
+    tail.content.parts = [{ type: 'step-start' }];
+    const ordinary = await prepare(tail, { recover: false });
+    expect((await ordinary.get.all.aiV5.llmPrompt()).at(-1)?.role).toBe('assistant');
   });
 });

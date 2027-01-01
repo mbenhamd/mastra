@@ -28,7 +28,6 @@ const MAX_HARNESS_SUBAGENT_LABEL_LENGTH = 256;
 const MAX_HARNESS_SUBAGENT_EVIDENCE_DESCRIPTION_LENGTH = 2 * 1024;
 const MAX_HARNESS_SUBAGENT_EVIDENCE_REFERENCE_LENGTH = 2 * 1024;
 const MAX_HARNESS_SUBAGENT_EVIDENCE_ITEMS = 24;
-const MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_ITEMS = 1;
 const MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES = 256;
 const MAX_HARNESS_SUBAGENT_EVENT_ISSUE_TEXT_BYTES = 512;
 const MAX_HARNESS_SUBAGENT_TOOL_RECEIPTS = 4_096;
@@ -731,35 +730,70 @@ function fitSummaryText(summary: HarnessSubagentResultSummary, maxBytes: number)
 
 /** An identifier prefix can name another source or tool. Only prose may be shortened. */
 function previewEventEvidence(items: readonly HarnessSubagentOutcomeEvidence[]) {
-  const evidence: HarnessSubagentOutcomeEvidence[] = [];
-  const encoder = new TextEncoder();
   const limit = MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_TEXT_BYTES;
+  // The wire carries escaped JSON. Discount only the enclosing quotes.
   const exact = (value: string | undefined) =>
-    value !== undefined && encoder.encode(value).byteLength <= limit ? value : undefined;
-  let shortened = false;
+    value !== undefined && jsonBytes(value) - 2 <= limit ? value : undefined;
   let fallback: HarnessSubagentOutcomeEvidence | undefined;
   for (const { toolName, reference, description, ...rest } of items) {
-    if (evidence.length >= MAX_HARNESS_SUBAGENT_EVENT_EVIDENCE_ITEMS) break;
     const name = exact(toolName);
-    // A tool result requires the real tool name. Try the next item if it cannot fit.
+    // A receipt with a missing or shortened ID could identify a different call.
+    if (exact(rest.toolCallId) !== rest.toolCallId) continue;
     if (rest.kind === 'tool-result' && name === undefined) continue;
     const ref = exact(reference);
-    // When the first usable item's reference is too long, keep its description
-    // in reserve and look for the first item with an exact reference.
-    if (fallback !== undefined && ref === undefined) continue;
+    // There is room for one preview. After losing a source reference, look
+    // for an exact reference or a verifiable receipt before falling back.
+    if (fallback !== undefined && ref === undefined && (rest.kind !== 'tool-result' || !rest.toolCallId)) continue;
     const excerpt = truncateUtf8(description, limit, '');
-    shortened ||= excerpt.truncated || name !== toolName || ref !== reference;
     const item = {
       ...rest,
       description: excerpt.value,
       ...(name === undefined ? {} : { toolName: name }),
       ...(ref === undefined ? {} : { reference: ref }),
     };
-    if (reference !== undefined && ref === undefined) fallback = item;
-    else evidence.push(item);
+    if (reference !== undefined && ref === undefined) {
+      fallback ??= item;
+      continue;
+    }
+    return {
+      evidence: [item],
+      ...(items.length > 1 || excerpt.truncated || name !== toolName ? { evidenceTruncated: true } : {}),
+    };
   }
-  if (evidence.length === 0 && fallback !== undefined) evidence.push(fallback);
-  return { evidence, ...(shortened || evidence.length < items.length ? { evidenceTruncated: true } : {}) };
+  return { evidence: fallback ? [fallback] : [], ...(items.length ? { evidenceTruncated: true } : {}) };
+}
+
+/** Leave room for the event envelope, even when JSON escaping expands the preview. */
+function fitEventPreview(preview: HarnessSubagentResultSummary): HarnessSubagentResultSummary {
+  const limit = MAX_HARNESS_SUBAGENT_EVENT_TEXT_BYTES;
+  if (jsonBytes(preview) <= limit) return preview;
+  const head = { ...preview, text: '', textTruncated: true };
+  // Exceptionally, the metadata alone can overflow (notably a blocked
+  // outcome whose issue is also the error). Retain status and exact codes.
+  if (jsonBytes(head) > limit) {
+    if (head.error)
+      head.error = { ...head.error, message: HARNESS_SUBAGENT_TEXT_TRUNCATION_MARKER, messageTruncated: true };
+    if (head.issue) head.issue = { ...head.issue, message: HARNESS_SUBAGENT_TEXT_TRUNCATION_MARKER };
+    if (head.evidence?.length && jsonBytes(head) > limit) {
+      head.evidence = [];
+      head.evidenceTruncated = true;
+    }
+    if (head.issue && jsonBytes(head) > limit) delete head.issue;
+  }
+  // A raw-byte excess can be larger than the entire original string. Find
+  // the longest prefix that fits instead of losing all the readable text.
+  const available = limit - jsonBytes(head);
+  let low = jsonBytes(HARNESS_SUBAGENT_TEXT_TRUNCATION_MARKER) - 2;
+  let high = Math.min(available, new TextEncoder().encode(preview.text).byteLength);
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = truncateUtf8(preview.text, mid).value;
+    if (jsonBytes(candidate) - 2 <= available) {
+      head.text = candidate;
+      low = mid + 1;
+    } else high = mid - 1;
+  }
+  return head;
 }
 
 /**
@@ -807,11 +841,7 @@ export function summarizeHarnessSubagentEventResult(
     ...(issue === undefined ? {} : { issue }),
     ...(error === undefined ? {} : { error }),
   };
-  // A budget stop's event keeps its whole serialized summary inside the 4 KiB
-  // event budget, not only its text.
-  return projected.budgetExhausted === undefined
-    ? projected
-    : fitSummaryText(projected, MAX_HARNESS_SUBAGENT_EVENT_TEXT_BYTES);
+  return fitEventPreview(projected);
 }
 
 function isBoundedAnswerText(text: string): boolean {

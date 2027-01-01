@@ -1,4 +1,5 @@
-import type { MastraDBMessage, MessageList } from '../agent/message-list';
+import { dropCrossProviderExecutedParts, MessageList } from '../agent/message-list';
+import type { MastraDBMessage } from '../agent/message-list';
 import { isSuppressedFeedbackMessage } from '../agent/message-list/utils/feedback';
 import {
   isMaybeAnthropicWithoutAssistantPrefill,
@@ -102,10 +103,32 @@ function continuationAfter(lastMessage: MastraDBMessage, text: string): MastraDB
 }
 
 /** A model that accepts assistant prefill can echo a recovery instruction as its answer. */
-export function guardResponseRecoveryFeedback(messageList: MessageList): void {
-  const last = messageList.get.all.db().at(-1);
-  if (!last || !isSuppressedFeedbackMessage(last) || !endsOnModelTurn(last, messageList.dropsIncompleteToolCalls))
-    return;
+export function guardResponseRecoveryFeedback(messageList: MessageList, model: unknown): void {
+  const messages = messageList.get.all.db();
+  const last = messages.at(-1);
+  if (!last || isTrailingAssistantGuardContinuation(last)) return;
+  const index = messages.findLastIndex(isSuppressedFeedbackMessage);
+  const feedback = messages[index];
+  if (!feedback || !endsOnModelTurn(feedback, messageList.dropsIncompleteToolCalls)) return;
+
+  if (feedback !== last) {
+    // All three provider prompt formats use the v5 conversion. A step marker,
+    // progress update or abandoned call after the note may produce no turn.
+    // Convert only the suffix, leaving the live list and any real prefill intact.
+    const tail = new MessageList({ filterIncompleteToolCalls: messageList.dropsIncompleteToolCalls });
+    tail.add(
+      messages.slice(index + 1).map(message => ({ ...message, content: { ...message.content } })),
+      'memory',
+      { merge: false },
+    );
+    const provider = model && typeof model === 'object' && 'provider' in model ? model.provider : undefined;
+    const prompt = dropCrossProviderExecutedParts(
+      tail.get.all.aiV5.prompt(),
+      tail.get.all.db(),
+      typeof provider === 'string' ? provider : undefined,
+    );
+    if (prompt.some(message => message.content.length > 0)) return;
+  }
   messageList.add(continuationAfter(last, 'Continue.'), 'context');
 }
 

@@ -387,10 +387,8 @@ type PlaceViews = (list: readonly SubagentView[]) => SubagentView[];
  *   3. only the longest prefix of the children that fits is kept; the rest
  *      are counted in `omittedSubagentCount`. For an implicit list,
  *      `resultsHint` gives the stable-list place (`offset`) of the first one
- *      left out, plus any `status` children past its limit; each page
- *      keeps at least one child, so paging always moves on. A call that names
- *      its children (at most SUBAGENT_CONTROL_MAX_WAIT_TARGETS, which always
- *      fit) never leaves one out; if it did, the hint would list their ids.
+ *      left out, plus any `status` children past its limit. A wait that names
+ *      its children gets the omitted ids instead of an offset.
  */
 function boundResults(
   build: (place: PlaceViews) => SubagentControlOutput,
@@ -411,8 +409,8 @@ function boundResults(
   // shortened: an output whose full results fit as they are carries no notice.
   const unshortened = fitResults(build, views, views, fullResultIds, continuation, false, newlySettled);
   if (unshortened !== undefined) return unshortened;
-  // Keep the same page and shorten task text only if that buys more fresh
-  // results, or the same number of results with more of them in full.
+  // Keep the same page and shorten task text only when more new issues,
+  // then more new results, then more of those in full, can be shown.
   const short = views.map(shortTask);
   let whole = fitResults(build, views, views, fullResultIds, continuation, true, newlySettled);
   if (whole === undefined || (newlySettled.size > 0 && short.some((view, index) => view !== views[index]))) {
@@ -425,10 +423,7 @@ function boundResults(
   // rest that keeps every required result it holds. Required children past
   // that prefix are left out like any other (the hint reads them), so a burst
   // of settlements too large for one page still returns at least one child.
-  const ordered = [
-    ...short.filter(view => required.has(view.subagentSessionId)),
-    ...short.filter(view => !required.has(view.subagentSessionId)),
-  ];
+  const ordered = prioritizeSettlements(short, required);
   // The envelope grows with each kept child (a child's own fields are larger
   // than its id in the hint), so the longest prefix is found by bisection. A
   // single child is kept even without its result, so paging always moves on.
@@ -455,6 +450,21 @@ function boundResults(
   );
 }
 
+function hasBlockedOrFailedResult(view: SubagentView): boolean {
+  return view.result !== undefined && (view.status === 'blocked' || view.status === 'failed');
+}
+
+/** Keep problems ahead of other new results, with older children in their original order. */
+function prioritizeSettlements(views: readonly SubagentView[], newlySettled: ReadonlySet<string>) {
+  if (newlySettled.size === 0) return views;
+  const fresh = views.filter(view => newlySettled.has(view.subagentSessionId));
+  return [
+    ...fresh.filter(hasBlockedOrFailedResult),
+    ...fresh.filter(view => !hasBlockedOrFailedResult(view)),
+    ...views.filter(view => !newlySettled.has(view.subagentSessionId)),
+  ];
+}
+
 function improvesFreshResults(
   current: SubagentControlOutput,
   candidate: SubagentControlOutput,
@@ -464,10 +474,15 @@ function improvesFreshResults(
     const shown = (page.settledSubagents ?? []).filter(
       view => view.result !== undefined && newlySettled.has(view.subagentSessionId),
     );
-    return { shown: shown.length, full: shown.filter(view => !view.resultPreview).length };
+    return {
+      problems: shown.filter(hasBlockedOrFailedResult).length,
+      shown: shown.length,
+      full: shown.filter(view => !view.resultPreview).length,
+    };
   };
   const before = coverage(current);
   const after = coverage(candidate);
+  if (after.problems !== before.problems) return after.problems > before.problems;
   return after.shown > before.shown || (after.shown === before.shown && after.full > before.full);
 }
 
@@ -527,11 +542,7 @@ function fitResults(
   const fitted = new Map<string, SubagentView>();
   const upgrades: Array<{ full: SubagentView; previewBytes: number }> = [];
   // Change only who gets the bytes. placeWith preserves the requested order.
-  const byPriority = [
-    ...kept.filter(view => newlySettled.has(view.subagentSessionId)),
-    ...kept.filter(view => !newlySettled.has(view.subagentSessionId)),
-  ];
-  for (const view of byPriority) {
+  for (const view of prioritizeSettlements(kept, newlySettled)) {
     if (view.result === undefined) continue;
     const fullBytes = jsonBytes(view);
     let preview = view;
@@ -1210,8 +1221,9 @@ export function createSubagentControlTool(parent: Session) {
       `Listings and multi-subagent waits stay under ${SUBAGENT_CONTROL_MAX_OUTPUT_BYTES} bytes: a subagent ` +
       'you name, or one that settles during a wait, gets its full result while it fits; others get a preview ' +
       '(`resultPreview`), and a result that does not fit is left out (`resultOmitted`). If the subagents still ' +
-      'do not fit, task texts are shortened, then the last subagents are left out (`omittedSubagentCount`) and ' +
-      '`resultsHint` gives the `offset` that reads on from them; `resultsShortened` marks such an output. ' +
+      'do not fit, task texts are shortened, then subagents are left out (`omittedSubagentCount`). ' +
+      '`resultsShortened` marks such an output. `resultsHint` gives the next `offset` or the omitted ids ' +
+      'for a named wait. ' +
       `\`status\` lists at most ${SUBAGENT_CONTROL_STATUS_LIMIT} subagents per call, and \`resultsHint\` ` +
       'gives the offset of the next ones. Listings without ids are ordered oldest first (by start time, then ' +
       'id). `offset` is a place in that list of all your subagents, running and settled; a subagent keeps its ' +
@@ -1221,13 +1233,14 @@ export function createSubagentControlTool(parent: Session) {
       'subagent starts between calls with the same or an earlier start time, or when a new run begins (a ' +
       'resume continues the same run, and a message that joins the current run does not start a new one): ' +
       'a spawn_subagent subagent whose call returned in an earlier run is no longer listed. A call ' +
-      'naming exactly one subagent always returns its full result, so call `status` with only that ' +
-      'subagentSessionId to read it. ' +
+      'naming exactly one subagent always returns its full result. Repeating a named wait does not page ' +
+      'through results. To read a shortened or omitted result, call `status` with only its subagentSessionId. ' +
       '`wait` blocks until the named subagents (or every running one) settle, or the timeout passes, and ' +
       'returns those settled and those still running; with `until: "any"` it returns once one of them has ' +
-      'settled. Newly settled results get priority within the page. With `until: "any"`, the subagents ' +
-      'that woke the wait also get priority for inclusion on the page and may appear again on a later ' +
-      'page. If the first status read ' +
+      'settled. Newly settled results get priority for space within the page, especially blocked and failed ' +
+      'results. With `until: "all"`, page boundaries follow the original order. With `until: "any"`, ' +
+      'the subagents that woke the wait also get priority for inclusion on the page and may appear again ' +
+      'on a later page. If the first status read ' +
       'stalls, wait fails with ' +
       '`harness.storage` (retry it); if a later read stalls past the timeout, the lists are the statuses from ' +
       'its last completed read and may be stale. ' +
